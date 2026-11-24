@@ -62,114 +62,45 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
-/// Whether an adapter is hardware. A machine without a GPU (a CI runner)
-/// can list the Microsoft Basic Render Driver, which is WARP, as an
-/// ordinary adapter without the software flag: its ids, or its name, tell.
-fn hardware(d: &DXGI_ADAPTER_DESC1) -> bool {
-    let basic_render_driver = d.VendorId == 0x1414 && d.DeviceId == 0x8c
-        || description(&d.Description) == "Microsoft Basic Render Driver";
-    d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && !basic_render_driver
-}
-
-/// The hardware adapters that run waves of 32 or 64 lanes, in DXGI's
-/// order: each one's description. An integrated GPU with narrower waves
-/// (some Intel ones report 16-16) runs none of the console's programs
-/// that depend on the wave size: the translator refuses them for it by
-/// name, and what walks this list expects a pipeline. An adapter no SM 6.6
-/// device can be made on stays listed, for its user to skip.
-pub fn adapters() -> Result<Vec<String>, String> {
-    // SAFETY: plain DXGI calls.
-    let mut out = unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while let Ok(a) = factory.EnumAdapters1(i) {
-            let d = a.GetDesc1().map_err(err)?;
-            if hardware(&d) {
-                out.push(description(&d.Description));
-            }
-            i += 1;
-        }
-        out
-    };
-    out.retain(|name| {
-        Host::on(name).map_or(true, |host| {
-            let target = host.target();
-            target.runs(32) || target.runs(64)
-        })
-    });
-    Ok(out)
-}
-
-fn description(wide: &[u16]) -> String {
-    let n = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
-    String::from_utf16_lossy(&wide[..n])
-}
-
 impl Host {
-    /// Whether wave operations can run with the exact width the shader requests.
-    /// SM 6.6 alone does not guarantee wave operations on a software adapter.
-    pub fn supports_wave_size(&self, lanes: u32) -> Result<bool, String> {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        // SAFETY: the feature's output structure, owned for the duration of the call.
-        unsafe {
-            self.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS1,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            ).map_err(err)?;
-        }
-        Ok(options.WaveOps.as_bool()
-            && lanes >= options.WaveLaneCountMin
-            && lanes <= options.WaveLaneCountMax)
-    }
-
-    /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`), or
-    /// the first hardware adapter whose description holds
-    /// `VICTORY_ADAPTER` (ignoring case: `nvidia`, `radeon`...).
+    /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
-        match std::env::var("VICTORY_ADAPTER") {
-            Ok(name) if !warp && !name.is_empty() => Self::on(&name),
-            _ => Self::create(warp, None),
-        }
-    }
-
-    /// The first hardware adapter whose description holds `name`,
-    /// ignoring case.
-    pub fn on(name: &str) -> Result<Self, String> {
-        let want = name.to_lowercase();
-        // SAFETY: plain DXGI calls.
-        let adapter = unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
-            let mut i = 0;
-            loop {
-                let a = factory
-                    .EnumAdapters1(i)
-                    .map_err(|_| format!("no adapter named {name:?}"))?;
-                let d = a.GetDesc1().map_err(err)?;
-                if hardware(&d) && description(&d.Description).to_lowercase().contains(&want) {
-                    break a;
-                }
-                i += 1;
-            }
-        };
-        Self::create(false, Some(adapter.cast().map_err(err)?))
-    }
-
-    fn create(warp: bool, adapter: Option<IDXGIAdapter>) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
+            // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
+            // refused pipeline's error then carries.
+            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+                let mut debug: Option<ID3D12Debug> = None;
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(debug) = debug
+                {
+                    debug.EnableDebugLayer();
+                }
+            }
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else if let Some(adapter) = &adapter {
-                D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // A machine without a graphics card gives the software
+                // adapter as its default device (a hosted test runner,
+                // whose first adapter is a display stub that cannot make a
+                // device): that is no hardware device, and the tests that
+                // ask for one skip it, as they do where there is none.
+                if let Some(made) = &device {
+                    let factory: IDXGIFactory4 =
+                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                        && let Ok(desc) = adapter.GetDesc1()
+                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                    {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
+                }
             }
             let device = device.ok_or("no device")?;
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -189,30 +120,6 @@ impl Host {
                 ));
             }
             Ok(Host { device })
-        }
-    }
-
-    /// The wave sizes the device runs ([`super::Target::ANY`] if it does
-    /// not say).
-    pub fn target(&self) -> super::Target {
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        // SAFETY: the query writes the structure of the given size.
-        let ok = unsafe {
-            self.device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS1,
-                    (&raw mut o).cast(),
-                    size_of_val(&o) as u32,
-                )
-                .is_ok()
-        };
-        if ok && o.WaveOps.as_bool() && o.WaveLaneCountMin > 0 {
-            super::Target {
-                lanes_min: o.WaveLaneCountMin,
-                lanes_max: o.WaveLaneCountMax,
-            }
-        } else {
-            super::Target::ANY
         }
     }
 
@@ -250,39 +157,28 @@ impl Host {
                 ShaderVisibility: vis,
             })
             .collect();
-        let mut views: Vec<(u8, bool)> = stages
+        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
+        let mut views: Vec<(u8, u8)> = stages
             .iter()
             .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, false));
-                cbvs.chain(s.root_srvs.iter().map(|&r| (r, true)))
+                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
+                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
+                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
             })
             .collect();
         views.sort_unstable();
         views.dedup();
-        for (slot, srv) in views {
+        for (slot, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: if srv {
-                    D3D12_ROOT_PARAMETER_TYPE_SRV
-                } else {
-                    D3D12_ROOT_PARAMETER_TYPE_CBV
+                ParameterType: match kind {
+                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
                 },
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                         ShaderRegister: u32::from(slot),
                         RegisterSpace: super::ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
-        }
-        if stages.iter().any(|(s, _)| s.stride_table) {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: 0,
-                        RegisterSpace: super::STRIDE_SPACE,
                         Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
                     },
                 },
@@ -364,7 +260,34 @@ impl Host {
             ..Default::default()
         };
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(err)
+        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
+    }
+
+    /// The error with the debug layer's messages since the last call, if
+    /// the layer is on (`VICTORY_D3D12_DEBUG`).
+    fn explained(&self, e: windows::core::Error) -> String {
+        let mut text = err(e);
+        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
+            return text;
+        };
+        // SAFETY: each message is read into a buffer of the size the queue
+        // asks for, aligned for the message header.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                let _ = queue.GetMessage(i, None, &mut len);
+                let mut buffer = vec![0u64; len.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut len).is_ok() {
+                    let m = &*message;
+                    let bytes = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                    text.push_str(" | ");
+                    text.push_str(&String::from_utf8_lossy(bytes));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        text
     }
 
     /// A graphics pipeline from a vertex and a pixel shader, with float or
@@ -385,6 +308,18 @@ impl Host {
         &self,
         root: &ID3D12RootSignature,
         vs: &[u8],
+        ps: &[u8],
+    ) -> Result<ID3D12PipelineState, String> {
+        self.pipeline_with_gs(root, vs, None, ps)
+    }
+
+    /// As [`Host::pipeline_with`], with a geometry shader between the two
+    /// (the rectangle stage, `rect_list_gs`).
+    pub fn pipeline_with_gs(
+        &self,
+        root: &ID3D12RootSignature,
+        vs: &[u8],
+        gs: Option<&[u8]>,
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
         let inputs = sig(vs, FourCC::ISG1)?;
@@ -418,6 +353,10 @@ impl Host {
                 pShaderBytecode: ps.as_ptr().cast(),
                 BytecodeLength: ps.len(),
             },
+            GS: gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: gs.as_ptr().cast(),
+                BytecodeLength: gs.len(),
+            }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -659,7 +598,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
-        stride_table: false,
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
     }
 }
 
@@ -1039,12 +979,9 @@ fn transition(
 
 /// A view in the heap for [`Host::dispatch`].
 #[cfg(test)]
-#[derive(Clone, Copy)]
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
-    /// R32F SRV for comparison sampling (red component of each texel).
-    ComparisonTexture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, texels of faces +x -x +y -y +z -z).
     Cube(u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1059,13 +996,6 @@ pub enum View<'a> {
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
     Buffer { data: &'a [u32], stride: Stride },
-    /// A buffer UAV of this many dwords, zeroed, viewed as the stride says.
-    BufferUav(u32, Stride),
-    /// A raw view of `dwords` dwords from dword `first` of the buffer the
-    /// view at the (earlier) heap index `of` is made on, an SRV or a UAV as
-    /// that view is: what the GPU side makes for the runtime stride table
-    /// ([`super::RawWindow`]). Not among the UAVs read back.
-    RawAlias { of: usize, first: u32, dwords: u32 },
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1223,34 +1153,24 @@ impl Host {
             let mut keep = Vec::new();
             // UAVs: (resource, dwords or texture size, readback buffer).
             let mut uavs = Vec::new();
-            // Buffer views by heap index: (buffer, dwords, unordered).
-            let mut buffers: Vec<Option<(ID3D12Resource, u32, bool)>> = Vec::new();
             for (i, v) in d.views.iter().enumerate() {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
-                buffers.push(None);
                 match *v {
-                    View::Texture(..) | View::ComparisonTexture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::Cube(..) => {
                         let (w, h, texels, faces) = match *v {
-                            View::Texture(w, h, t) | View::ComparisonTexture(w, h, t) => (w, h, t, 1),
+                            View::Texture(w, h, t) => (w, h, t, 1),
                             View::Cube(n, t) => (n, n, t, 6),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
                         desc.DepthOrArraySize = faces as u16;
-                        let comparison = matches!(v, View::ComparisonTexture(..));
-                        let bytes = if comparison {
-                            desc.Format = DXGI_FORMAT_R32_FLOAT;
-                            4
-                        } else {
-                            16
-                        };
                         let tex = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &desc,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        let pitch = (w as usize * bytes).next_multiple_of(256);
+                        let pitch = (w as usize * 16).next_multiple_of(256);
                         for face in 0..faces as usize {
                             let upload = make(
                                 D3D12_HEAP_TYPE_UPLOAD,
@@ -1262,30 +1182,21 @@ impl Host {
                             let texels = &texels[face * (w * h) as usize..];
                             for y in 0..h as usize {
                                 let row = &texels[y * w as usize..(y + 1) * w as usize];
-                                if comparison {
-                                    for (x, texel) in row.iter().enumerate() {
-                                        p.cast::<u8>().add(y * pitch + x * 4).cast::<f32>().write(texel[0]);
-                                    }
-                                } else {
-                                    std::ptr::copy_nonoverlapping(
-                                        row.as_ptr().cast::<u8>(),
-                                        p.cast::<u8>().add(y * pitch),
-                                        row.len() * 16,
-                                    );
-                                }
+                                std::ptr::copy_nonoverlapping(
+                                    row.as_ptr().cast::<u8>(),
+                                    p.cast::<u8>().add(y * pitch),
+                                    row.len() * 16,
+                                );
                             }
                             upload.Unmap(0, None);
                             let mut at_face = subresource(&tex);
                             at_face.Anonymous.SubresourceIndex = face as u32;
-                            let mut source = footprint(&upload, w, h);
-                            source.Anonymous.PlacedFootprint.Footprint.Format = desc.Format;
-                            source.Anonymous.PlacedFootprint.Footprint.RowPitch = pitch as u32;
                             list.CopyTextureRegion(
                                 &at_face,
                                 0,
                                 0,
                                 0,
-                                &source,
+                                &footprint(&upload, w, h),
                                 None,
                             );
                             keep.push(upload);
@@ -1313,31 +1224,17 @@ impl Host {
                         );
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) | View::BufferUav(..) => {
-                        // (dwords, format, elements, element bytes, flags)
-                        let (n, format, elements, stride, flags) = match *v {
+                    View::RawUav(_) | View::HalfUav(_) => {
+                        // (dwords, format, elements, flags)
+                        let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
                                 2 * e,
                                 DXGI_FORMAT_R16G16B16A16_FLOAT,
                                 e,
-                                0,
                                 D3D12_BUFFER_UAV_FLAG_NONE,
                             ),
-                            View::RawUav(n) | View::BufferUav(n, Stride::Raw) => {
-                                (n, DXGI_FORMAT_R32_TYPELESS, n, 0, D3D12_BUFFER_UAV_FLAG_RAW)
-                            }
-                            View::BufferUav(n, Stride::Typed) => (
-                                n,
-                                DXGI_FORMAT_R32G32B32A32_FLOAT,
-                                n / 4,
-                                0,
-                                D3D12_BUFFER_UAV_FLAG_NONE,
-                            ),
-                            View::BufferUav(n, Stride::Structured(s)) => {
-                                (n, DXGI_FORMAT_UNKNOWN, n * 4 / s, s, D3D12_BUFFER_UAV_FLAG_NONE)
-                            }
-                            View::BufferUav(n, Stride::Format(f, bytes)) => {
-                                (n, f, n * 4 / bytes, 0, D3D12_BUFFER_UAV_FLAG_NONE)
+                            View::RawUav(n) => {
+                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }
                             _ => unreachable!(),
                         };
@@ -1353,14 +1250,12 @@ impl Host {
                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_UAV {
                                     NumElements: elements,
-                                    StructureByteStride: stride,
                                     Flags: flags,
                                     ..Default::default()
                                 },
                             },
                         };
                         dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
-                        buffers[i] = Some((b.clone(), n, true));
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
@@ -1456,48 +1351,7 @@ impl Host {
                             },
                         };
                         dev.CreateShaderResourceView(&b, Some(&desc), at);
-                        buffers[i] = Some((b.clone(), data.len() as u32, false));
                         keep.push(b);
-                    }
-                    View::RawAlias { of, first, dwords } => {
-                        let (b, n, unordered) = buffers
-                            .get(of)
-                            .cloned()
-                            .flatten()
-                            .ok_or("a raw alias of no earlier buffer view")?;
-                        if first + dwords > n {
-                            return Err("a raw alias past its buffer".into());
-                        }
-                        if unordered {
-                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_TYPELESS,
-                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                                    Buffer: D3D12_BUFFER_UAV {
-                                        FirstElement: u64::from(first),
-                                        NumElements: dwords,
-                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                                        ..Default::default()
-                                    },
-                                },
-                            };
-                            dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
-                        } else {
-                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                                Format: DXGI_FORMAT_R32_TYPELESS,
-                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                    Buffer: D3D12_BUFFER_SRV {
-                                        FirstElement: u64::from(first),
-                                        NumElements: dwords,
-                                        StructureByteStride: 0,
-                                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                                    },
-                                },
-                            };
-                            dev.CreateShaderResourceView(&b, Some(&desc), at);
-                        }
                     }
                 }
             }

@@ -48,10 +48,17 @@ pub(crate) fn configure(profile: Profile, requested: Option<&Path>) -> Result<()
         });
         std::env::set_var("VICTORY_DATA_DIR", data);
         std::env::set_var("VICTORY_CACHE_DIR", cache);
-        std::env::set_var("VICTORY_PIPELINE_THREADS", "2");
+        // Keep explicit tuning. The default is upstream's 500 ms per frame:
+        // with 24 ms every world draw whose pipeline was still being made
+        // was dropped (2,005 in one captured frame), so only the 2D layers
+        // reached the screen until thousands of pipelines were ready.
+        if std::env::var_os("VICTORY_PIPELINE_WAIT_MS").is_none() {
+            std::env::set_var("VICTORY_PIPELINE_WAIT_MS", "500");
+        }
         std::env::set_var("VICTORY_LOG", "info,victory_gpu::copystat=warn");
         for key in ["VICTORY_KEYS", "VICTORY_STACKS", "VICTORY_WATCH", "VICTORY_CRASH_SAVE",
-                    "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DUMP_TARGETS",
+                    "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_CAPTURE_WORLD",
+                    "VICTORY_CAPTURE_WORLD_ALSO", "VICTORY_DUMP_TARGETS",
                     "VICTORY_SKIP_PIPELINES", "VICTORY_AUDIO_CAPTURE", "VICTORY_D3D12_GBV"] {
             if profile == Profile::Balanced {
                 std::env::remove_var(key);
@@ -94,7 +101,7 @@ pub(crate) fn doctor() -> Result<()> {
     println!("cache          {}", config.cache_dir.display());
     println!("diagnostics    {}", cfg!(feature = "diagnostics"));
     println!("GPU            not exercised by doctor; validate with translate --validate --pipelines");
-    println!("upstream PRs   635 (adapted), 616, 422, 447, 655, 251 (adapted), 633, 651 (adapted), 352, 605, 606 (adapted), 517 (adapted)");
+    println!("graphics base  fxceless/victory-gta6 578d459 + pipeline PR #1; see docs/FXCELESS-INTEGRATION.md");
     println!("cache writes   private staging files; see docs/UPSTREAM.md");
     Ok(())
 }

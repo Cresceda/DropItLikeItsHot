@@ -22,9 +22,11 @@ inspection and import binding pass on the tested local title. World rendering,
 complete gameplay and FPS have not been validated by this fork. A successful
 build or launch does not establish that the game works.
 
-The November 24 rendering update adds host-aware wave64 translation, runtime
-buffer strides, full root SRV refresh, packed target conversion and resource
-lifetime fixes. See [the investigation and validation notes](docs/RENDERING-FIXES.md).
+The November 24 rendering update integrates the stable world-rendering stack
+from [fxceless/victory-gta6](https://github.com/fxceless/victory-gta6), plus its
+pipeline prewarm PR and retained MACCA guards. See the
+[integration notes](docs/FXCELESS-INTEGRATION.md) for the selected revision,
+validation and remaining limits.
 
 ## Download and start
 

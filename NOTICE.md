@@ -23,3 +23,7 @@ The bundled binaries correspond to the supplied runtime and launcher source.
 Their SHA-256 hashes are in bin/windows-x64/SHA256SUMS.txt.
 Packaging and launcher preparation: Codex, GPT-6 (exact model variant not
 exposed by the session instructions).
+
+Rendering and supporting runtime code also incorporates fxceless/victory-gta6
+at 578d459, with PR #1 by ZazaJr24. Original authors and history are retained;
+see docs/FXCELESS-INTEGRATION.md for scope and MACCA adaptations.

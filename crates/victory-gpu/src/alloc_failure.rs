@@ -1,12 +1,6 @@
 //! Allocation-failure diagnostics without allocating memory themselves.
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
 use std::fmt::{self, Write};
-
-struct Traced;
-
-#[global_allocator]
-static ALLOCATOR: Traced = Traced;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -30,7 +24,7 @@ impl Write for Buffer {
     }
 }
 
-fn failed(size: usize) {
+pub(crate) fn failed(size: usize) {
     let mut frames = [std::ptr::null_mut(); 32];
     let mut buffer = Buffer { bytes: [0; 2048], used: 0 };
     // SAFETY: fixed stack buffers; these kernel calls do not depend on the Rust allocator.
@@ -44,31 +38,5 @@ fn failed(size: usize) {
         }
         let mut written = 0;
         let _ = WriteFile(GetStdHandle(-12i32 as u32), buffer.bytes.as_ptr(), buffer.used as u32, &mut written, std::ptr::null_mut());
-    }
-}
-
-// SAFETY: all allocations and frees use the same System allocator unchanged.
-unsafe impl GlobalAlloc for Traced {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded GlobalAlloc contract.
-        let ptr = unsafe { System.alloc(layout) };
-        if ptr.is_null() { failed(layout.size()); }
-        ptr
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwarded GlobalAlloc contract.
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if ptr.is_null() { failed(layout.size()); }
-        ptr
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // SAFETY: forwarded GlobalAlloc contract.
-        let ptr = unsafe { System.realloc(ptr, layout, size) };
-        if ptr.is_null() { failed(size); }
-        ptr
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: forwarded GlobalAlloc contract.
-        unsafe { System.dealloc(ptr, layout) };
     }
 }

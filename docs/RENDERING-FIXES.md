@@ -139,3 +139,7 @@ copy/state stack remains deferred: it overlaps the fork's raw aliases,
 resource retirement and host uploads and needs a separate integration.
 Mesh lane-mask reads and other unsupported descriptor/address patterns can
 still drop world draws. No new full-title capture is claimed by these tests.
+
+## fxceless follow-up
+
+The selected stable fxceless rendering implementation now replaces the earlier GPU/shader stack. See [FXCELESS-INTEGRATION.md](FXCELESS-INTEGRATION.md) for the exact base, PR review, retained guards and current validation. Historical counts above refer to previous implementations.

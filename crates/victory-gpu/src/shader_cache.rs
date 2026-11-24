@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, Target, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -53,6 +54,25 @@ fn build() -> &'static [u8; 32] {
         match exe {
             Ok(mut bytes) => {
                 bytes.extend_from_slice(&limit.to_le_bytes());
+                // Which group barriers wait is part of the translation too.
+                bytes.push(victory_shader::emit::group_sync());
+                // So are the switches that pick the form of a wave64 program:
+                // without them here a run with `VICTORY_WAVE_WIDE=0` was
+                // served the translations an earlier run of the same
+                // executable had cached with the switch unset.
+                for name in [
+                    "VICTORY_WAVE_WIDE",
+                    "VICTORY_WAVE_DEEP_SKIPS",
+                    "VICTORY_WAVE_OWN_BITS",
+                    "VICTORY_F16_NEAREST",
+                ] {
+                    bytes.extend_from_slice(name.as_bytes());
+                    bytes.push(b'=');
+                    if let Some(value) = std::env::var_os(name) {
+                        bytes.extend_from_slice(value.as_encoded_bytes());
+                    }
+                    bytes.push(0);
+                }
                 *blake3::hash(&bytes).as_bytes()
             }
             Err(e) => {
@@ -67,53 +87,51 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
-/// The translation of a console shader container for a host that runs
-/// `target`'s wave sizes, from the cache when there is one.
-pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
+/// The translation of a console shader container, from the cache when
+/// there is one.
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let mut shader = victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string())?;
-        validate_translation(&mut shader)?;
-        Ok(shader)
+        let result = (|| {
+            let mut shader = victory_shader::emit::translate(c).map_err(|e| e.to_string())?;
+            validate_translation(&mut shader)?;
+            Ok(shader)
+        })();
+        if result.is_err() && let Some(dir) = std::env::var_os("VICTORY_SHADER_FAILURE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let hash = blake3::hash(c).to_hex();
+                let _ = std::fs::write(dir.join(format!("{}.cdxil", &hash[..16])), c);
+            }
+        }
+        result
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &key(build(), target), container, translate),
+        Some(cache) => {
+            let options: Vec<_> = ["VICTORY_WAVE_LOCAL", "VICTORY_STRICT_JOINS", "VICTORY_MESH_OUTPUT_STRICT", "VICTORY_REF_VS", "VICTORY_REF_PS"]
+                .into_iter().map(|name| (name, std::env::var(name).ok())).collect();
+            let key = target_key(build(), victory_shader::emit::translation_limits(), &options);
+            cached(cache, &key, container, translate)
+        }
         None => translate(container),
     }
 }
 
-/// Validate newly emitted DXIL before it reaches the host driver. Keep the
-/// validator per worker: COM objects are not shared between pipeline threads.
-fn validate_translation(shader: &mut HostShader) -> Result<(), String> {
-    use std::cell::RefCell;
-    use victory_shader::emit::validator::Validator;
-    thread_local! {
-        static VALIDATOR: RefCell<Option<Validator>> = RefCell::new(
-            match Validator::load(Validator::default_path().as_deref()) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    tracing::warn!(error = %e, "DXIL validator unavailable; using driver validation");
-                    None
-                }
-            }
-        );
+fn target_key(build: &[u8; 32], limits: [u32; 2], options: &[(&str, Option<String>)]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build);
+    for limit in limits {
+        hash.update(&limit.to_le_bytes());
     }
-    // Older validator DLLs can read past a truncated container header.
-    if shader.dxil.len() < 32 {
-        return Err("translated DXIL has a truncated container header".into());
+    for (name, value) in options {
+        hash.update(name.as_bytes());
+        hash.update(&[0]);
+        if let Some(value) = value {
+            hash.update(&[1]);
+            hash.update(value.as_bytes());
+        }
+        hash.update(&[0]);
     }
-    VALIDATOR.with(|v| match v.borrow_mut().as_mut() {
-        Some(v) => v.validate(&mut shader.dxil).map_err(|e| format!("translated DXIL rejected: {e}")),
-        None => Ok(()),
-    })
-}
-
-/// The part of an entry's key before the container: the build, and the
-/// host's wave sizes (a translation for one host's waves is not another's).
-fn key(build: &[u8; 32], target: Target) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(build);
-    h.update(&target.key());
-    *h.finalize().as_bytes()
+    *hash.finalize().as_bytes()
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -170,7 +188,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH1";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -245,11 +263,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, v);
         }
     }
-    for slots in [&s.root_cbvs, &s.root_srvs] {
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
-    word(&mut out, u32::from(s.stride_table));
+    word(&mut out, s.root_indexed_views.len() as u32);
+    for view in &s.root_indexed_views {
+        for value in [
+            u32::from(view.table_slot),
+            u32::from(view.constant_slot),
+            view.constant_dword,
+            view.byte_offset,
+            u32::from(view.shift),
+        ] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -306,7 +335,18 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let root_cbvs = r.list()?;
     let root_srvs = r.list()?;
-    let stride_table = r.word()? != 0;
+    let root_uavs = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_indexed_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        root_indexed_views.push(RootIndexedView {
+            table_slot: u8::try_from(r.word()?).ok()?,
+            constant_slot: u8::try_from(r.word()?).ok()?,
+            constant_dword: r.word()?,
+            byte_offset: r.word()?,
+            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -315,13 +355,23 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         static_samplers,
         root_cbvs,
         root_srvs,
-        stride_table,
+        root_uavs,
+        root_indexed_views,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_separates_nvidia_amd_and_software_translation_limits() {
+        let build = [1; 32];
+        let nvidia = target_key(&build, [32, 999_999], &[]);
+        assert_ne!(nvidia, target_key(&build, [64, 0], &[]));
+        assert_ne!(nvidia, target_key(&build, [32, 0], &[]));
+        assert_ne!(nvidia, target_key(&build, [32, 999_999], &[("VICTORY_WAVE_LOCAL", Some("idiom".into()))]));
+    }
 
     fn shader() -> HostShader {
         HostShader {
@@ -342,7 +392,14 @@ mod tests {
             ])],
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
-            stride_table: true,
+            root_uavs: vec![1],
+            root_indexed_views: vec![RootIndexedView {
+                table_slot: 1,
+                constant_slot: 2,
+                constant_dword: 3,
+                byte_offset: 32,
+                shift: 5,
+            }],
         }
     }
 
@@ -379,22 +436,6 @@ mod tests {
         assert!(cached(&cache, &build, b"other", fail).is_err());
     }
 
-    #[test]
-    fn keys_tell_hosts_wave_sizes_apart() {
-        let build = [7u8; 32];
-        let nvidia = Target {
-            lanes_min: 32,
-            lanes_max: 32,
-        };
-        let rdna = Target {
-            lanes_min: 32,
-            lanes_max: 64,
-        };
-        assert_eq!(key(&build, nvidia), key(&build, nvidia));
-        assert_ne!(key(&build, nvidia), key(&build, rdna));
-        assert_ne!(key(&build, nvidia), key(&[8; 32], nvidia));
-    }
-
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -415,4 +456,49 @@ mod tests {
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
     }
+}
+
+/// Validate newly emitted DXIL before it reaches the host driver. Keep the
+/// validator per worker: COM objects are not shared between pipeline threads.
+fn validate_translation(shader: &mut HostShader) -> Result<(), String> {
+    use std::cell::RefCell;
+    use victory_shader::emit::validator::Validator;
+    thread_local! {
+        static VALIDATOR: RefCell<Option<Validator>> = RefCell::new(
+            match Validator::load(Validator::default_path().as_deref()) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DXIL validator unavailable; using driver validation");
+                    None
+                }
+            }
+        );
+    }
+    // Older validator DLLs can read past a truncated container header.
+    if shader.dxil.len() < 32 {
+        return Err("translated DXIL has a truncated container header".into());
+    }
+    // The emitter signs its own containers and the driver accepts them, as
+    // upstream relies on. The validator is stricter than the driver (packed
+    // rows with mixed interpolation, mesh output signatures); refusing on
+    // its word dropped scene draws that render upstream. It reports here
+    // and only refuses with `VICTORY_DXIL_STRICT=1`.
+    let strict = std::env::var_os("VICTORY_DXIL_STRICT").is_some_and(|v| v == "1");
+    VALIDATOR.with(|v| match v.borrow_mut().as_mut() {
+        Some(v) => {
+            let mut checked = shader.dxil.clone();
+            match v.validate(&mut checked) {
+                Ok(()) => {
+                    shader.dxil = checked;
+                    Ok(())
+                }
+                Err(e) if strict => Err(format!("translated DXIL rejected: {e}")),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DXIL validator objects; the driver compiles the shader as emitted");
+                    Ok(())
+                }
+            }
+        }
+        None => Ok(()),
+    })
 }

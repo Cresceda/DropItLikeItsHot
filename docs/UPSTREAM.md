@@ -133,3 +133,7 @@ Test helpers retain the existing thread-count and host-wave capability paths.
 | [#1423](https://github.com/Marvisak/VIctory/pull/1423) | `894493262c40c86a169013dd8209e19f59bb963ce7116f29be101753903877a8` |
 | [#1412](https://github.com/Marvisak/VIctory/pull/1412) | `7a8cf2ec8aaea88c77f7d0eff4747527d862d294555ec7114b4eeea004ef69dd` |
 | [#383](https://github.com/Marvisak/VIctory/pull/383) | `20859225a4292a141d0cae410d35f21c2e2b3945ddeff5e88609edcfde186915` |
+
+## fxceless rendering stack
+
+The selected source base and PR review are documented in [FXCELESS-INTEGRATION.md](FXCELESS-INTEGRATION.md). The full rendering stack supersedes the earlier overlapping raw-alias and wave implementations; MACCA guards and policy are retained as described there.

@@ -3,8 +3,6 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#[cfg(all(windows, feature = "diagnostics"))]
-mod alloc_trace;
 mod census;
 mod inspect;
 mod run;
@@ -173,7 +171,17 @@ fn main() -> Result<()> {
             list,
             jobs,
             host_lanes,
-        } => translate::run(paths, validate, pipelines, list, jobs, host_lanes),
+        } => {
+            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_view_heap_limit(n);
+            }
+            if let Some((_, max)) = host_lanes {
+                victory_shader::emit::set_host_max_wave(max);
+            } else if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+                victory_shader::emit::set_host_max_wave(n);
+            }
+            translate::run(paths, validate, pipelines, list, jobs)
+        },
         Command::Run {
             exe,
             unimplemented,
