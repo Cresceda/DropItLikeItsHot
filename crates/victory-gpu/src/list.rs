@@ -230,9 +230,30 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
-/// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// do not share them, `VICTORY_SCRATCH_POOL=0`), scaled from CPU cores and
+/// total system RAM.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (128, 256 << 20);
+fn idle_most(total_ram_bytes: Option<u64>, cores: usize) -> (usize, u64) {
+    const GIB: u64 = 1 << 30;
+    let lists = cores.saturating_mul(16).clamp(64, 256);
+    let bytes = match total_ram_bytes {
+        Some(ram) if ram <= 16 * GIB => 128 << 20,
+        // 32 GB Windows systems typically report ~31.7–31.9 GiB in
+        // `ullTotalPhys` after firmware/hardware reservations.
+        Some(ram) if ram >= 30 * GIB => 512 << 20,
+        _ => 256 << 20,
+    };
+    (lists, bytes)
+}
+
+#[cfg(windows)]
+fn idle_limits() -> (usize, u64) {
+    static LIMITS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(8, usize::from);
+        idle_most(crate::total_system_ram_bytes(), cores)
+    })
+}
 
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
@@ -269,11 +290,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let (max_lists, max_bytes) = idle_limits();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= max_lists {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -281,7 +303,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < max_lists && idle.1 + bytes <= max_bytes {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -1339,22 +1361,50 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
     }
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery`/`EndQuery(heap, type, index)`: an occlusion query marks the
+/// host list between the two, so the draws in between are what it counts.
+pub(crate) extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    mark(this, heap, kind, index, true);
+}
+
+pub(crate) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
+    mark(this, heap, kind, index, false);
+}
+
+fn mark(this: This, heap: This, kind: u32, index: u32, begin: bool) {
+    const OCCLUSION: u32 = 0;
+    const BINARY: u32 = 1;
+    #[cfg(windows)]
+    if matches!(kind, OCCLUSION | BINARY)
+        && let Some(list) = host_list(this)
+        && let Some((host, query)) = crate::query::host(heap)
+    {
+        // SAFETY: an open list and the query type the heap was made with.
+        unsafe {
+            if begin {
+                list.list.BeginQuery(&host, query, index);
+            } else {
+                list.list.EndQuery(&host, query, index);
+            }
+        }
+        return;
+    }
+    let _ = (this, heap, kind, index, begin);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
-/// each query's result into the buffer once the list has run. Timestamps
-/// (type 2) are the GPU clock then; occlusion counts (0) say a million
-/// samples passed and binary occlusion (1) visible, so nothing is culled
-/// by a query.
-/// shortcut: no query runs on the host GPU; results are plausible values,
-/// not measured ones (time spans come out as the submission's length).
-extern "system" fn resolve_queries(
+/// each query's result into the buffer once the list has run. Occlusion
+/// counts and binary occlusion are resolved on the host into a read-back
+/// buffer, so the title reads what its draws actually passed; timestamps
+/// (type 2) are the GPU clock then, and pipeline statistics are zero.
+/// shortcut: no query of the other kinds runs on the host GPU; results
+/// are plausible values, not measured ones (time spans come out as the
+/// submission's length).
+pub(crate) extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1366,6 +1416,31 @@ extern "system" fn resolve_queries(
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
         return;
     };
+    // Occlusion results are one 64-bit count each.
+    let measured = matches!(kind, OCCLUSION | BINARY)
+        && offset
+            .checked_add(u64::from(count) * 8)
+            .is_some_and(|end| end <= size);
+    #[cfg(windows)]
+    if measured
+        && let Some(list) = host_list(this)
+        && let Some((host, query)) = crate::query::host(heap)
+        && let Some(readback) =
+            crate::host::host().and_then(|h| h.readback_buffer(u64::from(count.max(1)) * 8))
+    {
+        // SAFETY: an open list, our heap and a buffer made for exactly
+        // these results, in the state a resolve needs.
+        unsafe {
+            list.list
+                .ResolveQueryData(&host, query, first, count, &readback, 0);
+        }
+        let targets = (0..u64::from(count))
+            .map(|i| (data as usize + (offset + i * 8) as usize, i * 8, 8usize))
+            .collect();
+        list.defer_resolve(readback, targets);
+        return;
+    }
+    let _ = (this, heap, measured);
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
         BINARY => (Written::Value(1), 8),
@@ -1379,9 +1454,9 @@ extern "system" fn resolve_queries(
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
+            let what = if piece == 0 { what } else { Written::Value(0) };
             // SAFETY: inside the buffer, checked above.
             let at = unsafe { data.add((offset + i * bytes + piece * 8) as usize) };
-            let what = if piece == 0 { what } else { Written::Value(0) };
             defer_write(this, at as u64, what, 8);
         }
     }
@@ -1447,17 +1522,6 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// nothing returned.
 extern "system" fn ignored_state(_: This) {}
 
-/// Depth bounds `(min, max)`.
-/// shortcut: not set on the host list (no host pipeline of ours enables
-/// the test, `pipeline::host`); the first values are logged, so a run
-/// shows whether the title uses the test at all.
-extern "system" fn depth_bounds(_: This, min: f32, max: f32) {
-    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        tracing::info!(min, max, "the title sets depth bounds, which the host is not given");
-    }
-}
-
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
@@ -1499,6 +1563,9 @@ mod state {
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
+    }
+    pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -1675,6 +1742,7 @@ mod state {
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
+    pub(super) use super::ignored_state as depth_bounds;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2119,7 +2187,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (52, clear_rtv as *const ()),                 // 0x1a0
     (59, execute_indirect as *const ()),          // 0x1d8 indirect
     (60, copy_memory as *const ()),               // 0x1e0
-    (68, depth_bounds as *const ()),              // 0x220 depth bounds
+    (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
     (69, write32 as *const ()),                   // 0x228
     (70, write64 as *const ()),                   // 0x230
     (71, wait_value as *const ()),                // 0x238, 32 bits
@@ -2132,8 +2200,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_begin as *const ()),            // 0xe0 BeginQuery
+    (29, query_end as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -2237,6 +2305,20 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_most_scales_with_ram_and_cores() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(idle_most(None, 8), (128, 256 * MIB));
+        assert_eq!(idle_most(Some(8 * GIB), 4), (64, 128 * MIB));
+        assert_eq!(idle_most(Some(16 * GIB), 8), (128, 128 * MIB));
+        assert_eq!(idle_most(Some(24 * GIB), 12), (192, 256 * MIB));
+        assert_eq!(idle_most(Some(31 * GIB), 16), (256, 512 * MIB));
+        assert_eq!(idle_most(Some(32 * GIB), 16), (256, 512 * MIB));
+        assert_eq!(idle_most(Some(64 * GIB), 32), (256, 512 * MIB));
     }
 }
 
