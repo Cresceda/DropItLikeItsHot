@@ -1,20 +1,21 @@
-> **DropItLikeItsHot** is based on [victory-gta6](https://github.com/fxceless/victory-gta6) by fxceless,
-> itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, licensed
-> GPL-3.0-or-later (see `LICENSE`); their full history is kept below. This repository's earlier line,
-> based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is kept unchanged on the `xcl` branch and
-> is not mixed into this one. No game files are included.
+> **DropItLikeItsHot** is based on [victory-fork](https://github.com/fxceless/victory-fork) (formerly
+> victory-gta6) by fxceless, itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and
+> contributors, licensed GPL-3.0-or-later (see `LICENSE`); their full history is kept below. It also merges
+> MyVictory-Fork (MaDeInCCCP2), asdaasdsaddf/VIctory `test/fx-prs` and FulGerNet/macca-cl (see the merge
+> commits). This repository's earlier line, based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is
+> kept unchanged on the `xcl` branch and is not mixed into this one. No game files are included.
 
-# victory-gta6
+# VIctory fork (work in progress)
 
-A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), the
-compatibility layer that runs the Xbox Series build of Grand Theft Auto VI
-natively on Windows from files the user supplies. This fork follows upstream
+A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies. This fork follows upstream
 `main` and adds fixes aimed at one goal: getting the game's world to render
 correctly and playably on one particular PC.
 
 **This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by Rockstar Games or
-Take-Two Interactive.
+copy of the game. It is not affiliated with or endorsed by the game's
+developer or publisher.
 
 ## Credits
 
@@ -86,7 +87,7 @@ status section describes upstream, not this fork.
 
 # VIctory
 
-Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
+Runs the title (Xbox Series X|S) natively on Windows, from files
 the user supplies.
 
 The title's x86-64 code runs unchanged inside our process; VIctory supplies
