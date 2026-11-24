@@ -1,0 +1,268 @@
+From cfc0edfb12a5792abef094aca45ecbdc1009b165 Mon Sep 17 00:00:00 2001
+From: icdmkg2 <87490651+icdmkg2@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:34:48 +0200
+Subject: [PATCH 1/2] Fix two shader translation bugs; log the device removal
+ reason
+
+- smem: an s_buffer_load from a descriptor read from the resource heap
+  at a computed index (no used-resource entry) is a buffer view the host
+  makes raw, so read it raw. It was lowered as a constant-buffer read,
+  i.e. a CBV handle on an SRV slot (GBV mismatch, WARP null reads, can
+  hang a GPU). Hit by the hair-strand compute shaders.
+- image_sample outside pixel shaders: emit SampleLevel at LOD 0 instead
+  of Sample, which DXIL rejects there (CS_DensityShadowBlur_H failed
+  validation). Biased or offset samples outside pixel shaders are now
+  reported as untranslatable.
+- The device-removed failure names GetDeviceRemovedReason's code.
+- shader-info --verbose prints each container's runtime hash.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GHAMAwekwWQWP6FsLe2hsw
+---
+ apps/victory/src/shader.rs              | 11 ++++++++++-
+ crates/victory-gpu/src/host.rs          |  5 +++--
+ crates/victory-shader/src/emit/lower.rs | 24 ++++++++++++++++++++++--
+ 3 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/apps/victory/src/shader.rs b/apps/victory/src/shader.rs
+index 49180eac3..e273d6394 100644
+--- a/apps/victory/src/shader.rs
++++ b/apps/victory/src/shader.rs
+@@ -169,7 +169,16 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+                     None => "no parsable DXIL program".to_owned(),
+                 } + &native;
+                 if verbose {
+-                    println!("{}{}: {line}", path.display(), source.label());
++                    // The hash the runtime logs: BLAKE3 of the container's
++                    // own bytes (its size is at 0x18 of the DXBC header).
++                    let size = bytes
++                        .get(0x18..0x1c)
++                        .map(|s| u32::from_le_bytes(s.try_into().unwrap_or([0; 4])) as usize)
++                        .filter(|&n| n <= bytes.len())
++                        .unwrap_or(bytes.len());
++                    let hash = blake3::hash(&bytes[..size]).to_hex();
++                    let hash = &hash[..16];
++                    println!("{}{} [{hash}]: {line}", path.display(), source.label());
+                     for l in &listing {
+                         println!("{l}");
+                     }
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 6672c1ed1..0e390a23f 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -566,9 +566,10 @@ impl Host {
+             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
+         }
+         // SAFETY: a plain query.
+-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
++        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+             fail(format_args!(
+-                "host GPU device removed after a submission of {} lists{}{}",
++                "host GPU device removed ({:#x}) after a submission of {} lists{}{}",
++                reason.code().0,
+                 runs.len(),
+                 self.removal_data(runs),
+                 last_notes(runs)
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5fbd804b..901e30b0b 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -2829,6 +2829,15 @@ impl<'a> Lower<'a> {
+             .copied()
+             .ok_or("an untracked descriptor")?;
+         let kind = self.used_kind(src);
++        // A descriptor read from the resource heap at a computed index (no
++        // used-resource entry covers it) is a buffer view in the heap, which
++        // the host makes raw (see the module notes): read it raw too. Read as
++        // a constant buffer it is a CBV handle on an SRV slot, which the host
++        // device does not define (WARP faults, a GPU can hang).
++        let from_heap = kind.is_none()
++            && matches!(src, Source::Loaded { load, .. }
++                if self.scalar.get(load).and_then(|a| self.x.native.layout.get(a.param))
++                    .is_some_and(|rp| rp.root == RootType::ResourceHeap));
+         let c = self.cur;
+         let (base, extra) = self.built_offset(src)?;
+         let offset = &((*offset as u32).wrapping_add(base) as i32);
+@@ -2850,7 +2859,7 @@ impl<'a> Lower<'a> {
+             }
+             return Ok(());
+         }
+-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
++        if from_heap || matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+             let h = self.handle(site, src, false, (11, 0))?;
+             for k in 0..count {
+                 let off = self.s.m.i32(4 * k);
+@@ -5780,7 +5789,18 @@ impl<'a> Lower<'a> {
+             return Ok(());
+         }
+         let (op, sample) = match name {
+-            "image_sample" | "image_sample_o" => (60, true),
++            "image_sample" | "image_sample_o" if self.s.pixel => (60, true),
++            // Implicit derivatives exist only in pixel shaders: elsewhere
++            // DXIL rejects `sample` (the validator: "features incompatible
++            // with the shader stage"). Vertex and mesh lanes have none, so
++            // level 0 is what the console samples; a compute program in
++            // whole quad mode can have them, and level 0 is the
++            // approximation (single-level targets such as blurs read it).
++            "image_sample" => (62, true),
++            "image_sample_o" => return Err("a sample with offsets outside pixel shaders"),
++            "image_sample_b" if !self.s.pixel => {
++                return Err("a biased sample outside pixel shaders");
++            }
+             "image_sample_lz" | "image_sample_l" => (62, true),
+             "image_sample_b" => (61, true),
+             "image_sample_c_lz" => (65, true),
+
+From de109f1d3d5f337ebff51a42b640b82801c638b0 Mon Sep 17 00:00:00 2001
+From: icdmkg2 <87490651+icdmkg2@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 20:29:15 +0200
+Subject: [PATCH 2/2] Shader tests: heap-loaded s_buffer_load reads raw;
+ compute image_sample
+
+- scalar_loads_from_a_resource_heap_descriptor_are_raw: an s_buffer_load
+  on a descriptor s_load'ed from the ResourceHeap root parameter, with no
+  used-resource entry, is read raw; the same load from a table stays a
+  constant-buffer read. Counted by a test-only `heap_raw_loads`.
+- compute_image_sample_reads_level_zero: the indexed waterfall program
+  with image_sample in place of image_sample_lz validates in compute and
+  samples each lane's texture (hardware and WARP).
+
+Both fail with the fixes reverted (the second with the validator's
+"features incompatible with the shader stage (cs)").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01GHAMAwekwWQWP6FsLe2hsw
+---
+ crates/victory-shader/src/emit/lower.rs       | 42 +++++++++++++++++++
+ crates/victory-shader/src/emit/shader.rs      |  4 ++
+ .../src/emit/waterfall_tests.rs               | 26 ++++++++++++
+ 3 files changed, 72 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 901e30b0b..326d1c1ff 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -43,6 +43,9 @@ pub(crate) struct Lowered {
+     /// Whether the program uses wave operations.
+     #[cfg(test)]
+     pub wave_ops: bool,
++    /// Scalar buffer loads read raw from a resource-heap descriptor.
++    #[cfg(test)]
++    pub heap_raw_loads: u32,
+ }
+ 
+ pub(crate) struct Parts<'a> {
+@@ -910,6 +913,8 @@ impl<'a> Lower<'a> {
+             nonuniform_handles: self.s.nonuniform_handles,
+             #[cfg(test)]
+             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
++            #[cfg(test)]
++            heap_raw_loads: self.s.heap_raw_loads,
+             dxil: self.s.finish(),
+             user_data,
+             samplers: self.samplers,
+@@ -2860,6 +2865,7 @@ impl<'a> Lower<'a> {
+             return Ok(());
+         }
+         if from_heap || matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
++            self.s.heap_raw_loads += u32::from(from_heap);
+             let h = self.handle(site, src, false, (11, 0))?;
+             for k in 0..count {
+                 let off = self.s.m.i32(4 * k);
+@@ -7438,4 +7444,40 @@ mod tests {
+         // A 16-bit float is a half already, sign included.
+         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+     }
++
++    /// `s_buffer_load_dword s8, s[4:7], 0` on the descriptor loaded with
++    /// `s_load_dwordx4 s[4:7], s[2:3], 0x40` from the root parameter at s0.
++    const SCALAR_LOAD_FROM_S0: &[u32] = &[
++        0xBE82_0300, // s_mov_b32 s2, s0
++        0xBE83_0380, // s_mov_b32 s3, 0
++        0xF408_0101,
++        0xFA00_0040, // s_load_dwordx4 s[4:7], s[2:3], 0x40
++        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
++        0xF420_0202,
++        0xFA00_0000, // s_buffer_load_dword s8, s[4:7], 0
++        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
++        S_ENDPGM,
++    ];
++
++    #[test]
++    fn scalar_loads_from_a_resource_heap_descriptor_are_raw() {
++        // No used-resource entry names the descriptor: loaded from the
++        // resource heap it is a buffer view the host makes raw, so the load
++        // must not be a constant-buffer read (a CBV handle on a raw slot).
++        let l = lower_with(
++            SCALAR_LOAD_FROM_S0,
++            vec![root(RootType::ResourceHeap, 0, 0)],
++            vec![],
++        )
++        .unwrap();
++        assert_eq!(l.heap_raw_loads, 1);
++        // The same load from a table stays a constant-buffer read.
++        let l = lower_with(
++            SCALAR_LOAD_FROM_S0,
++            vec![root(RootType::Table, 0, 0)],
++            vec![],
++        )
++        .unwrap();
++        assert_eq!(l.heap_raw_loads, 0);
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index dd2eb7513..dd2343482 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -68,6 +68,9 @@ pub(crate) struct Shader {
+     pub flags: u64,
+     /// Heap handles made with a non-uniform index.
+     pub nonuniform_handles: u32,
++    /// Scalar buffer loads read raw from a descriptor loaded out of the
++    /// resource heap (no used-resource entry names it).
++    pub heap_raw_loads: u32,
+     /// A compute shader with this thread-group size.
+     pub threads: Option<[u32; 3]>,
+     /// The wave size a compute shader requires (`WaveSize`).
+@@ -122,6 +125,7 @@ impl Shader {
+             root_srvs: Vec::new(),
+             flags: 0,
+             nonuniform_handles: 0,
++            heap_raw_loads: 0,
+             threads: None,
+             wave_size: None,
+             lds_dwords: 0,
+diff --git a/crates/victory-shader/src/emit/waterfall_tests.rs b/crates/victory-shader/src/emit/waterfall_tests.rs
+index 104fc6d0c..1224143f7 100644
+--- a/crates/victory-shader/src/emit/waterfall_tests.rs
++++ b/crates/victory-shader/src/emit/waterfall_tests.rs
+@@ -247,3 +247,29 @@ fn lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
+         }
+     }
+ }
++
++#[test]
++fn compute_image_sample_reads_level_zero() {
++    // `image_sample` outside a pixel shader has no derivatives: it lowers to
++    // SampleLevel at level 0, which DXIL accepts in compute (Sample is
++    // rejected there and fails validation in `build`).
++    use crate::resource::tests::WATERFALL_INDEXED_WAVE32;
++    const IMAGE_SAMPLE_LZ: u32 = 0xF09C_0F08;
++    const IMAGE_SAMPLE: u32 = 0xF080_0F08;
++    assert!(WATERFALL_INDEXED_WAVE32.contains(&IMAGE_SAMPLE_LZ));
++    let words: Vec<u32> = WATERFALL_INDEXED_WAVE32
++        .iter()
++        .map(|&w| {
++            if w == IMAGE_SAMPLE_LZ {
++                IMAGE_SAMPLE
++            } else {
++                w
++            }
++        })
++        .collect();
++    let shader = build(&words, false);
++    for (label, red) in sampled(&shader) {
++        let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
++        assert_eq!(red, want, "{label}");
++    }
++}

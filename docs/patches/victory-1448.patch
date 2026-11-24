@@ -1,0 +1,126 @@
+From 77a2f7aef4b2d3a00ce79d7c2563c22589971c5b Mon Sep 17 00:00:00 2001
+From: Luiz Otavio Mello de Campos <luizotaviomello82@gmail.com>
+Date: Tue, 24 Nov 2026 15:03:14 -0300
+Subject: [PATCH 1/2] Add title_roots and set_root_signature method
+
+Track graphics and compute root signature identity independently.
+---
+ crates/victory-gpu/src/draw.rs | 42 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index d2537cc4a..72662c6da 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -59,6 +59,8 @@ pub(crate) struct State {
+     heaps: [usize; 2],
+     graphics: Vec<Root>,
+     compute: Vec<Root>,
++    /// The title's graphics and compute root signatures.
++    title_roots: [usize; 2],
+     vertex: [VertexView; 32],
+     index: IndexView,
+     /// Bound render target and depth resources, for their host states.
+@@ -213,6 +215,15 @@ impl State {
+         }
+     }
+ 
++    pub(crate) fn set_root_signature(&mut self, compute: bool, signature: This) {
++        let slot = &mut self.title_roots[usize::from(compute)];
++        let signature = signature as usize;
++        if *slot != signature {
++            *slot = signature;
++            self.roots(compute).clear();
++        }
++    }
++
+     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+         set(self.roots(compute), slot, Root::Table(handle));
+     }
+@@ -1215,3 +1226,34 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+     // SAFETY: an open list.
+     unsafe { list.list.OMSetStencilRef(reference) };
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn changing_root_signatures_invalidates_only_the_matching_bindings() {
++        let mut state = State::default();
++        let first = std::ptr::without_provenance(1);
++        let second = std::ptr::without_provenance(2);
++
++        state.set_root_signature(false, first);
++        state.set_root_signature(true, first);
++        state.set_table(false, 0, 0x1000);
++        state.set_view(false, 1, 0x2000);
++        state.set_constants(false, 2, &[42], 0);
++        state.set_constants(true, 0, &[7], 0);
++
++        state.set_root_signature(false, first);
++        assert!(matches!(&state.graphics[..], [
++            Root::Table(0x1000), Root::View(0x2000), Root::Constants(values)
++        ] if values == &[42]));
++
++        state.set_root_signature(false, second);
++        assert!(state.graphics.is_empty());
++        assert!(matches!(&state.compute[..], [Root::Constants(values)] if values == &[7]));
++
++        state.set_root_signature(true, std::ptr::null());
++        assert!(state.compute.is_empty());
++    }
++}
+
+From a2700be147954e82c06c89c2beeb9f0d6d22952a Mon Sep 17 00:00:00 2001
+From: Luiz Otavio Mello de Campos <luizotaviomello82@gmail.com>
+Date: Tue, 24 Nov 2026 15:03:58 -0300
+Subject: [PATCH 2/2] Add compute and graphics root signature functions
+
+Route the title command-list methods through the tracked draw state.
+---
+ crates/victory-gpu/src/list.rs | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 7adb4e4f6..097c833fe 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -958,6 +958,12 @@ mod state {
+     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+     }
++    pub(super) extern "system" fn compute_root_signature(this: This, signature: This) {
++        with_state(this, |_, s| s.set_root_signature(true, signature));
++    }
++    pub(super) extern "system" fn graphics_root_signature(this: This, signature: This) {
++        with_state(this, |_, s| s.set_root_signature(false, signature));
++    }
+     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+         with_state(this, |_, s| s.set_table(true, slot, handle));
+     }
+@@ -1112,10 +1118,12 @@ mod state {
+     pub(super) use super::ignored_state as blend_factor;
+     pub(super) use super::ignored_state as compute_constant;
+     pub(super) use super::ignored_state as compute_constants;
++    pub(super) use super::ignored_state as compute_root_signature;
+     pub(super) use super::ignored_state as compute_table;
+     pub(super) use super::ignored_state as compute_view;
+     pub(super) use super::ignored_state as graphics_constant;
+     pub(super) use super::ignored_state as graphics_constants;
++    pub(super) use super::ignored_state as graphics_root_signature;
+     pub(super) use super::ignored_state as graphics_table;
+     pub(super) use super::ignored_state as graphics_view;
+     pub(super) use super::ignored_state as heaps;
+@@ -1306,8 +1314,8 @@ const METHODS: [(usize, *const ()); 52] = [
+     (25, set_pipeline as *const ()),              // 0xc8
+     (26, barrier as *const ()),                   // 0xd0
+     (32, state::heaps as *const ()),              // 0x100
+-    (33, ignored_state as *const ()),             // 0x108 compute root signature
+-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
++    (33, state::compute_root_signature as *const ()), // 0x108 compute root signature
++    (34, state::graphics_root_signature as *const ()), // 0x110 graphics root signature
+     (35, state::compute_table as *const ()),      // 0x118
+     (36, state::graphics_table as *const ()),     // 0x120
+     (37, state::compute_constant as *const ()),   // 0x128

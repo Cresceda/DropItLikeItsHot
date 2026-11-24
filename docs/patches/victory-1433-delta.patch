@@ -1,0 +1,1133 @@
+From 24661842c60687921ba0dc8e2c9888766fff33f7 Mon Sep 17 00:00:00 2001
+From: Noname0202 <marta.indra2002@gmail.com>
+Date: Tue, 24 Nov 2026 10:51:37 +0100
+Subject: [PATCH 28/36] Shaders: console-flow saveexec SCC tests the new EXEC,
+ not the saved one
+
+---
+ crates/victory-shader/src/emit/lower.rs       | 20 +++++++++++++------
+ crates/victory-shader/src/emit/split_tests.rs | 20 +++++++++++++++++++
+ 2 files changed, 34 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 3ddd1a36c..249276a08 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -7066,8 +7066,10 @@ impl<'a> Lower<'a> {
+     /// Console flow: an SCC value as a bit. A mask operation's SCC (result
+     /// not zero) is whether some lane of the console wave has its bit.
+     fn scc_bit(&mut self, v: Value) -> Result<V, Why> {
+-        if let Some(&Val::Bit(x)) = self.vals.get(&v) {
+-            return Ok(x);
++        match self.vals.get(&v) {
++            Some(&Val::Bit(x)) => return Ok(x),
++            Some(&Val::Missing(why)) if why != LANE_MASK => return Err(why),
++            _ => {}
+         }
+         let b = *self
+             .def_block
+@@ -7078,11 +7080,17 @@ impl<'a> Lower<'a> {
+             .iter()
+             .find(|i| i.writes.iter().any(|w| w.1 == v))
+             .ok_or("an SCC without its instruction")?;
++        // `s_*_saveexec` / `s_*_wrexec` write the old EXEC to their scalar
++        // destination before writing the new EXEC; SCC tests the new EXEC.
+         let mask = inst
+-            .writes
+-            .iter()
+-            .filter(|w| matches!(w.0, Reg::S(_)))
+-            .find_map(|w| self.x.st.masks.get(&w.1).copied())
++            .write(Reg::S(EXEC))
++            .and_then(|w| self.x.st.masks.get(&w).copied())
++            .or_else(|| {
++                inst.writes
++                    .iter()
++                    .filter(|w| matches!(w.0, Reg::S(_)))
++                    .find_map(|w| self.x.st.masks.get(&w.1).copied())
++            })
+             .ok_or("an SCC the emitter did not compute")?;
+         self.any_lane(mask)
+     }
+diff --git a/crates/victory-shader/src/emit/split_tests.rs b/crates/victory-shader/src/emit/split_tests.rs
+index 70018ab99..130acbbdc 100644
+--- a/crates/victory-shader/src/emit/split_tests.rs
++++ b/crates/victory-shader/src/emit/split_tests.rs
+@@ -355,3 +355,23 @@ fn first_lane_reads_are_the_console_waves() {
+     ];
+     console_flow_case("DPP and v_readfirstlane", &body, 64, |_| 0);
+ }
++
++/// `s_*_saveexec` writes the old EXEC to its scalar destination and the new
++/// EXEC to EXEC, and sets SCC to whether the *new* EXEC is non-zero. In
++/// console flow, `s_cbranch_scc0` after `s_and_saveexec_b64` must branch on
++/// the new EXEC (0 here), not the saved old EXEC (all lanes active).
++#[test]
++fn saveexec_scc_tests_new_exec_not_saved_exec() {
++    let body = [
++        0xBE89_03AA, // s_mov_b32 s9, 42
++        0x7D88_0080, // v_cmp_gt_u32 vcc, 0, v0 (false in every lane)
++        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc (old != 0, new == 0 -> SCC = 0)
++        0xBF84_0003, // s_cbranch_scc0 +3 (must skip the body)
++        0xD760_000E,
++        0x0001_1500, // v_readlane_b32 s14, v0, 10 (takes the console flow)
++        0xBE89_03BC, // s_mov_b32 s9, 60 (must not run)
++        0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
++        0x7E04_0209, // v_mov_b32 v2, s9
++    ];
++    console_flow_case("saveexec SCC tests new EXEC", &body, 64, |_| 42);
++}
+
+From 1a8a3ed813c4bdee45c3c7422452297252d4920b Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 15:23:14 +0200
+Subject: [PATCH 29/36] Shaders: say which EXEC s_*_saveexec and s_*_wrexec
+ leave in their scalar
+
+The comment on the console flow's SCC said both write the old EXEC to
+their scalar destination. Only saveexec does; wrexec writes the new EXEC
+to both, so either write names the mask SCC tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 249276a08..76cc08254 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -7080,8 +7080,9 @@ impl<'a> Lower<'a> {
+             .iter()
+             .find(|i| i.writes.iter().any(|w| w.1 == v))
+             .ok_or("an SCC without its instruction")?;
+-        // `s_*_saveexec` / `s_*_wrexec` write the old EXEC to their scalar
+-        // destination before writing the new EXEC; SCC tests the new EXEC.
++        // SCC tests the new EXEC. `s_*_saveexec` also writes a scalar, the
++        // EXEC it replaces, and that write comes first (`s_*_wrexec` writes
++        // the new EXEC to both).
+         let mask = inst
+             .write(Reg::S(EXEC))
+             .and_then(|w| self.x.st.masks.get(&w).copied())
+
+From e4246fd749d308509b7ce2a705467b94bc2bf1a0 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 15:24:10 +0200
+Subject: [PATCH 30/36] Shaders: test a loop that leaves on the SCC of
+ s_and_saveexec
+
+Lane t stays in the loop for t + 1 iterations and a scalar counts the
+wave's iterations: 64. With the console flow branching on the saved EXEC
+(fixed in 2466184) the loop ran once more with no lane in it and the
+count was 65, on an RTX 5070 in the console flow. The program reads a
+lane, so hosts with 64-lane waves run it in the console flow too (exact
+on a Radeon iGPU).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/split_tests.rs | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/split_tests.rs b/crates/victory-shader/src/emit/split_tests.rs
+index 281530e19..4e4acbbcf 100644
+--- a/crates/victory-shader/src/emit/split_tests.rs
++++ b/crates/victory-shader/src/emit/split_tests.rs
+@@ -428,3 +428,27 @@ fn saveexec_scc_tests_new_exec_not_saved_exec() {
+     ];
+     console_flow_case("saveexec SCC tests new EXEC", &body, 64, |_| 42);
+ }
++
++/// A loop that runs while `s_and_saveexec` leaves a lane: SCC is the new
++/// EXEC, so the wave leaves when its last lane does. Lane t stays for t + 1
++/// iterations and s9 counts the wave's: 64. Branching on the saved EXEC
++/// ran the loop once more, with no lane in it.
++#[test]
++fn loops_leave_on_the_new_exec_of_saveexec() {
++    let body = [
++        0xD760_000E,
++        0x0001_1500, // v_readlane_b32 s14, v0, 10 (takes the console flow)
++        0x4A02_0081, // v_add_nc_u32 v1, 1, v0
++        0xBE8A_047E, // s_mov_b64 s[10:11], exec
++        0xBE89_0380, // s_mov_b32 s9, 0
++        // loop:
++        0x8009_8109, // s_add_u32 s9, s9, 1
++        0x4E02_0281, // v_subrev_nc_u32 v1, 1, v1
++        0x7D82_0280, // v_cmp_lt_u32 vcc, 0, v1
++        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
++        0xBF85_FFFB, // s_cbranch_scc1 loop
++        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++        0x7E04_0209, // v_mov_b32 v2, s9
++    ];
++    console_flow_case("a loop leaving on saveexec's SCC", &body, 64, |_| 64);
++}
+
+From b623fd33943087076cc413820c41bc5dd93d3e1b Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:28:23 +0200
+Subject: [PATCH 31/36] Shaders: the console flow refuses per-lane descriptors
+ chosen by control flow
+
+Main lowers a descriptor each lane holds by the path it took
+(Source::LanePhi, #566) as a DXIL phi over the edges into the join. In
+the console flow every lane reaches the join by the edge the wave took,
+so the phi gave every lane that edge's descriptor, silently: the joined
+if/else program of the waterfall tests, lowered in the console flow,
+sampled the second texture in all 32 lanes where lanes 0-15 hold the
+first (RTX 5070; the module passes dxil.dll).
+
+The console flow now stops with its own reason there. A program that
+takes the console flow only for its lane reads keeps the per-lane form
+where that translates; one that needs it for the host's wave size stops
+with the reason.
+
+Found on the testers' branch, where #566 and the console flow first met.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs       | 12 +++++
+ .../src/emit/waterfall_tests.rs               | 47 ++++++++++++++++---
+ 2 files changed, 52 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 76cc08254..4e1602703 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -73,6 +73,11 @@ pub(crate) struct Parts<'a> {
+ /// a group barrier orders it.
+ pub(crate) const CONSOLE_FLOW: &str = "a wave64 program whose halves exchange lanes (console flow)";
+ 
++/// Why the console flow ([`CONSOLE_FLOW`]) refuses a descriptor each lane
++/// holds by the path it took ([`Source::LanePhi`]).
++pub(crate) const LANE_PHI_IN_CONSOLE_FLOW: &str =
++    "a per-lane descriptor chosen by control flow in the console flow";
++
+ enum Stop {
+     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
+     Retry(Value, Why),
+@@ -3598,6 +3603,13 @@ impl<'a> Lower<'a> {
+                 Ok(self.s.m.select(self.cur, cond, set, clear))
+             }
+             Source::LanePhi { block, args } => {
++                // In the console flow every lane comes to the join by the
++                // edge the wave took, not by its own: the edge does not say
++                // which descriptor the lane holds. The program keeps the
++                // per-lane form where that translates.
++                if self.console_cf {
++                    return Err(LANE_PHI_IN_CONSOLE_FLOW);
++                }
+                 // Each predecessor computes its heap index at its end (what
+                 // it reads is there: the dwords are, on that edge); the join
+                 // picks the one of the edge the lane came by. An edge no
+diff --git a/crates/victory-shader/src/emit/waterfall_tests.rs b/crates/victory-shader/src/emit/waterfall_tests.rs
+index a77d52e70..9d9bee2e6 100644
+--- a/crates/victory-shader/src/emit/waterfall_tests.rs
++++ b/crates/victory-shader/src/emit/waterfall_tests.rs
+@@ -16,6 +16,20 @@ use crate::{io, ir, resource, structure};
+ /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
+ /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
+ fn build(words: &[u32], buffers: bool) -> HostShader {
++    let lowered = lower_as(words, buffers, false).expect("lower");
++    // One access with each lane's own heap index, no wave operation.
++    assert_eq!(lowered.nonuniform_handles, 1);
++    assert!(!lowered.wave_ops);
++    host_shader(lowered)
++}
++
++/// [`build`]'s program lowered in the per-lane form, or with `console_cf`
++/// in the console flow (`lower::CONSOLE_FLOW`).
++fn lower_as(
++    words: &[u32],
++    buffers: bool,
++    console_cf: bool,
++) -> Result<lower::Lowered, crate::ShaderError> {
+     let table = |user_data: u8| RootParam {
+         root: RootType::Table,
+         table_offset_dwords: 0,
+@@ -59,10 +73,11 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
+     let st = structure::structure(&p).expect("structure");
+     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+     let io = io::raise(&p, &native).expect("io::raise");
+-    let lowered = lower::lower(&lower::Parts {
++    let console = structure::structure_console(&p).expect("structure_console");
++    lower::lower(&lower::Parts {
+         native: &native,
+         p: &p,
+-        st: &st,
++        st: if console_cf { &console } else { &st },
+         io: &io,
+         res: &res,
+         inputs: Vec::new(),
+@@ -70,12 +85,12 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
+         prims: Vec::new(),
+         mesh_stride: 0,
+         target: super::Target::ANY,
+-        console_cf: false,
++        console_cf,
+     })
+-    .expect("lower");
+-    // One access with each lane's own heap index, no wave operation.
+-    assert_eq!(lowered.nonuniform_handles, 1);
+-    assert!(!lowered.wave_ops);
++}
++
++/// The host shader of `lowered`, validated by `dxil.dll` when present.
++fn host_shader(lowered: lower::Lowered) -> HostShader {
+     let shader = HostShader {
+         stage: HwStage::Cs,
+         dxil: lowered.dxil,
+@@ -249,3 +264,21 @@ fn lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
+         }
+     }
+ }
++
++/// In the console flow every lane reaches a join by the edge the wave took,
++/// so the edge does not say which descriptor a lane holds. Lowered there,
++/// all 32 lanes sampled the second texture where lanes 0-15 hold the first
++/// (RTX 5070).
++/// The console flow refuses it by name, and `emit` keeps the per-lane form
++/// where that translates.
++#[test]
++fn the_console_flow_refuses_descriptors_joined_per_lane() {
++    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
++    match lower_as(WATERFALL_JOINED_WAVE32, false, true) {
++        Err(crate::ShaderError::Unsupported { what, .. }) => {
++            assert_eq!(what, lower::LANE_PHI_IN_CONSOLE_FLOW);
++        }
++        Err(e) => panic!("{e}"),
++        Ok(_) => panic!("lowered in the console flow"),
++    }
++}
+
+From cbcef55b67a43d7acf092e12699e8d88a344c696 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:29:52 +0200
+Subject: [PATCH 32/36] Shaders: test that a joined descriptor keeps the
+ per-lane form beside a lane read
+
+A program with a named lane read and branches its lanes take differently
+asks for the console flow on every host. With a descriptor joined per
+lane the console flow refuses it (b623fd3), and emit keeps the per-lane
+form: checked for any host, a 32-lane host and a 32-64 one, each module
+validated by dxil.dll when present.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../src/emit/waterfall_tests.rs               | 89 +++++++++++++++++--
+ 1 file changed, 80 insertions(+), 9 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/waterfall_tests.rs b/crates/victory-shader/src/emit/waterfall_tests.rs
+index 893e80941..e41ca159f 100644
+--- a/crates/victory-shader/src/emit/waterfall_tests.rs
++++ b/crates/victory-shader/src/emit/waterfall_tests.rs
+@@ -23,13 +23,8 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
+     host_shader(lowered)
+ }
+ 
+-/// [`build`]'s program lowered in the per-lane form, or with `console_cf`
+-/// in the console flow (`lower::CONSOLE_FLOW`).
+-fn lower_as(
+-    words: &[u32],
+-    buffers: bool,
+-    console_cf: bool,
+-) -> Result<lower::Lowered, crate::ShaderError> {
++/// The wave32 compute program of 32 threads [`build`] lowers.
++fn native(words: &[u32], buffers: bool) -> NativeProgram {
+     let table = |user_data: u8| RootParam {
+         root: RootType::Table,
+         table_offset_dwords: 0,
+@@ -53,7 +48,7 @@ fn lower_as(
+     } else {
+         range(ResourceType::Srv, 0, 8, 0, 0)
+     };
+-    let native = NativeProgram {
++    NativeProgram {
+         stage: HwStage::Cs,
+         wave64: false,
+         vgprs: 32,
+@@ -68,7 +63,17 @@ fn lower_as(
+             threads: [32, 1, 1],
+         }),
+         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+-    };
++    }
++}
++
++/// [`build`]'s program lowered in the per-lane form, or with `console_cf`
++/// in the console flow (`lower::CONSOLE_FLOW`).
++fn lower_as(
++    words: &[u32],
++    buffers: bool,
++    console_cf: bool,
++) -> Result<lower::Lowered, crate::ShaderError> {
++    let native = native(words, buffers);
+     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+     let st = structure::structure(&p).expect("structure");
+     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+@@ -283,3 +288,69 @@ fn the_console_flow_refuses_descriptors_joined_per_lane() {
+         Ok(_) => panic!("lowered in the console flow"),
+     }
+ }
++
++/// [`WATERFALL_JOINED_WAVE32`] with a named lane read (the sample's second
++/// coordinate comes from lane 5), which with the arms' branches asks for
++/// the console flow on every host.
++///
++/// [`WATERFALL_JOINED_WAVE32`]: crate::resource::tests::WATERFALL_JOINED_WAVE32
++fn joined_with_a_lane_read() -> Vec<u32> {
++    use crate::resource::tests::WATERFALL_JOINED_WAVE32;
++    const MOV: u32 = 0x7E06_0302; // v_mov_b32 v3, v2
++    let at = WATERFALL_JOINED_WAVE32
++        .iter()
++        .position(|&w| w == MOV)
++        .expect("the coordinate's copy");
++    let mut words = WATERFALL_JOINED_WAVE32[..at].to_vec();
++    words.extend([
++        0xD760_002C,
++        (128 + 5) << 9 | 0x100, // v_readlane_b32 s44, v0, 5
++        0x7E06_022C,            // v_mov_b32 v3, s44
++    ]);
++    words.extend(&WATERFALL_JOINED_WAVE32[at + 1..]);
++    words
++}
++
++/// A program that takes the console flow only for its lane reads, with a
++/// descriptor joined per lane: it asks for the console flow, the console
++/// flow refuses the join, and `emit` keeps the per-lane form.
++#[test]
++fn joined_descriptors_keep_the_per_lane_form_when_the_console_flow_is_asked_for() {
++    let words = joined_with_a_lane_read();
++    let why = |l: Result<lower::Lowered, crate::ShaderError>| match l {
++        Err(crate::ShaderError::Unsupported { what, .. }) => what,
++        Err(e) => panic!("{e}"),
++        Ok(_) => panic!("lowered"),
++    };
++    assert_eq!(why(lower_as(&words, false, false)), lower::CONSOLE_FLOW);
++    assert_eq!(
++        why(lower_as(&words, false, true)),
++        lower::LANE_PHI_IN_CONSOLE_FLOW
++    );
++    let native = native(&words, false);
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let st = structure::structure(&p).expect("structure");
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
++    let io = io::raise(&p, &native).expect("io::raise");
++    let container = crate::dxbc::build(&[]);
++    let c = crate::Container::parse(&container).expect("container");
++    for target in [
++        super::Target::ANY,
++        super::Target {
++            lanes_min: 32,
++            lanes_max: 32,
++        },
++        super::Target {
++            lanes_min: 32,
++            lanes_max: 64,
++        },
++    ] {
++        let shader = super::emit(&c, &native, &p, &st, &io, &res, target).expect("emit");
++        if let Ok(mut v) =
++            validator::Validator::load(validator::Validator::default_path().as_deref())
++        {
++            v.validate(&mut shader.dxil.clone())
++                .expect("DXIL validation failed");
++        }
++    }
++}
+
+From 1f53745b62d3505d6e626e9db2935cac803ee799 Mon Sep 17 00:00:00 2001
+From: timorjay <203254134+timorjay@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:36:54 +0800
+Subject: [PATCH 33/36] tests: cover nested wave64 visibility masks with shared
+ atomics
+
+---
+ crates/victory-shader/src/emit/split_tests.rs | 86 +++++++++++++++++++
+ 1 file changed, 86 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/split_tests.rs b/crates/victory-shader/src/emit/split_tests.rs
+index e5124f6da..8c359c168 100644
+--- a/crates/victory-shader/src/emit/split_tests.rs
++++ b/crates/victory-shader/src/emit/split_tests.rs
+@@ -1144,3 +1144,89 @@ fn loops_leave_on_the_new_exec_of_saveexec() {
+     ];
+     console_flow_case("a loop leaving on saveexec's SCC", &body, 64, |_| 64);
+ }
++
++/// A 64-lane group filters lanes through two nested EXEC branches, writes the
++/// smallest surviving element ID and a mask of participating halves to LDS,
++/// then reads both words with EXEC restored. The two groups use distinct IDs.
++#[test]
++fn nested_exec_masks_keep_shared_visibility_results_across_halves() {
++    let Ok(mut names) = adapters() else { return };
++    // Host::on chooses by name; repeated DXGI descriptions open the same device.
++    names.sort_unstable();
++    names.dedup();
++    for name in names {
++        let Ok(host) = Host::on(&name) else { continue };
++        if !host.target().runs(32) && !host.target().runs(64) {
++            continue;
++        }
++        // The outer mask is lane < end, the inner mask is lane >= start.
++        for (start, end) in [
++            (0u32, 0u32),
++            (8, 9),
++            (40, 41),
++            (31, 33),
++            (0, 64),
++            (40, 32),
++            (63, 64),
++            (32, 32),
++        ] {
++            let body = [
++                0x7E02_0280, // v_mov_b32 v1, 0
++                0x7E0A_02FF,
++                0x0000_00FF, // v_mov_b32 v5, 0xff
++                0x7E0C_0280, // v_mov_b32 v6, 0
++                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
++                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
++                0xBF88_0002, // s_cbranch_execz init_done
++                0xD838_0100,
++                0x0006_0501, // ds_write2_b32 v1, v5, v6 offset1:1
++                0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++                0xBF8A_0000, // s_barrier
++                0x8F0E_8601, // s_lshl_b32 s14, s1, 6
++                0x4A0E_000E, // v_add_nc_u32 v7, s14, v0
++                0x7E0A_0281, // v_mov_b32 v5, 1
++                0x7D88_00A0, // v_cmp_gt_u32 vcc, 32, v0
++                0x020C_0A82, // v_cndmask_b32 v6, 2, v5, vcc
++                0x7D88_0080 | end, // v_cmp_gt_u32 vcc, end, v0
++                0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
++                0xBF88_0008, // s_cbranch_execz outer_done
++                0x7D86_0080 | start, // v_cmp_le_u32 vcc, start, v0
++                0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
++                0xBF88_0004, // s_cbranch_execz inner_done
++                0xD81C_0000,
++                0x0000_0701, // ds_min_u32 v1, v7
++                0xD828_0004,
++                0x0000_0601, // ds_or_b32 v1, v6 offset:4
++                0x88FE_0C7E, // s_or_b64 exec, exec, s[12:13]
++                0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++                0xBF8A_0000, // s_barrier
++                0xD8DC_0100,
++                0x0400_0001, // ds_read2_b32 v[4:5], v1 offset1:1
++                0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++                0x3408_0882, // v_lshlrev_b32 v4, 2, v4
++                0x3804_0905, // v_or_b32 v2, v5, v4
++            ];
++            let values = run(&host, &program_lds(&body, 64), 2)
++                .unwrap_or_else(|e| panic!("{name}, [{start}, {end}): {e}"));
++            assert_eq!(values.len(), 128);
++            for (group, lanes) in values.chunks_exact(64).enumerate() {
++                let mut first = 255;
++                let mut halves = 0;
++                for lane in start..end {
++                    first = first.min(group as u32 * 64 + lane);
++                    halves |= 1 << (lane / 32);
++                }
++                let want = (first << 2) | halves;
++                for (lane, actual) in lanes.iter().enumerate() {
++                    assert_eq!(
++                        *actual, want,
++                        "{name}, [{start}, {end}), group {group}, lane {lane}"
++                    );
++                }
++            }
++            eprintln!("{name}: [{start}, {end}) matched 128 lane results");
++        }
++    }
++}
+
+From 72eb1745a17cfebd6f3af8d73398dce3d9ea25c2 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 17:56:45 +0200
+Subject: [PATCH 34/36] Shader tests: the nested-mask test walks its groups
+ with as_chunks
+
+Clippy (chunks_exact_to_as_chunks, an error under -D warnings in CI)
+on the test carried in 1f53745. No change in what it checks.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/split_tests.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/victory-shader/src/emit/split_tests.rs b/crates/victory-shader/src/emit/split_tests.rs
+index 8c359c168..17ae784a6 100644
+--- a/crates/victory-shader/src/emit/split_tests.rs
++++ b/crates/victory-shader/src/emit/split_tests.rs
+@@ -1211,7 +1211,7 @@ fn nested_exec_masks_keep_shared_visibility_results_across_halves() {
+             let values = run(&host, &program_lds(&body, 64), 2)
+                 .unwrap_or_else(|e| panic!("{name}, [{start}, {end}): {e}"));
+             assert_eq!(values.len(), 128);
+-            for (group, lanes) in values.chunks_exact(64).enumerate() {
++            for (group, lanes) in values.as_chunks::<64>().0.iter().enumerate() {
+                 let mut first = 255;
+                 let mut halves = 0;
+                 for lane in start..end {
+
+From ededb1babb4d89c842004ce13830cac6636e8320 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 18:28:34 +0200
+Subject: [PATCH 35/36] Shader tests: the adapter list keeps only adapters that
+ run 32- or 64-lane waves
+
+The GPU tests walk every hardware adapter and expect each to take the
+console's wave-size-dependent programs in one form or the other. An
+integrated GPU with narrower waves (an Intel UHD reporting 16-16 was
+reported on #439) runs none of them: the translator refuses, correctly,
+and 30 tests failed there for expecting a pipeline. The list now leaves
+such an adapter out, by its wave range, as it already left out the
+software renderer by name. An adapter no SM 6.6 device can be made on
+stays listed, for its user to skip as before.
+
+Checked on an RTX 5070 (32-32) and a Radeon iGPU (32-64): both still
+listed, each_adapter_gets_what_it_runs and two split tests exact. Not
+checked on a 16-lane adapter (none here).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/host.rs | 20 ++++++++++++++++----
+ 1 file changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index a4a4da8ab..311ceab8c 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -71,10 +71,15 @@ fn hardware(d: &DXGI_ADAPTER_DESC1) -> bool {
+     d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && !basic_render_driver
+ }
+ 
+-/// The hardware adapters, in DXGI's order: each one's description.
++/// The hardware adapters that run waves of 32 or 64 lanes, in DXGI's
++/// order: each one's description. An integrated GPU with narrower waves
++/// (some Intel ones report 16-16) runs none of the console's programs
++/// that depend on the wave size: the translator refuses them for it by
++/// name, and what walks this list expects a pipeline. An adapter no SM 6.6
++/// device can be made on stays listed, for its user to skip.
+ pub fn adapters() -> Result<Vec<String>, String> {
+     // SAFETY: plain DXGI calls.
+-    unsafe {
++    let mut out = unsafe {
+         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
+         let mut out = Vec::new();
+         let mut i = 0;
+@@ -85,8 +90,15 @@ pub fn adapters() -> Result<Vec<String>, String> {
+             }
+             i += 1;
+         }
+-        Ok(out)
+-    }
++        out
++    };
++    out.retain(|name| {
++        Host::on(name).map_or(true, |host| {
++            let target = host.target();
++            target.runs(32) || target.runs(64)
++        })
++    });
++    Ok(out)
+ }
+ 
+ fn description(wide: &[u16]) -> String {
+
+From b3efa1c0e3b7848cdc45d071972c4bfde83627aa Mon Sep 17 00:00:00 2001
+From: Shashanksaraswat123939 <shashanksaraswat93@gmail.com>
+Date: Tue, 24 Nov 2026 21:13:11 +0400
+Subject: [PATCH 36/36] Shaders: console flow for groups of several console
+ waves on 32-lane hosts
+
+A wave64 program that needs its whole wave ran in the console flow only
+in groups of one console wave: its halves meet at group barriers, and
+console waves of a bigger group branch differently, so they reach
+different barriers. Now group barriers are counted, not placed: each
+thread counts the barriers it passed, the halves of a console wave reach
+their exchanges at the same count, the program's s_barrier waits until
+every half has arrived (or ended), and a thread that ends keeps passing
+barriers until every half has ended. What must agree is decided from
+stamps written before a barrier and read after it.
+
+GPU tests (RTX 4050, split; AMD iGPU native): lane reads in groups of
+128 and 256, console waves taking different branches, loops of different
+lengths, and LDS ordered by s_barrier between console waves.
+---
+ crates/victory-shader/src/emit/lower.rs       | 237 ++++++++++++++++--
+ crates/victory-shader/src/emit/mod.rs         |  18 +-
+ crates/victory-shader/src/emit/split_tests.rs |  93 ++++++-
+ 3 files changed, 313 insertions(+), 35 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 094c1558c..5f967e6b4 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -250,6 +250,12 @@ struct Lower<'a> {
+     console_flat: Option<V>,
+     /// Group-shared slots the two halves exchange a dword through.
+     xchg: Option<V>,
++    /// Console flow with several console waves in the group (see
++    /// [`Self::soft_barrier`]).
++    multi: bool,
++    /// Its group-shared state: per-thread barrier counts, per-half
++    /// arrivals at the program's barriers, per-half finish stamps.
++    multi_sync: Option<(V, V, V)>,
+     /// Mesh: the thread index in the group (made in the entry block).
+     flat: Option<V>,
+     /// Mesh: IR blocks whose `s_barrier` is left out.
+@@ -516,7 +522,14 @@ impl<'a> Lower<'a> {
+             let needs_wave64 =
+                 (console_lanes || one_wave && s.lds_dwords > 0) && !split && x.native.wave64;
+             if needs_wave64 && !x.target.runs(64) {
+-                no_console_flow = if cs.threads.iter().product::<u32>() > 64 {
++                let n: u32 = cs.threads.iter().product();
++                // Several console waves in a group run the console flow with
++                // counted barriers (see [`Lower::soft_barrier`]): whole
++                // console waves, at most 32 halves, and room for the state.
++                let multi_ok = n.is_multiple_of(64)
++                    && n <= 1024
++                    && s.lds_dwords + n + 3 * (n / 32) <= 8192;
++                no_console_flow = if n > 64 && !multi_ok {
+                     Some(
+                         "console wave64 lanes in a group of more than 64 threads on a host without 64-lane waves",
+                     )
+@@ -524,7 +537,7 @@ impl<'a> Lower<'a> {
+                     .any(|i| i.name().contains("permute") && i.name() != "ds_bpermute_b32")
+                 {
+                     Some("ds_permute across the halves of a wave64 on a host without 64-lane waves")
+-                } else if s.threads.map(|t| t.iter().product::<u32>()) != Some(64)
++                } else if !n.is_multiple_of(64)
+                     && !(0..p.blocks.len()).all(|b| super::wave::sections(p, b).is_empty())
+                 {
+                     Some("a whole-wave section of a wave64 on a host without 64-lane waves")
+@@ -617,6 +630,9 @@ impl<'a> Lower<'a> {
+                 }
+             }
+         }
++        let multi = x.console_cf
++            && split
++            && s.threads.is_some_and(|t| t.iter().product::<u32>() > 64);
+         Lower {
+             s,
+             x,
+@@ -660,6 +676,8 @@ impl<'a> Lower<'a> {
+             no_console_flow,
+             console_flat: None,
+             xchg: None,
++            multi,
++            multi_sync: None,
+             flat: None,
+             no_barrier,
+             half_outputs: half_outputs(&x.native.io, &x.outputs),
+@@ -2525,9 +2543,13 @@ impl<'a> Lower<'a> {
+             // next one. The halves are two host waves, both here (console
+             // flow): a group barrier before each LDS access puts it after
+             // every earlier one, whichever half made it.
+-            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+-            self.s
+-                .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
++            if self.multi {
++                self.hw_barrier(self.cur);
++            } else {
++                let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
++                self.s
++                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
++            }
+         }
+         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+         // shortcut: LDS addresses are taken as dword-aligned and in bounds
+@@ -2678,6 +2700,10 @@ impl<'a> Lower<'a> {
+         let r = match &inst.fields {
+             Fields::Sop { .. } => self.sop(inst),
+             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
++            Fields::Sopp { .. } if name == "s_barrier" && self.multi => {
++                self.soft_barrier();
++                Ok(())
++            }
+             Fields::Sopp { .. } if name == "s_barrier" => {
+                 // Thread-group sync with a shared-memory fence, and a UAV
+                 // fence when the program writes UAVs (the waits before an
+@@ -7253,6 +7279,9 @@ impl<'a> Lower<'a> {
+                     self.s
+                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                 }
++                if self.multi {
++                    self.drain();
++                }
+                 Term::Ret
+             }
+             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
+@@ -7464,6 +7493,34 @@ impl<'a> Lower<'a> {
+         if threads <= 32 {
+             return (x, z);
+         }
++        if self.multi {
++            // Each half its own slot; the halves of a console wave reach
++            // their exchanges at the same group barrier count.
++            let f = self.console_flat();
++            let k5 = self.s.m.i32(5);
++            let h = self.s.m.bin(at, Bin::LShr, f, k5);
++            let slots = match self.xchg {
++                Some(g) => g,
++                None => {
++                    let arr = self.s.m.array(threads / 32, self.s.t.i32);
++                    let g = self.s.m.global("xchg", arr, 3);
++                    self.xchg = Some(g);
++                    g
++                }
++            };
++            let mine = self.s.m.element(at, slots, h);
++            self.s.m.store(at, mine, x);
++            self.hw_barrier(at);
++            let (one, not1) = (self.s.m.i32(1), self.s.m.i32(!1));
++            let (l, u) = (
++                self.s.m.bin(at, Bin::And, h, not1),
++                self.s.m.bin(at, Bin::Or, h, one),
++            );
++            let (pl, pu) = (self.s.m.element(at, slots, l), self.s.m.element(at, slots, u));
++            let (lo, hi) = (self.s.m.load(at, pl), self.s.m.load(at, pu));
++            self.hw_barrier(at);
++            return (lo, hi);
++        }
+         let (_, half) = self.console_lane();
+         let slots = match self.xchg {
+             Some(g) => g,
+@@ -7492,6 +7549,157 @@ impl<'a> Lower<'a> {
+         (lo, hi)
+     }
+ 
++    /// Multi-wave console flow: the group-shared state (`phase`: group
++    /// barriers each thread has passed; `arrived`: per half, the count of
++    /// the program's barriers it reached (mod 4, top 2 bits) and the phase
++    /// stamp it reached the last one at; `finished`: per half, the phase
++    /// stamp it ended at, 0 while running). Made and cleared at the entry.
++    ///
++    /// Why: the console waves of a group branch differently, so they reach
++    /// different group barriers (their exchanges); barriers pair up by
++    /// count, not place. What must agree is decided from stamps: a stamp
++    /// `s` written before barrier `s` counts once a thread has passed `s`,
++    /// so every thread deciding after the same barrier sees the same thing.
++    fn multi_state(&mut self) -> (V, V, V) {
++        if let Some(s) = self.multi_sync {
++            return s;
++        }
++        let threads: u32 = self.s.threads.expect("compute").iter().product();
++        let i32t = self.s.t.i32;
++        let (per_thread, per_half) = (
++            self.s.m.array(threads, i32t),
++            self.s.m.array(threads / 32, i32t),
++        );
++        let ph = self.s.m.global("phase", per_thread, 3);
++        let arr = self.s.m.global("arrived", per_half, 3);
++        let fin = self.s.m.global("finished", per_half, 3);
++        self.multi_sync = Some((ph, arr, fin));
++        let e = self.s.entry;
++        let f = self.console_flat();
++        let (k5, z) = (self.s.m.i32(5), self.s.m.i32(0));
++        let h = self.s.m.bin(e, Bin::LShr, f, k5);
++        for (g, i) in [(ph, f), (arr, h), (fin, h)] {
++            let p = self.s.m.element(e, g, i);
++            self.s.m.store(e, p, z);
++        }
++        self.hw_barrier(e);
++        (ph, arr, fin)
++    }
++
++    /// A group barrier (LDS fence, UAV fence when the program writes UAVs)
++    /// counted in this thread's phase; the new phase.
++    fn hw_barrier(&mut self, at: usize) -> V {
++        let (ph, _, _) = self.multi_state();
++        let void = self.s.t.void;
++        let mode = self.s.m.i32(1 | 8 | if self.writes_uavs { 2 } else { 0 });
++        self.s
++            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
++        let f = self.console_flat();
++        let p = self.s.m.element(at, ph, f);
++        let one = self.s.m.i32(1);
++        let old = self.s.m.load(at, p);
++        let new = self.s.m.bin(at, Bin::Add, old, one);
++        self.s.m.store(at, p, new);
++        new
++    }
++
++    /// This thread's phase and half.
++    fn phase_and_half(&mut self, at: usize) -> (V, V) {
++        let (ph, _, _) = self.multi_state();
++        let f = self.console_flat();
++        let p = self.s.m.element(at, ph, f);
++        let q = self.s.m.load(at, p);
++        let k5 = self.s.m.i32(5);
++        (q, self.s.m.bin(at, Bin::LShr, f, k5))
++    }
++
++    /// Loops from `self.cur` over group barriers until `ok(phase, half)`
++    /// holds for every half of the group (host lane `i` tests half `i`);
++    /// `self.cur` is then the block after.
++    fn wait_for_halves(&mut self, ok: impl Fn(&mut Self, usize, V, V) -> V) {
++        let threads: u32 = self.s.threads.expect("compute").iter().product();
++        let (wait, after) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(self.cur, Term::Br(wait));
++        let q = self.hw_barrier(wait);
++        let i32t = self.s.t.i32;
++        let lane = self.s.op(wait, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
++        let (n, z) = (self.s.m.i32(threads / 32), self.s.m.i32(0));
++        let inside = self.s.m.cmp(wait, pred::IULT, lane, n);
++        let i = self.s.m.select(wait, inside, lane, z);
++        let good = ok(self, wait, q, i);
++        let outside = self.s.m.cmp(wait, pred::IUGE, lane, n);
++        let fine = self.s.m.bin(wait, Bin::Or, outside, good);
++        let i1 = self.s.t.i1;
++        let all = self.s.op(wait, "waveAllTrue", Attr::NoUnwind, i1, 114, &[fine]);
++        self.s.flags |= flags::WAVE_OPS;
++        self.s.m.terminate(wait, Term::CondBr(all, after, wait));
++        self.cur = after;
++    }
++
++    /// Whether half `i` has ended by phase `q`.
++    fn ended(&mut self, at: usize, q: V, i: V) -> V {
++        let (_, _, fin) = self.multi_state();
++        let p = self.s.m.element(at, fin, i);
++        let s = self.s.m.load(at, p);
++        let z = self.s.m.i32(0);
++        let set = self.s.m.cmp(at, pred::NE, s, z);
++        let before = self.s.m.cmp(at, pred::IULE, s, q);
++        self.s.m.bin(at, Bin::And, set, before)
++    }
++
++    /// The program's `s_barrier` with several console waves in the group:
++    /// this half arrives (count + 1, stamped), then waits until every half
++    /// has arrived at this count (or the next) or ended.
++    fn soft_barrier(&mut self) {
++        let (_, arr, _) = self.multi_state();
++        let c = self.cur;
++        let (q, h) = self.phase_and_half(c);
++        let p = self.s.m.element(c, arr, h);
++        let e = self.s.m.load(c, p);
++        let (k30, one, three, mask) = (
++            self.s.m.i32(30),
++            self.s.m.i32(1),
++            self.s.m.i32(3),
++            self.s.m.i32(0x3fff_ffff),
++        );
++        let count = self.s.m.bin(c, Bin::LShr, e, k30);
++        let count = self.s.m.bin(c, Bin::Add, count, one);
++        let count = self.s.m.bin(c, Bin::And, count, three);
++        let stamp = self.s.m.bin(c, Bin::Add, q, one);
++        let top = self.s.m.bin(c, Bin::Shl, count, k30);
++        let v = self.s.m.bin(c, Bin::Or, top, stamp);
++        self.s.m.store(c, p, v);
++        let next = self.s.m.bin(c, Bin::Add, count, one);
++        let next = self.s.m.bin(c, Bin::And, next, three);
++        self.wait_for_halves(move |l, at, q, i| {
++            let p = l.s.m.element(at, arr, i);
++            let e = l.s.m.load(at, p);
++            let ci = l.s.m.bin(at, Bin::LShr, e, k30);
++            let si = l.s.m.bin(at, Bin::And, e, mask);
++            let same = l.s.m.cmp(at, pred::EQ, ci, count);
++            let seen = l.s.m.cmp(at, pred::IULE, si, q);
++            let here = l.s.m.bin(at, Bin::And, same, seen);
++            let past = l.s.m.cmp(at, pred::EQ, ci, next);
++            let ended = l.ended(at, q, i);
++            let a = l.s.m.bin(at, Bin::Or, here, past);
++            l.s.m.bin(at, Bin::Or, a, ended)
++        });
++    }
++
++    /// The end of a thread with several console waves in the group: this
++    /// half is stamped ended and keeps passing group barriers until every
++    /// half has ended (the others' exchanges and barriers need it there).
++    fn drain(&mut self) {
++        let (_, _, fin) = self.multi_state();
++        let c = self.cur;
++        let (q, h) = self.phase_and_half(c);
++        let one = self.s.m.i32(1);
++        let stamp = self.s.m.bin(c, Bin::Add, q, one);
++        let p = self.s.m.element(c, fin, h);
++        self.s.m.store(c, p, stamp);
++        self.wait_for_halves(|l, at, q, i| l.ended(at, q, i));
++    }
++
+     /// A forward edge into loop header `to` (from DXIL block `via`) starts
+     /// its count at 0.
+     fn enter_loop(&mut self, _from: usize, to: usize, via: usize) {
+@@ -7529,8 +7737,15 @@ impl<'a> Lower<'a> {
+             self.s
+                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+         }
+-        self.s.m.terminate(a, Term::Ret);
+         self.abort = Some(a);
++        let end = if self.multi {
++            let back = std::mem::replace(&mut self.cur, a);
++            self.drain();
++            std::mem::replace(&mut self.cur, back)
++        } else {
++            a
++        };
++        self.s.m.terminate(end, Term::Ret);
+         a
+     }
+ 
+@@ -8180,16 +8395,6 @@ mod select_tests {
+             };
+             for target in [wave32_only, super::super::Target::ANY] {
+                 let result = emit(&c, &native, &p, &st, &io, &res, target);
+-                if uses_select && threads > 64 && !target.runs(64) {
+-                    assert!(matches!(
+-                        result,
+-                        Err(crate::ShaderError::Unsupported {
+-                            what: "console wave64 lanes in a group of more than 64 threads on a host without 64-lane waves",
+-                            ..
+-                        })
+-                    ));
+-                    continue;
+-                }
+                 let shader = result.unwrap();
+                 let emitted = Container::parse(&shader.dxil).unwrap();
+                 let features = emitted.part(FourCC::SFI0).unwrap();
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 9479b141a..8120e1516 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -900,11 +900,13 @@ mod tests {
+         assert!(emit_for(&wave64, Target::ANY).is_ok());
+         assert!(emit_for(&wave64, RDNA).is_ok());
+         assert!(emit_for(&wave64, NVIDIA).is_ok());
+-        // Two per group: the halves cannot meet at a group barrier yet.
++        // Two per group: on NVIDIA too, with counted barriers.
+         let two = compute_of(&words, true, 128);
+         assert!(emit_for(&two, RDNA).is_ok());
++        assert!(emit_for(&two, NVIDIA).is_ok());
++        // Not a whole number of console waves: refused there.
+         assert_eq!(
+-            emit_for(&two, NVIDIA),
++            emit_for(&compute_of(&words, true, 96), NVIDIA),
+             Err(crate::ShaderError::Unsupported {
+                 offset: 0,
+                 what: "console wave64 lanes in a group of more than 64 threads on a host without 64-lane waves",
+@@ -972,14 +974,10 @@ mod tests {
+                 emit_for(&compute(&words, true), target).unwrap_or_else(|e| panic!("{name}: {e}"));
+             host.compute_pipeline(&one)
+                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+-            match emit_for(&compute_of(&words, true, 128), target) {
+-                Ok(cs) => {
+-                    assert!(target.runs(64), "{name}");
+-                    host.compute_pipeline(&cs)
+-                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+-                }
+-                Err(_) => assert!(!target.runs(64), "{name}"),
+-            }
++            let two = emit_for(&compute_of(&words, true, 128), target)
++                .unwrap_or_else(|e| panic!("{name}: {e}"));
++            host.compute_pipeline(&two)
++                .unwrap_or_else(|e| panic!("{name}: {e}"));
+         }
+     }
+ 
+diff --git a/crates/victory-shader/src/emit/split_tests.rs b/crates/victory-shader/src/emit/split_tests.rs
+index 17ae784a6..19d11ad58 100644
+--- a/crates/victory-shader/src/emit/split_tests.rs
++++ b/crates/victory-shader/src/emit/split_tests.rs
+@@ -292,21 +292,96 @@ fn exchanges_inside_a_branch_one_half_skips() {
+     });
+ }
+ 
+-/// Groups of several console waves need the halves to meet without a
+-/// group barrier: not yet.
++/// Groups of several console waves: each reads lane 40 of its own console
++/// wave (v0 is the thread id, so 64w + 40).
+ #[test]
+-fn console_flow_is_for_one_console_wave_per_group() {
++fn console_flow_runs_groups_of_several_console_waves() {
+     let body = [
+         0xD760_0009,
+         0x0001_5100, // v_readlane_b32 s9, v0, 40
+         0x7E04_0209, // v_mov_b32 v2, s9
+     ];
+-    let nvidia = super::Target {
+-        lanes_min: 32,
+-        lanes_max: 32,
+-    };
+-    assert!(emit_for(&program(&body, 64), nvidia).is_ok());
+-    assert!(emit_for(&program(&body, 128), nvidia).is_err());
++    for threads in [128, 256] {
++        console_flow_case("v_readlane 40, several waves", &body, threads, |t| {
++            t / 64 * 64 + 40
++        });
++    }
++}
++
++/// Console waves of one group taking different branches: only wave 0 has
++/// lanes below 20, so only it reaches the exchanges inside the branch; the
++/// others meet them with other barriers, and nobody hangs.
++#[test]
++fn console_waves_of_a_group_branch_differently() {
++    let body = [
++        0x7E04_0281, // v_mov_b32 v2, 1
++        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
++        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
++        0xBF88_0003, // s_cbranch_execz +3
++        0xD760_0009,
++        0x0001_1500, // v_readlane_b32 s9, v0, 10
++        0x7E04_0209, // v_mov_b32 v2, s9
++        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++    ];
++    console_flow_case("if (t < 20) v2 = readlane(10), 256 threads", &body, 256, |t| {
++        if t < 20 { 10 } else { 1 }
++    });
++}
++
++/// Loops of different lengths per console wave (lane t runs t times):
++/// wave 1 loops twice as long as wave 0, reading lane 40 each time.
++#[test]
++fn console_waves_of_a_group_loop_differently() {
++    let body = [
++        0xBE89_0380, // s_mov_b32 s9, 0
++        0x7E04_0280, // v_mov_b32 v2, 0
++        0x7D8A_0080, // v_cmp_ne_u32 vcc, 0, v0
++        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
++        0xBF88_0006, // s_cbranch_execz end
++        0xD760_0009,
++        0x0001_5100, // v_readlane_b32 s9, v0, 40
++        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
++        0x7D82_0102, // v_cmp_lt_u32 vcc, v2, v0
++        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
++        0xBF89_FFFA, // s_cbranch_execnz loop
++        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
++    ];
++    console_flow_case("loop t times reading lane 40, 128 threads", &body, 128, |t| {
++        t + t / 64 * 64 + 40
++    });
++}
++
++/// The program's `s_barrier` orders LDS between console waves that took
++/// different branches before it: lane t writes t to dword t, and after the
++/// barrier reads dword t ^ 64 (the other console wave's).
++#[test]
++fn program_barriers_order_lds_between_console_waves() {
++    let body = [
++        0x7E04_0281, // v_mov_b32 v2, 1
++        0x7D88_0094, // v_cmp_gt_u32 vcc, 20, v0
++        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
++        0xBF88_0003, // s_cbranch_execz +3
++        0xD760_0009,
++        0x0001_1500, // v_readlane_b32 s9, v0, 10
++        0x7E04_0209, // v_mov_b32 v2, s9
++        0x88FE_0A7E, // s_or_b64 exec, exec, s[10:11]
++        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
++        0xD834_0000,
++        0x0000_0004, // ds_write_b32 v4, v0
++        0xBF8A_0000, // s_barrier
++        0x3A0A_00C0, // v_xor_b32 v5, 64, v0
++        0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
++        0xD8D8_0000,
++        0x0600_0005, // ds_read_b32 v6, v5
++        0x7E04_0306, // v_mov_b32 v2, v6
++    ];
++    program_case(
++        "s_barrier between console waves, 128 threads",
++        &program_lds(&body, 128),
++        |t| t ^ 64,
++        true,
++    );
+ }
+ 
+ /// A loop lane t runs t times, with a lane read of the other half in

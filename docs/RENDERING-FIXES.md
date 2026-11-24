@@ -65,3 +65,26 @@ $env:VICTORY_CAPTURE_FRAMES = '4000,4050,4100,4150'
 Live-run observations and final CI results are recorded separately when available.
 The remaining unsupported shader forms and title/GPU failures still need live
 validation. No title files, captures or title-derived caches are shipped here.
+
+## Second update and live-run status
+
+The user confirmed closing the last run manually: it was not evidence of a new
+crash. That run reached the world and submitted GPU work, but no captured world
+frame demonstrated visible 3D. Loading screens and subtitles are not 3D proof.
+
+The next update adds multi-wave console flow, lane-mask numeric joins,
+root-signature binding invalidation, raw scalar descriptor reads, multi-term
+and phi-joined address tracking, immediate comparison sampler separation and
+optimized-clear handling. Newly translated DXIL is validated before it reaches
+the driver if the Windows validator is available; invalid modules are refused
+with their diagnostics. No separate XCL runtime is bundled or updated.
+
+The first follow-up CI, [run 45459776626](https://github.com/FulGerNet/macca-cl/actions/runs/45459776626),
+passed. This supersedes the failing 45413159784 run linked in the report.
+
+Validation for the second update: release build succeeded; shader library
+198 passed, zero failed, one ignored. Focused GPU checks: two root-signature
+tests and one optimized-clear/cache test passed. The comparison sampler test
+uses R32F, which supports comparison filtering; the upstream RGBA32F fixture
+was not a valid comparison-filter target. Root SRV fixtures supply the size
+user data required by MACCA's bounded-access implementation.

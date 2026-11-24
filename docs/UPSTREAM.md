@@ -34,8 +34,8 @@ The November 24 local inventory covered 1,576 PRs updated since November 17:
 were individually reviewed across two updates; twelve were integrated.
 HTTP 429 prevented full recent-PR code review. Inventory is not a correctness verdict.
 
-XCL is not part of this repository or its binaries. Its separate local runtime
-was updated to 930e8b4. The MACCA cache staging fix was written independently
+XCL is not part of this repository or its binaries. Earlier local experiments updated a separate runtime to 930e8b4;
+that runtime is outside the MACCA deliverable and is no longer being updated here. The MACCA cache staging fix was written independently
 against the Victory implementation; no XCL source was copied or linked.
 
 ## Local changes
@@ -64,3 +64,28 @@ The following are adapted on top of the existing fork:
 | [#704](https://github.com/Marvisak/VIctory/pull/704) | Nikita Romanovich, r4., Swarm | runtime strides and raw aliases including #193; retain per-lane handles and capped heap layout | 257f8cdd3c462fdaa0065780db1970182518ac80fbc0354903367cdafcf231b5 |
 
 See [RENDERING-FIXES.md](RENDERING-FIXES.md) for local adaptations, tests and limitations.
+
+## Second rendering update
+
+| PR | Original authors | Adapted scope | Archived patch SHA-256 |
+|---|---|---|---|
+| [#1433](https://github.com/Marvisak/VIctory/pull/1433) | "r4.", Noname0202, Shashanksaraswat123939, timorjay | multi-wave console flow and counted barriers, delta over #439 | `c184b300d049346c6aaab20e45d537ef4a527a136ea64344d12fc17390441b03` |
+| [#1407](https://github.com/Marvisak/VIctory/pull/1407) | marquezini | numeric lane masks and joins outside EXEC; preserve console flow tracking | `45460e33e9168450e0513a99fc0c216f071cb58803ee2729adb33264a9007127` |
+| [#1448](https://github.com/Marvisak/VIctory/pull/1448) | Luiz Otavio Mello de Campos | invalidate graphics/compute bindings on root signature changes | `9b9e7385bcf3d05a614aa8089417cb03e79994222203eeb65c7e961f310255f5` |
+| [#1422](https://github.com/Marvisak/VIctory/pull/1422) | ESAT | ignore optimized clear values on non-targets; do not cache failed lazy host textures | `8eea4aac7b797a487b0dde1916f0709c017c5b800d0543fde48c14335bd8a107` |
+| [#1493](https://github.com/Marvisak/VIctory/pull/1493) | piyonchu | separate plain and comparison immediate samplers; R32F comparison fixture | `cfac24bdc072aeb9fe5df4f88e276785bb92bde964112161edda7f9fa0a56764` |
+| [#1480](https://github.com/Marvisak/VIctory/pull/1480) | Tex | whole-word a16 address prefixes; reconciled with existing #136 image fixes | `a61afb9c46e4f1e4b92f0c8fdfa616afe98798cb255fbd782af2b796b77f406a` |
+| [#1409](https://github.com/Marvisak/VIctory/pull/1409) | icdmkg2 | heap-loaded scalar buffer descriptors read raw; device-removal reason and shader hashes; retain quad gradients | `0545387cb84aa68c431f9b7e5fa00b642dca7774fded83bed05c5fedb64f4652` |
+| [#437](https://github.com/Marvisak/VIctory/pull/437) | bodnjenie14 | byte-offset raw scalar loads only, retaining root bounds and heap-origin detection | `baf32d02b1cd0638b4b93141db829c668137dabc996c4f56021d2b0e5b6ca58d` |
+| [#645](https://github.com/Marvisak/VIctory/pull/645) | nathanbzrr | multi-term and phi-joined addresses, dominance-safe offsets; retain per-lane resource tracking | `5f989cb9e1e8d55a14e23f17fb16a6d8abce7584746ba03247189f4e36785783` |
+
+XCL was reviewed through [c160d86](https://github.com/xcl-dev/xcl/commit/c160d86ef2efe3a07e4dfb473e4fa72eafb413c0),
+including [#1426](https://github.com/xcl-dev/xcl/pull/1426), direct RDNA2-to-DXIL.
+MACCA already emits DXIL directly. No XCL source is copied or linked: XCL is
+GPL-2.0-only, whereas this repository is GPL-3.0-or-later. The runtime guard
+validating newly translated DXIL before host compilation is an independent
+adaptation of the driver-failure lesson from that review. The existing
+executable fingerprint already prevents reusing translations across builds.
+XCL's separate translator, SSA optimization and CFG reconstruction are not
+included. #1405 was reviewed but not integrated; its buffer-state/aligned-copy
+stack needs further reconciliation with MACCA's runtime raw aliases.

@@ -71,10 +71,15 @@ fn hardware(d: &DXGI_ADAPTER_DESC1) -> bool {
     d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && !basic_render_driver
 }
 
-/// The hardware adapters, in DXGI's order: each one's description.
+/// The hardware adapters that run waves of 32 or 64 lanes, in DXGI's
+/// order: each one's description. An integrated GPU with narrower waves
+/// (some Intel ones report 16-16) runs none of the console's programs
+/// that depend on the wave size: the translator refuses them for it by
+/// name, and what walks this list expects a pipeline. An adapter no SM 6.6
+/// device can be made on stays listed, for its user to skip.
 pub fn adapters() -> Result<Vec<String>, String> {
     // SAFETY: plain DXGI calls.
-    unsafe {
+    let mut out = unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
         let mut out = Vec::new();
         let mut i = 0;
@@ -85,8 +90,15 @@ pub fn adapters() -> Result<Vec<String>, String> {
             }
             i += 1;
         }
-        Ok(out)
-    }
+        out
+    };
+    out.retain(|name| {
+        Host::on(name).map_or(true, |host| {
+            let target = host.target();
+            target.runs(32) || target.runs(64)
+        })
+    });
+    Ok(out)
 }
 
 fn description(wide: &[u16]) -> String {
@@ -1031,6 +1043,8 @@ fn transition(
 pub enum View<'a> {
     /// An RGBA32F texture SRV (width, height, texels).
     Texture(u32, u32, &'a [[f32; 4]]),
+    /// R32F SRV for comparison sampling (red component of each texel).
+    ComparisonTexture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, texels of faces +x -x +y -y +z -z).
     Cube(u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1216,20 +1230,27 @@ impl Host {
                 at.ptr += i * view_size;
                 buffers.push(None);
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::ComparisonTexture(..) | View::Cube(..) => {
                         let (w, h, texels, faces) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1),
+                            View::Texture(w, h, t) | View::ComparisonTexture(w, h, t) => (w, h, t, 1),
                             View::Cube(n, t) => (n, n, t, 6),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
                         desc.DepthOrArraySize = faces as u16;
+                        let comparison = matches!(v, View::ComparisonTexture(..));
+                        let bytes = if comparison {
+                            desc.Format = DXGI_FORMAT_R32_FLOAT;
+                            4
+                        } else {
+                            16
+                        };
                         let tex = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &desc,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        let pitch = (w as usize * 16).next_multiple_of(256);
+                        let pitch = (w as usize * bytes).next_multiple_of(256);
                         for face in 0..faces as usize {
                             let upload = make(
                                 D3D12_HEAP_TYPE_UPLOAD,
@@ -1241,21 +1262,30 @@ impl Host {
                             let texels = &texels[face * (w * h) as usize..];
                             for y in 0..h as usize {
                                 let row = &texels[y * w as usize..(y + 1) * w as usize];
-                                std::ptr::copy_nonoverlapping(
-                                    row.as_ptr().cast::<u8>(),
-                                    p.cast::<u8>().add(y * pitch),
-                                    row.len() * 16,
-                                );
+                                if comparison {
+                                    for (x, texel) in row.iter().enumerate() {
+                                        p.cast::<u8>().add(y * pitch + x * 4).cast::<f32>().write(texel[0]);
+                                    }
+                                } else {
+                                    std::ptr::copy_nonoverlapping(
+                                        row.as_ptr().cast::<u8>(),
+                                        p.cast::<u8>().add(y * pitch),
+                                        row.len() * 16,
+                                    );
+                                }
                             }
                             upload.Unmap(0, None);
                             let mut at_face = subresource(&tex);
                             at_face.Anonymous.SubresourceIndex = face as u32;
+                            let mut source = footprint(&upload, w, h);
+                            source.Anonymous.PlacedFootprint.Footprint.Format = desc.Format;
+                            source.Anonymous.PlacedFootprint.Footprint.RowPitch = pitch as u32;
                             list.CopyTextureRegion(
                                 &at_face,
                                 0,
                                 0,
                                 0,
-                                &footprint(&upload, w, h),
+                                &source,
                                 None,
                             );
                             keep.push(upload);

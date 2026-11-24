@@ -145,6 +145,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Scalar buffer loads read raw from a descriptor loaded out of the
+    /// resource heap (no used-resource entry names it).
+    pub heap_raw_loads: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -216,6 +219,7 @@ impl Shader {
             stride_table: None,
             flags: 0,
             nonuniform_handles: 0,
+            heap_raw_loads: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -378,7 +382,7 @@ impl Shader {
             217,
             &[bind, i, f],
         );
-        let cmp = if self.cmp_samplers >> n & 1 != 0 {
+        let cmp = if n < 64 && self.cmp_samplers >> n & 1 != 0 {
             0x8000
         } else {
             0
@@ -547,7 +551,7 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for n in 0..self.samplers {
-                    let kind = (self.cmp_samplers >> n & 1) as u32;
+                    let kind = u32::from(n < 64 && self.cmp_samplers >> n & 1 != 0);
                     let ops = vec![
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),

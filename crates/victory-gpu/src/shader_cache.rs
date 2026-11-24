@@ -70,12 +70,41 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container for a host that runs
 /// `target`'s wave sizes, from the cache when there is one.
 pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let mut shader = victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string())?;
+        validate_translation(&mut shader)?;
+        Ok(shader)
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key(build(), target), container, translate),
         None => translate(container),
     }
+}
+
+/// Validate newly emitted DXIL before it reaches the host driver. Keep the
+/// validator per worker: COM objects are not shared between pipeline threads.
+fn validate_translation(shader: &mut HostShader) -> Result<(), String> {
+    use std::cell::RefCell;
+    use victory_shader::emit::validator::Validator;
+    thread_local! {
+        static VALIDATOR: RefCell<Option<Validator>> = RefCell::new(
+            match Validator::load(Validator::default_path().as_deref()) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DXIL validator unavailable; using driver validation");
+                    None
+                }
+            }
+        );
+    }
+    // Older validator DLLs can read past a truncated container header.
+    if shader.dxil.len() < 32 {
+        return Err("translated DXIL has a truncated container header".into());
+    }
+    VALIDATOR.with(|v| match v.borrow_mut().as_mut() {
+        Some(v) => v.validate(&mut shader.dxil).map_err(|e| format!("translated DXIL rejected: {e}")),
+        None => Ok(()),
+    })
 }
 
 /// The part of an entry's key before the container: the build, and the
