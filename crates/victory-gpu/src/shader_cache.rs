@@ -55,12 +55,47 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+fn fingerprint(wave32_only: bool) -> [u8; 32] {
+    if wave32_only {
+        blake3::derive_key("VIctory shader cache for fixed wave32 adapters", build())
+    } else {
+        *build()
+    }
+}
+
+/// Stores a batch translation using the same cache key as the game.
+pub fn cache_translation(
+    container: &[u8],
+    shader: &HostShader,
+    wave32_only: bool,
+) -> Result<(), String> {
+    let cache = CACHE.get().ok_or("shader cache was not opened")?;
+    let input = [&fingerprint(wave32_only)[..], container].concat();
+    let converter = Translate {
+        translate: |_: &[u8]| Ok(shader.clone()),
+        ran: AtomicBool::new(false),
+    };
+    cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+    Ok(())
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let container = victory_shader::Container::parse(container)
+        .map_err(|e| e.to_string())?
+        .bytes();
+    let wave32_only = crate::host::host().is_some_and(|host| host.wave32_only());
+    let translate = |c: &[u8]| {
+        let emit = if wave32_only {
+            victory_shader::emit::translate_for_wave32
+        } else {
+            victory_shader::emit::translate
+        };
+        emit(c).map_err(|e| e.to_string())
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+        Some(cache) => cached(cache, &fingerprint(wave32_only), container, translate),
         None => translate(container),
     }
 }

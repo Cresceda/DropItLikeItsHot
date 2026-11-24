@@ -60,8 +60,8 @@ impl HostHeap {
         let (heap, count) = match make(count + extra) {
             Ok(heap) => (heap, count),
             Err(e) if !sampler && count + extra > PORTABLE_VIEWS => {
-                // shortcut: descriptors past the host's limit are left out;
-                // a title that reaches them needs remapping.
+                // Tables outside the mirror are copied to dynamic slots
+                // when they are bound.
                 tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
                 (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - extra)
             }
@@ -244,6 +244,10 @@ impl HostHeap {
         };
     }
 
+    pub(crate) fn has_mirror(&self, index: u32) -> bool {
+        index < self.count
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
@@ -255,7 +259,7 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        if index >= self.count {
+        if !self.has_mirror(index) {
             return None;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -294,8 +298,9 @@ impl HostHeap {
         }
         let view = view_at(key as u32, (key >> 32) as u32)?;
         let mut text: String = format!("{view:?}").chars().take(120).collect();
-        if let Some((address, len)) = buffer_range(&view) {
-            let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
+        if let Some(range) = buffer_range(&view) {
+            let BufferRange { address, len, .. } = range;
+            let host = range.shadow().map(|s| s.gpu(address));
             text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
         }
         Some(text)
@@ -348,9 +353,28 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
-/// The title memory a buffer shader or unordered access view reads: its
-/// address and length.
-pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
+/// The title memory a buffer shader or unordered access view reads.
+#[derive(Debug)]
+pub(crate) struct BufferRange {
+    pub(crate) address: u64,
+    pub(crate) len: u64,
+    srv_stride: Option<u64>,
+}
+
+impl BufferRange {
+    /// The same host copy for descriptor creation and submission refresh.
+    pub(crate) fn shadow(&self) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let shadow = crate::shadow::find(self.address, self.len)?;
+        match self.srv_stride {
+            Some(stride) if shadow.offset(self.address) % stride != 0 => {
+                shadow.aligned_view(self.address, self.len)
+            }
+            _ => Some(shadow),
+        }
+    }
+}
+
+pub(crate) fn buffer_range(view: &View) -> Option<BufferRange> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
             crate::resource::buffer_bytes(*r as crate::object::This)?.0 as u64,
@@ -370,19 +394,31 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         }
         _ => return None,
     };
-    let desc = srv_desc(words);
-    let element = element_size(&desc);
+    shader_range(base, &srv_desc(words))
+}
+
+fn shader_range(base: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<BufferRange> {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    let element = element_size(desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    let address = base.checked_add(buffer.FirstElement.checked_mul(element)?)?;
+    let len = u64::from(buffer.NumElements).checked_mul(element)?;
+    (len != 0).then_some(BufferRange {
+        address,
+        len,
+        srv_stride: Some(element),
+    })
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
-fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+fn unordered_range(base: u64, words: &[u32; 10]) -> Option<BufferRange> {
     let desc = uav_desc(words);
+    if desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+        return None;
+    }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     let element = if buffer.StructureByteStride > 0 {
@@ -392,10 +428,11 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    Some(BufferRange {
+        address: base.checked_add(buffer.FirstElement.checked_mul(element)?)?,
+        len: u64::from(buffer.NumElements).checked_mul(element)?,
+        srv_stride: None,
+    })
 }
 
 fn buffer_srv(
@@ -404,22 +441,18 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    let Some(shadow) = crate::shadow::find(address, len) else {
+    let Some(range) = shader_range(address, &desc) else {
         return false;
     };
-    let element = element_size(&desc);
-    // SAFETY: a buffer view's union member.
-    let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    let offset = shadow.offset(address);
-    if element == 0 || offset % element != 0 {
-        once!(
-            offset,
-            element,
-            "buffer view not on an element of its host copy"
-        );
+    if range.len > len || range.address - address > len - range.len {
         return false;
     }
-    buffer.FirstElement += offset / element;
+    let Some(shadow) = range.shadow() else {
+        return false;
+    };
+    // SAFETY: shader_range checked the view dimension.
+    let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    buffer.FirstElement = shadow.offset(range.address) / range.srv_stride.unwrap();
     let Some(host) = host() else { return false };
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
@@ -550,6 +583,29 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
+            true
+        }
+        View::Shader(0, Some(words)) => {
+            // SAFETY: the explicit description types the null descriptor.
+            unsafe {
+                device.CreateShaderResourceView(
+                    None::<&ID3D12Resource>,
+                    Some(&srv_desc(words)),
+                    at,
+                )
+            };
+            true
+        }
+        View::Unordered(0, 0, Some(words)) => {
+            // SAFETY: the explicit description types the null descriptor.
+            unsafe {
+                device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&uav_desc(words)),
+                    at,
+                )
+            };
             true
         }
         View::Shader(resource, desc) => {
@@ -712,6 +768,53 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_null_texture_views_keep_their_type() {
+        let Some(heap) = HostHeap::new(false, 2) else {
+            return;
+        };
+        let mut srv = [0; 10];
+        srv[0] = DXGI_FORMAT_R8_UNORM.0 as u32;
+        srv[1] = D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32;
+        srv[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv[5] = 1;
+        let mut uav = [0; 10];
+        uav[0] = DXGI_FORMAT_R32_UINT.0 as u32;
+        uav[1] = D3D12_UAV_DIMENSION_TEXTURE1D.0 as u32;
+
+        let mirrored_uav = make(&View::Unordered(0, 0, Some(uav)), heap.cpu(0));
+        let mirrored_srv = make(&View::Shader(0, Some(srv)), heap.cpu(1));
+        assert!(mirrored_uav, "explicit null UAV must reach the host");
+        assert!(mirrored_srv, "explicit null SRV must reach the host");
+        assert!(host().unwrap().log_messages().is_none());
+    }
+
+    #[test]
+    fn structured_srv_can_start_inside_a_host_buffer_element() {
+        let Some(heap) = HostHeap::new(false, 1) else {
+            return;
+        };
+        #[repr(align(32))]
+        struct Data([u8; 64]);
+
+        let data = Data([0; 64]);
+        let address = data.0.as_ptr() as u64 + 16;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    StructureByteStride: 32,
+                    ..Default::default()
+                },
+            },
+        };
+        assert!(buffer_srv(address, 32, desc, heap.cpu(0)));
+        assert!(host().unwrap().log_messages().is_none());
+    }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.
     #[test]

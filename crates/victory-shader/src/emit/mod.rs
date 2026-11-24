@@ -146,6 +146,16 @@ pub struct UserData {
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_wave_layout(container, false)
+}
+
+/// Translates for an adapter whose waves have exactly 32 lanes. Programs
+/// that rely on a 64-lane wave keep that requirement.
+pub fn translate_for_wave32(container: &[u8]) -> Result<HostShader, ShaderError> {
+    translate_with_wave_layout(container, true)
+}
+
+fn translate_with_wave_layout(container: &[u8], wave32_only: bool) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -166,7 +176,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage)?;
     let io = io::raise(&p, &native)?;
     let st = structure::structure(&p)?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit_with_wave_layout(&c, &native, &p, &st, &io, &res, wave32_only)
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -177,6 +187,19 @@ pub fn emit(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    emit_with_wave_layout(c, native, p, st, io, res, false)
+}
+
+/// Emits a pre-analyzed program with the selected adapter's wave layout.
+pub fn emit_with_wave_layout(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    wave32_only: bool,
 ) -> Result<HostShader, ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
@@ -236,6 +259,7 @@ pub fn emit(
         outputs,
         prims,
         mesh_stride,
+        wave32_only,
     })?;
     Ok(HostShader {
         stage: native.stage,

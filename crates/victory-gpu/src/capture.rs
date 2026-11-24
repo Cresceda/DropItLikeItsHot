@@ -203,30 +203,72 @@ pub(crate) fn save_read_back(
 /// at that frame's present as `frame-<n>-<i>-<resource>-<w>x<h>-f<format>.png`
 /// (what each holds at the end of the frame; formats normalized to show
 /// structure: floats scaled by their largest value, depth by its range).
-static TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) struct Target(usize);
+
+impl Target {
+    fn resource(&self) -> crate::object::This {
+        self.0 as crate::object::This
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        crate::resource::resource_release(self.resource());
+    }
+}
+
+static TARGETS: std::sync::Mutex<Vec<Target>> = std::sync::Mutex::new(Vec::new());
+static BLACK_CAPTURED: AtomicBool = AtomicBool::new(false);
+const SCENE_DRAWS: u64 = 128;
+const MAX_AUTO_TARGETS: usize = 48;
+
+fn watch_black() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_BLACK_FRAME").is_some())
+        && !BLACK_CAPTURED.load(Ordering::Relaxed)
+}
+
+/// Captures one black frame with enough actual draws to be from a scene.
+pub(crate) fn first_black_scene(black: bool, draws: u64) -> bool {
+    black && draws >= SCENE_DRAWS && watch_black() && !BLACK_CAPTURED.swap(true, Ordering::Relaxed)
+}
 
 fn dump_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
 }
 
+pub(crate) fn wants_targets(frame: u64) -> bool {
+    dump_on() && listed(frame)
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    let manual = wants_targets(crate::queue::presented() + 1);
+    if !(manual || watch_black()) || crate::resource::host_resource(resource).is_none() {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !targets.contains(&(resource as usize)) {
-        targets.push(resource as usize);
+    if (manual || targets.len() < MAX_AUTO_TARGETS)
+        && !targets.iter().any(|target| target.resource() == resource)
+    {
+        crate::object::add_ref(resource);
+        targets.push(Target(resource as usize));
     }
 }
 
-/// At the present of frame `frame`: saves the noted targets.
-pub(crate) fn dump_targets(frame: u64) {
-    let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+/// Ends collection for the frame. Hold references through its presentation.
+pub(crate) fn take_targets() -> Vec<Target> {
+    std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Saves the noted targets at the end of the frame.
+pub(crate) fn dump_targets(frame: u64, targets: &[Target]) {
     let Some(host) = crate::host::host() else { return };
-    for (i, &resource) in targets.iter().enumerate() {
-        let resource = resource as crate::object::This;
+    for (i, target) in targets.iter().enumerate() {
+        let resource = target.resource();
         let Some(texture) = crate::resource::host_resource(resource) else {
             continue;
         };
@@ -235,44 +277,18 @@ pub(crate) fn dump_targets(frame: u64) {
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
-        const COPY_SOURCE: u32 = 0x800;
-        let Some(before) = crate::resource::host_transition(resource, COPY_SOURCE).map(|(_, b)| b)
-        else {
-            dump_one(host, texture, COPY_SOURCE, frame, i, resource, &d);
-            continue;
-        };
-        dump_one(host, texture, before, frame, i, resource, &d);
-        crate::resource::host_transition(resource, before);
+        dump_one(host, frame, i, resource, &d);
     }
 }
 
 fn dump_one(
     host: &crate::host::Host,
-    texture: &ID3D12Resource,
-    state: u32,
     frame: u64,
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
 ) {
-    let Ok(list) = host.new_list() else { return };
-    let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
-    let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    // SAFETY: an open list of ours and a live texture.
-    let read = unsafe {
-        if state != copy {
-            list.list
-                .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
-        }
-        let read = read_back(&host.device, &list.list, texture);
-        if state != copy {
-            list.list
-                .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
-        }
-        read
-    };
-    list.close();
-    host.execute(&[&list]);
+    let read = host.read_texture(resource, |list, texture| read_back(&host.device, list, texture));
     let Some((buffer, footprint)) = read else { return };
     let f = footprint.Footprint;
     let mut data = std::ptr::null_mut();

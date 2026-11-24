@@ -505,17 +505,19 @@ impl State {
             return kind;
         };
         let mut text = format!("{kind} {}", p.name);
-        let views = (self.heaps[0] != 0)
-            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
-            .flatten();
+
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
             for u in &t.host.user_data {
                 let v = self.user_value(compute, u.slot, u.root, u.dword);
                 let _ = write!(text, " u{}={v:#x}", u.index);
-                let index = if u.root == RootType::Table { v / 32 } else { v };
-                if let Some(slot) = views.and_then(|h| h.describe_slot(index)) {
+                if u.root == RootType::Table
+                    && let Some(&Root::Table(handle)) = self.roots_ref(compute).get(usize::from(u.slot))
+                    && let Some(heap) = self.heap_of(handle)
+                    && let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
+                    && let Some(slot) = host.describe_slot(index)
+                {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
@@ -580,12 +582,33 @@ impl State {
         }
     }
 
-    /// The descriptors a shader reads through tables. Tables holding a
-    /// constant buffer are made afresh for the draw in dynamic slots, with
-    /// the constant data copied to upload memory when the list is
-    /// submitted: the host wants constant buffers 256-byte aligned, the
-    /// console only 16. Returns those tables' new byte offsets by root
-    /// parameter; the other tables' slots are made from the title's.
+    /// Whether a table entry needs a dynamic slot. Constant buffers may
+    /// need realignment, and some adapters cannot mirror the full title heap.
+    fn table_needs_copy(&self, u: &UsedResource, compute: bool) -> bool {
+        if u.kind == ResourceType::Cbv {
+            return true;
+        }
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let Some(heap) = self.heap_of(handle).filter(|h| !h.samplers()) else {
+            return false;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return false;
+        };
+        let needs_copy = !host.has_mirror(index);
+        if needs_copy {
+            once!(index, "a descriptor table outside the host mirror moved to dynamic slots");
+        }
+        needs_copy
+    }
+
+    /// The descriptors a shader reads through tables. Tables with constant
+    /// buffers or entries outside the host mirror are made in dynamic slots.
+    /// The constant data is copied to aligned upload memory on submission.
+    /// Returns those tables' new byte offsets by root parameter.
     ///
     /// Within a list, the same table holding the same descriptors is made
     /// once: its constant data is copied at submission either way, and the
@@ -596,7 +619,7 @@ impl State {
         let mut fresh: Vec<u8> = used
             .iter()
             .filter(tables)
-            .filter(|u| u.kind == ResourceType::Cbv)
+            .filter(|u| self.table_needs_copy(u, compute))
             .map(|u| u.slot)
             .collect();
         fresh.sort_unstable();
@@ -883,13 +906,13 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
     let view = placed.as_ref().unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((address, len)) = crate::descriptor::host::buffer_range(view)
-        && len > 0
-        && let Some(shadow) = crate::shadow::find(address, len)
+    if let Some(range) = crate::descriptor::host::buffer_range(view)
+        && range.len > 0
+        && let Some(shadow) = range.shadow()
     {
-        shadow.refresh(list, address, len);
+        shadow.refresh(list, range.address, range.len);
         if u.kind == ResourceType::Uav {
-            shadow.gpu_writes(list, address, len);
+            shadow.gpu_writes(list, range.address, range.len);
         }
     }
     match (view, u.kind) {
@@ -984,4 +1007,38 @@ pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descriptor::{create_srv, tests::heap_with_mirror};
+
+    #[test]
+    fn tables_above_the_mirrored_heap_get_host_slots() {
+        let Some(heap) = heap_with_mirror(3, 1) else {
+            return;
+        };
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let null = std::ptr::null();
+        let table = heap.start + 64;
+        create_srv(null, null, std::ptr::null(), table);
+        let mut state = State::default();
+        state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
+        let srv = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        state.set_table(false, 0, heap.start);
+        assert!(state.tables(&list, &[srv], false).is_empty());
+        state.set_table(false, 0, table);
+        assert_eq!(state.tables(&list, &[srv], false), vec![(0, 32)]);
+        assert_eq!(state.tables(&list, &[srv], false), vec![(0, 32)]);
+    }
 }

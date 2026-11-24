@@ -664,7 +664,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
@@ -676,6 +676,24 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn heap_with_mirror(title_count: u32, mirror_count: u32) -> Option<Box<Heap>> {
+        let host = host::HostHeap::new(false, mirror_count)?;
+        let mut out = std::ptr::null();
+        let desc = HeapDesc {
+            kind: VIEWS_KIND,
+            count: title_count,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let placement = Placement { address: 0, size: 0 };
+        assert_eq!(create(desc, placement, &mut out), S_OK);
+        // SAFETY: create gave this test the only reference to a boxed heap.
+        let heap = unsafe { Box::from_raw(out.cast_mut().cast::<Heap>()) };
+        assert!(heap.host.set(Some(host)).is_ok());
+        Some(heap)
     }
 
     #[test]

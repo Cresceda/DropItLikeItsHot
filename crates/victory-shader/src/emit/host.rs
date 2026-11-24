@@ -98,6 +98,23 @@ impl Host {
         }
     }
 
+    /// Whether this adapter has fixed 32-lane waves.
+    pub fn wave32_only(&self) -> bool {
+        let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the query writes its own structure of the given size.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut caps).cast(),
+                size_of_val(&caps) as u32,
+            )
+        };
+        queried.is_ok()
+            && caps.WaveOps.as_bool()
+            && caps.WaveLaneCountMin == 32
+            && caps.WaveLaneCountMax == 32
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

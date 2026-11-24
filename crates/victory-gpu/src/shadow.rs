@@ -35,6 +35,8 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    // Read-only views that start between elements of this copy.
+    aligned_views: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -66,6 +68,22 @@ impl Shadow {
         address - self.start
     }
 
+    /// A view can only start at a whole element of a host buffer. A title
+    /// view that starts between elements gets its own copy of the range.
+    pub(crate) fn aligned_view(&self, address: u64, len: u64) -> Option<Arc<Self>> {
+        let mut views = self.aligned_views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(view) = views.get(&(address, len)) {
+            return Some(view.clone());
+        }
+        let (buffer, data) = host()?.shared_buffer(len)?;
+        crate::host::name(&buffer, || format!("aligned title view {address:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let view = Arc::new(Self::new(buffer, data, gpu, address, len));
+        views.insert((address, len), view.clone());
+        Some(view)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -82,6 +100,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            aligned_views: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
         }

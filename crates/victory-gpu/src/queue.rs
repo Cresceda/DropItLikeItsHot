@@ -272,9 +272,16 @@ extern "system" fn present(
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]
-    if crate::capture::listed(frame) {
-        crate::capture::dump_targets(frame);
-    }
+    let (targets, draws) = {
+        static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+        let drawn = crate::draw::drawn();
+        let draws = drawn.saturating_sub(LAST_DRAWN.swap(drawn, Ordering::Relaxed));
+        let targets = crate::capture::take_targets();
+        if crate::capture::wants_targets(frame) {
+            crate::capture::dump_targets(frame, &targets);
+        }
+        (targets, draws)
+    };
     #[cfg(windows)]
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
@@ -283,18 +290,21 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
+        && let Some((state, black)) = host.present(resource, frame)
     {
-        const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
-        crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
+        {
+            if crate::capture::first_black_scene(black, draws) {
+                tracing::info!(frame, draws, targets = targets.len(), "capturing the first black scene frame");
+                if !crate::capture::wants_targets(frame) {
+                    crate::capture::dump_targets(frame, &targets);
+                }
+            }
+            blinks(frame, resource, state, Some(black));
+        }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let _ = (state, black);
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);

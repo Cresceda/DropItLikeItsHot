@@ -150,12 +150,14 @@ struct Checks {
     keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
+    cache: bool,
 }
 
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
     pipelines: bool,
+    cache: bool,
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
@@ -169,9 +171,19 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
+    if cache {
+        let dir = victory_core::Config::load()?.cache_subdir("shaders")?;
+        victory_hle::modules::d3d12x::use_shader_cache(dir.clone());
+        println!("shader cache {}", dir.display());
     }
+    let wave32_only = if pipelines || cache {
+        let host = Host::new(false).map_err(anyhow::Error::msg)?;
+        let wave32_only = host.wave32_only();
+        println!("adapter      fixed wave32={wave32_only}");
+        wave32_only
+    } else {
+        false
+    };
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
         .split(',')
@@ -196,6 +208,7 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let completed = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
@@ -205,6 +218,7 @@ pub fn run(
                         };
                         let mut checks = Checks {
                             keep: (!pairs.is_empty()).then(|| kept.clone()),
+                            cache,
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
@@ -213,7 +227,11 @@ pub fn run(
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            translate(job, entry.path(), &seen, &mut t, &mut checks, wave32_only);
+                            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(1000) {
+                                eprintln!("shaders      {done}/{} checked in {}", jobs.len(), entry.path().display());
+                            }
                         }
                         lock(&total).merge(t);
                     });
@@ -307,6 +325,7 @@ fn translate(
     seen: &Mutex<HashSet<blake3::Hash>>,
     t: &mut Tally,
     checks: &mut Checks,
+    wave32_only: bool,
 ) {
     let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
@@ -319,7 +338,8 @@ fn translate(
     let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    if !lock(seen).insert(blake3::hash(dxil)) {
+    let identity = if checks.cache { container.bytes() } else { dxil };
+    if !lock(seen).insert(blake3::hash(identity)) {
         t.duplicates += 1;
         return;
     }
@@ -327,7 +347,11 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    let mut first_for_runtime = true;
     for p in programs {
+        let supports_stage = matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms);
+        let cache = checks.cache && first_for_runtime && supports_stage;
+        first_for_runtime &= !supports_stage;
         t.programs += 1;
         match ir::build(&p.patched_code(), p.wave64, p.vgprs) {
             Ok(program) => {
@@ -386,9 +410,18 @@ fn translate(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(&container, &p, &program, &s, &i, &r) {
+                    match emit::emit_with_wave_layout(
+                        &container, &p, &program, &s, &i, &r, wave32_only,
+                    ) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
+                            if cache
+                                && let Err(e) = victory_hle::modules::d3d12x::cache_translation(
+                                    container.bytes(), &shader, wave32_only,
+                                )
+                            {
+                                t.fail(format!("shader cache: {e}"), &label);
+                            }
                             check(shader, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t

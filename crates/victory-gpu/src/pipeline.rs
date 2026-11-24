@@ -123,10 +123,37 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                #[cfg(feature = "diagnostics")]
+                if let Ok(t) = &done {
+                    dump(&self.hash, &self.container, &t.host.dxil);
+                }
                 done.ok()
             })
             .as_ref()
     }
+}
+
+/// Diagnostics: with `VICTORY_DUMP_SHADERS=<hash>,...` (the logged 16 hex
+/// digits) and a capture folder, saves each listed shader's container and
+/// its translation there as `shader-<hash>.bin` and `shader-<hash>.dxil`.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn dump(hash: &str, container: &[u8], dxil: &[u8]) {
+    let Ok(list) = std::env::var("VICTORY_DUMP_SHADERS") else {
+        return;
+    };
+    let Some(dir) = std::env::var_os("VICTORY_CAPTURE").map(std::path::PathBuf::from) else {
+        return;
+    };
+    if !list.split(',').any(|h| h.trim() == hash) {
+        return;
+    }
+    for (ext, bytes) in [("bin", container), ("dxil", dxil)] {
+        let path = dir.join(format!("shader-{hash}.{ext}"));
+        if let Err(e) = std::fs::write(&path, bytes) {
+            tracing::warn!(error = %e, ?path, "shader not saved");
+        }
+    }
+    tracing::info!(hash, "shader saved");
 }
 
 #[cfg(windows)]

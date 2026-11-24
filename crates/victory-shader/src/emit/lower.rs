@@ -50,6 +50,8 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// The host supports only 32-lane waves.
+    pub wave32_only: bool,
 }
 
 enum Stop {
@@ -342,10 +344,10 @@ impl<'a> Lower<'a> {
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
-            console_lanes = insts().any(|i| {
+            let swizzles = insts().any(|i| i.name() == "ds_swizzle_b32");
+            let whole_wave = insts().any(|i| {
                 let n = i.name();
-                n.starts_with("ds_swizzle")
-                    || n.contains("permute")
+                n.contains("permute")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -374,10 +376,25 @@ impl<'a> Lower<'a> {
                         .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
                 })
             };
+            console_lanes = swizzles || whole_wave;
             let wave = if x.native.wave64 { 64 } else { 32 };
             let one_wave = cs.threads.iter().product::<u32>() <= wave;
             if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
+                // DS swizzles select within a 32-lane half. A straight-line
+                // LDS kernel can instead synchronize both halves explicitly.
+                let half_local_swizzles = swizzles && s.lds_dwords == 0;
+                let shared_memory = !swizzles && one_wave && s.lds_dwords > 0;
+                let split = x.wave32_only
+                    && wave == 64
+                    && (half_local_swizzles || shared_memory)
+                    && !whole_wave
+                    && p.blocks.len() == 1
+                    && insts().all(|i| {
+                        let name = i.name();
+                        !matches!(name, "v_readfirstlane_b32" | "s_barrier")
+                            && !name.contains("atomic")
+                    });
+                s.wave_size = Some(if split { 32 } else { wave });
             }
         }
         let mut no_barrier = HashSet::new();
@@ -1925,6 +1942,12 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    fn group_barrier(&mut self, uavs: bool) {
+        let mode = self.s.m.i32(if uavs { 1 | 2 | 8 } else { 1 | 8 });
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -1993,6 +2016,12 @@ impl<'a> Lower<'a> {
         }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
+        }
+        if self.x.native.wave64 && self.s.wave_size == Some(32) {
+            // Both halves complete the previous LDS operation before the
+            // next one. The straight-line check keeps this outside divergent
+            // branches and the per-instruction lane guard.
+            self.group_barrier(false);
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
@@ -2147,11 +2176,7 @@ impl<'a> Lower<'a> {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
-                let mode = self.s.m.i32(mode);
-                let void = self.s.t.void;
-                self.s
-                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.group_barrier(self.writes_uavs);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -6476,6 +6501,97 @@ impl<'a> Lower<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Numeric, buffer_format};
+
+    #[test]
+    fn a_half_local_swizzle_can_use_a_wave32_host() {
+        use super::*;
+        use crate::native::ComputeIo;
+
+        // ds_swizzle_b32 v1, v0 (quad broadcast of lane one), then s_endpgm.
+        let words = [(0x36u32 << 26) | (0x35 << 18) | 0x8055, 1 << 24, 0xbf81_0000];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 2,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [64, 1, 1] }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
+        assert_eq!(p.blocks[0].insts[0].name(), "ds_swizzle_b32");
+        let mut parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            wave32_only: true,
+        };
+        assert_eq!(Lower::new(&parts, &HashMap::new()).s.wave_size, Some(32));
+        parts.wave32_only = false;
+        assert_eq!(Lower::new(&parts, &HashMap::new()).s.wave_size, Some(64));
+
+        // A shader with LDS may rely on all 64 lanes executing in lockstep.
+        let mut with_lds = native.clone();
+        with_lds.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [64, 1, 1] });
+        parts.native = &with_lds;
+        parts.wave32_only = true;
+        assert_eq!(Lower::new(&parts, &HashMap::new()).s.wave_size, Some(64));
+    }
+
+    #[test]
+    fn straight_line_lds_can_synchronize_halves_on_wave32() {
+        use super::*;
+        use crate::native::ComputeIo;
+
+        // LDS store, load, endpgm. The source kernel is one wave.
+        let words = [
+            (0x36u32 << 26) | (0x0d << 18), 0,
+            (0x36u32 << 26) | (0x36 << 18), 1 << 24,
+            0xbf81_0000,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 2,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [64, 1, 1] }),
+            code,
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
+        assert_eq!(p.blocks[0].insts[0].name(), "ds_write_b32");
+        let mut parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            wave32_only: true,
+        };
+        assert_eq!(Lower::new(&parts, &HashMap::new()).s.wave_size, Some(32));
+        let split = lower(&parts).unwrap();
+        parts.wave32_only = false;
+        assert_eq!(Lower::new(&parts, &HashMap::new()).s.wave_size, Some(64));
+        assert_ne!(split.dxil, lower(&parts).unwrap().dxil);
+    }
 
     #[test]
     fn buffer_formats_by_number() {

@@ -129,12 +129,27 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug =
-            cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
+        let validate = cfg!(feature = "diagnostics")
+            && std::env::var_os("VICTORY_D3D12_GPU_VALIDATION").is_some();
+        let debug = validate
+            || cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.into_iter().for_each(|l| l.EnableDebugLayer()),
+                Ok(()) => {
+                    if let Some(layer) = layer {
+                        layer.EnableDebugLayer();
+                        if validate {
+                            match layer.cast::<ID3D12Debug1>() {
+                                Ok(validation) => {
+                                    validation.SetEnableGPUBasedValidation(true);
+                                    tracing::info!("D3D12 GPU-based validation enabled");
+                                }
+                                Err(e) => tracing::warn!(error = %e, "no D3D12 GPU-based validation"),
+                            }
+                        }
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "no D3D12 debug layer"),
             }
         }
@@ -248,6 +263,10 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     }
 }
 
+fn list_name(list: &ID3D12GraphicsCommandList) -> String {
+    format!("VIctory command list {:p}", list.as_raw())
+}
+
 /// Upload chunks handed out front to back: the chunks, the one in use and
 /// the bytes used in it.
 #[derive(Default)]
@@ -300,6 +319,24 @@ struct Deferred {
 }
 
 impl Host {
+    /// Whether this adapter has fixed 32-lane waves.
+    pub(crate) fn wave32_only(&self) -> bool {
+        static FIXED: OnceLock<bool> = OnceLock::new();
+        *FIXED.get_or_init(|| {
+            let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: the query writes its own structure of the given size.
+            let queried = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut caps).cast(),
+                    size_of_val(&caps) as u32,
+                )
+            };
+            queried.is_ok() && caps.WaveOps.as_bool()
+                && caps.WaveLaneCountMin == 32 && caps.WaveLaneCountMax == 32
+        })
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -358,6 +395,8 @@ impl Host {
                 None,
             )?;
             prelude.Close()?;
+            name(&list, || list_name(&list));
+            name(&prelude, || format!("prelude for {}", list_name(&list)));
             Ok(HostList {
                 allocator,
                 list,
@@ -374,6 +413,13 @@ impl Host {
 
     /// Runs closed lists and waits for them.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // Preludes advance the tracked texture states and deferred
+        // refreshes write shared GPU memory.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.execute_locked(runs, &mut submitted);
+    }
+
+    fn execute_locked(&self, runs: &[&HostList], submitted: &mut u64) {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
@@ -387,7 +433,6 @@ impl Host {
             lists.push(list.list.cast().ok());
         }
         batch.flush();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         *submitted += 1;
         let prepared = std::time::Instant::now();
         // SAFETY: closed lists; the fence and event are ours.
@@ -497,7 +542,18 @@ impl Host {
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let name = if p.pCommandListDebugNameW.is_null() {
+                        None
+                    } else {
+                        p.pCommandListDebugNameW.to_string().ok()
+                    };
+                    let run = runs.iter().find(|r| {
+                        Some(r.list.as_raw()) == list
+                            || name.as_ref().is_some_and(|n| *n == list_name(&r.list))
+                    });
+                    if let Some(name) = name {
+                        text.push_str(&format!(", {name}"));
+                    }
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
@@ -1189,10 +1245,10 @@ impl Meter {
 }
 
 impl Host {
-    /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    /// Shows a title texture and returns its original state and whether it
+    /// appeared black (diagnostics only). The host resource keeps its state.
+    pub(crate) fn present(&self, resource: crate::object::This, frame: u64) -> Option<(u32, bool)> {
+        let texture = crate::resource::host_resource(resource)?;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -1225,7 +1281,9 @@ impl Host {
                 }
             }
         }
-        let state = D3D12_RESOURCE_STATES(state as i32);
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let before = crate::resource::host_state(resource);
+        let state = D3D12_RESOURCE_STATES(before as i32);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -1234,14 +1292,12 @@ impl Host {
             };
             p.copy.reset();
             let list = &p.copy.list;
+            let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let barriers = 1 + usize::from(state != copy_source);
             list.ResourceBarrier(&[
-                transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                ),
-            ]);
+                transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(texture, state, copy_source),
+            ][..barriers]);
             list.CopyResource(&back, texture);
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -1252,15 +1308,12 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             list.ResourceBarrier(&[
-                transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_PRESENT,
-                ),
-            ]);
+                transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                transition(texture, copy_source, state),
+            ][..barriers]);
             p.copy.close();
-            self.execute(&[&p.copy]);
+            self.execute_locked(&[&p.copy], &mut submitted);
+            drop(submitted);
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -1268,10 +1321,38 @@ impl Host {
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return Some((before, probe.is_some_and(|b| crate::capture::black(&b))));
             #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+            Some((before, false))
         }
+    }
+
+    /// Records a diagnostic texture read against the actual queue state.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn read_texture<T>(
+        &self,
+        resource: crate::object::This,
+        read: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Resource) -> Option<T>,
+    ) -> Option<T> {
+        let texture = crate::resource::host_resource(resource)?;
+        let list = self.new_list().ok()?;
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let before = D3D12_RESOURCE_STATES(crate::resource::host_state(resource) as i32);
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: a live resource and our open list.
+        let result = unsafe {
+            if before != copy {
+                list.list.ResourceBarrier(&[transition(texture, before, copy)]);
+            }
+            let result = read(&list.list, texture)?;
+            if before != copy {
+                list.list.ResourceBarrier(&[transition(texture, copy, before)]);
+            }
+            result
+        };
+        list.close();
+        self.execute_locked(&[&list], &mut submitted);
+        Some(result)
     }
 
     fn presenter(
@@ -1568,5 +1649,45 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn queue_preparation_respects_submission_order() {
+        let Some(host) = host() else { return };
+        let first = host.new_list().unwrap();
+        let second = host.new_list().unwrap();
+        first.close();
+        second.close();
+        let (first_entered, entered) = mpsc::channel();
+        let (allow_first, allowed) = mpsc::channel();
+        let (second_started, started) = mpsc::channel();
+        let (second_entered, prepared) = mpsc::channel();
+
+        let allowed = Mutex::new(allowed);
+        first.defer_host(move || {
+            first_entered.send(()).unwrap();
+            allowed.lock().unwrap().recv().unwrap();
+        });
+        second.defer_host(move || second_entered.send(()).unwrap());
+        let overlapped = std::thread::scope(|scope| {
+            scope.spawn(|| host.execute(&[&first]));
+            entered.recv().unwrap();
+            scope.spawn(move || {
+                second_started.send(()).unwrap();
+                host.execute(&[&second]);
+            });
+            started.recv().unwrap();
+            let overlapped = prepared.recv_timeout(Duration::from_millis(300)).is_ok();
+            allow_first.send(()).unwrap();
+            overlapped
+        });
+        assert!(!overlapped, "the next submission prepared resources before its turn");
     }
 }

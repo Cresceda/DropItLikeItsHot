@@ -755,17 +755,10 @@ struct Resource {
     host_state: std::sync::atomic::AtomicU32,
 }
 
-/// Moves the host texture to `wanted` (a host texture state); the host
-/// resource and the state it leaves, if that is a change.
+/// Current state of a host texture. Query it while holding the submission lock.
 #[cfg(windows)]
-pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
-    use windows::core::Interface;
-    let r = resource(this);
-    let host = r.host.as_ref()?;
-    let before = r
-        .host_state
-        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
-    (before != wanted).then(|| (host.as_raw(), before))
+pub(crate) fn host_state(this: This) -> u32 {
+    resource(this).host_state.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sets the state the host texture is in after a submission; returns the
@@ -1207,7 +1200,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
-extern "system" fn resource_release(this: This) -> u32 {
+pub(crate) extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
@@ -1704,7 +1697,7 @@ mod tests {
         let readback = readback.unwrap();
         let host_image = host_resource(image).unwrap();
         let back = host.new_list().unwrap();
-        let (_, before) = host_transition(image, 0x800).unwrap();
+        let before = host_state(image);
         use windows::core::Interface;
         let out_to = Location {
             resource: readback.as_raw().cast_const().cast(),

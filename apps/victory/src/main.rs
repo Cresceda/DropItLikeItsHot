@@ -78,6 +78,9 @@ enum Command {
         /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
+        /// Save translations in the game's adapter-specific shader cache.
+        #[arg(long)]
+        cache: bool,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -150,9 +153,10 @@ fn main() -> Result<()> {
             paths,
             validate,
             pipelines,
+            cache,
             list,
             jobs,
-        } => translate::run(paths, validate, pipelines, list, jobs),
+        } => translate::run(paths, validate, pipelines, cache, list, jobs),
         Command::Run {
             exe,
             unimplemented,
