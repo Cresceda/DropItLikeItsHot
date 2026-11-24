@@ -82,6 +82,116 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// `VICTORY_PRESS_FILE=<path>`: names appended to that file while the title
+/// runs ("A", "DOWN,DOWN,A"; pad buttons A B X Y UP DOWN LEFT RIGHT MENU VIEW
+/// LB RB, or the `VICTORY_KEYS` key names) are pressed in order, each held
+/// 200 ms with a 150 ms release, through the stand-in pad's keys - a harness
+/// steering the menus live, with or without focus, in release builds too.
+/// Only whole lines are read; the file is checked every 50 ms.
+struct LivePresses {
+    offset: u64,
+    last_poll: Option<Instant>,
+    queue: VecDeque<u8>,
+    current: Option<(Instant, u8)>,
+}
+
+impl LivePresses {
+    const fn new() -> Self {
+        LivePresses {
+            offset: 0,
+            last_poll: None,
+            queue: VecDeque::new(),
+            current: None,
+        }
+    }
+
+    /// The key held at `now`: the current press, then the release gap, then the next one.
+    fn step(&mut self, now: Instant) -> Option<u8> {
+        if let Some((at, vk)) = self.current {
+            let held = now.saturating_duration_since(at);
+            if held < Duration::from_millis(200) {
+                return Some(vk);
+            }
+            if held < Duration::from_millis(350) {
+                return None;
+            }
+            self.current = None;
+        }
+        let vk = self.queue.pop_front()?;
+        self.current = Some((now, vk));
+        Some(vk)
+    }
+}
+
+/// A press name to the stand-in pad's key (see `FALLBACK_BUTTONS`).
+fn live_key(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "A" | "ENTER" => 0x0D,
+        "B" | "BACK" => 0x08,
+        "X" => b'X',
+        "Y" => b'Y',
+        "UP" => 0x26,
+        "DOWN" => 0x28,
+        "LEFT" => 0x25,
+        "RIGHT" => 0x27,
+        "MENU" | "ESC" => 0x1B,
+        "VIEW" | "TAB" => 0x09,
+        "LB" => b'Q',
+        "RB" => b'E',
+        _ => return None,
+    })
+}
+
+fn parse_live(text: &str) -> Vec<u8> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let vk = live_key(s);
+            if vk.is_none() {
+                tracing::warn!("VICTORY_PRESS_FILE: {s:?} is not a button");
+            }
+            vk
+        })
+        .collect()
+}
+
+/// The key `VICTORY_PRESS_FILE` holds down now, if any.
+fn live_pressed() -> Option<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    static PATH: LazyLock<Option<std::path::PathBuf>> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PRESS_FILE").map(Into::into));
+    static STATE: Mutex<LivePresses> = Mutex::new(LivePresses::new());
+    let path = PATH.as_ref()?;
+    let now = Instant::now();
+    let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if st
+        .last_poll
+        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(50))
+    {
+        st.last_poll = Some(now);
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < st.offset {
+                st.offset = 0; // replaced or truncated
+            }
+            let mut buf = Vec::new();
+            if len > st.offset
+                && f.seek(SeekFrom::Start(st.offset)).is_ok()
+                && f.take(len - st.offset).read_to_end(&mut buf).is_ok()
+                && let Some(end) = buf.iter().rposition(|&c| c == b'\n')
+            {
+                st.offset += end as u64 + 1;
+                let new = parse_live(&String::from_utf8_lossy(&buf[..=end]));
+                if !new.is_empty() {
+                    tracing::info!("VICTORY_PRESS_FILE: {} press(es) queued", new.len());
+                }
+                st.queue.extend(new);
+            }
+        }
+    }
+    st.step(now)
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1673,11 +1783,20 @@ mod host {
             {
                 pad.buttons |= super::auto_buttons();
             }
+            // `VICTORY_PRESS_FILE` likewise presses the first pad's buttons.
+            if slot == 0
+                && let Some(vk) = super::live_pressed()
+                && let Some(&(_, button)) =
+                    super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+            {
+                pad.buttons |= button;
+            }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
+            down.extend(super::live_pressed().filter(|vk| !down.contains(vk)));
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -2398,5 +2517,42 @@ mod tests {
         // No further presses.
         assert_eq!(s.advance(GIVE_UP_MS + 5000, 100), 0);
         assert_eq!(s.tapped.len(), 1);
+    }
+
+    #[test]
+    fn press_file_names_map_to_stand_in_keys() {
+        assert_eq!(
+            parse_live("A\nDOWN,down , LEFT\n\nmenu\n"),
+            vec![0x0D, 0x28, 0x28, 0x25, 0x1B]
+        );
+        assert_eq!(parse_live("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
+        // every name lands on a key the stand-in pad turns into a button
+        for vk in parse_live("A B X Y UP DOWN LEFT RIGHT MENU VIEW LB RB") {
+            assert!(
+                FALLBACK_BUTTONS.iter().any(|&(key, _)| key == vk),
+                "{vk:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_presses_are_held_then_released_before_the_next() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut l = LivePresses::new();
+        assert_eq!(l.step(at(0)), None);
+        l.queue.extend([0x0D, 0x28]);
+        assert_eq!(l.step(at(0)), Some(0x0D));
+        assert_eq!(l.step(at(190)), Some(0x0D));
+        assert_eq!(
+            l.step(at(250)),
+            None,
+            "released between presses, so the title sees two presses"
+        );
+        assert_eq!(l.step(at(360)), Some(0x28));
+        assert_eq!(l.step(at(500)), Some(0x28));
+        assert_eq!(l.step(at(600)), None);
+        assert_eq!(l.step(at(1000)), None);
+        assert!(l.current.is_none() && l.queue.is_empty());
     }
 }
