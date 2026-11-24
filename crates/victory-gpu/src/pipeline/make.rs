@@ -247,14 +247,23 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[cfg(test)]
     fn pop(&mut self) -> Option<Arc<Pending>> {
-        let p = self.requested.pop_front().or_else(|| {
+        self.pop_kind().map(|(p, _)| p)
+    }
+
+    /// The next pipeline and whether a draw or dispatch asked for it (not
+    /// only an early start from the last run's list).
+    fn pop_kind(&mut self) -> Option<(Arc<Pending>, bool)> {
+        let requested = self.requested.pop_front();
+        let asked = requested.is_some();
+        let p = requested.or_else(|| {
             // An early entry can have been promoted and claimed already.
             std::iter::from_fn(|| self.early.pop_front())
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, asked))
     }
 }
 
@@ -282,10 +291,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop_kind() {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -297,19 +306,42 @@ fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        // Three quarters of the logical processors, 2 to 8 (was half:
+        // world pipelines waited behind the early starts);
+        // `VICTORY_PIPELINE_THREADS` sets the count (1 to 8).
+        let workers = std::env::var("VICTORY_PIPELINE_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() * 3 / 4).clamp(2, 8)))
+            .clamp(1, 8);
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
+                    // Early starts (the last run's list, ~2,000 pipelines,
+                    // each translated in several wave forms) run at the
+                    // lowest priority: at normal priority they took the
+                    // cores from the intro video's decoder and the audio
+                    // mixer (stutter, frames skipped). Pipelines a draw is
+                    // waiting for run at normal priority, so the world's
+                    // are not starved by the title's own threads. (Both
+                    // ran below normal before.)
+                    let mut low = None;
+                    let mut set_low = |want: bool| {
+                        if low != Some(want) {
+                            low = Some(want);
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                use windows::Win32::System::Threading::*;
+                                let level = if want { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_NORMAL };
+                                let _ = SetThreadPriority(GetCurrentThread(), level);
+                            }
+                        }
+                    };
                     loop {
-                        next().make();
+                        let (p, asked) = next();
+                        set_low(!asked);
+                        p.make();
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {

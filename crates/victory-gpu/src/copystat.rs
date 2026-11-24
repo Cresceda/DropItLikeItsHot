@@ -344,7 +344,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            crate::alloc_failure::failed(layout.size());
+        } else {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -354,7 +356,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if at.is_null() {
+            crate::alloc_failure::failed(layout.size());
+        } else {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -371,7 +375,9 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if moved.is_null() {
+            crate::alloc_failure::failed(size);
+        } else {
             own(layout.size(), false);
             own(size, true);
             big(at, layout.size(), false);

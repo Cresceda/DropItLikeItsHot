@@ -4,6 +4,18 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// The folder a title's saves and temporary files sit under: its id, or for
+/// a title without a manifest (id 0) its executable's hash, so that
+/// unrelated titles do not share `00000000` saves.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn title_storage_key(id: u32, executable_hash: &str) -> String {
+    if id == 0 {
+        format!("unidentified-{executable_hash}")
+    } else {
+        format!("{id:08X}")
+    }
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -54,7 +66,8 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let storage_key = title_storage_key(title.id, hash.as_str());
+    let storage = cfg.data_subdir(&format!("{storage_key}/storage"))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -63,7 +76,7 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = cfg.data_subdir(&format!("{storage_key}/temp"))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
@@ -341,4 +354,16 @@ mod tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+#[cfg(test)]
+mod storage_key_tests {
+    use super::title_storage_key;
+
+    #[test]
+    fn unidentified_titles_do_not_share_storage() {
+        assert_ne!(title_storage_key(0, "aaaa"), title_storage_key(0, "bbbb"));
+        assert_eq!(title_storage_key(0x12ab, "aaaa"), "000012AB");
+        assert_eq!(title_storage_key(0x12ab, "bbbb"), "000012AB");
+    }
 }

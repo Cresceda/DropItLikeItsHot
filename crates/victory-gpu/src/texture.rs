@@ -66,6 +66,10 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// The hash found it changed while the guard said unwritten: it is
+    /// written through another view (the video decoder's frames), so it is
+    /// hashed at every refresh from then on, not every eighth frame.
+    aliased: bool,
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -644,9 +648,12 @@ impl Staging {
         // happened the texture is as it was. What the guard cannot see (a
         // write to the same pages through another view) is still found by
         // the hash, which is taken every eighth frame only, by the
-        // texture's address, so the textures take turns.
+        // texture's address, so the textures take turns. A texture the hash
+        // once found changed that way (`Last::aliased`: the intro video's
+        // frames) is hashed at every check from then on.
         // `VICTORY_TEXTURE_GUARD=0` hashes at every check, as before.
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut guard_missed = false;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
@@ -654,9 +661,10 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let turn = crate::frame::current().wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
-            if unwritten && !turn {
+            if unwritten && !turn && !last.aliased {
                 return 0;
             }
+            guard_missed = unwritten;
         }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
@@ -718,6 +726,9 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
+                if guard_missed && last.hash.is_some() {
+                    last.aliased = true;
+                }
                 last.hash = Some(hash);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -733,6 +744,9 @@ impl Staging {
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
             return size;
+        }
+        if guard_missed && last.hash.is_some() {
+            last.aliased = true;
         }
         last.hash = Some(hash);
         self.detile(tiled);

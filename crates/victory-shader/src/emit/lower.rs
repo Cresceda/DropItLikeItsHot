@@ -8980,10 +8980,12 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
-        self.x.io.interps.iter().any(|(_, i)| match *i {
+        let packed_constant = self.s.inputs.iter().any(|e|
+            e.row == Some(u32::from(row)) && (e.kind == 13 || e.kind == 0 && e.comp != 9));
+        packed_constant && self.interpolated(row) || self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
-            Interp::Vertex { attribute, vertex } => {
-                attribute.row == row && vertex != 2 && self.interpolated(row)
+            Interp::Vertex { attribute, .. } => {
+                attribute.row == row && self.interpolated(row)
             }
             Interp::Interpolated { .. } => false,
         })

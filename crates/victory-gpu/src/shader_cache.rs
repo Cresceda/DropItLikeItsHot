@@ -92,11 +92,115 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let result = (|| {
+            let mut shader = victory_shader::emit::translate(c).map_err(|e| e.to_string())?;
+            validate_translation(&mut shader)?;
+            Ok(shader)
+        })();
+        if result.is_err() && let Some(dir) = std::env::var_os("VICTORY_SHADER_FAILURE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let hash = blake3::hash(c).to_hex();
+                let _ = std::fs::write(dir.join(format!("{}.cdxil", &hash[..16])), c);
+            }
+        }
+        result
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, build(), container, translate),
+        Some(cache) => {
+            // `VICTORY_DXIL_VALIDATE` too: a translation cached without (or
+            // with a lenient) validation is not one a strict run passed.
+            let options: Vec<_> = [
+                "VICTORY_WAVE_LOCAL",
+                "VICTORY_STRICT_JOINS",
+                "VICTORY_MESH_OUTPUT_STRICT",
+                "VICTORY_REF_VS",
+                "VICTORY_REF_PS",
+                "VICTORY_DXIL_VALIDATE",
+            ]
+                .into_iter().map(|name| (name, std::env::var(name).ok())).collect();
+            let key = target_key(build(), victory_shader::emit::translation_limits(), &options);
+            cached(cache, &key, container, translate)
+        }
         None => translate(container),
     }
+}
+
+/// The cache key: the build, the host limits that change the generated
+/// code (wave width, view heap size: NVIDIA, AMD and software adapters
+/// translate differently) and the switches that do.
+fn target_key(build: &[u8; 32], limits: [u32; 2], options: &[(&str, Option<String>)]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build);
+    for limit in limits {
+        hash.update(&limit.to_le_bytes());
+    }
+    for (name, value) in options {
+        hash.update(name.as_bytes());
+        hash.update(&[0]);
+        if let Some(value) = value {
+            hash.update(&[1]);
+            hash.update(value.as_bytes());
+        }
+        hash.update(&[0]);
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Validates newly emitted DXIL before it reaches the host driver (not
+/// translations served from the cache). The validator is kept per worker:
+/// COM objects are not shared between pipeline threads.
+fn validate_translation(shader: &mut HostShader) -> Result<(), String> {
+    use std::cell::RefCell;
+    use victory_shader::emit::validator::Validator;
+    thread_local! {
+        static VALIDATOR: RefCell<Option<Validator>> = RefCell::new(
+            match Validator::load(Validator::default_path().as_deref()) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DXIL validator unavailable; using driver validation");
+                    None
+                }
+            }
+        );
+    }
+    // Older validator DLLs can read past a truncated container header.
+    if shader.dxil.len() < 32 {
+        return Err("translated DXIL has a truncated container header".into());
+    }
+    // Off by default, as before (the emitter signs its own containers and the
+    // driver compiles them). `VICTORY_DXIL_VALIDATE=1` refuses a module the
+    // validator objects to, with its diagnostics; `VICTORY_DXIL_VALIDATE=warn`
+    // logs the objection and hands the shader to the driver as emitted. The
+    // validator is stricter than the driver (packed rows with mixed
+    // interpolation, mesh output signatures): MACCA CL saw refusals drop
+    // scene draws that render otherwise.
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let Some(strict) = *MODE.get_or_init(|| match std::env::var("VICTORY_DXIL_VALIDATE").ok().as_deref() {
+        Some("1") => Some(true),
+        Some("warn") => Some(false),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    VALIDATOR.with(|v| match v.borrow_mut().as_mut() {
+        Some(v) => {
+            let mut checked = shader.dxil.clone();
+            match v.validate(&mut checked) {
+                Ok(()) => {
+                    shader.dxil = checked;
+                    Ok(())
+                }
+                Err(e) if strict => Err(format!("translated DXIL rejected: {e}")),
+                Err(e) => {
+                    tracing::warn!(error = %e, "DXIL validator objects (VICTORY_DXIL_VALIDATE=warn); the driver compiles the shader as emitted");
+                    Ok(())
+                }
+            }
+        }
+        None => Ok(()),
+    })
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -328,6 +432,15 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_separates_nvidia_amd_and_software_translation_limits() {
+        let build = [1; 32];
+        let nvidia = target_key(&build, [32, 999_999], &[]);
+        assert_ne!(nvidia, target_key(&build, [64, 0], &[]));
+        assert_ne!(nvidia, target_key(&build, [32, 0], &[]));
+        assert_ne!(nvidia, target_key(&build, [32, 999_999], &[("VICTORY_WAVE_LOCAL", Some("idiom".into()))]));
+    }
 
     fn shader() -> HostShader {
         HostShader {

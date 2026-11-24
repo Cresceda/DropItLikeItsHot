@@ -150,7 +150,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             }
         }
         ConsoleOnly::Monitorx => {}
-        ConsoleOnly::Mwaitx => std::hint::spin_loop(),
+        // A wait hint inside the title's spin loops: give the core away, as
+        // the base runtime did. A bare `pause` here kept every waiting
+        // thread on a core, starving the video and audio decoders and the
+        // pipeline workers on CPUs with few threads (intro stutter, world
+        // pipelines never ready).
+        ConsoleOnly::Mwaitx => std::thread::yield_now(),
         ConsoleOnly::Clzero => {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);

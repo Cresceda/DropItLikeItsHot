@@ -111,6 +111,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::set_host_max_wave;
+
+/// Host limits that change generated shader code, and therefore its cache key.
+pub fn translation_limits() -> [u32; 2] {
+    [lower::host_max_wave(), shader::view_heap_limit()]
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -461,6 +466,29 @@ pub fn emit(
                 }
             }
         }
+        // Last resort before `WaveSize(64)`, which a host with 32-lane waves
+        // (every NVIDIA card) refuses at pipeline creation: the wave-wide
+        // form. Only programs no other form takes get here, so those that
+        // lost the card under it (the light-atlas pair) keep the form they
+        // found above. Without this, three compute passes the title runs
+        // every frame in the world had no pipeline on an RTX 3060, and the
+        // 3D scene never reached the screen (MACCA CL). Off unless asked for
+        // (`VICTORY_WAVE_WIDE_LAST=1`): this is the same barrier-in-branch form
+        // that lost the card in runs 121-124 (see `wide_on` above), and on an
+        // RTX 5080 the scene renders without it; measure before turning it on.
+        if !wide_on
+            && std::env::var_os("VICTORY_WAVE_WIDE_LAST").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+        {
+            let bases = [forms[1].1.as_ref().map(|f| &f.0), forms[0].1.as_ref().map(|f| &f.0), Some(p)];
+            for base in bases.into_iter().flatten() {
+                let again = widen(c, native, base, why);
+                report("wave-wide branches (last resort)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -580,6 +608,10 @@ fn emit_program(
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
+    let constant_rows: std::collections::HashSet<_> = interpolated.iter()
+        .filter(|e| e.kind == 13 || e.kind == 0 && e.comp != 9)
+        .filter_map(|e| e.row)
+        .collect();
     for e in interpolated {
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
@@ -592,6 +624,9 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
+        if e.row.is_some_and(|r| constant_rows.contains(&r)) {
+            e.interp = 1;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1739,5 +1774,89 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod manual_interpolation_tests {
+    use super::container::SigElement;
+
+    /// One input row read both as P0 (flat) and interpolated: a D3D12 row
+    /// has one interpolation mode, so the row is declared flat and the
+    /// interpolation made from the three vertex values (`AttributeAtVertex`)
+    /// weighted by `SV_Barycentrics`.
+    #[test]
+    fn a_row_read_flat_and_interpolated_is_interpolated_by_hand() {
+        let words = [
+            0xC80E_0002u32, // v_interp_mov_f32 v3, p0, attr0.x
+            0xC808_0100,    // v_interp_p1_f32 v2, v0, attr0.y
+            0xC809_0101,    // v_interp_p2_f32 v2, v1, attr0.y
+            0xF800_180F,
+            0x0302_0302, // exp mrt0, v2, v3, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let native = super::NativeProgram {
+            stage: super::HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: crate::native::StageIo::Ps {
+                inputs: vec![crate::native::PsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 0b0011,
+                    attr: 0,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let el = |name: &str, kind, cols, usage| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols,
+            usage,
+            half: false,
+        };
+        let isg1 = super::container::signature(&[el("TEXCOORD", 0, 2, 0)], true);
+        let osg1 = super::container::signature(&[el("SV_Target", 16, 4, 15)], false);
+        let bytes =
+            crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
+        let c = super::Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut out.dxil.clone()).unwrap();
+        }
+        let host = super::Container::parse(&out.dxil).unwrap();
+        let isg1 = host.part(super::FourCC::ISG1).unwrap().data;
+        // Read back (as a stub vertex shader for this one does).
+        let back = super::signature(isg1).unwrap();
+        assert!(
+            back.iter()
+                .any(|e| e.kind == 28 && e.name == "SV_Barycentrics"),
+            "no SV_Barycentrics input: {back:?}"
+        );
+        // SFI0: the barycentrics feature.
+        let sfi0 = host.part(super::FourCC::SFI0).unwrap().data;
+        assert_ne!(u64::from_le_bytes(sfi0[..8].try_into().unwrap()) & 0x2_0000, 0);
     }
 }

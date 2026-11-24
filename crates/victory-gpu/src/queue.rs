@@ -110,6 +110,17 @@ pub(crate) fn cuts() -> bool {
     waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
+/// A list submitted again without a reset after its transient descriptor
+/// tables were given back is left out of the submission
+/// ([`crate::list::may_run`]); its recorded GPU handles may name slots
+/// another list holds (MACCA). Off by default, since titles may legally
+/// run a list twice: `VICTORY_SKIP_STALE_LISTS=1`.
+#[cfg(windows)]
+fn skip_stale() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_STALE_LISTS").is_some_and(|v| v == "1"))
+}
+
 /// Whether a present runs what queues still hold (on by default: a wait
 /// is not kept across frames). `VICTORY_WAIT_FORCE=0` keeps it held: for
 /// finding out whether the title's waits reach across its presents; a
@@ -521,6 +532,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Lists whose transient descriptor tables were given back after
+        // they ran, submitted again without a reset: their recorded GPU
+        // handles may name another list's slots (MACCA). Left out only
+        // with `VICTORY_SKIP_STALE_LISTS=1`.
+        let runnable: Vec<This>;
+        let lists = if skip_stale() && !lists.iter().all(|&l| crate::list::may_run(l)) {
+            runnable = lists.iter().copied().filter(|&l| crate::list::may_run(l)).collect();
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(skipped = lists.len() - runnable.len(), "lists with recycled descriptor tables left out until reset");
+            }
+            runnable.as_slice()
+        } else {
+            lists
+        };
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
