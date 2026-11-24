@@ -301,7 +301,14 @@ fn next() -> (Arc<Pending>, bool) {
     }
 }
 
-/// Starts the workers (half the logical processors, 2 to 8) on first use.
+/// Number of background pipeline compile workers for a machine with `cores`
+/// logical processors.
+fn pipeline_worker_count(cores: usize) -> usize {
+    (cores / 2).clamp(2, 12)
+}
+
+/// Starts the workers (half the logical processors, 2 to 12, or
+/// `VICTORY_PIPELINE_THREADS`) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
@@ -312,8 +319,10 @@ fn workers() -> bool {
         let workers = std::env::var("VICTORY_PIPELINE_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| (n.get() * 3 / 4).clamp(2, 8)))
-            .clamp(1, 8);
+            .unwrap_or_else(|| {
+                pipeline_worker_count(std::thread::available_parallelism().map_or(4, |n| n.get()))
+            })
+            .clamp(1, 12);
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
@@ -427,5 +436,15 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn pipeline_worker_count_scales_with_cores() {
+        assert_eq!(pipeline_worker_count(2), 2);
+        assert_eq!(pipeline_worker_count(4), 2);
+        assert_eq!(pipeline_worker_count(8), 4);
+        assert_eq!(pipeline_worker_count(16), 8);
+        assert_eq!(pipeline_worker_count(28), 12);
+        assert_eq!(pipeline_worker_count(64), 12);
     }
 }
