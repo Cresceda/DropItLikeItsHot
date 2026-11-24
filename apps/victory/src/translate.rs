@@ -196,6 +196,7 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let completed = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
@@ -214,6 +215,10 @@ pub fn run(
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(1000) {
+                                eprintln!("shaders      {done}/{} checked in {}", jobs.len(), entry.path().display());
+                            }
                         }
                         lock(&total).merge(t);
                     });

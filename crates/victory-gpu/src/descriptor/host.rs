@@ -1417,12 +1417,13 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
         _ => return None,
     };
     let desc = srv_desc(words);
+    // (The title's offsets are checked, not trusted to stay in range.)
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
     Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
+        base.checked_add(buffer.FirstElement.checked_mul(element)?)?,
+        u64::from(buffer.NumElements).checked_mul(element)?,
     ))
 }
 
@@ -1493,8 +1494,8 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
     Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
+        base.checked_add(buffer.FirstElement.checked_mul(element)?)?,
+        u64::from(buffer.NumElements).checked_mul(element)?,
     ))
 }
 

@@ -1765,8 +1765,21 @@ impl State {
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
                 let _ = write!(text, " u{}={v:#x}", u.index);
-                let index = if u.root == RootType::Table { v / 32 } else { v };
-                if let Some(slot) = views.and_then(|h| h.describe_slot(index)) {
+                // A table: the view at the start of the table bound at that
+                // root slot, in the heap it is in. Otherwise the value may be
+                // an index into the view heap.
+                let described = if u.root == RootType::Table {
+                    match self.roots_ref(compute).get(usize::from(u.slot)) {
+                        Some(&Root::Table(handle)) => self.heap_of(handle).and_then(|heap| {
+                            let index = heap.index(handle)?;
+                            Some((index, heap.host()?.describe_slot(index)?))
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    views.and_then(|h| Some((v, h.describe_slot(v)?)))
+                };
+                if let Some((index, slot)) = described {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }

@@ -1236,6 +1236,12 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     }
 }
 
+/// The debug name of a host list, matched against the device-removed
+/// report's list names.
+fn list_name(list: &ID3D12GraphicsCommandList) -> String {
+    format!("VIctory command list {:p}", list.as_raw())
+}
+
 /// One in [`ALIVE`]`[0]` while it lives (a host list), and one in
 /// [`LISTS`]`[3]` until it is first reset.
 struct Counted {
@@ -2794,6 +2800,7 @@ impl Host {
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
+                name(&list, || "VIctory prelude".into());
                 Ok((allocator, list))
             })()
         };
@@ -2819,6 +2826,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
+            name(&list, || list_name(&list));
             let prelude = OnceLock::new();
             if !lazy_prelude() {
                 let _ = prelude.set(self.make_prelude());
@@ -4225,7 +4233,18 @@ impl Host {
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let name = if p.pCommandListDebugNameW.is_null() {
+                        None
+                    } else {
+                        p.pCommandListDebugNameW.to_string().ok()
+                    };
+                    let run = runs.iter().find(|r| {
+                        Some(r.list.as_raw()) == list
+                            || name.as_ref().is_some_and(|n| *n == list_name(&r.list))
+                    });
+                    if let Some(name) = name {
+                        text.push_str(&format!(", {name}"));
+                    }
                     // The k-th marker command is the k-th note.
                     #[cfg(feature = "diagnostics")]
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
