@@ -62,6 +62,8 @@ Add these to the start command.
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 
+Test harnesses: `VICTORY_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+
 The start command runs the newest of `target\fast\victory.exe` (`cargo build --profile fast -p victory`: slower
 to build, fat LTO) and `target\release\victory.exe`.
 
@@ -85,7 +87,8 @@ A settings window that starts the game, ported from readmet3xt-lab/foxhound's la
 
 ```powershell
 cargo build --release -p victory
-powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> targetelease\DILIH-Launcher.exe
+powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> target
+elease\DILIH-Launcher.exe
 ```
 
 It starts the title with this repository's launcher settings (`scripts\scarlet-fps.ps1 -PrintEnv`) plus its own

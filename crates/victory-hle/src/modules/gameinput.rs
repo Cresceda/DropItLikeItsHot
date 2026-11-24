@@ -84,15 +84,31 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 
 /// `VICTORY_PRESS_FILE=<path>`: names appended to that file while the title
 /// runs ("A", "DOWN,DOWN,A"; pad buttons A B X Y UP DOWN LEFT RIGHT MENU VIEW
-/// LB RB, or the `VICTORY_KEYS` key names) are pressed in order, each held
-/// 200 ms with a 150 ms release, through the stand-in pad's keys - a harness
-/// steering the menus live, with or without focus, in release builds too.
+/// LB RB, sticks LSUP LSDOWN LSLEFT LSRIGHT RSUP RSDOWN RSLEFT RSRIGHT, stick
+/// clicks LS RS, triggers LT RT) are pressed in order, each held 200 ms (or
+/// `NAME:MS`, e.g. `LSUP:3000`, up to 10 s) with a 150 ms release, through
+/// the stand-in pad's keys - a harness steering the menus and the character
+/// live, with or without focus, in release builds too. `+NAME` keeps a key
+/// held under the presses after it until `-NAME` (hold LT, then press A).
 /// Only whole lines are read; the file is checked every 50 ms.
 struct LivePresses {
     offset: u64,
     last_poll: Option<Instant>,
-    queue: VecDeque<u8>,
-    current: Option<(Instant, u8)>,
+    queue: VecDeque<Live>,
+    /// (since, key, hold)
+    current: Option<(Instant, u8, Duration)>,
+    /// Keys held by `+NAME` until `-NAME`.
+    latched: Vec<u8>,
+}
+
+/// One entry of the press file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Live {
+    /// Held this long, then released 150 ms.
+    Press(u8, Duration),
+    /// Held from now on, under later presses.
+    Latch(u8),
+    Unlatch(u8),
 }
 
 impl LivePresses {
@@ -102,24 +118,33 @@ impl LivePresses {
             last_poll: None,
             queue: VecDeque::new(),
             current: None,
+            latched: Vec::new(),
         }
     }
 
     /// The key held at `now`: the current press, then the release gap, then the next one.
     fn step(&mut self, now: Instant) -> Option<u8> {
-        if let Some((at, vk)) = self.current {
+        if let Some((at, vk, hold)) = self.current {
             let held = now.saturating_duration_since(at);
-            if held < Duration::from_millis(200) {
+            if held < hold {
                 return Some(vk);
             }
-            if held < Duration::from_millis(350) {
+            if held < hold + Duration::from_millis(150) {
                 return None;
             }
             self.current = None;
         }
-        let vk = self.queue.pop_front()?;
-        self.current = Some((now, vk));
-        Some(vk)
+        loop {
+            match self.queue.pop_front()? {
+                Live::Press(vk, hold) => {
+                    self.current = Some((now, vk, hold));
+                    return Some(vk);
+                }
+                Live::Latch(vk) if !self.latched.contains(&vk) => self.latched.push(vk),
+                Live::Latch(_) => {}
+                Live::Unlatch(vk) => self.latched.retain(|&k| k != vk),
+            }
+        }
     }
 }
 
@@ -138,30 +163,55 @@ fn live_key(name: &str) -> Option<u8> {
         "VIEW" | "TAB" => 0x09,
         "LB" => b'Q',
         "RB" => b'E',
+        "LS" => b'F',
+        "RS" => b'H',
+        "LT" => b'Z',
+        "RT" => b'C',
+        "LSUP" => b'W',
+        "LSDOWN" => b'S',
+        "LSLEFT" => b'A',
+        "LSRIGHT" => b'D',
+        "RSUP" => b'I',
+        "RSDOWN" => b'K',
+        "RSLEFT" => b'J',
+        "RSRIGHT" => b'L',
         _ => return None,
     })
 }
 
-fn parse_live(text: &str) -> Vec<u8> {
+/// `NAME` or `NAME:MS` (held 200 ms by default, 10 s at most), `+NAME`, `-NAME`.
+fn parse_live(text: &str) -> Vec<Live> {
     text.split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
         .filter_map(|s| {
-            let vk = live_key(s);
-            if vk.is_none() {
-                tracing::warn!("VICTORY_PRESS_FILE: {s:?} is not a button");
+            if let Some(name) = s.strip_prefix('+') {
+                return live_key(name).map(Live::Latch);
             }
-            vk
+            if let Some(name) = s.strip_prefix('-') {
+                return live_key(name).map(Live::Unlatch);
+            }
+            let (name, ms) = match s.split_once(':') {
+                Some((name, ms)) => (name, ms.parse::<u64>().ok().filter(|&ms| ms > 0)),
+                None => (s, Some(200)),
+            };
+            let got = live_key(name).zip(ms);
+            if got.is_none() {
+                tracing::warn!("VICTORY_PRESS_FILE: {s:?} is not a button (or NAME:MS)");
+            }
+            got.map(|(vk, ms)| Live::Press(vk, Duration::from_millis(ms.min(10_000))))
         })
         .collect()
 }
 
-/// The key `VICTORY_PRESS_FILE` holds down now, if any.
-fn live_pressed() -> Option<u8> {
+/// The keys `VICTORY_PRESS_FILE` holds down now.
+fn live_pressed() -> Vec<u8> {
     use std::io::{Read, Seek, SeekFrom};
     static PATH: LazyLock<Option<std::path::PathBuf>> =
         LazyLock::new(|| std::env::var_os("VICTORY_PRESS_FILE").map(Into::into));
     static STATE: Mutex<LivePresses> = Mutex::new(LivePresses::new());
-    let path = PATH.as_ref()?;
+    let Some(path) = PATH.as_ref() else {
+        return Vec::new();
+    };
     let now = Instant::now();
     let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     if st
@@ -189,7 +239,10 @@ fn live_pressed() -> Option<u8> {
             }
         }
     }
-    st.step(now)
+    let press = st.step(now);
+    let mut down = st.latched.clone();
+    down.extend(press.filter(|vk| !down.contains(vk)));
+    down
 }
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
@@ -307,6 +360,28 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+}
+
+/// `pad` with the stand-in pad's key `vk` held on top: its button, or its
+/// stick direction or trigger at full travel.
+fn overlay(pad: &mut PadState, vk: u8) {
+    let add = fallback(&[KeyState {
+        virtual_key: vk,
+        ..Default::default()
+    }]);
+    pad.buttons |= add.buttons;
+    for (to, from) in [
+        (&mut pad.left_trigger, add.left_trigger),
+        (&mut pad.right_trigger, add.right_trigger),
+        (&mut pad.left_x, add.left_x),
+        (&mut pad.left_y, add.left_y),
+        (&mut pad.right_x, add.right_x),
+        (&mut pad.right_y, add.right_y),
+    ] {
+        if from != 0.0 {
+            *to = from;
+        }
+    }
 }
 
 #[repr(C)]
@@ -1783,20 +1858,23 @@ mod host {
             {
                 pad.buttons |= super::auto_buttons();
             }
-            // `VICTORY_PRESS_FILE` likewise presses the first pad's buttons.
-            if slot == 0
-                && let Some(vk) = super::live_pressed()
-                && let Some(&(_, button)) =
-                    super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
-            {
-                pad.buttons |= button;
+            // `VICTORY_PRESS_FILE` likewise presses the first pad's buttons,
+            // sticks and triggers.
+            if slot == 0 {
+                for vk in super::live_pressed() {
+                    super::overlay(&mut pad, vk);
+                }
             }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            down.extend(super::live_pressed().filter(|vk| !down.contains(vk)));
+            for vk in super::live_pressed() {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -2521,13 +2599,21 @@ mod tests {
 
     #[test]
     fn press_file_names_map_to_stand_in_keys() {
+        let keys = |text: &str| {
+            parse_live(text)
+                .into_iter()
+                .map(|l| match l {
+                    Live::Press(vk, _) | Live::Latch(vk) | Live::Unlatch(vk) => vk,
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            parse_live("A\nDOWN,down , LEFT\n\nmenu\n"),
+            keys("A\nDOWN,down , LEFT\n\nmenu\n"),
             vec![0x0D, 0x28, 0x28, 0x25, 0x1B]
         );
-        assert_eq!(parse_live("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
+        assert_eq!(keys("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
         // every name lands on a key the stand-in pad turns into a button
-        for vk in parse_live("A B X Y UP DOWN LEFT RIGHT MENU VIEW LB RB") {
+        for vk in keys("A B X Y UP DOWN LEFT RIGHT MENU VIEW LB RB LS RS") {
             assert!(
                 FALLBACK_BUTTONS.iter().any(|&(key, _)| key == vk),
                 "{vk:#x}"
@@ -2536,12 +2622,57 @@ mod tests {
     }
 
     #[test]
+    fn press_file_holds_sticks_and_triggers() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            parse_live("LSUP:3000,rsleft,RT:99999,LT:x,B:0,+LT,-lt,+NOPE\n"),
+            vec![
+                Live::Press(b'W', ms(3000)),
+                Live::Press(b'J', ms(200)),
+                Live::Press(b'C', ms(10_000)),
+                Live::Latch(b'Z'),
+                Live::Unlatch(b'Z'),
+            ]
+        );
+        let mut pad = PadState {
+            left_x: 0.5,
+            ..Default::default()
+        };
+        for vk in [b'W', b'C', 0x0D] {
+            overlay(&mut pad, vk);
+        }
+        assert_eq!(
+            pad,
+            PadState {
+                buttons: A,
+                left_x: 0.5,
+                left_y: 1.0,
+                right_trigger: 1.0,
+                ..Default::default()
+            }
+        );
+        // a long hold stays down, then releases
+        let t0 = Instant::now();
+        let mut l = LivePresses::new();
+        l.queue.push_back(Live::Press(b'W', ms(3000)));
+        assert_eq!(l.step(t0), Some(b'W'));
+        assert_eq!(l.step(t0 + ms(2900)), Some(b'W'));
+        assert_eq!(l.step(t0 + ms(3050)), None);
+        // a latched trigger stays down under the press after it
+        l.queue.extend(parse_live("+LT A -LT"));
+        assert_eq!(l.step(t0 + ms(3200)), Some(0x0D));
+        assert_eq!(l.latched, [b'Z']);
+        assert_eq!(l.step(t0 + ms(3600)), None, "unlatched after the press");
+        assert!(l.latched.is_empty());
+    }
+
+    #[test]
     fn live_presses_are_held_then_released_before_the_next() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut l = LivePresses::new();
         assert_eq!(l.step(at(0)), None);
-        l.queue.extend([0x0D, 0x28]);
+        l.queue.extend([0x0D, 0x28].map(|vk| Live::Press(vk, Duration::from_millis(200))));
         assert_eq!(l.step(at(0)), Some(0x0D));
         assert_eq!(l.step(at(190)), Some(0x0D));
         assert_eq!(
