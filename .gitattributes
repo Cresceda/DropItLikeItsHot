@@ -1,4 +1,6 @@
-# The repository is text-only by policy (see docs/asset-policy.md).
+# Source text plus explicitly approved branding and distribution binaries.
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+# Preserve archived upstream diffs byte-for-byte; blank context lines are valid.
+docs/patches/*.patch -text -whitespace

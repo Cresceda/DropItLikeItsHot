@@ -1,136 +1,175 @@
-# VIctory
+<p align="center">
+  <img src="docs/media/macca-cl.png" alt="MACCA Compatibility Layer" width="360">
+</p>
 
-Runs Grand Theft Auto VI (Xbox Series X|S) natively on Windows, from files
-the user supplies.
+<h1 align="center">MACCA CL</h1>
 
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
-the platform underneath it and converts the title's data, ahead of time where
-it can and on first use where it must (shaders). See
-[docs/architecture.md](docs/architecture.md).
+<p align="center">
+  An experimental Xbox Series X|S compatibility layer for GTA VI on Windows.
+</p>
 
-## Status (2026-11-23)
+<p align="center">
+  <a href="https://www.buymeacoffee.com/fulger"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee" height="37" width="170"></a>
+</p>
 
-**Not playable yet.** The title boots, runs its menus at its own 30 fps and
-loads the world, where rendering fails.
+MACCA CL runs the title's x86-64 code natively, supplies the console services
+it expects and translates its graphics work to Direct3D 12. It builds on
+[VIctory](https://github.com/Marvisak/VIctory), preserving its history and
+licence, with selected fixes and a dedicated launcher.
 
-| Stage | State |
-|-------|-------|
-| Boot, first-boot screens (accessibility, language, settings, legal) | works, 30 fps |
-| Intro video with sound | works |
-| Start screen, profile and saves | works |
-| Loading into the world (about 50 s) | works |
-| The world (first mission's intro) | reached and runs with indirect draws; its title card renders, the scene after it is still dark; 0.5-1.8 s per frame |
+**Development status: experimental, not established as playable.** Static
+inspection and import binding pass on the tested local title. World rendering,
+complete gameplay and FPS have not been validated by this fork. A successful
+build or launch does not establish that the game works.
 
-Tested on one machine: Windows 11, AMD RX 6700 XT.
+## Download and start
 
-> **Warning.** Entering the world on a real GPU can currently hang it, and
-> Windows then resets the display driver (every monitor goes black for a
-> moment). To look further, use a diagnostics build with
-> `VICTORY_D3D12_WARP=1`, which renders on the software adapter.
+Prebuilt Windows x64 executables are included in
+[bin/windows-x64](bin/windows-x64/). Download the repository using **Code →
+Download ZIP**, extract it, then:
 
-What each part does today and what it still needs:
+1. Open **`bin/windows-x64/MACCA CL.exe`**.
+2. Use **Sfoglia...** to select your GTA 6 executable, such as `game_scarlett_master.exe`.
+3. Press **Avvia con MACCA CL**.
 
-| Subsystem | Today | Needs |
-|-----------|-------|-------|
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
-| Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | – |
-| Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
-| GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
-| GPU: world | Mesh pipelines, shader-written buffers, descriptor lifetimes, indirect execution (arguments clamped), pipelines made by worker threads and kept on disk | Most of the scene is still missing (untranslated shaders drop draws); frames take seconds; real queries, depth bounds, HDR and scaling are missing |
-| Shaders | Console GPU code recompiled to DXIL at first use, cached on disk. Menus: all. World: mesh 8,191 of 8,506, vertex/pixel 10,617 of 12,346, compute 1,643 of 2,539 | 64-bit image atomics, merged geometry stages, the ray-tracing builder's shaders; some compute programs need a GPU with 64-lane waves |
-| Textures | Console tiled layouts and detiling for the modes the title uses | Render-target metadata planes |
-| Series S mode | Runs through the menus to the loading screen | The world, as above |
+Keep `MACCA CL.exe` and `macca-cl.exe` together. The first is the graphical
+launcher; the second is the runtime. The launcher has no engine selector and
+always starts MACCA CL with its balanced hardware profile.
 
-## Getting started
+You supply your own compatible game files. This repository contains no game
+executable, archives, extracted assets or game-derived caches.
 
-Requirements: Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with
-shader model 6.6 (and mesh shaders for the world), Rust (pinned in
-`rust-toolchain.toml`).
+| Requirement | Current target |
+| --- | --- |
+| Operating system | Windows 10/11, x64 |
+| CPU | x86-64 with AVX2 |
+| Graphics | Direct3D 12 GPU; features required by a shader vary |
+| Development tools | Rust/MSVC, Visual Studio C++ tools and Windows SDK |
 
-The title also needs several GiB of available Windows commit at startup.
-Check **Committed** under **Task Manager → Performance → Memory**. If
-`crashes.log` reports Windows error 1455, close other applications or increase
-the Windows paging file size, then retry.
+The development checks used an Intel i7-9700K and NVIDIA RTX 3060. This is a
+tested configuration, not a minimum-spec or performance guarantee.
+
+## How the project works
+
+```text
+MACCA CL.exe             Choose the game's executable and start the runtime
+       │
+       ▼
+macca-cl.exe             Storage policy, profiles, inspection and execution
+       │
+       ├── PE loader     Map x64 images, resolve imports, initialise TLS
+       ├── HLE services  Supply console APIs and host-compatible services
+       └── Graphics      Translate console shaders and commands to D3D12
+```
+
+The CPU code runs natively; this is not a CPU emulator or a PC game port.
+Console APIs and graphics behaviour still need implementation and validation.
+
+| Directory | Responsibility |
+| --- | --- |
+| `apps/victory/` | `macca-cl` CLI, title startup and MACCA policy |
+| `crates/victory-core/` | Configuration, storage paths and asset policy |
+| `crates/victory-pe/`, `victory-loader/` | PE parsing, image mapping, imports, TLS and exception support |
+| `crates/victory-hle/` | Console system services, files, input and audio |
+| `crates/victory-shader/` | Console shader decoding, translation and DXIL generation |
+| `crates/victory-gpu/` | D3D12 command handling, descriptors, resources and host pipelines |
+| `crates/victory-formats/`, `victory-game/`, `victory-pipeline/` | Formats, title data readers and pipeline descriptions |
+| `launcher/` | Dedicated Windows Forms launcher and its checks |
+| `scripts/` | Portable build, packaging and binary verification commands |
+| `bin/windows-x64/` | Prebuilt launcher/runtime, licence and SHA-256 checksums |
+| `docs/` | Architecture, upstream attribution, validation and asset policy |
+
+Internal `victory-*` names are retained to keep the fork traceable to upstream.
+See [architecture](docs/architecture.md) and [upstream provenance](docs/UPSTREAM.md).
+
+## Changes in MACCA CL
+
+- Dedicated single-runtime launcher with one game path and one start action.
+- Separate saves and cache, balanced and CLI diagnostic profiles, and a
+  per-executable storage key when a title has no manifest ID.
+- Bounded snapshots and shader construction memory, reusable texture scratch
+  storage, pipeline worker limits and priority for pipelines needed by the title.
+- Twelve selected Victory corrections covering buffer/draw bounds, descriptor
+  allocation, depth/stencil views, mesh pipeline caching, ANSI paths, shader
+  conversions/swizzles/exports and incomplete shader scans.
+- Private staging files for pipeline cache writes, with cleanup on failure.
+
+Patch revisions, authors and integration decisions are in
+[docs/UPSTREAM.md](docs/UPSTREAM.md). XCL is not bundled or linked.
+
+## Build from source
+
+Install Rust with the MSVC toolchain, Visual Studio or Build Tools with
+**Desktop development with C++**, and the Windows SDK. The pinned Rust
+toolchain is in `rust-toolchain.toml`. Then run from this repository:
 
 ```powershell
-cargo xtask install-hooks                # asset-policy check on every commit
-copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
-cargo run -p victory -- config           # check your paths
+.\build.cmd
 ```
 
-Run the title:
+The script discovers Visual Studio, builds the runtime and compiles the C#
+launcher with the Windows .NET Framework compiler. Outputs are written to
+`dist/MACCA CL/`; no developer-specific toolchain paths are required.
+
+To refresh the executables tracked in this repository after building:
 
 ```powershell
-cargo build --release -p victory
-target\release\victory.exe run <game dir>\<the title's exe> --execute
+powershell -NoProfile -File scripts/package.ps1 -UpdateBundled
+powershell -NoProfile -File scripts/verify-bundle.ps1
 ```
 
-The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
-data under the cache folder.
-
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
-
-| Keys | Pad |
-|------|-----|
-| W A S D / I J K L | left / right stick |
-| arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q / E, Z / C | shoulders, triggers |
-| F / H | stick clicks |
-| Esc, Tab | Menu, View |
-
-## Commands
-
-```
-victory inspect <exe|dll> [--imports] [--exports]
-victory census [paths...] [--missing] [--strict]
-victory lib-exports <import.lib> [--list]
-victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
-victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
-            [--console series-x|series-s] [-- <title arguments>]
-victory config
-```
-
-Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
-info and above).
-
-## Debugging
-
-A release build has no debugging aids. Build them in with
+## Command line and local data
 
 ```powershell
-cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
+.\bin\windows-x64\macca-cl.exe doctor
+.\bin\windows-x64\macca-cl.exe inspect "D:\Games\GTA6\game_scarlett_master.exe"
+.\bin\windows-x64\macca-cl.exe run "D:\Games\GTA6\game_scarlett_master.exe"
+.\bin\windows-x64\macca-cl.exe run "D:\Games\GTA6\game_scarlett_master.exe" --execute
 ```
 
-| Variable | Effect |
-|----------|--------|
-| `VICTORY_LOG=<target>=debug,...` | debug and trace output |
-| `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
-| `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
-| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
-| `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
-| `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
-| `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
-| `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
+`run` without `--execute` only maps and binds the images. `doctor` checks CPU
+requirements and storage configuration; it does not exercise the GPU.
+The CLI also supports shader inspection/translation and a software diagnostic
+profile (`--profile diagnostic`).
 
-Every build appends crashes and host GPU failures to `crashes.log` in the
-title's data folder.
+The default location is `%LOCALAPPDATA%\MACCA-CL`:
 
-## License
+| Location | Contents |
+| --- | --- |
+| `data/` | Runtime state and title saves |
+| `cache/` | Derived images, shaders and pipeline cache |
+| `logs/` | Launcher-captured stdout and stderr |
+| `launcher-settings.txt` | Last selected game executable |
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+For CLI use, `--storage-root` or `MACCA_CL_HOME` can select an absolute location
+outside the source repository. Existing Project Americas local data is not
+automatically migrated into this standalone distribution.
+
+## Validation and contributing
+
+```powershell
+.\test.cmd
+powershell -NoProfile -File scripts/verify-bundle.ps1
+```
+
+The runtime validation recorded before packaging reports **381 passed, 0
+failed and 6 ignored**. Some GPU/WARP paths and optional compiler tests skip;
+they are not coverage. Launcher checks cover argument quoting, runtime
+selection, invalid paths, log redirection and the simplified layout.
+See [validation details](docs/VALIDATION.md) for scope and limitations.
+
+Contributions should include a focused change, a regression test where
+appropriate and the actual commands/results. Keep game files, generated title
+data and private paths outside the repository. The owner-approved branding
+image and the two built-from-source executables are explicit asset-policy
+exceptions; other executables remain excluded.
+
+## Credits, licence and support
+
+Thanks to the VIctory contributors and the authors of the selected upstream
+fixes. Their history, notices and original patch headers are preserved.
+MACCA CL is distributed under **GPL-3.0-or-later**; see [LICENSE](LICENSE),
+[NOTICE.md](NOTICE.md) and the separate BCPack table note in
+[asset policy](docs/asset-policy.md).
+
+If you would like to support the work, [Buy Me a Coffee](https://www.buymeacoffee.com/fulger).

@@ -158,6 +158,7 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        if self.overflow { return Bool::FALSE; }
         if lo == hi {
             return lo;
         }
@@ -184,6 +185,7 @@ impl Bools {
     }
 
     fn ite(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        if self.overflow { return Bool::FALSE; }
         if f == Bool::TRUE || g == h {
             return g;
         }
@@ -196,11 +198,17 @@ impl Bools {
         if let Some(&r) = self.memo.get(&(f, g, h)) {
             return r;
         }
+        // The computed table can grow far beyond the number of unique nodes.
+        if self.memo.len() >= MAX_NODES {
+            self.overflow = true;
+            return Bool::FALSE;
+        }
         let top = |b: Bool| self.nodes[b.0 as usize].0;
         let v = top(f).min(top(g)).min(top(h));
         let ((f0, f1), (g0, g1), (h0, h1)) = (self.split(f, v), self.split(g, v), self.split(h, v));
         let lo = self.ite(f0, g0, h0);
         let hi = self.ite(f1, g1, h1);
+        if self.overflow { return Bool::FALSE; }
         let r = self.mk(v, lo, hi);
         self.memo.insert((f, g, h), r);
         r
@@ -255,14 +263,16 @@ impl Bools {
         })
     }
 
-    fn implies(&mut self, a: Bool, b: Bool) -> bool {
-        let nb = self.not(b);
-        self.and(a, nb) == Bool::FALSE
+    fn implies(&self, a: Bool, b: Bool) -> bool {
+        // A proof query must not construct the potentially exponential BDD for
+        // a & !b. A budget exhausted by meet conservatively keeps the guard.
+        a == b || a == Bool::FALSE || b == Bool::TRUE || !self.meet(&[(a, true), (b, false)])
     }
 
     /// `b` with every atom born at reverse-postorder index `from` or later
     /// existentially quantified: what still holds once those are redefined.
     fn forget(&mut self, b: Bool, from: usize, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow { return Bool::FALSE; }
         let (v, lo, hi) = self.nodes[b.0 as usize];
         if v == TERMINAL {
             return b;
@@ -282,6 +292,7 @@ impl Bools {
     }
 
     fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if self.overflow { return Bool::FALSE; }
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -302,6 +313,7 @@ impl Bools {
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
         for v in self.vars(b) {
+            if self.overflow { break; }
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
@@ -624,6 +636,9 @@ impl<'a> Lanes<'a> {
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
+        // Lowering only reads the reduced nodes, not construction caches.
+        self.b.memo = Map::default();
+        self.b.unique = Map::default();
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
@@ -1100,6 +1115,44 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::ir;
+
+    #[test]
+    fn implication_proofs_do_not_construct_new_decision_diagrams() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(1), 0);
+        let y = b.atom(Atom::Constant(2), 0);
+        let z = b.atom(Atom::Constant(4), 0);
+        let xy = b.xor(x, y);
+        let yz = b.or(y, z);
+        let expressions = [Bool::FALSE, Bool::TRUE, x, y, z, xy, yz];
+        let size = (b.nodes.len(), b.memo.len());
+        let evaluate = |mut v: Bool, assignment: usize| {
+            while let Some((atom, lo, hi)) = b.node(v) {
+                let Atom::Constant(bit) = atom else { unreachable!() };
+                v = if assignment & bit as usize != 0 { hi } else { lo };
+            }
+            v == Bool::TRUE
+        };
+        for &a in &expressions {
+            for &c in &expressions {
+                let expected = (0..8).all(|v| !evaluate(a, v) || evaluate(c, v));
+                assert_eq!(b.implies(a, c), expected);
+                assert_eq!((b.nodes.len(), b.memo.len()), size);
+            }
+        }
+    }
+
+    #[test]
+    fn an_exhausted_diagram_stops_growing() {
+        let mut b = Bools::new();
+        let x = b.atom(Atom::Constant(1), 0);
+        let y = b.atom(Atom::Constant(2), 0);
+        b.overflow = true;
+        let size = (b.nodes.len(), b.memo.len());
+        assert_eq!(b.ite(x, y, Bool::FALSE), Bool::FALSE);
+        assert_eq!(b.mk(0, Bool::FALSE, Bool::TRUE), Bool::FALSE);
+        assert_eq!((b.nodes.len(), b.memo.len()), size);
+    }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 

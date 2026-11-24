@@ -152,9 +152,17 @@ pub(crate) fn save(now: bool) {
         if l.added == 0 && !USED_CHANGED.swap(false, Ordering::Relaxed) {
             return;
         }
+        // Cache persistence is optional: memory pressure must not abort the title.
         // SAFETY: a buffer of the size the library asks for.
         let bytes = unsafe {
-            let mut bytes = vec![0u8; l.library.GetSerializedSize()];
+            let size = l.library.GetSerializedSize();
+            let mut bytes = match serialization_bytes(size) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!(size, %error, "pipeline cache save deferred: insufficient memory");
+                    return;
+                }
+            };
             l.library.Serialize(&mut bytes).map(|()| bytes)
         };
         match bytes {
@@ -188,9 +196,35 @@ pub(crate) fn save(now: bool) {
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Each writer owns its staging file, including across runtime processes.
+    // A crashed writer's file must never be truncated or published by another.
+    let name = path.file_name().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let (tmp, mut file) = loop {
+        let mut name = name.to_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn serialization_bytes(size: usize) -> Result<Vec<u8>, std::collections::TryReserveError> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size)?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// Title pipeline keys drawn or dispatched with (this run and the last).
@@ -228,6 +262,35 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_publication_preserves_another_writers_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-pipelines.bin");
+        let abandoned = path.with_extension("tmp");
+        std::fs::write(&abandoned, b"other writer").unwrap();
+        write_atomically(&path, b"first complete blob").unwrap();
+        write_atomically(&path, b"second complete blob").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second complete blob");
+        assert_eq!(std::fs::read(&abandoned).unwrap(), b"other writer");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn failed_cache_publication_removes_only_its_own_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing-directory");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomically(&path, b"cannot replace a directory").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn oversized_cache_allocation_is_fallible() {
+        assert!(serialization_bytes(usize::MAX).is_err());
+        assert_eq!(serialization_bytes(16).unwrap(), [0u8; 16]);
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {

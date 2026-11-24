@@ -27,6 +27,8 @@
 
 # Executables, libraries, symbols
 *.exe
+!/bin/windows-x64/MACCA CL.exe
+!/bin/windows-x64/macca-cl.exe
 *.dll
 *.pdb
 *.lib
@@ -76,3 +78,11 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Local distribution output and runtime state
+/dist/
+/runtime/
+/logs/
+/backups/
+*.log
+__pycache__/

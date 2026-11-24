@@ -109,7 +109,7 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
-        start(p);
+        start(p, true);
         wait(p, crate::frame::current());
     }
     let made = p.made.get()?.as_ref();
@@ -120,10 +120,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 }
 
 /// Queues `p` for the workers, once.
-fn start(p: &Arc<Pending>) {
+fn start(p: &Arc<Pending>, priority: bool) {
     if !p.queued.swap(true, Ordering::Relaxed) {
         PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-        queue(p.clone());
+        queue(p.clone(), priority);
+    } else if priority {
+        work_queue().promote(p);
     }
 }
 
@@ -132,7 +134,7 @@ fn start(p: &Arc<Pending>) {
 pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p);
+        start(p, false);
     }
 }
 
@@ -157,29 +159,59 @@ fn wait(p: &Pending, frame: u64) {
     WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
-/// Hands `p` to the workers (half the logical processors, 2 to 8), started
-/// on first use.
-fn queue(p: Arc<Pending>) {
-    static SENDER: OnceLock<std::sync::mpsc::Sender<Arc<Pending>>> = OnceLock::new();
-    let sender = SENDER.get_or_init(|| {
-        let (sender, receiver) = std::sync::mpsc::channel::<Arc<Pending>>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+/// Bounded compilation concurrency, with first-use work ahead of speculative preloads.
+#[derive(Default)]
+struct WorkQueue {
+    jobs: Mutex<std::collections::VecDeque<Arc<Pending>>>,
+    ready: Condvar,
+}
+
+impl WorkQueue {
+    fn promote(&self, pending: &Arc<Pending>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = jobs.iter().position(|p| Arc::ptr_eq(p, pending)) {
+            let job = jobs.remove(index).unwrap();
+            jobs.push_front(job);
+            self.ready.notify_one();
+        }
+    }
+}
+
+fn worker_count(cpus: usize, requested: Option<&str>) -> usize {
+    requested.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0).unwrap_or(2).clamp(1, cpus.clamp(1, 16))
+}
+
+fn work_queue() -> &'static Arc<WorkQueue> {
+    static QUEUE: OnceLock<Arc<WorkQueue>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let queue = Arc::new(WorkQueue::default());
+        let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+        let requested = std::env::var("VICTORY_PIPELINE_THREADS").ok();
+        let workers = worker_count(cpus, requested.as_deref());
+        tracing::info!(workers, "ProjectAmericas pipeline compilation budget");
+        let mut started = 0;
         for i in 0..workers {
-            let receiver = receiver.clone();
+            let queue = queue.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(16 << 20)
                 .spawn(move || {
-                    // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
-                        let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok(p) = next else { return };
-                        p.make();
+                        let p = {
+                            let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            while jobs.is_empty() {
+                                jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            }
+                            jobs.pop_front().unwrap()
+                        };
+                        // A released title pipeline should not consume driver memory just for a preload.
+                        if Arc::strong_count(&p) > 1 { p.make(); }
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -187,17 +219,21 @@ fn queue(p: Arc<Pending>) {
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
+            match spawned {
+                Ok(_) => started += 1,
+                Err(e) => tracing::warn!(error = %e, "no pipeline worker"),
             }
         }
-        sender
-    });
-    if let Err(e) = sender.send(p) {
-        // No worker: made here instead.
-        e.0.make();
-        WAITING.fetch_sub(1, Ordering::Relaxed);
-    }
+        assert!(started > 0, "no pipeline compilation worker could be started");
+        queue
+    })
+}
+
+fn queue(p: Arc<Pending>, priority: bool) {
+    let queue = work_queue();
+    let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if priority { jobs.push_front(p); } else { jobs.push_back(p); }
+    queue.ready.notify_one();
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -221,6 +257,28 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compilation_concurrency_is_bounded_and_configurable() {
+        assert_eq!(worker_count(16, None), 2);
+        assert_eq!(worker_count(1, None), 1);
+        assert_eq!(worker_count(8, Some("4")), 4);
+        assert_eq!(worker_count(8, Some("0")), 2);
+        assert_eq!(worker_count(8, Some("bad")), 2);
+        assert_eq!(worker_count(8, Some("999")), 8);
+    }
+
+    #[test]
+    fn first_use_moves_a_preload_ahead_of_other_work() {
+        let q = WorkQueue::default();
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        q.jobs.lock().unwrap().extend([a.clone(), b.clone()]);
+        q.promote(&b);
+        let mut jobs = q.jobs.lock().unwrap();
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap(), &b));
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap(), &a));
+    }
 
     /// A first use queues the pipeline and, within the budget, gets the
     /// worker's answer (here: no host pipeline for no shaders).

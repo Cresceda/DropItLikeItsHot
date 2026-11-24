@@ -15,6 +15,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "cs", "manifest", "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -31,6 +32,15 @@ const ALLOWED_NAMES: &[&str] = &[
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+), (
+    "docs/media/macca-cl.png",
+    "MACCA project logo supplied by the repository owner for publication, 2026-11-24",
+), (
+    "bin/windows-x64/MACCA CL.exe",
+    "owner-requested prebuilt launcher; source in launcher/, hashes checked by scripts/verify-bundle.ps1",
+), (
+    "bin/windows-x64/macca-cl.exe",
+    "owner-requested prebuilt runtime; full corresponding source supplied, hashes checked by scripts/verify-bundle.ps1",
 )];
 
 /// Signatures of formats that must never be committed.

@@ -1,0 +1,121 @@
+From 1bd52dcc9e4d2f863123f32a944c7ee4412c6852 Mon Sep 17 00:00:00 2001
+From: Halfect <265824964+Halfect@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:14:15 +0800
+Subject: [PATCH] Shaders: guard conditional exports
+
+---
+ crates/victory-shader/src/emit/lower.rs |  9 ++--
+ crates/victory-shader/src/emit/mod.rs   | 71 +++++++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5fbd804b..39e0e3386 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -6492,13 +6492,12 @@ impl<'a> Lower<'a> {
+         }
+         let guard = self.guard(b, i)?;
+         let mesh = self.s.mesh.is_some();
++        let pixel_done = self.s.pixel && e.done;
+         let c = self.cur;
+         if let Some(g) = guard
+             && !mesh
++            && pixel_done
+         {
+-            if !(e.done && self.s.pixel) {
+-                return Err("a conditional export");
+-            }
+             let t = self.s.m.bool(true);
+             let kill = self.s.m.bin(c, Bin::Xor, g, t);
+             self.s
+@@ -6630,7 +6629,9 @@ impl<'a> Lower<'a> {
+             return Err("a 16-bit output the stage data does not mark");
+         }
+         // A mesh lane writes its own vertex or primitive, where it exports.
+-        let at = if mesh {
++        // Other conditional exports also run only for their enabled lanes;
++        // a pixel's final `done` export instead discards the other lanes.
++        let at = if mesh || !pixel_done {
+             self.begin_guarded(guard)
+         } else {
+             None
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 89652da8f..8f5c36737 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -746,4 +746,75 @@ mod tests {
+         // Translated or refused with a reason; it must not panic.
+         let _ = super::emit(&c, &native, &p, &st, &io, &res);
+     }
++
++    #[test]
++    fn a_conditional_pixel_export_is_guarded() {
++        // Only lanes for which v0 is zero export a colour. This is not the
++        // final `done` export, so inactive lanes must keep their old output.
++        let words: [u32; 6] = [
++            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
++            0xBE80_3C6A, // s_and_saveexec_b32 s0, vcc_lo
++            0xF800_000F,
++            0x0302_0102, // exp mrt0, v2, v1, v2, v3
++            0x887E_007E, // s_or_b32 exec_lo, exec_lo, s0
++            0xBF81_0000, // s_endpgm
++        ];
++        let native = super::NativeProgram {
++            stage: super::HwStage::Ps,
++            wave64: false,
++            vgprs: 4,
++            layout: vec![],
++            used: vec![],
++            io: crate::native::StageIo::Ps {
++                inputs: vec![],
++                input_addr: 1 << 8,
++                db_shader_control: 0,
++                patches: vec![],
++            },
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let position = SigElement {
++            name: "SV_Position".into(),
++            index: 0,
++            kind: 3,
++            comp: 9,
++            interp: 4,
++            row: Some(0),
++            col: 0,
++            cols: 4,
++            usage: 1,
++            half: false,
++        };
++        let target = SigElement {
++            name: "SV_Target".into(),
++            index: 0,
++            kind: 16,
++            comp: 9,
++            interp: 0,
++            row: Some(0),
++            col: 0,
++            cols: 4,
++            usage: 15,
++            half: false,
++        };
++        let isg1 = super::container::signature(&[position], true);
++        let osg1 = super::container::signature(&[target], false);
++        let bytes =
++            crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
++        let c = super::Container::parse(&bytes).unwrap();
++        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
++        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
++        let io = crate::io::raise(&p, &native).unwrap();
++        let st = crate::structure::structure(&p).unwrap();
++        let emitted = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
++
++        #[cfg(windows)]
++        if let Ok(mut v) = super::validator::Validator::load(
++            super::validator::Validator::default_path().as_deref(),
++        ) {
++            v.validate(&mut emitted.dxil.clone()).unwrap();
++        }
++        #[cfg(not(windows))]
++        drop(emitted);
++    }
+ }

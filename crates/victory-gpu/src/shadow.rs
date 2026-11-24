@@ -47,6 +47,8 @@ pub(crate) struct Shadow {
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+// A count limit alone kept eight copies of the world's largest heaps alive.
+const POOL_BYTES: usize = 256 << 20;
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one.
 fn pooled(n: usize) -> Vec<u8> {
@@ -59,20 +61,42 @@ fn pooled(n: usize) -> Vec<u8> {
         .map(|(i, _)| i);
     let mut v = match fit {
         Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
+        None => {
+            // Release idle snapshots before asking Windows for another large allocation.
+            pool.clear();
+            Vec::with_capacity(n)
+        }
     };
     v.clear();
     v
 }
 
-/// Returns a snapshot buffer to the pool (at most 8 kept, the largest).
+/// Returns a snapshot buffer to a pool bounded by both bytes and count.
 fn give_back(v: Vec<u8>) {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    if pool.len() > 8 {
-        pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-        pool.truncate(8);
+    recycle(&mut pool, v, POOL_BYTES);
+}
+
+fn recycle(pool: &mut Vec<Vec<u8>>, v: Vec<u8>, budget: usize) {
+    if v.capacity() > budget {
+        return;
     }
+    pool.push(v);
+    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
+    pool.truncate(8);
+    while pool.iter().fold(0usize, |n, v| n.saturating_add(v.capacity())) > budget {
+        pool.pop();
+    }
+}
+
+fn grow_snapshot<'a>(at: usize, bytes: &mut Vec<u8>, start: usize, end: usize, read: impl Fn(usize, usize) -> &'a [u8]) {
+    let old_len = bytes.len();
+    let size = end - start;
+    bytes.reserve_exact(size - old_len);
+    bytes.resize(size, 0);
+    bytes.copy_within(..old_len, at - start);
+    bytes[..at - start].copy_from_slice(read(start, at));
+    bytes[at - start + old_len..].copy_from_slice(read(at + old_len, end));
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -167,16 +191,17 @@ impl Shadow {
             return;
         }
         // Parts newly covered from the copy, the rest as it was taken.
-        let mut grown = pooled(end - start);
-        match before.take() {
-            Some((at, bytes)) => {
-                grown.extend_from_slice(host(start, at));
-                grown.extend_from_slice(&bytes);
-                grown.extend_from_slice(host(at + bytes.len(), end));
-                give_back(bytes);
+        let grown = match before.take() {
+            Some((at, mut bytes)) => {
+                grow_snapshot(at, &mut bytes, start, end, host);
+                bytes
             }
-            None => grown.extend_from_slice(host(start, end)),
-        }
+            None => {
+                let mut bytes = pooled(end - start);
+                bytes.extend_from_slice(host(start, end));
+                bytes
+            }
+        };
         *before = Some((start, grown));
     }
 
@@ -496,4 +521,31 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn growing_a_snapshot_preserves_the_pre_submission_bytes() {
+        let current = [1, 2, 90, 91, 5, 6, 7, 8];
+        let mut bytes = vec![3, 4];
+        grow_snapshot(2, &mut bytes, 0, 6, |a, b| &current[a..b]);
+        assert_eq!(bytes, [1, 2, 3, 4, 5, 6]);
+        grow_snapshot(0, &mut bytes, 0, 8, |a, b| &current[a..b]);
+        assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn idle_snapshot_pool_has_a_byte_budget() {
+        let mut pool = Vec::new();
+        for n in [8, 12, 7, 16, 4, 32] {
+            recycle(&mut pool, Vec::with_capacity(n), 24);
+            assert!(pool.iter().map(Vec::capacity).sum::<usize>() <= 24);
+        }
+        assert!(!pool.iter().any(|v| v.capacity() == 32));
+        for _ in 0..12 { recycle(&mut pool, Vec::with_capacity(1), 24); }
+        assert!(pool.len() <= 8);
+    }
 }

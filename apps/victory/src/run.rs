@@ -48,7 +48,8 @@ pub fn run(
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    let storage_key = crate::macca::title_storage_key(title.id, hash.as_str());
+    let storage = cfg.data_subdir(&format!("{storage_key}/storage"))?;
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -57,7 +58,7 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     victory_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = cfg.data_subdir(&format!("{storage_key}/temp"))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {

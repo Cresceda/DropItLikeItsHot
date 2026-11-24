@@ -54,8 +54,11 @@ pub(crate) struct Staging {
 struct Last {
     hash: Option<blake3::Hash>,
     asked: u64,
-    read: Vec<u8>,
 }
+
+// Submissions are serialized by Host::execute. Keep one temporary tiled copy,
+// rather than retaining another complete texture for every streamed resource.
+static READ_SCRATCH: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
@@ -191,12 +194,18 @@ impl Staging {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
-            last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
-            last.read.resize(size, 0);
-            crate::host::copy_mapped(last.read.as_mut_ptr(), self.memory, size, false);
-            self.detile(&last.read);
+            let mut read = READ_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            let additional = size.saturating_sub(read.len());
+            if let Err(error) = read.try_reserve_exact(additional) {
+                tracing::warn!(size, %error, "texture scratch allocation failed; upload will be retried");
+                return 0;
+            }
+            read.resize(size, 0);
+            crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            self.detile(&read);
+            last.asked = now;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
             return size;

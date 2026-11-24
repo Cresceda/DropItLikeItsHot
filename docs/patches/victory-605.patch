@@ -1,0 +1,222 @@
+From a80e7851c7c7b8d5e250d3382305b70809ad6198 Mon Sep 17 00:00:00 2001
+From: upipibi <aar@nlarson.me>
+Date: Mon, 23 Nov 2026 23:23:56 -0600
+Subject: [PATCH 1/2] Shaders: v_cvt_rpi_i32_f32 rounds the exact x + 0.5
+
+The ISA gives v_cvt_rpi_i32_f32 as "round to nearest integer, 0.5ULP
+accuracy", D.i = (int)floor(S0.f + 0.5). The lowering added 0.5 as a
+float, which rounds the sum to even before the floor: 0.5 - 2^-25 gave
+1, and odd integers from 2^23 up gave the next even one.
+
+It now floors first and goes one up when x - floor(x), which is exact,
+is at least a half. Two synthetic GPU tests: the rpi one fails before
+(0x3effffff gives 1), the flr one passes before and after.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs      | 22 ++++--
+ crates/victory-shader/src/emit/valu_tests.rs | 71 ++++++++++++++++++++
+ 2 files changed, 87 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5fbd804b..0add6b82f 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -4005,13 +4005,23 @@ impl<'a> Lower<'a> {
+                 float(self, r)
+             }
+             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+-                let mut a = f(self, 0)?;
+-                if name == "v_cvt_rpi_i32_f32" {
+-                    let h = self.s.m.f32(0.5f32.to_bits());
+-                    a = self.s.m.bin(c, Bin::Add, a, h);
+-                }
++                let x = f(self, 0)?;
++                let mut a = x;
+                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+-                    a = self.unary(27, a);
++                    a = self.unary(27, x);
++                    if name == "v_cvt_rpi_i32_f32" {
++                        // floor(x + 0.5) of the exact sum, which a float
++                        // sum rounds first (0.5 - 2^-25 would give 1, and
++                        // 2^23 + 1 the even number above it): one above
++                        // the floor from half a step on. x - floor(x) is
++                        // exact.
++                        let (h, one) = (0.5f32.to_bits(), 1f32.to_bits());
++                        let (h, one) = (self.s.m.f32(h), self.s.m.f32(one));
++                        let rest = self.s.m.bin(c, Bin::Sub, x, a);
++                        let up = self.s.m.cmp(c, pred::OGE, rest, h);
++                        let above = self.s.m.bin(c, Bin::Add, a, one);
++                        a = self.s.m.select(c, up, above, a);
++                    }
+                 }
+                 // D3D's conversions saturate and give 0 for NaN, as the
+                 // hardware does (checked on the RX 6700 XT and WARP).
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index b4ee77d77..1ba70f547 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -937,3 +937,74 @@ fn v_cmp_class_f16_matches_rdna2() {
+         );
+     });
+ }
++/// Runs VOP1 `op` on each input and compares the result dword.
++fn check_cvt(name: &str, op: u16, cases: &[(u32, u32)]) {
++    let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
++    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| [c.0, 0, 0, 0]).collect();
++    run_cases(&shader, &inputs, |backend, i, inp, got| {
++        let want = cases[i].1;
++        assert_eq!(
++            got,
++            want,
++            "{backend}: {name}({:#010x} = {:e}) = {got:#010x}, want {want:#010x}",
++            inp[0],
++            f32::from_bits(inp[0]),
++        );
++    });
++}
++
++#[test]
++fn v_cvt_rpi_i32_f32_rounds_to_nearest() {
++    // floor(x + 0.5) of the exact sum: an f32 sum rounds to even first, so
++    // it is 1 too high just below 0.5 and for odd integers from 2^23 up.
++    check_cvt(
++        "v_cvt_rpi_i32_f32",
++        0x00C,
++        &[
++            (0x0000_0000, 0),
++            (0x3EFF_FFFF, 0), // 0.5 - 2^-25
++            (0x3F00_0000, 1), // 0.5: ties go up
++            (0xBF00_0000, 0), // -0.5
++            (0xBF00_0001, 0xFFFF_FFFF),
++            (0x3FC0_0000, 2),           // 1.5
++            (0x4020_0000, 3),           // 2.5
++            (0xBFC0_0000, 0xFFFF_FFFF), // -1.5
++            (0xC020_0000, 0xFFFF_FFFE), // -2.5
++            (0x0000_0001, 0),           // denormals, flushed or not
++            (0x8000_0001, 0),
++            (0x4A80_0001, 0x0040_0001), // 2^22 + 0.5
++            (0x4B00_0001, 0x0080_0001), // 2^23 + 1
++            (0x4B7F_FFFF, 0x00FF_FFFF), // 2^24 - 1
++            (0xCB00_0001, 0xFF7F_FFFF), // -(2^23 + 1)
++            (0xCB7F_FFFF, 0xFF00_0001),
++            (0x4EFF_FFFF, 0x7FFF_FF80),
++            (0x4F00_0000, 0x7FFF_FFFF), // 2^31 and up saturate
++            (0x7F80_0000, 0x7FFF_FFFF),
++            (0xCF00_0000, 0x8000_0000),
++            (0xCF00_0001, 0x8000_0000),
++            (0xFF80_0000, 0x8000_0000),
++        ],
++    );
++}
++
++#[test]
++fn v_cvt_flr_i32_f32_rounds_down() {
++    check_cvt(
++        "v_cvt_flr_i32_f32",
++        0x00D,
++        &[
++            (0x0000_0000, 0),
++            (0x8000_0000, 0),
++            (0x3FC0_0000, 1),           // 1.5
++            (0xBFC0_0000, 0xFFFF_FFFE), // -1.5
++            (0x3F7F_FFFF, 0),
++            (0xBF80_0000, 0xFFFF_FFFF), // -1
++            (0xB300_0000, 0xFFFF_FFFF), // -2^-25
++            (0x4B7F_FFFF, 0x00FF_FFFF),
++            (0x4F00_0000, 0x7FFF_FFFF),
++            (0x7F80_0000, 0x7FFF_FFFF),
++            (0xCF00_0001, 0x8000_0000),
++            (0xFF80_0000, 0x8000_0000),
++        ],
++    );
++}
+
+From e7f5738163df83029adea2609e3635f73e8c947f Mon Sep 17 00:00:00 2001
+From: upipibi <aar@nlarson.me>
+Date: Mon, 23 Nov 2026 23:23:58 -0600
+Subject: [PATCH 2/2] Shaders: v_cvt_flr_i32_f32 and v_cvt_rpi_i32_f32 saturate
+ a NaN by its sign
+
+Only v_cvt_i32_f32 and v_cvt_u32_f32 are documented to convert a NaN to
+0. AMD's GCN3 reference gives these two no such special case, only
+"Float magnitudes too great to be represented by an integer float
+(unbiased exponent > 30) saturate to max_int or -max_int", and LLVM
+selects them only without NaNs because they "have different behavior
+from cvt_i32_f32 on NaN" (llvm 08ad328ae2). The host's conversion gave
+0.
+
+Not measured on AMD hardware: the values follow from the documents.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs      | 19 ++++++++++++++--
+ crates/victory-shader/src/emit/valu_tests.rs | 23 ++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 0add6b82f..d16c9d3bb 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -4024,13 +4024,28 @@ impl<'a> Lower<'a> {
+                     }
+                 }
+                 // D3D's conversions saturate and give 0 for NaN, as the
+-                // hardware does (checked on the RX 6700 XT and WARP).
++                // hardware's two plain ones do (checked on the RX 6700 XT
++                // and WARP).
+                 let op = if name == "v_cvt_u32_f32" {
+                     Cast::FpToUi
+                 } else {
+                     Cast::FpToSi
+                 };
+-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
++                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
++                if name == "v_cvt_flr_i32_f32" || name == "v_cvt_rpi_i32_f32" {
++                    // These two saturate a NaN too, by its sign (its
++                    // exponent is above 30, as that of any other magnitude
++                    // too great).
++                    let bits = self.as_int(x);
++                    let k = |l: &mut Self, v: u32| l.s.m.i32(v);
++                    let (abs, inf, zero) = (k(self, 0x7FFF_FFFF), k(self, 0x7F80_0000), k(self, 0));
++                    let (max, min) = (k(self, 0x7FFF_FFFF), k(self, 0x8000_0000));
++                    let mag = self.s.m.bin(c, Bin::And, bits, abs);
++                    let nan = self.s.m.cmp(c, pred::IUGT, mag, inf);
++                    let neg = self.s.m.cmp(c, pred::SLT, bits, zero);
++                    let sat = self.s.m.select(c, neg, min, max);
++                    r = self.s.m.select(c, nan, sat, r);
++                }
+                 int(self, r)
+             }
+             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 1ba70f547..7081225d2 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -1008,3 +1008,26 @@ fn v_cvt_flr_i32_f32_rounds_down() {
+         ],
+     );
+ }
++
++#[test]
++fn v_cvt_flr_and_rpi_i32_f32_saturate_nan_by_sign() {
++    // Unlike v_cvt_i32_f32 (NaN gives 0), these saturate whatever has an
++    // exponent above 30, a NaN too: to the largest or the smallest integer
++    // by its sign.
++    let cases = [
++        (0x7FC0_0000, 0x7FFF_FFFF),
++        (0x7F80_0001, 0x7FFF_FFFF),
++        (0x7FFF_FFFF, 0x7FFF_FFFF),
++        (0xFFC0_0000, 0x8000_0000),
++        (0xFF80_0001, 0x8000_0000),
++        (0xFFFF_FFFF, 0x8000_0000),
++    ];
++    check_cvt("v_cvt_rpi_i32_f32", 0x00C, &cases);
++    check_cvt("v_cvt_flr_i32_f32", 0x00D, &cases);
++    // v_cvt_i32_f32 keeps giving 0.
++    check_cvt(
++        "v_cvt_i32_f32",
++        0x008,
++        &[(0x7FC0_0000, 0), (0xFFC0_0000, 0), (0x7F80_0001, 0)],
++    );
++}

@@ -230,26 +230,18 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
-        let Some(first) = found else {
+        let Some(first) = free_table(taken, *next as usize, n) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            ONCE.call_once(|| {
+                let (free, longest) = free_space(taken);
+                tracing::warn!(
+                    n,
+                    cap = taken.len(),
+                    free,
+                    longest,
+                    "no free dynamic descriptor slots: a table is not made"
+                );
+            });
             return None;
         };
         taken[first..first + n].fill(true);
@@ -397,6 +389,34 @@ impl HostHeap {
     }
 }
 
+/// Total free slots and the longest contiguous run in the physical heap.
+fn free_space(taken: &[bool]) -> (usize, usize) {
+    let mut free = 0;
+    let mut longest = 0;
+    for gap in taken.split(|&held| held) {
+        free += gap.len();
+        longest = longest.max(gap.len());
+    }
+    (free, longest)
+}
+
+/// Try each possible table start from the cursor, then from slot zero.
+/// A table may cross the cursor on the second pass, but must fit in the heap.
+fn free_table(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
+    let end = taken.len().checked_sub(n)? + 1;
+    let split = cursor.min(end);
+    for starts in [split..end, 0..split] {
+        let mut first = starts.start;
+        while first < starts.end {
+            match taken[first..first + n].iter().position(|&held| held) {
+                Some(offset) => first += offset + 1,
+                None => return Some(first),
+            }
+        }
+    }
+    None
+}
+
 /// Logs `what` the first time it happens.
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -496,6 +516,17 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
+/// A view outside its host allocation, or with no elements, must be null.
+/// Subtraction avoids overflowing `first + count` at the top of u64.
+fn bounded_buffer_view(first: u64, count: u32, offset: u64, capacity: u64) -> Option<(u64, u32)> {
+    let first = first.checked_add(offset)?;
+    if first >= capacity || count == 0 {
+        return None;
+    }
+    let count = u64::from(count).min(capacity - first) as u32;
+    Some((first, count))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -515,7 +546,13 @@ fn buffer_srv(
         );
         return None;
     }
-    buffer.FirstElement += offset / element;
+    // MACCA CL adaptation of VIctory PR #635 (GPL-3.0-or-later):
+    // also reject arithmetic overflow before creating the host view.
+    // SAFETY: the shadow owns a live host buffer.
+    let capacity = unsafe { shadow.buffer.GetDesc() }.Width / element;
+    let (first, count) = bounded_buffer_view(buffer.FirstElement, buffer.NumElements, offset / element, capacity)?;
+    buffer.FirstElement = first;
+    buffer.NumElements = count;
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
@@ -557,7 +594,11 @@ fn buffer_uav(
         once!(offset, element, "unordered buffer view not on an element of its host copy");
         return None;
     }
-    buffer.FirstElement += offset / element;
+    // SAFETY: the shadow owns a live host buffer.
+    let capacity = unsafe { shadow.buffer.GetDesc() }.Width / element;
+    let (first, count) = bounded_buffer_view(buffer.FirstElement, buffer.NumElements, offset / element, capacity)?;
+    buffer.FirstElement = first;
+    buffer.NumElements = count;
     buffer.CounterOffsetInBytes = 0;
     let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
@@ -576,10 +617,8 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -621,6 +660,50 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     true
 }
 
+/// A shader view of a typeless depth texture names the readable aspect.
+/// For a 2D view D3D12 also requires the plane index to match that format.
+fn texture_srv_desc(
+    resource: &D3D12_RESOURCE_DESC,
+    words: &[u32; 10],
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut view = srv_desc(words);
+    if !resource
+        .Flags
+        .contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        return view;
+    }
+    let (dsv, depth, stencil) = match resource.Format {
+        DXGI_FORMAT_R32G8X24_TYPELESS => (
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+        ),
+        DXGI_FORMAT_R24G8_TYPELESS => (
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+        ),
+        DXGI_FORMAT_R32_TYPELESS => (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, None),
+        DXGI_FORMAT_R16_TYPELESS => (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, None),
+        _ => return view,
+    };
+    let plane = if Some(view.Format) == stencil {
+        1
+    } else if [DXGI_FORMAT_UNKNOWN, resource.Format, dsv, depth].contains(&view.Format) {
+        view.Format = depth;
+        0
+    } else {
+        return view;
+    };
+    match view.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => view.Anonymous.Texture2D.PlaneSlice = plane,
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => view.Anonymous.Texture2DArray.PlaneSlice = plane,
+        _ => {}
+    }
+    view
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -648,8 +731,10 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(texture) = crate::resource::host_resource(resource) {
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                // SAFETY: a live host texture.
+                let info = unsafe { texture.GetDesc() };
+                let mut desc = desc.as_ref().map(|words| texture_srv_desc(&info, words));
+                if !fits(&info, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -680,7 +765,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 };
             };
             let mut desc = desc.as_ref().map(uav_desc);
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            // SAFETY: a live host texture.
+            let info = unsafe { texture.GetDesc() };
+            if !fits(&info, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -923,6 +1010,118 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn depth_srv_uses_the_requested_aspect() {
+        for (own, request, expected, plane) in [
+            (19, 20, 21, 0),
+            (19, 22, 22, 1),
+            (44, 45, 46, 0),
+            (44, 47, 47, 1),
+            (44, 120, 47, 1),
+            (44, 119, 46, 0),
+            (39, 40, 41, 0),
+            (53, 55, 56, 0),
+            (19, 0, 21, 0),
+            (44, 44, 46, 0),
+        ] {
+            let resource = D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT(own),
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            for dim in [
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            ] {
+                let mut words = [0; 10];
+                words[0] = request;
+                words[1] = dim.0 as u32;
+                words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                words[4] = 2; // MostDetailedMip
+                words[5] = 3; // MipLevels
+                if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    words[6] = 1; // FirstArraySlice
+                    words[7] = 2; // ArraySize
+                }
+                let plane_word = if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    8
+                } else {
+                    6
+                };
+                words[plane_word] = 1 - plane;
+                let view = texture_srv_desc(&resource, &words);
+                assert_eq!(view.Format.0, expected);
+                // SAFETY: read the member selected by the input view dimension.
+                unsafe {
+                    if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                        let a = view.Anonymous.Texture2DArray;
+                        assert_eq!(
+                            (
+                                a.MostDetailedMip,
+                                a.MipLevels,
+                                a.FirstArraySlice,
+                                a.ArraySize,
+                                a.PlaneSlice
+                            ),
+                            (2, 3, 1, 2, plane)
+                        );
+                    } else {
+                        let a = view.Anonymous.Texture2D;
+                        assert_eq!(
+                            (a.MostDetailedMip, a.MipLevels, a.PlaneSlice),
+                            (2, 3, plane)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn free_space_counts_separate_runs_at_the_heap_ends() {
+        assert_eq!(free_space(&[true; 8]), (0, 0));
+        assert_eq!(free_space(&[false; 8]), (8, 8));
+        let fragmented = [false, false, true, false, true, false, false, false];
+        assert_eq!(free_space(&fragmented), (6, 3));
+    }
+
+    #[test]
+    fn free_table_chooses_the_first_contiguous_fit_in_cursor_order() {
+        for mask in 0u16..256 {
+            let taken: [bool; 8] = std::array::from_fn(|slot| mask & (1 << slot) != 0);
+            for cursor in 0..taken.len() {
+                for n in 1..=taken.len() {
+                    let expected = (cursor..taken.len()).chain(0..cursor).find(|&start| {
+                        taken
+                            .get(start..start + n)
+                            .is_some_and(|table| table.iter().all(|&held| !held))
+                    });
+                    assert_eq!(
+                        free_table(&taken, cursor, n),
+                        expected,
+                        "{mask:#x} {cursor} {n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn macca_buffer_views_reject_empty_and_out_of_range_spans() {
+        assert_eq!(bounded_buffer_view(0, 0, 0, 16), None);
+        assert_eq!(bounded_buffer_view(16, 1, 0, 16), None);
+        assert_eq!(bounded_buffer_view(17, 1, 0, 16), None);
+        assert_eq!(bounded_buffer_view(0, 1, 0, 0), None);
+        assert_eq!(bounded_buffer_view(u64::MAX, 1, 1, u64::MAX), None);
+    }
+
+    #[test]
+    fn macca_buffer_views_clip_and_preserve_valid_elements() {
+        assert_eq!(bounded_buffer_view(1, 4, 2, 16), Some((3, 4)));
+        assert_eq!(bounded_buffer_view(12, 8, 0, 16), Some((12, 4)));
+        assert_eq!(bounded_buffer_view(u64::MAX - 2, 8, 0, u64::MAX), Some((u64::MAX - 2, 2)));
+    }
+
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.
     #[test]
@@ -972,5 +1171,25 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    #[test]
+    fn a_free_table_can_straddle_the_search_cursor() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let left = heap.dynamic(4).unwrap();
+        let right = heap.dynamic(5).unwrap();
+        let tail = heap.dynamic(heap.dynamic - 9).unwrap();
+
+        heap.release(left, 4);
+        assert_eq!(heap.dynamic(4), Some(left)); // cursor now separates the two tables
+        heap.release(right, 5);
+        heap.release(left, 4);
+        assert_eq!(heap.dynamic(9), Some(left));
+        assert_eq!(heap.dynamic(1), None, "the tail is still held");
+
+        heap.release(tail, heap.dynamic - 9);
+        assert_eq!(heap.dynamic(heap.dynamic - 9), Some(tail));
     }
 }

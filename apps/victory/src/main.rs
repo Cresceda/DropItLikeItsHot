@@ -3,11 +3,14 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod alloc_trace;
 mod census;
 mod inspect;
 mod run;
 mod shader;
 mod translate;
+mod macca;
 
 use std::path::PathBuf;
 
@@ -16,17 +19,25 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "macca-cl",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "MACCA CL: experimental compatibility layer based on VIctory"
 )]
 struct Cli {
+    /// Runtime policy. Diagnostic uses the software adapter, never silently on failure.
+    #[arg(long, global = true, value_enum, default_value_t = macca::inherited_profile())]
+    profile: macca::Profile,
+    /// MACCA storage home; saves and derived cache are separate subdirectories.
+    #[arg(long, global = true)]
+    storage_root: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check CPU requirements, storage policy and resolved runtime configuration.
+    Doctor,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -122,14 +133,17 @@ enum Console {
 }
 
 fn main() -> Result<()> {
-    victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
     let cli = Cli::parse();
+    // Before logging and before the runtime creates any worker threads.
+    macca::configure(cli.profile, cli.storage_root.as_deref())?;
+    victory_core::logging::init("info");
     match cli.command {
+        Command::Doctor => macca::doctor(),
         Command::Inspect {
             file,
             imports,
