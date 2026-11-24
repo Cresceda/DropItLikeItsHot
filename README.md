@@ -1,3 +1,9 @@
+> **DropItLikeItsHot** is based on [victory-gta6](https://github.com/fxceless/victory-gta6) by fxceless,
+> itself a fork of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, licensed
+> GPL-3.0-or-later (see `LICENSE`); their full history is kept below. This repository's earlier line,
+> based on [XCL](https://github.com/ivall/xcl) (GPL-2.0-only), is kept unchanged on the `xcl` branch and
+> is not mixed into this one. No game files are included.
+
 # victory-gta6
 
 A work-in-progress fork of [VIctory](https://github.com/Marvisak/VIctory), the
