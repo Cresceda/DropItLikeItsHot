@@ -1,0 +1,586 @@
+From bf4e37ed9b7c296d4fce59f27ab8eb77de441a94 Mon Sep 17 00:00:00 2001
+From: OpenBot <335604065+openbotgit[bot]@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 03:47:24 -0300
+Subject: [PATCH 1/2] GPU: take back the dynamic descriptor slots of lists that
+ ran when a heap runs short
+
+A list keeps the dynamic slots its draws took until the title resets it.
+Every submission is waited for, so once a list has run the GPU no longer
+reads them, but a capped view heap (NVIDIA: 1,000,000 slots, 65,536 of them
+dynamic) is full within seconds of the world and every later table is
+refused: the draw or dispatch is dropped (#336 drops it instead of reading
+the title's slots).
+
+When `HostHeap::dynamic` has no room, `State::take_dynamic` now takes back
+the slots of the oldest list that already ran (`descriptor::lease`), one
+list at a time, and retries. That list is marked lost; submitting it again
+without a reset is refused (its draws are dropped, as a table that could not
+be made already drops one) and it works again once the title resets it. A
+list is not taken back while it runs: `start` and `reclaim` share one lock.
+Nothing changes while the heap has room.
+
+Co-authored-by: OpenBot <335604065+openbotgit[bot]@users.noreply.github.com>
+---
+ crates/victory-gpu/src/descriptor.rs       |   2 +
+ crates/victory-gpu/src/descriptor/lease.rs | 199 +++++++++++++++++++++
+ crates/victory-gpu/src/draw.rs             | 143 ++++++++++++++-
+ crates/victory-gpu/src/list.rs             |  27 +++
+ crates/victory-gpu/src/queue.rs            |  18 ++
+ 5 files changed, 382 insertions(+), 7 deletions(-)
+ create mode 100644 crates/victory-gpu/src/descriptor/lease.rs
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 20b33fbe0..abd038be1 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
+ 
+ #[cfg(windows)]
+ pub(crate) mod host;
++#[cfg(windows)]
++pub(crate) mod lease;
+ 
+ const HEAP_IIDS: [Iid; 4] = [
+     guid(
+diff --git a/crates/victory-gpu/src/descriptor/lease.rs b/crates/victory-gpu/src/descriptor/lease.rs
+new file mode 100644
+index 000000000..deb8f39f6
+--- /dev/null
++++ b/crates/victory-gpu/src/descriptor/lease.rs
+@@ -0,0 +1,199 @@
++//! The dynamic descriptor slots a list holds, and giving back those of lists
++//! that already ran when a heap runs short.
++//!
++//! A list keeps the dynamic slots its draws took until the title resets it
++//! (see `draw::State`). Every submission is waited for, so once a list has
++//! run the GPU no longer reads its slots; only submitting the same list a
++//! second time, without a reset, would read them again. When a heap has no
++//! room for a table, a draw would be dropped. Instead the slots of the
++//! oldest list that already ran are taken back and that list is marked lost:
++//! submitting it again is refused (the same as a draw whose table could not
++//! be made), and it works again once the title resets it.
++//!
++//! shortcut: a list is taken back whole, oldest first, and only when
++//! something would otherwise be dropped; the title's frames in flight decide
++//! how much that frees.
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++
++/// Dynamic slots: the title heap they belong to (its address), the first
++/// and the count.
++pub(crate) type Range = (usize, u32, u32);
++
++/// The slots one list holds.
++#[derive(Default)]
++pub(crate) struct Lease {
++    ranges: Mutex<Vec<Range>>,
++    /// The slots were taken back after the list ran.
++    lost: AtomicBool,
++}
++
++/// The leases of lists that ran, oldest first, and that still hold slots.
++/// Its lock also orders [`Lease::start`] against [`reclaim`], so a list is
++/// never taken back while it runs.
++static FINISHED: Mutex<VecDeque<Arc<Lease>>> = Mutex::new(VecDeque::new());
++
++fn finished_queue() -> std::sync::MutexGuard<'static, VecDeque<Arc<Lease>>> {
++    FINISHED.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++impl Lease {
++    /// Records a range the list took.
++    pub(crate) fn add(&self, heap: usize, first: u32, n: u32) {
++        self.ranges
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push((heap, first, n));
++    }
++
++    /// Everything the list still holds, to give back (the list is reset or
++    /// released). Empty if the slots were taken back already.
++    pub(crate) fn take(&self) -> Vec<Range> {
++        std::mem::take(&mut *self.ranges.lock().unwrap_or_else(|e| e.into_inner()))
++    }
++
++    /// Whether the slots were taken back after the list ran.
++    pub(crate) fn is_lost(&self) -> bool {
++        self.lost.load(Ordering::Acquire)
++    }
++
++    fn holds(&self, heap: usize) -> bool {
++        self.ranges
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .iter()
++            .any(|r| r.0 == heap)
++    }
++
++    /// Before the list is submitted: false if its slots were taken back
++    /// (it must not run); else it cannot be taken back until
++    /// [`Lease::finish`].
++    pub(crate) fn start(self: &Arc<Self>) -> bool {
++        let mut queue = finished_queue();
++        if self.is_lost() {
++            return false;
++        }
++        queue.retain(|l| !Arc::ptr_eq(l, self));
++        true
++    }
++
++    /// After the list ran: its slots may be taken back if a heap runs short.
++    pub(crate) fn finish(self: &Arc<Self>) {
++        if self.is_lost()
++            || self
++                .ranges
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .is_empty()
++        {
++            return;
++        }
++        let mut queue = finished_queue();
++        queue.retain(|l| !Arc::ptr_eq(l, self));
++        queue.push_back(self.clone());
++        // Lists that were reset hold nothing and only take room here.
++        if queue.len() > 4096 {
++            queue.retain(|l| {
++                !l.ranges
++                    .lock()
++                    .unwrap_or_else(|e| e.into_inner())
++                    .is_empty()
++            });
++        }
++    }
++}
++
++/// Takes back the slots of the oldest list that ran and holds some in `heap`,
++/// handing each of its ranges to `release`. False if there is none.
++pub(crate) fn reclaim(heap: usize, mut release: impl FnMut(Range)) -> bool {
++    let ranges = {
++        let mut queue = finished_queue();
++        let Some(at) = queue.iter().position(|l| l.holds(heap)) else {
++            return false;
++        };
++        let lease = queue.remove(at).expect("a position of the queue");
++        lease.lost.store(true, Ordering::Release);
++        lease.take()
++    };
++    for range in ranges {
++        release(range);
++    }
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn lease(heap: usize, ranges: &[(u32, u32)]) -> Arc<Lease> {
++        let lease = Arc::new(Lease::default());
++        for &(first, n) in ranges {
++            lease.add(heap, first, n);
++        }
++        lease
++    }
++
++    /// Oldest first, only leases holding slots of the heap, each once.
++    #[test]
++    fn the_oldest_list_that_ran_is_taken_back_first() {
++        let heap = 0x1000_0001;
++        let (a, b) = (lease(heap, &[(10, 4), (20, 2)]), lease(heap, &[(30, 8)]));
++        let elsewhere = lease(0x1000_0002, &[(0, 1)]);
++        for l in [&a, &elsewhere, &b] {
++            l.finish();
++        }
++        let mut given = Vec::new();
++        assert!(reclaim(heap, |r| given.push(r)));
++        assert_eq!(given, [(heap, 10, 4), (heap, 20, 2)]);
++        assert!(a.is_lost() && !b.is_lost() && !elsewhere.is_lost());
++        // Taken back: giving back when the list is reset releases nothing more.
++        assert!(a.take().is_empty());
++        given.clear();
++        assert!(reclaim(heap, |r| given.push(r)));
++        assert_eq!(given, [(heap, 30, 8)]);
++        assert!(!reclaim(heap, |_| panic!("nothing is left in this heap")));
++        assert!(!elsewhere.is_lost());
++        // Clean up the other heap's entry for the other tests.
++        assert!(reclaim(0x1000_0002, |_| {}));
++    }
++
++    /// A list that has not finished, or that runs again, is not taken back,
++    /// and one that was taken back must not run.
++    #[test]
++    fn a_running_list_is_kept_and_a_lost_one_is_refused() {
++        let heap = 0x1000_0003;
++        let l = lease(heap, &[(1, 1)]);
++        assert!(!reclaim(heap, |_| panic!("it has not run")));
++        l.finish();
++        // Submitted again: it is not takeable while it runs.
++        assert!(l.start());
++        assert!(!reclaim(heap, |_| panic!("it is running")));
++        l.finish();
++        assert!(reclaim(heap, |_| {}));
++        assert!(l.is_lost());
++        assert!(!l.start(), "a list that lost its slots is refused");
++        // A lost list is not queued again.
++        l.finish();
++        assert!(!reclaim(heap, |_| panic!("it holds nothing")));
++    }
++
++    /// Finishing twice queues once; a list that was reset holds nothing and
++    /// is passed over.
++    #[test]
++    fn finishing_twice_queues_once_and_reset_lists_are_skipped() {
++        let heap = 0x1000_0004;
++        let (reset, kept) = (lease(heap, &[(5, 5)]), lease(heap, &[(50, 5)]));
++        reset.finish();
++        reset.finish();
++        kept.finish();
++        // The title resets the first: it gives its slots back itself.
++        assert_eq!(reset.take(), [(heap, 5, 5)]);
++        let mut given = Vec::new();
++        assert!(reclaim(heap, |r| given.push(r)));
++        assert_eq!(given, [(heap, 50, 5)]);
++        assert!(!reset.is_lost() && kept.is_lost());
++        assert!(!reclaim(heap, |_| panic!("one entry was kept, once")));
++    }
++}
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index d2537cc4a..c10eceaf8 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -74,16 +74,17 @@ pub(crate) struct State {
+     /// Tables made afresh in this list: (table, what it holds) → first
+     /// dynamic slot.
+     fresh_tables: std::collections::HashMap<(u64, u64), u32>,
+-    /// The dynamic slots the list holds: title heap, first, count; given
+-    /// back when the list is reset or released.
+-    dynamic: Vec<(usize, u32, u32)>,
++    /// The dynamic slots the list holds (title heap, first, count), given
++    /// back when the list is reset or released, or earlier when a heap runs
++    /// short after the list ran (see [`crate::descriptor::lease`]).
++    lease: std::sync::Arc<crate::descriptor::lease::Lease>,
+     /// A fresh table of the stage being bound could not be made.
+     table_failed: bool,
+ }
+ 
+ impl Drop for State {
+     fn drop(&mut self) {
+-        for &(heap, first, n) in &self.dynamic {
++        for (heap, first, n) in self.lease.take() {
+             crate::descriptor::release_dynamic(heap, first, n);
+         }
+     }
+@@ -172,6 +173,44 @@ impl State {
+         self.pipeline = pipeline as usize;
+     }
+ 
++    /// The list's slots, to start and finish its submissions.
++    pub(crate) fn lease(&self) -> &std::sync::Arc<crate::descriptor::lease::Lease> {
++        &self.lease
++    }
++
++    /// `n` consecutive dynamic slots of `host` (the host heap of the title
++    /// heap at address `key`), held by this list. When the heap has no room,
++    /// the slots of the oldest list that already ran are taken back first,
++    /// one list at a time, instead of dropping the draw.
++    fn take_dynamic(
++        &mut self,
++        host: &crate::descriptor::host::HostHeap,
++        key: usize,
++        n: u32,
++    ) -> Option<u32> {
++        let mut reclaimed = false;
++        loop {
++            if let Some(first) = host.dynamic(n) {
++                self.lease.add(key, first, n);
++                return Some(first);
++            }
++            let more = crate::descriptor::lease::reclaim(key, |(heap, first, n)| {
++                if heap == key {
++                    host.release(first, n);
++                } else {
++                    crate::descriptor::release_dynamic(heap, first, n);
++                }
++            });
++            if !more {
++                return None;
++            }
++            if !reclaimed {
++                reclaimed = true;
++                once!("dynamic descriptor slots of lists that already ran are taken back");
++            }
++        }
++    }
++
+     /// The title's topology; console-only ones become host lists (see
+     /// [`crate::primitive`]).
+     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+@@ -723,7 +762,7 @@ impl State {
+                 made.push((slot, first * 32));
+                 continue;
+             }
+-            let Some(first) = host.dynamic(n) else {
++            let Some(first) = self.take_dynamic(host, std::ptr::from_ref(heap) as usize, n) else {
+                 // Without its fresh table the shader would read the title's
+                 // slots, which for constant buffer tables hold no constant
+                 // view: a texture or null descriptor read as a buffer gives
+@@ -733,8 +772,6 @@ impl State {
+                 continue;
+             };
+             self.fresh_tables.insert(key, first);
+-            self.dynamic
+-                .push((std::ptr::from_ref(heap) as usize, first, n));
+             // The whole range: a shader may index past the entries its
+             // used-resource list names (descriptor arrays).
+             for k in 0..n {
+@@ -1215,3 +1252,95 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+     // SAFETY: an open list.
+     unsafe { list.list.OMSetStencilRef(reference) };
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::descriptor::host::HostHeap;
++
++    /// The dynamic slots of an empty heap (and the heap left empty).
++    fn capacity(heap: &HostHeap) -> u32 {
++        let mut n = 0;
++        while heap.dynamic(1).is_some() {
++            n += 1;
++        }
++        heap.release(heap.count(), n);
++        n
++    }
++
++    /// A heap with no room takes back the slots of a list that already ran,
++    /// not of one that has not, and the list that lost them is refused.
++    #[test]
++    fn a_full_heap_takes_back_the_slots_of_a_list_that_ran() {
++        let Some(heap) = HostHeap::new(false, 4) else {
++            return; // no host GPU
++        };
++        let key = 0x2000_0001;
++        let total = capacity(&heap);
++        let chunk = 1000;
++        let mut ran = State::default();
++        let mut taken = 0;
++        while ran.take_dynamic(&heap, key, chunk).is_some() {
++            taken += chunk;
++        }
++        assert!(taken >= total - chunk, "the list filled the heap");
++        // Nothing has run yet: nothing is given back and the draw is dropped.
++        let mut other = State::default();
++        assert_eq!(other.take_dynamic(&heap, key, chunk), None);
++        assert!(!ran.lease().is_lost());
++        // The list ran: its slots serve the next list, once.
++        assert!(ran.lease().start());
++        ran.lease().finish();
++        assert!(other.take_dynamic(&heap, key, chunk).is_some());
++        assert!(ran.lease().is_lost());
++        assert!(
++            !ran.lease().start(),
++            "a list that lost its slots must not run"
++        );
++        // Everything of the first list is free again except what the other
++        // list now holds, and nothing was given back twice.
++        assert!(ran.lease().take().is_empty());
++        assert_eq!(capacity_left(&heap), total - chunk);
++        // Another request finds no finished list left and is dropped.
++        let mut third = State::default();
++        assert_eq!(third.take_dynamic(&heap, key, total), None);
++    }
++
++    /// Free slots of the heap now (taken and released again).
++    fn capacity_left(heap: &HostHeap) -> u32 {
++        capacity(heap)
++    }
++
++    /// A list that is running when another needs room keeps its slots; a
++    /// list reset by the title gives back its own and is not taken twice.
++    #[test]
++    fn a_running_or_reset_list_is_not_taken_back() {
++        let Some(heap) = HostHeap::new(false, 4) else {
++            return; // no host GPU
++        };
++        let key = 0x2000_0002;
++        let total = capacity(&heap);
++        let mut running = State::default();
++        let first = running.take_dynamic(&heap, key, total).unwrap();
++        assert_eq!(first, heap.count());
++        running.lease().finish();
++        // Submitted again: it is running and cannot be taken back.
++        assert!(running.lease().start());
++        let mut other = State::default();
++        assert_eq!(other.take_dynamic(&heap, key, 1), None);
++        assert!(!running.lease().is_lost());
++        // It ran: now it can, whole.
++        running.lease().finish();
++        assert_eq!(other.take_dynamic(&heap, key, 1), Some(heap.count()));
++        assert!(running.lease().is_lost());
++        // A lease reset by the title (its slots taken, as `Drop` does) is
++        // skipped: nothing is held, so nothing is taken back.
++        let mut reset = State::default();
++        assert!(reset.take_dynamic(&heap, key, 1).is_some());
++        reset.lease().finish();
++        assert_eq!(reset.lease().take().len(), 1);
++        let mut last = State::default();
++        assert_eq!(last.take_dynamic(&heap, key, total), None);
++        assert!(!reset.lease().is_lost());
++    }
++}
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 7adb4e4f6..271a62109 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -133,6 +133,33 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
+     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+ }
+ 
++/// The dynamic descriptor slots of a title list, if there is a host GPU.
++#[cfg(windows)]
++fn lease(this: This) -> Option<std::sync::Arc<crate::descriptor::lease::Lease>> {
++    host_list(this)?;
++    // SAFETY: the title passes one of our lists.
++    let state = unsafe { &(*this.cast::<List>()).state };
++    let state = state.lock().unwrap_or_else(|e| e.into_inner());
++    Some(state.lease().clone())
++}
++
++/// Before a list is submitted: false if the slots of its tables were taken
++/// back after an earlier submission (a heap ran short, see
++/// [`crate::descriptor::lease`]); it must not run again until it is reset.
++/// Until [`finished`] its slots cannot be taken back.
++#[cfg(windows)]
++pub(crate) fn may_run(this: This) -> bool {
++    lease(this).is_none_or(|lease| lease.start())
++}
++
++/// After a list ran: its slots may be taken back if a heap runs short.
++#[cfg(windows)]
++pub(crate) fn finished(this: This) {
++    if let Some(lease) = lease(this) {
++        lease.finish();
++    }
++}
++
+ /// The host list behind a title list, if there is a host GPU.
+ #[cfg(windows)]
+ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 5992fad25..3188c1a74 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -119,11 +119,29 @@ extern "system" fn execute(_: This, count: u32, lists: *const This) {
+     if let Some(host) = crate::host::host() {
+         // SAFETY: the title passes `count` lists.
+         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
++        let mut skipped = 0;
+         let host_lists: Vec<_> = lists
+             .iter()
++            .filter(|&&l| {
++                let may = crate::list::may_run(l);
++                skipped += usize::from(!may);
++                may
++            })
+             .filter_map(|&l| crate::list::host_list(l))
+             .collect();
++        if skipped > 0 {
++            static LOST: AtomicBool = AtomicBool::new(false);
++            if !LOST.swap(true, Ordering::Relaxed) {
++                tracing::warn!(
++                    skipped,
++                    "lists submitted again after their dynamic descriptor slots were taken back are not run"
++                );
++            }
++        }
+         host.execute(&host_lists);
++        for &l in lists {
++            crate::list::finished(l);
++        }
+         return;
+     }
+     static ONCE: AtomicBool = AtomicBool::new(false);
+
+From 3eb8bd287e949fb80d7d50233897474c4cfe6c70 Mon Sep 17 00:00:00 2001
+From: iurysf <iury_sf@hotmail.com>
+Date: Tue, 24 Nov 2026 09:22:31 -0300
+Subject: [PATCH 2/2] GPU: name a list's lease `dynamic` and give it `push`, so
+ code written for the slot list compiles
+
+A list's dynamic slots were a `Vec` field named `dynamic` that callers
+pushed `(heap, first, n)` onto. The lease replaced it; keep the old name
+and let `Lease::push` take the same tuple, so a change that still does
+`self.dynamic.push((heap, first, 1))` (the root SRV one-view tables of
+#493) merges and builds without edits. `Lease::add` now calls `push`.
+
+Co-authored-by: OpenBot <335604065+openbotgit[bot]@users.noreply.github.com>
+---
+ crates/victory-gpu/src/descriptor/lease.rs | 8 +++++++-
+ crates/victory-gpu/src/draw.rs             | 8 ++++----
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/lease.rs b/crates/victory-gpu/src/descriptor/lease.rs
+index deb8f39f6..4ce082d2c 100644
+--- a/crates/victory-gpu/src/descriptor/lease.rs
++++ b/crates/victory-gpu/src/descriptor/lease.rs
+@@ -42,10 +42,16 @@ fn finished_queue() -> std::sync::MutexGuard<'static, VecDeque<Arc<Lease>>> {
+ impl Lease {
+     /// Records a range the list took.
+     pub(crate) fn add(&self, heap: usize, first: u32, n: u32) {
++        self.push((heap, first, n));
++    }
++
++    /// As [`Lease::add`], for a range as a tuple: a list's `dynamic` slots
++    /// were a `Vec` of them, and code written for that still compiles.
++    pub(crate) fn push(&self, range: Range) {
+         self.ranges
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+-            .push((heap, first, n));
++            .push(range);
+     }
+ 
+     /// Everything the list still holds, to give back (the list is reset or
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index c10eceaf8..992b727a4 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -77,14 +77,14 @@ pub(crate) struct State {
+     /// The dynamic slots the list holds (title heap, first, count), given
+     /// back when the list is reset or released, or earlier when a heap runs
+     /// short after the list ran (see [`crate::descriptor::lease`]).
+-    lease: std::sync::Arc<crate::descriptor::lease::Lease>,
++    dynamic: std::sync::Arc<crate::descriptor::lease::Lease>,
+     /// A fresh table of the stage being bound could not be made.
+     table_failed: bool,
+ }
+ 
+ impl Drop for State {
+     fn drop(&mut self) {
+-        for (heap, first, n) in self.lease.take() {
++        for (heap, first, n) in self.dynamic.take() {
+             crate::descriptor::release_dynamic(heap, first, n);
+         }
+     }
+@@ -175,7 +175,7 @@ impl State {
+ 
+     /// The list's slots, to start and finish its submissions.
+     pub(crate) fn lease(&self) -> &std::sync::Arc<crate::descriptor::lease::Lease> {
+-        &self.lease
++        &self.dynamic
+     }
+ 
+     /// `n` consecutive dynamic slots of `host` (the host heap of the title
+@@ -191,7 +191,7 @@ impl State {
+         let mut reclaimed = false;
+         loop {
+             if let Some(first) = host.dynamic(n) {
+-                self.lease.add(key, first, n);
++                self.dynamic.add(key, first, n);
+                 return Some(first);
+             }
+             let more = crate::descriptor::lease::reclaim(key, |(heap, first, n)| {

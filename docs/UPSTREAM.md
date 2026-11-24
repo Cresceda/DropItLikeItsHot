@@ -102,3 +102,34 @@ MACCA's queue now keeps FIFO order within first-use work. A repeated draw can
 promote speculative work once, but cannot repeatedly move an already urgent
 pipeline in front of older urgent work. A first request is remembered for early
 compilation even if that frame's wait budget expires before it completes.
+
+
+## Scene shader and descriptor follow-up
+
+The original patches below retain their author and commit headers. #1451
+provides mixed flat/interpolated input rows and copied/zero barycentrics;
+#442 adds direct barycentric reads, adapted to share #1451's input registry
+and MACCA's target-aware emitter. #632 adds byte/half LDS access. #1446 binds
+the initial list pipeline; #1444 compares resolved host heap identities.
+#688 reclaims completed lists' descriptor leases under pressure, retaining
+the resubmission guard and lease name compatibility. #1420 contributes only
+its final commit over the previously integrated #1407: uniform-loop mask
+joins. #1423 adds lazy bitwise non-active masks, retaining MACCA's existing
+console-flow and outside-lane branches. #1412 contributes structure analysis
+and its regression test; its duplicate VALU test harness is not imported.
+#383 contributes only scalar-load descriptor-data classification and raw SRV
+sizing; its LDS/image stack is not imported over the selected #632/#136 code.
+Test helpers retain the existing thread-count and host-wave capability paths.
+
+| PR | Archived patch SHA-256 |
+|---|---|
+| [#1451](https://github.com/Marvisak/VIctory/pull/1451) | `bee06c58c5e9fb86ae4fbe785c28dd83f23b46814118e94a85e410a2847260be` |
+| [#442](https://github.com/Marvisak/VIctory/pull/442) | `991bf04a907b3f2ba38dc493e10a95fac108704bc68ab3983c579263deeaf58d` |
+| [#632](https://github.com/Marvisak/VIctory/pull/632) | `bdede5e4b2e5ad34f0ec32f26c8c9d0f16124d4a7fd6db1a101c44c402ef9f93` |
+| [#1446](https://github.com/Marvisak/VIctory/pull/1446) | `493b1b300079d4c0245f25fd461109f64682fc38f988002c7e4934ec120918f5` |
+| [#1444](https://github.com/Marvisak/VIctory/pull/1444) | `49f0b3f87a9ba0f1b8381bd0c7da36fc65e5b5b4cf6a142d75c0732d2099fa40` |
+| [#688](https://github.com/Marvisak/VIctory/pull/688) | `713f0ab36feaf2fc826f51775fd9e06b755351be80580d886573ec749ffe7fe1` |
+| [#1420](https://github.com/Marvisak/VIctory/pull/1420) | `1fc5ed5942095699450f94ce3e0ed271cf9a8058bdc6f2687596619266d4d7a7` |
+| [#1423](https://github.com/Marvisak/VIctory/pull/1423) | `894493262c40c86a169013dd8209e19f59bb963ce7116f29be101753903877a8` |
+| [#1412](https://github.com/Marvisak/VIctory/pull/1412) | `7a8cf2ec8aaea88c77f7d0eff4747527d862d294555ec7114b4eeea004ef69dd` |
+| [#383](https://github.com/Marvisak/VIctory/pull/383) | `20859225a4292a141d0cae410d35f21c2e2b3945ddeff5e88609edcfde186915` |

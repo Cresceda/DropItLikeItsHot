@@ -1,0 +1,901 @@
+From 1d7bf9b0bdf3b445b6d13a6d920e7dd7e59a6dd1 Mon Sep 17 00:00:00 2001
+From: localshotgun <147739206+yourlocalshotgun@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:12:15 -0500
+Subject: [PATCH 1/2] Shader: pack a16 image addresses as the hardware does;
+ image_sample_d_cl
+
+With a16 the address VGPRs were read as one run of 16-bit pairs. The
+hardware (and image_addr_dwords, which counts them) gives each extra word
+(texel offsets, bias, comparison value) a whole VGPR, pads each direction
+of an odd number of gradients to whole VGPRs and begins the coordinates
+in a new VGPR. image_address_place now places each address that way, so
+a16 biased samples translate (the bias is the f16 in its word's low half)
+and a16 gathers with an offset word read their coordinates from the right
+VGPR.
+
+image_sample_d_cl lowers to sampleGrad with the clamp that follows the
+coordinates.
+
+In a census of the title's shaders these stopped 108 ("a biased image
+sample with 16-bit coordinates") and 27 (image_sample_d_cl) programs.
+---
+ crates/victory-shader/src/emit/lower.rs | 127 ++++++++++++++++++++----
+ 1 file changed, 107 insertions(+), 20 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index ca5e8988a..1b0771aae 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5239,9 +5239,6 @@ impl<'a> Lower<'a> {
+             return Err("an image access with tfe or lwe");
+         }
+         let name = inst.name();
+-        if *a16 && name.starts_with("image_sample_b") {
+-            return Err("a biased image sample with 16-bit coordinates");
+-        }
+         // A load or sample with no channel enabled returns the first.
+         let dmask = if *dmask == 0 { &1 } else { dmask };
+         let site = (b, i);
+@@ -5270,18 +5267,35 @@ impl<'a> Lower<'a> {
+                 regs.extend((0..dwords).map(|k| reg + k));
+             }
+         }
+-        // With a16, two 16-bit components per VGPR, low half first.
++        // The address layout of a sample or gather: extra words (texel
++        // offsets, bias, comparison value) first, then explicit gradients
++        // (x then y), then the coordinates and a level or clamp.
++        let sampling = name.starts_with("image_sample") || name.starts_with("image_gather");
++        let extras = if sampling {
++            usize::from(name.ends_with("_o"))
++                + usize::from(name == "image_sample_b")
++                + usize::from(
++                    name.starts_with("image_sample_c") || name.starts_with("image_gather4_c"),
++                )
++        } else {
++            0
++        };
++        let spatial = coords - usize::from(kind == 6 || kind == 7);
++        let grads = if name.starts_with("image_sample_d") {
++            2 * spatial
++        } else {
++            0
++        };
+         let addr_val = |l: &mut Self, k: usize| -> Result<V, Why> {
+-            let r = *regs
+-                .get(if *a16 { k / 2 } else { k })
+-                .ok_or("an image address")?;
++            let (dword, half) = image_address_place(k, extras, grads, *a16);
++            let r = *regs.get(dword).ok_or("an image address")?;
+             let v = inst.read(Reg::V(r)).ok_or("an image address")?;
+             let x = l.i32_of(v)?;
+-            if !*a16 {
++            let Some(half) = half else {
+                 return Ok(x);
+-            }
++            };
+             let c = l.cur;
+-            let (sh, mask) = (l.s.m.i32(16 * (k as u32 % 2)), l.s.m.i32(0xFFFF));
++            let (sh, mask) = (l.s.m.i32(16 * half), l.s.m.i32(0xFFFF));
+             let x = l.s.m.bin(c, Bin::LShr, x, sh);
+             Ok(l.s.m.bin(c, Bin::And, x, mask))
+         };
+@@ -5429,7 +5443,7 @@ impl<'a> Lower<'a> {
+             "image_sample_lz" | "image_sample_l" => (62, true),
+             "image_sample_b" => (61, true),
+             "image_sample_c_lz" => (65, true),
+-            "image_sample_d" => (63, true),
++            "image_sample_d" | "image_sample_d_cl" => (63, true),
+             "image_get_lod" if self.s.pixel => (81, true),
+             // Implicit derivatives: pixel shaders only.
+             "image_sample_c" if self.s.pixel => (64, true),
+@@ -5494,12 +5508,9 @@ impl<'a> Lower<'a> {
+             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
+             // signed (programmable offsets: gathers only).
+             let offset_word = name.ends_with("_o");
+-            let first =
+-                usize::from(offset_word) + usize::from(name == "image_sample_b") + usize::from(cmp);
+-            // Coordinates the size divides (not the array slice); explicit
+-            // gradients (x then y) come before the coordinates.
+-            let spatial = coords - usize::from(kind == 6 || kind == 7);
+-            let grads = if op == 63 { 2 * spatial } else { 0 };
++            // The extra words and gradients, as laid out above.
++            let first = extras;
++            debug_assert_eq!(grads, if op == 63 { 2 * spatial } else { 0 });
+             let mut cs = vec![fu; 4];
+             // With a16, sampling coordinates and LOD are f16.
+             let to_float = |l: &mut Self, x: V| {
+@@ -5576,8 +5587,9 @@ impl<'a> Lower<'a> {
+                         .op(c, "sample.f32", Attr::ReadOnly, self.s.t.res_ret, 60, &args)
+                 }
+                 61 => {
++                    // With a16 the bias is an f16 in its word's low half.
+                     let bias = addr_val(self, 0)?;
+-                    let bias = self.as_float(bias);
++                    let bias = to_float(self, bias);
+                     args.extend(&os);
+                     args.extend([bias, fu]);
+                     self.s.op(
+@@ -5599,7 +5611,15 @@ impl<'a> Lower<'a> {
+                     }
+                     args.extend(&os);
+                     args.extend(g);
+-                    args.push(fu);
++                    // `_cl`: the level-of-detail clamp follows the
++                    // coordinates.
++                    let clamp = if name == "image_sample_d_cl" {
++                        let x = addr_val(self, first + grads + coords)?;
++                        to_float(self, x)
++                    } else {
++                        fu
++                    };
++                    args.push(clamp);
+                     self.s.op(
+                         c,
+                         "sampleGrad.f32",
+@@ -6557,9 +6577,76 @@ impl<'a> Lower<'a> {
+     }
+ }
+ 
++/// Where address `k` of an image instruction is: its VGPR among the
++/// address VGPRs and, with `a16`, which 16-bit half (`None`: the whole
++/// word). Addresses are numbered extra words (texel offsets, bias,
++/// comparison value) first, then `grads` explicit gradients (x then y),
++/// then the coordinates and a level or clamp. Without `a16` each is a VGPR.
++/// With it, as the hardware packs them (and `image_addr_dwords` counts):
++/// each extra word takes a whole VGPR (a 16-bit bias in its low half), the
++/// gradients pack in pairs with each direction of an odd count padded to
++/// whole VGPRs, and the coordinates begin a new VGPR.
++fn image_address_place(k: usize, extras: usize, grads: usize, a16: bool) -> (usize, Option<u32>) {
++    if !a16 || k < extras {
++        return (k, None);
++    }
++    let per = grads / 2;
++    let g = k - extras;
++    if g < grads {
++        let (group, within) = (g / per, g % per);
++        return (
++            extras + group * per.div_ceil(2) + within / 2,
++            Some(within as u32 % 2),
++        );
++    }
++    let r = g - grads;
++    (extras + 2 * per.div_ceil(2) + r / 2, Some(r as u32 % 2))
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::{Numeric, Parts, buffer_format, lower};
++    use super::{Numeric, Parts, buffer_format, image_address_place, lower};
++
++    #[test]
++    fn a16_image_addresses_pack_as_the_hardware_does() {
++        // 32-bit: one VGPR each, in order.
++        assert_eq!(image_address_place(3, 1, 4, false), (3, None));
++        // A biased 2D sample (or a gather with an offset word): the extra
++        // word alone in VGPR 0, then (u, v) in 1.
++        assert_eq!(image_address_place(0, 1, 0, true), (0, None));
++        assert_eq!(image_address_place(1, 1, 0, true), (1, Some(0)));
++        assert_eq!(image_address_place(2, 1, 0, true), (1, Some(1)));
++        // 2D gradients: (dx.x, dx.y) (dy.x, dy.y) (u, v) (clamp).
++        let at: Vec<_> = (0..7).map(|k| image_address_place(k, 0, 4, true)).collect();
++        assert_eq!(
++            at,
++            [
++                (0, Some(0)),
++                (0, Some(1)),
++                (1, Some(0)),
++                (1, Some(1)),
++                (2, Some(0)),
++                (2, Some(1)),
++                (3, Some(0)),
++            ]
++        );
++        // 3D gradients: each direction of three padded to two VGPRs.
++        let at: Vec<_> = (0..9).map(|k| image_address_place(k, 0, 6, true)).collect();
++        assert_eq!(
++            at,
++            [
++                (0, Some(0)),
++                (0, Some(1)),
++                (1, Some(0)),
++                (2, Some(0)),
++                (2, Some(1)),
++                (3, Some(0)),
++                (4, Some(0)),
++                (4, Some(1)),
++                (5, Some(0)),
++            ]
++        );
++    }
+     use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+     use crate::{io, ir, resource, structure};
+ 
+
+From b6af8b177e46e14b0ac9e372c287a8db63c83630 Mon Sep 17 00:00:00 2001
+From: localshotgun <147739206+yourlocalshotgun@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 21:48:47 -0500
+Subject: [PATCH 2/2] Shader: LDS bytes and halves, constant sample offsets,
+ descriptor-data reasons
+
+- ds_read_{u,i}{8,16}, ds_write_b{8,16} and their _d16/_d16_hi forms
+  read and write within their dword: reads shift and zero- or
+  sign-extend (d16 keeps the VGPR's other half), writes clear then set
+  their bits with two atomics so lanes writing other bytes of the same
+  dword keep theirs.
+- image_sample_o, image_sample_lz_o and image_sample_l_o pass a constant
+  offset word as the sample's immediate offsets (each 6-bit offset
+  within -8..7; a computed word or a wider offset stops the program with
+  its own reason). image_sample_l(_o) reads its level after the extra
+  words.
+- A buffer descriptor read as data and by s_buffer_load is sized from
+  its raw SRV. The other ways a scalar memory read as data stops now
+  have their own reasons, to tell apart the 573 programs a census of
+  the title stopped with "a scalar memory read as data".
+
+Tests: LDS byte/half reads and writes run on the hardware device (one
+wave with LDS takes the console's wave size, which WARP lacks); a new
+image_tests module samples a 4x4 texture on hardware and WARP with
+offsets, an a16 extra word, and gradients with a clamp.
+---
+ crates/victory-shader/src/emit/bitcode.rs     |  10 +
+ crates/victory-shader/src/emit/image_tests.rs | 298 ++++++++++++++++++
+ crates/victory-shader/src/emit/lower.rs       | 117 ++++++-
+ crates/victory-shader/src/emit/mod.rs         |   2 +
+ crates/victory-shader/src/emit/valu_tests.rs  | 107 ++++++-
+ 5 files changed, 524 insertions(+), 10 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/image_tests.rs
+
+diff --git a/crates/victory-shader/src/emit/bitcode.rs b/crates/victory-shader/src/emit/bitcode.rs
+index 8b555adb9..e7d209e72 100644
+--- a/crates/victory-shader/src/emit/bitcode.rs
++++ b/crates/victory-shader/src/emit/bitcode.rs
+@@ -260,6 +260,16 @@ impl Module {
+     pub fn int_const(&mut self, ty: Ty, v: i64) -> V {
+         self.constant(ty, Const::Int(v))
+     }
++
++    /// The value of an integer constant (`None`: not one).
++    pub fn int_value(&self, v: V) -> Option<i64> {
++        let V::Const(i) = v else { return None };
++        match self.consts.get(i as usize) {
++            Some((_, Const::Int(x))) => Some(*x),
++            _ => None,
++        }
++    }
++
+     pub fn i32(&mut self, v: u32) -> V {
+         let t = self.int(32);
+         self.int_const(t, i64::from(v as i32))
+diff --git a/crates/victory-shader/src/emit/image_tests.rs b/crates/victory-shader/src/emit/image_tests.rs
+new file mode 100644
+index 000000000..d556a66af
+--- /dev/null
++++ b/crates/victory-shader/src/emit/image_tests.rs
+@@ -0,0 +1,298 @@
++//! End-to-end tests of synthetic GFX10 image samples lowered to DXIL,
++//! validated by `dxil.dll` when present, and run on the host GPU and WARP:
++//! address layouts (a16 packing, gradients, clamps) and texel offsets.
++
++use windows::Win32::Graphics::Direct3D12::*;
++
++use super::host::{Dispatch, Host, Root, View};
++use super::{HostShader, lower, validator};
++use crate::native::{
++    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
++};
++use crate::{io, ir, resource, structure};
++
++const S_ENDPGM: u32 = 0xBF81_0000;
++/// Inline constant 0 as an operand.
++const ZERO: u16 = 128;
++/// A literal dword follows the instruction.
++const LITERAL: u16 = 255;
++
++/// SOP1 `s_mov_b32 sdst, src0`.
++const fn s_mov_b32(sdst: u8, src0: u16) -> u32 {
++    0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32 & 0xFF
++}
++
++/// SMEM `s_load_dword{x4,x8} s[dst:], s[base:base+1], offset` (`op` 2 or 3).
++const fn s_load(op: u32, dst: u8, base: u8, offset: u32) -> [u32; 2] {
++    [
++        0x3D << 26 | op << 18 | (dst as u32) << 6 | (base as u32 >> 1),
++        125 << 25 | offset,
++    ]
++}
++
++/// VOP1 `v_mov_b32 vdst, src0` (`src0`: 0..105 SGPR, 128.. inline, 256.. VGPR).
++const fn v_mov(vdst: u8, src0: u16) -> u32 {
++    0x7E00_0000 | (vdst as u32) << 17 | 0x01 << 9 | (src0 as u32 & 0x1FF)
++}
++
++/// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
++const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
++    [
++        0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
++        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
++    ]
++}
++
++/// MIMG `op v[vdata], v[vaddr:], s[16:23], s[24:27] dmask:0x1 dim:2D`.
++const fn mimg(op: u32, vdata: u8, vaddr: u8, a16: bool) -> [u32; 2] {
++    [
++        0x3C << 26 | op << 18 | 1 << 8 | 1 << 3,
++        vaddr as u32 | (vdata as u32) << 8 | (16 >> 2) << 16 | (24 >> 2) << 21 | (a16 as u32) << 30,
++    ]
++}
++
++const IMAGE_SAMPLE_D_CL: u32 = 0x23;
++const IMAGE_SAMPLE_L_O: u32 = 0x34;
++const IMAGE_SAMPLE_LZ_O: u32 = 0x37;
++
++/// A 1-thread compute program: root constants in `s0..s3`, the view table
++/// address in `s4`, the sampler table's in `s5`. It loads the UAV (view
++/// 0), the 2D texture (view 1) and sampler 0, sets the VGPRs `setup` lists
++/// ((VGPR, literal)), runs `sample` (its result in `v0`) and stores `v0`.
++fn build(setup: &[(u8, u32)], sample: [u32; 2]) -> HostShader {
++    let mut words = vec![
++        s_mov_b32(6, 4),
++        s_mov_b32(7, ZERO),
++        s_mov_b32(10, 5),
++        s_mov_b32(11, ZERO),
++    ];
++    words.extend(s_load(2, 12, 6, 0));
++    words.extend(s_load(3, 16, 6, 32));
++    words.extend(s_load(2, 24, 10, 0));
++    for &(v, x) in setup {
++        words.extend([v_mov(v, LITERAL), x]);
++    }
++    words.extend(sample);
++    words.extend(buffer_store_dword(0, 12, 0));
++    words.push(S_ENDPGM);
++
++    let table = |user_data, slot| RootParam {
++        root: RootType::Table,
++        table_offset_dwords: 0,
++        sgprs: 1,
++        base_register: 0,
++        user_data,
++        slot,
++    };
++    let used = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
++        kind,
++        root: RootType::Table,
++        table_offset_dwords,
++        lower_bound: 0,
++        stride: 0,
++        dwords,
++        user_data,
++        slot,
++    };
++    let native = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: false,
++        vgprs: 16,
++        layout: vec![
++            RootParam {
++                root: RootType::Constants,
++                table_offset_dwords: 0,
++                sgprs: 4,
++                base_register: 0,
++                user_data: 0,
++                slot: 0,
++            },
++            table(4, 1),
++            table(5, 2),
++        ],
++        used: vec![
++            used(ResourceType::Uav, 0, 4, 4, 1),
++            used(ResourceType::Srv, 8, 8, 4, 1),
++            used(ResourceType::Sampler, 0, 4, 5, 2),
++        ],
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 6 << 1, // 6 user SGPRs: s0..s5
++            threads: [1, 1, 1],
++        }),
++        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++    };
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let res = resource::track(&p, &native.layout, native.stage).expect("resource::track");
++    let io = io::raise(&p, &native).expect("io::raise");
++    let st = structure::structure(&p).expect("structure");
++    let lowered = lower::lower(&lower::Parts {
++        native: &native,
++        p: &p,
++        st: &st,
++        io: &io,
++        res: &res,
++        inputs: Vec::new(),
++        outputs: Vec::new(),
++        prims: Vec::new(),
++        mesh_stride: 0,
++    })
++    .expect("lower");
++    let shader = HostShader {
++        stage: HwStage::Cs,
++        dxil: lowered.dxil,
++        user_data: lowered.user_data,
++        samplers: lowered.samplers,
++        static_samplers: Vec::new(),
++        root_cbvs: lowered.root_cbvs,
++        root_srvs: lowered.root_srvs,
++    };
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        let mut copy = shader.dxil.clone();
++        v.validate(&mut copy).expect("DXIL validation failed");
++    }
++    shader
++}
++
++/// A 4×4 texture whose texel (x, y) is `10 y + x` in every channel.
++fn texels() -> Vec<[f32; 4]> {
++    (0..16)
++        .map(|i| [(10 * (i / 4) + i % 4) as f32; 4])
++        .collect()
++}
++
++/// Runs `shader` on each SM 6.6 device, point sampling with clamping;
++/// returns the stored value per device.
++fn run(shader: &HostShader) -> Vec<(&'static str, f32)> {
++    let texels = texels();
++    let sampler = D3D12_SAMPLER_DESC {
++        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
++        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        MaxAnisotropy: 1,
++        MaxLOD: f32::MAX,
++        ..Default::default()
++    };
++    let mut out = Vec::new();
++    for (label, warp) in [("hardware", false), ("warp", true)] {
++        let Ok(host) = Host::new(warp) else {
++            eprintln!("no SM 6.6 {label} device; skipped");
++            continue;
++        };
++        let (root, pso) = host
++            .compute_pipeline(shader)
++            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
++        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++        for u in &shader.user_data {
++            ud[u.index as usize] = match (u.root, u.slot) {
++                (RootType::Constants, 0) => 0,
++                // Both tables start at their heap's first entry.
++                (RootType::Table, 1 | 2) => 0,
++                other => panic!("unexpected user data {other:?}"),
++            };
++        }
++        let result = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![(0, Root::Constants(ud))],
++                    views: &[View::RawUav(1), View::Texture(4, 4, &texels)],
++                    samplers: &[sampler],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
++        out.push((label, f32::from_bits(result[0][0])));
++    }
++    assert!(!out.is_empty(), "no SM 6.6 device available");
++    out
++}
++
++/// The centre of texel `n` of 4 in normalized coordinates.
++fn centre(n: u32) -> f32 {
++    (n as f32 + 0.5) / 4.0
++}
++
++/// `x` as f16 bits (normal values with at most 10 fraction bits).
++fn f16(x: f32) -> u32 {
++    if x == 0.0 {
++        return 0;
++    }
++    let bits = x.to_bits();
++    let exp = (bits >> 23 & 0xFF) + 15 - 127;
++    exp << 10 | (bits >> 13 & 0x3FF)
++}
++
++// Compute programs here take explicit levels: implicit derivatives
++// (image_sample, _b, _o) are pixel-only in the translation.
++
++#[test]
++fn a_level_zero_sample_with_a_constant_offset_reads_the_offset_texel() {
++    // image_sample_lz_o v0, v[3:5]: offset word (x +1, y +2), u, v.
++    let shader = build(
++        &[
++            (3, 1 | 2 << 8),
++            (4, centre(1).to_bits()),
++            (5, centre(0).to_bits()),
++        ],
++        mimg(IMAGE_SAMPLE_LZ_O, 0, 3, false),
++    );
++    for (backend, got) in run(&shader) {
++        assert_eq!(got, 22.0, "{backend}: texel (1, 0) offset by (1, 2)");
++    }
++}
++
++#[test]
++fn a_level_sample_with_an_offset_reads_its_level_after_the_coordinates() {
++    // image_sample_l_o v0, v[3:6]: offset word (x -1), u, v, lod 0.
++    let shader = build(
++        &[
++            (3, 0x3F),
++            (4, centre(2).to_bits()),
++            (5, centre(3).to_bits()),
++            (6, 0),
++        ],
++        mimg(IMAGE_SAMPLE_L_O, 0, 3, false),
++    );
++    for (backend, got) in run(&shader) {
++        assert_eq!(got, 31.0, "{backend}: texel (2, 3) offset by (-1, 0)");
++    }
++}
++
++#[test]
++fn an_a16_sample_reads_its_coordinates_after_the_extra_word() {
++    // image_sample_l_o v0, v[3:5] a16: the offset word (y -1) alone in v3,
++    // (u, v) as f16 halves of v4, the level (0) in v5's low half.
++    let shader = build(
++        &[
++            (3, 0x3F << 8),
++            (4, f16(centre(3)) | f16(centre(2)) << 16),
++            (5, 0),
++        ],
++        mimg(IMAGE_SAMPLE_L_O, 0, 3, true),
++    );
++    for (backend, got) in run(&shader) {
++        assert_eq!(got, 13.0, "{backend}: texel (3, 2) offset by (0, -1)");
++    }
++}
++
++#[test]
++fn a_gradient_sample_with_a_clamp_reads_the_coordinates_after_the_gradients() {
++    // image_sample_d_cl v0, v[3:9]: dx (2), dy (2), u, v, clamp.
++    let shader = build(
++        &[
++            (3, 0),
++            (4, 0),
++            (5, 0),
++            (6, 0),
++            (7, centre(1).to_bits()),
++            (8, centre(2).to_bits()),
++            (9, 0),
++        ],
++        mimg(IMAGE_SAMPLE_D_CL, 0, 3, false),
++    );
++    for (backend, got) in run(&shader) {
++        assert_eq!(got, 21.0, "{backend}: texel (1, 2)");
++    }
++}
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 1b0771aae..dfcfdf0b6 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -2095,6 +2095,77 @@ impl<'a> Lower<'a> {
+                 (u32::from(*offset1) * scale, w),
+             ]
+         };
++        // Bytes and halves: (bits, signed) of `ds_read_{u,i}{8,16}` and
++        // `ds_write_b{8,16}`, read and written within their dword.
++        // shortcut: a half at byte 3 of a dword (crossing into the next) is
++        // taken as within it.
++        // `_d16`: the value is a 16-bit half of the VGPR (`_hi`: the high
++        // one); a read keeps the other half.
++        let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
++        let (d16, hi) = (name.contains("_d16"), name.ends_with("_hi"));
++        let narrow = match base {
++            "ds_read_u8" | "ds_write_b8" => Some((8u32, false)),
++            "ds_read_i8" => Some((8, true)),
++            "ds_read_u16" | "ds_write_b16" => Some((16, false)),
++            "ds_read_i16" => Some((16, true)),
++            _ => None,
++        };
++        if let Some((bits, signed)) = narrow {
++            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
++            let (o, three) = (k(self, offset), k(self, 3));
++            let at = self.s.m.bin(c, Bin::Add, a, o);
++            let byte = self.s.m.bin(c, Bin::And, at, three);
++            let shift = self.s.m.bin(c, Bin::Shl, byte, three);
++            let p = dword(self, offset);
++            let mask = k(self, (1u32 << bits) - 1);
++            if name.starts_with("ds_read") {
++                let reg = dst_reg.ok_or("an LDS read result")?;
++                let w = self.s.m.load(c, p);
++                let x = self.s.m.bin(c, Bin::LShr, w, shift);
++                let x = if signed {
++                    // Up to the top, then arithmetically back down.
++                    let up = k(self, 32 - bits);
++                    let t = self.s.m.bin(c, Bin::Shl, x, up);
++                    self.s.m.bin(c, Bin::AShr, t, up)
++                } else {
++                    self.s.m.bin(c, Bin::And, x, mask)
++                };
++                let x = if !d16 {
++                    x
++                } else if !hi {
++                    self.low_half(inst, reg, x)
++                } else {
++                    let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
++                        Some(Ok(o)) => o,
++                        _ => k(self, 0),
++                    };
++                    let (low, sixteen) = (k(self, 0xFFFF), k(self, 16));
++                    let old = self.s.m.bin(c, Bin::And, old, low);
++                    let x = self.s.m.bin(c, Bin::Shl, x, sixteen);
++                    self.s.m.bin(c, Bin::Or, old, x)
++                };
++                self.write(inst, Reg::V(reg), x, guard);
++            } else {
++                let mut v = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
++                if hi {
++                    let sixteen = k(self, 16);
++                    v = self.s.m.bin(c, Bin::LShr, v, sixteen);
++                }
++                let v = self.s.m.bin(c, Bin::And, v, mask);
++                let v = self.s.m.bin(c, Bin::Shl, v, shift);
++                let hole = self.s.m.bin(c, Bin::Shl, mask, shift);
++                let all = k(self, u32::MAX);
++                let keep = self.s.m.bin(c, Bin::Xor, hole, all);
++                // Two atomics: lanes writing other bytes of the same dword
++                // keep theirs.
++                use super::bitcode::Rmw;
++                let at = self.begin_guarded(guard);
++                self.s.m.atomic(self.cur, Rmw::And, p, keep);
++                self.s.m.atomic(self.cur, Rmw::Or, p, v);
++                self.end_guarded(at, &[]);
++            }
++            return Ok(());
++        }
+         if let Some(rest) = name.strip_prefix("ds_read") {
+             let elements = if rest.starts_with('2') {
+                 pair(name)
+@@ -2847,7 +2918,7 @@ impl<'a> Lower<'a> {
+             ..
+         } = inst.fields
+         else {
+-            return Err("a scalar memory read as data");
++            return Err("a scalar memory read as data without a scalar destination");
+         };
+         let count = match inst.name().strip_prefix("s_load_dword") {
+             Some("") => 1u32,
+@@ -2855,7 +2926,7 @@ impl<'a> Lower<'a> {
+             Some("x4") => 4,
+             Some("x8") => 8,
+             Some("x16") => 16,
+-            _ => return Err("a scalar memory read as data"),
++            _ => return Err("a scalar memory read as data of another kind"),
+         };
+         // How the program uses the descriptor tells the view's kind.
+         let use_at = self
+@@ -2909,7 +2980,19 @@ impl<'a> Lower<'a> {
+                 }
+                 (props, None)
+             }
+-            _ => return Err("a scalar memory read as data"),
++            // A buffer descriptor also read by `s_buffer_load`: a raw SRV
++            // has a size (a constant buffer view does not).
++            Fields::Smem { .. } => match used.map(|u| u.kind) {
++                Some(ResourceType::Srv) => ((11 | u, 0), None),
++                Some(ResourceType::Cbv) => {
++                    return Err("a constant buffer's descriptor read as data");
++                }
++                _ => return Err("a descriptor read as data and by a scalar load"),
++            },
++            Fields::Flat { .. } => {
++                return Err("a descriptor read as data and by a global access");
++            }
++            _ => return Err("a descriptor read as data and by another instruction"),
+         };
+         let h = self.handle(site, &src, false, props)?;
+         let c = self.cur;
+@@ -5439,8 +5522,10 @@ impl<'a> Lower<'a> {
+             return Ok(());
+         }
+         let (op, sample) = match name {
+-            "image_sample" => (60, true),
+-            "image_sample_lz" | "image_sample_l" => (62, true),
++            "image_sample" | "image_sample_o" => (60, true),
++            "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" | "image_sample_l_o" => {
++                (62, true)
++            }
+             "image_sample_b" => (61, true),
+             "image_sample_c_lz" => (65, true),
+             "image_sample_d" | "image_sample_d_cl" => (63, true),
+@@ -5577,6 +5662,24 @@ impl<'a> Lower<'a> {
+             for o in os.iter_mut().take(offsets) {
+                 *o = zero;
+             }
++            if offset_word && op != 73 {
++                // A sample's offsets are immediates on the host: the word
++                // must be a constant, each 6-bit offset within -8..7.
++                let w = addr_val(self, 0)?;
++                let bits = self
++                    .s
++                    .m
++                    .int_value(w)
++                    .ok_or("an image sample with a computed texel offset")?;
++                for (k, o) in os.iter_mut().enumerate().take(offsets) {
++                    let v = ((bits as u32) >> (8 * k) & 0x3F) as i32;
++                    let v = (v << 26) >> 26;
++                    if !(-8..=7).contains(&v) {
++                        return Err("an image sample with a texel offset beyond -8..7");
++                    }
++                    *o = self.s.m.i32(v as u32);
++                }
++            }
+             let mut args = vec![h, sh];
+             args.extend(&cs);
+             match op {
+@@ -5644,8 +5747,8 @@ impl<'a> Lower<'a> {
+                         .op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args)
+                 }
+                 62 => {
+-                    let lod = if name == "image_sample_l" {
+-                        let x = addr_val(self, coords)?;
++                    let lod = if name.starts_with("image_sample_l_") || name == "image_sample_l" {
++                        let x = addr_val(self, first + coords)?;
+                         to_float(self, x)
+                     } else {
+                         self.s.m.f32(0)
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 0df12339d..d6d8f9412 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -81,6 +81,8 @@ mod container;
+ mod diff_tests;
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
++#[cfg(all(test, windows))]
++mod image_tests;
+ mod lower;
+ mod sampler;
+ mod shader;
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 1b95ca6e4..14f9e1deb 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -69,6 +69,11 @@ const fn vgpr(n: u8) -> u16 {
+ /// 4 dwords of root constants in `s0..s3`, runs `body` (leaving its result in
+ /// `v0`), and stores `v0` to dword 0 of the raw UAV at heap index 0.
+ fn build_valu_cs(body: &[u32]) -> HostShader {
++    build_cs(body, 0)
++}
++
++/// As [`build_valu_cs`], with `lds_blocks` × 512 bytes of LDS allocated.
++fn build_cs(body: &[u32], lds_blocks: u32) -> HostShader {
+     let mut words = Vec::new();
+     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
+     words.push(s_mov_b32(5, 0x80)); // inline constant 0
+@@ -116,7 +121,7 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
+             slot: 1,
+         }],
+         io: StageIo::Cs(ComputeIo {
+-            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
++            rsrc2: 5 << 1 | lds_blocks << 15, // 5 user SGPRs: s0..s4
+             threads: [1, 1, 1],
+         }),
+         code,
+@@ -164,10 +169,21 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
+ fn run_cases(
+     shader: &HostShader,
+     cases: &[[u32; 4]],
++    check: impl FnMut(&str, usize, [u32; 4], u32),
++) {
++    run_cases_on(shader, cases, &[("hardware", false), ("warp", true)], check);
++}
++
++/// As [`run_cases`], on the given backends only (programs that need a wave
++/// size WARP lacks: a one-wave group with LDS takes the console's).
++fn run_cases_on(
++    shader: &HostShader,
++    cases: &[[u32; 4]],
++    backends: &[(&str, bool)],
+     mut check: impl FnMut(&str, usize, [u32; 4], u32),
+ ) {
+     let mut ran = 0;
+-    for (label, warp) in [("hardware", false), ("warp", true)] {
++    for &(label, warp) in backends {
+         let Ok(host) = Host::new(warp) else {
+             eprintln!("no SM 6.6 {label} device; skipped");
+             continue;
+@@ -200,7 +216,7 @@ fn run_cases(
+         }
+         ran += 1;
+     }
+-    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
++    assert!(ran > 0, "no SM 6.6 device of {backends:?} available");
+ }
+ 
+ fn is_f16_nan(bits: u16) -> bool {
+@@ -673,3 +689,88 @@ fn bfe_signed_and_unsigned_match_rdna2() {
+         );
+     });
+ }
++
++/// DS `op` on LDS address `addr` (+ `offset` bytes) with `data0`, result in
++/// `vdst`.
++const fn ds(op: u8, vdst: u8, addr: u8, data0: u8, offset: u16) -> [u32; 2] {
++    [
++        0x36 << 26 | (op as u32) << 18 | offset as u32,
++        (vdst as u32) << 24 | (data0 as u32) << 8 | addr as u32,
++    ]
++}
++
++/// LDS programs here are one wave: wave 32, which WARP cannot run.
++const HARDWARE: &[(&str, bool)] = &[("hardware", false)];
++
++const DS_WRITE_B32: u8 = 0x0d;
++const DS_WRITE_B8: u8 = 0x1e;
++const DS_WRITE_B16: u8 = 0x1f;
++const DS_READ_B32: u8 = 0x36;
++const DS_READ_I8: u8 = 0x39;
++const DS_READ_U8: u8 = 0x3a;
++const DS_READ_I16: u8 = 0x3b;
++const DS_READ_U16: u8 = 0x3c;
++const DS_WRITE_B8_D16_HI: u8 = 0xa0;
++const DS_READ_U16_D16: u8 = 0xa6;
++const DS_READ_U16_D16_HI: u8 = 0xa7;
++
++/// `v5 = 0` (the LDS address), then `body`.
++fn lds_cs(body: &[u32]) -> HostShader {
++    let mut words = vec![vop1(0x001, 5, 128)]; // v_mov_b32 v5, 0
++    words.extend_from_slice(body);
++    build_cs(&words, 1)
++}
++
++#[test]
++fn lds_byte_and_half_writes_keep_the_rest_of_the_dword() {
++    // [0] = s0; byte 1 = s1; half 2 = s2; byte 0 = high half's byte of s3.
++    let shader = lds_cs(
++        &[
++            ds(DS_WRITE_B32, 0, 5, 1, 0),
++            ds(DS_WRITE_B8, 0, 5, 2, 1),
++            ds(DS_WRITE_B16, 0, 5, 3, 2),
++            ds(DS_WRITE_B8_D16_HI, 0, 5, 4, 0),
++            ds(DS_READ_B32, 0, 5, 0, 0),
++        ]
++        .concat(),
++    );
++    let cases = [
++        [0x1122_3344, 0xAAAA_AA55, 0xBBBB_6677, 0x00EE_0000],
++        [0xFFFF_FFFF, 0, 0, 0],
++        [0, 0xFF, 0xFFFF, 0x00FF_0000],
++    ];
++    run_cases_on(
++        &shader,
++        &cases,
++        HARDWARE,
++        |backend, _, [s0, s1, s2, s3], got| {
++            // Every byte of s0 is overwritten.
++            let want = (s3 >> 16 & 0xFF) | (s1 & 0xFF) << 8 | (s2 & 0xFFFF) << 16;
++            assert_eq!(got, want, "{backend}: {s0:#x} {s1:#x} {s2:#x} {s3:#x}");
++        },
++    );
++}
++
++#[test]
++fn lds_byte_and_half_reads_extend_as_the_console() {
++    // [0] = s0, then each read of it.
++    let reads: [(u8, u16, fn(u32) -> u32); 6] = [
++        (DS_READ_U8, 1, |w| w >> 8 & 0xFF),
++        (DS_READ_I8, 1, |w| (w >> 8) as u8 as i8 as i32 as u32),
++        (DS_READ_U16, 2, |w| w >> 16),
++        (DS_READ_I16, 2, |w| (w >> 16) as u16 as i16 as i32 as u32),
++        // d16: v0 starts as v1 (s0); the other half is kept.
++        (DS_READ_U16_D16, 2, |w| w & 0xFFFF_0000 | w >> 16),
++        (DS_READ_U16_D16_HI, 0, |w| w & 0xFFFF | w << 16),
++    ];
++    for (op, offset, want) in reads {
++        let mut body = ds(DS_WRITE_B32, 0, 5, 1, 0).to_vec();
++        body.push(vop1(0x001, 0, vgpr(1))); // v_mov_b32 v0, v1
++        body.extend(ds(op, 0, 5, 0, offset));
++        let shader = lds_cs(&body);
++        let cases = [[0x8081_7F42, 0, 0, 0], [0x1234_F00D, 0, 0, 0], [0, 0, 0, 0]];
++        run_cases_on(&shader, &cases, HARDWARE, |backend, _, [s0, ..], got| {
++            assert_eq!(got, want(s0), "{backend}: op {op:#x} of {s0:#010x}");
++        });
++    }
++}

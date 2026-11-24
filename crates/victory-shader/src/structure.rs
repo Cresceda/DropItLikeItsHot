@@ -388,6 +388,10 @@ pub struct Structured {
     /// The lane's bit of other values read as masks (constants, numbers),
     /// by their low dword's value: what a mask join takes in from them.
     pub numbers: HashMap<Value, Bool>,
+    /// Joins (phi values) where every lane's own incoming value is the
+    /// wave's: forward joins checked edge by edge, and the joins at the
+    /// head of a loop that every lane runs the same way.
+    pub per_lane_joins: HashSet<Value>,
 }
 
 impl Structured {
@@ -469,6 +473,8 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::outside`].
     outside: HashSet<Value>,
+    /// See [`Structured::per_lane_joins`].
+    per_lane_joins: HashSet<Value>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -535,6 +541,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             outside: HashSet::new(),
+            per_lane_joins: HashSet::new(),
         })
     }
 
@@ -548,6 +555,7 @@ impl<'a> Lanes<'a> {
         self.when.fill(None);
         self.active.clear();
         self.outside.clear();
+        self.per_lane_joins.clear();
     }
 
     /// Lane masks, branch conditions and forward-edge knowledge, block by
@@ -660,11 +668,16 @@ impl<'a> Lanes<'a> {
                 (self.index[block] < first_loop).then_some((k, block, m))
             })
             .collect();
+        for header in self.uniform_loops() {
+            let values = self.p.blocks[header].phis.iter().map(|phi| phi.value);
+            self.per_lane_joins.extend(values);
+        }
         for (k, block, m) in joins {
-            if self.active.contains(&k.0)
-                || self.outside.contains(&k.0)
-                || !self.per_lane(k, block, cond)
-            {
+            if !self.per_lane(k, block, cond) {
+                continue;
+            }
+            self.per_lane_joins.extend([k.0, k.1]);
+            if self.active.contains(&k.0) || self.outside.contains(&k.0) {
                 continue;
             }
             let there = cond[block];
@@ -675,6 +688,45 @@ impl<'a> Lanes<'a> {
                 self.outside.insert(k.0);
             }
         }
+    }
+
+    /// The heads of loops that every lane runs the same way: no branch in
+    /// the loop depends on the lane (a scalar counter, an SCC test), so each
+    /// lane goes round as often as the wave and enters the head over the
+    /// wave's edge.
+    fn uniform_loops(&self) -> Vec<usize> {
+        let p = self.p;
+        let mut heads = Vec::new();
+        for (i, &head) in self.order.iter().enumerate() {
+            let latches = self.incoming[head]
+                .iter()
+                .filter(|&&(q, _)| self.index[q] >= i)
+                .map(|&(q, _)| q);
+            let mut body = HashSet::from([head]);
+            let mut work: Vec<usize> = latches.collect();
+            if work.is_empty() {
+                continue;
+            }
+            while let Some(b) = work.pop() {
+                if body.insert(b) {
+                    work.extend(p.blocks[b].preds.iter().copied());
+                }
+            }
+            let same_way = body.iter().all(|&b| match p.blocks[b].exit {
+                Exit::Branch { .. } => self.when[b].is_some_and(|w| {
+                    self.b
+                        .support(w)
+                        .iter()
+                        .all(|a| matches!(a, Atom::Uniform(_)))
+                }),
+                Exit::Indirect => false,
+                Exit::Jump(_) | Exit::End => true,
+            });
+            if same_way {
+                heads.push(head);
+            }
+        }
+        heads
     }
 
     /// Whether every lane's own incoming mask at join `k` is the wave's.
@@ -773,6 +825,7 @@ impl<'a> Lanes<'a> {
             active: self.active,
             outside: self.outside,
             numbers: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            per_lane_joins: self.per_lane_joins,
             bools: self.b,
             exits,
             guards,
@@ -1102,7 +1155,8 @@ impl<'a> Lanes<'a> {
                         self.scc_lane.insert(scc, m);
                     }
                 }
-                // `s_cmp_eq/lg` of a mask: "no lane differs" per lane.
+                // Comparing two tracked masks leaves a uniform SCC. Lowering
+                // can compare the ballots of both masks as scalar values.
                 let width = if self.p.wave64 { "64" } else { "32" };
                 if takes_mask
                     && let (Some(rest), Some(scc)) =
@@ -1111,8 +1165,9 @@ impl<'a> Lanes<'a> {
                         .strip_suffix(width)
                         .is_some_and(|r| r == "eq_u" || r == "lg_u")
                     && let [a, c] = &src[..]
-                    && let (Some((a, _)), Some((c, _))) =
+                    && let (Some((a, a_mask)), Some((c, c_mask))) =
                         (self.operand(inst, a), self.operand(inst, c))
+                    && !(a_mask && c_mask)
                 {
                     let ne = self.b.xor(a, c);
                     let m = if rest.starts_with("eq") {
@@ -1418,6 +1473,33 @@ mod tests {
         };
         assert!(matches!(s.bools.support(when)[..], [Atom::Uniform(_)]));
         assert_eq!(guarded(&s), 0);
+    }
+
+    #[test]
+    fn branches_comparing_two_lane_masks_are_uniform() {
+        for (wave64, eq, ne) in [
+            (false, 0xBF06_7E6A, 0xBF07_7E6A),
+            (true, 0xBF12_7E6A, 0xBF13_7E6A),
+        ] {
+            for compare in [eq, ne] {
+                let p = build(
+                    &[
+                        0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                        compare,    // s_cmp_eq/lg_u32/u64 vcc, exec
+                        0xBF85_0001, // s_cbranch_scc1 -> 16
+                        0x7E02_0280, // v_mov_b32 v1, 0
+                        S_ENDPGM,
+                    ],
+                    wave64,
+                );
+                let s = structure(&p).unwrap();
+                let LaneExit::Branch { when, .. } = s.exits[0] else {
+                    panic!()
+                };
+                let scc = p.blocks[0].insts[1].write(Reg::Scc).unwrap();
+                assert_eq!(s.bools.support(when), [Atom::Uniform(scc)]);
+            }
+        }
     }
 
     #[test]

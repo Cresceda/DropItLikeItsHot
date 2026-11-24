@@ -1,0 +1,887 @@
+From 82ad8ac87cffe326023068b7f538179065083f34 Mon Sep 17 00:00:00 2001
+From: marquezini <felipemarquesini10@gmail.com>
+Date: Tue, 24 Nov 2026 14:44:20 -0300
+Subject: [PATCH 1/3] Shaders: lane masks holding lanes elsewhere, and mask
+ joins, read as numbers
+
+A mask set in every lane outside EXEC where it is written (s_not of a
+compare in a branch, the saved EXEC without the current one) is now read
+as a number in compute programs: the ballot where it is written, with the
+lanes it leaves out set.
+
+A join of masks read by a VALU instruction (a compare written in a branch,
+read after EXEC is restored) is now tracked as a mask and read as one,
+before the first loop, when every lane's own incoming mask is the wave's:
+the wave leaves a join from its last predecessor in program order, so a
+lane must find there the mask of every later edge. A constant joined in
+(s20 = 0 before the branch) is taken by its lane bit in such joins only.
+---
+ .../src/emit/lane_mask_tests.rs               | 296 ++++++++++++++++++
+ crates/victory-shader/src/emit/lower.rs       |  37 ++-
+ crates/victory-shader/src/emit/mod.rs         |   2 +
+ crates/victory-shader/src/structure.rs        | 111 ++++++-
+ 4 files changed, 438 insertions(+), 8 deletions(-)
+ create mode 100644 crates/victory-shader/src/emit/lane_mask_tests.rs
+
+diff --git a/crates/victory-shader/src/emit/lane_mask_tests.rs b/crates/victory-shader/src/emit/lane_mask_tests.rs
+new file mode 100644
+index 000000000..19658dd9f
+--- /dev/null
++++ b/crates/victory-shader/src/emit/lane_mask_tests.rs
+@@ -0,0 +1,296 @@
++//! End-to-end tests of lane masks read as data where they hold lanes that
++//! do not run the block writing them: synthetic wave32 GFX10 compute
++//! programs lowered to DXIL, validated by `dxil.dll` when present, and run
++//! on the host GPU and WARP against the console's result, lane by lane.
++
++use super::host::{Dispatch, Host, Root, View};
++use super::{HostShader, lower, validator};
++use crate::native::{
++    ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
++};
++use crate::{io, ir, resource, structure};
++
++const LANES: usize = 32;
++const VCC_LO: u32 = 106;
++const EXEC_LO: u32 = 126;
++
++const fn sop1(op: u32, sdst: u32, src0: u32) -> u32 {
++    0xBE80_0000 | sdst << 16 | op << 8 | src0
++}
++const fn sop2(op: u32, sdst: u32, src0: u32, src1: u32) -> u32 {
++    0x8000_0000 | op << 23 | sdst << 16 | src1 << 8 | src0
++}
++const fn s_mov_b32(sdst: u32, src0: u32) -> u32 {
++    sop1(0x03, sdst, src0)
++}
++const fn s_not_b32(sdst: u32, src0: u32) -> u32 {
++    sop1(0x07, sdst, src0)
++}
++const fn s_bcnt1_i32_b32(sdst: u32, src0: u32) -> u32 {
++    sop1(0x0F, sdst, src0)
++}
++const fn s_and_saveexec_b32(sdst: u32, src0: u32) -> u32 {
++    sop1(0x3C, sdst, src0)
++}
++const fn s_or_saveexec_b32(sdst: u32, src0: u32) -> u32 {
++    sop1(0x3D, sdst, src0)
++}
++const fn s_xor_b32(sdst: u32, src0: u32, src1: u32) -> u32 {
++    sop2(0x12, sdst, src0, src1)
++}
++const fn s_or_b32(sdst: u32, src0: u32, src1: u32) -> u32 {
++    sop2(0x10, sdst, src0, src1)
++}
++const fn s_andn2_b32(sdst: u32, src0: u32, src1: u32) -> u32 {
++    sop2(0x14, sdst, src0, src1)
++}
++const fn s_cbranch_execz(words: u16) -> u32 {
++    0xBF88_0000 | words as u32
++}
++/// `v_cmp_gt_u32 vcc_lo, n, v0`: the lanes below `n` (v0 is the lane).
++const fn v_cmp_lanes_below(n: u32) -> u32 {
++    0x7D88_0000 | (0x80 + n)
++}
++/// `v_cmp_lt_u32 vcc_lo, n, v0`: the lanes above `n`.
++const fn v_cmp_lanes_above(n: u32) -> u32 {
++    0x7D82_0000 | (0x80 + n)
++}
++/// `v_mov_b32 vdst, src0` (`src0`: an SGPR or inline constant code).
++const fn v_mov_b32(vdst: u32, src0: u32) -> u32 {
++    0x7E00_0000 | vdst << 17 | 0x01 << 9 | src0
++}
++
++/// Wraps `body` (its result in v1, 0 before it) in a wave32 program of 32
++/// lanes that stores v1 at dword `lane` of the raw UAV at table entry 0.
++fn program(body: &[u32]) -> Vec<u32> {
++    let mut w = vec![
++        s_mov_b32(1, 0x80), // s1 = 0: s[0:1] is the table's address
++        0xF408_0200,
++        0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], 0x0
++        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
++        v_mov_b32(1, 0x80),
++        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
++    ];
++    w.extend_from_slice(body);
++    w.extend_from_slice(&[
++        0xE070_1000,
++        0x8002_0110, // buffer_store_dword v1, v16, s[8:11], 0 offen
++        0xBF81_0000, // s_endpgm
++    ]);
++    w
++}
++
++/// `before` runs in every lane, then `inside` in the lanes below 10
++/// (`s_and_saveexec_b32 s6, vcc_lo` and `s_cbranch_execz` over it); EXEC
++/// is restored from s6 after it, then `after` runs in every lane.
++fn branch(before: &[u32], inside: &[u32], after: &[u32]) -> Vec<u32> {
++    let mut body = before.to_vec();
++    body.extend_from_slice(&[
++        v_cmp_lanes_below(10),
++        s_and_saveexec_b32(6, VCC_LO),
++        s_cbranch_execz(inside.len() as u16),
++    ]);
++    body.extend_from_slice(inside);
++    body.push(s_or_b32(EXEC_LO, EXEC_LO, 6));
++    body.extend_from_slice(after);
++    program(&body)
++}
++
++/// Lowers `words` as a wave32 compute program of 32 lanes with the table
++/// of views at s0 (the raw UAV at entry 0).
++fn lowered(words: &[u32]) -> Result<lower::Lowered, crate::ShaderError> {
++    let native = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: false,
++        vgprs: 32,
++        layout: vec![RootParam {
++            root: RootType::Table,
++            table_offset_dwords: 0,
++            sgprs: 1,
++            base_register: 0,
++            user_data: 0,
++            slot: 0,
++        }],
++        used: vec![UsedResource {
++            kind: ResourceType::Uav,
++            root: RootType::Table,
++            table_offset_dwords: 0,
++            lower_bound: 0,
++            stride: 0,
++            dwords: 4,
++            user_data: 0,
++            slot: 0,
++        }],
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 1 << 1,
++            threads: [LANES as u32, 1, 1],
++        }),
++        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++    };
++    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
++    let st = structure::structure(&p)?;
++    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
++    let io = io::raise(&p, &native)?;
++    lower::lower(&lower::Parts {
++        native: &native,
++        p: &p,
++        st: &st,
++        io: &io,
++        res: &res,
++        inputs: Vec::new(),
++        outputs: Vec::new(),
++        prims: Vec::new(),
++        mesh_stride: 0,
++    })
++}
++
++fn build(words: &[u32]) -> HostShader {
++    let lowered = lowered(words).expect("lower");
++    let shader = HostShader {
++        stage: HwStage::Cs,
++        dxil: lowered.dxil,
++        user_data: lowered.user_data,
++        samplers: lowered.samplers,
++        static_samplers: Vec::new(),
++        root_cbvs: lowered.root_cbvs,
++        root_srvs: lowered.root_srvs,
++    };
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        v.validate(&mut shader.dxil.clone())
++            .expect("DXIL validation failed");
++    } else {
++        eprintln!("no dxil.dll; validation skipped");
++    }
++    shader
++}
++
++/// Runs `shader` on the hardware GPU and on WARP (each skipped without a
++/// device) and checks that every lane stored `want[lane]`.
++fn check(shader: &HostShader, want: &[u32; LANES]) {
++    let _one = super::valu_tests::ONE_AT_A_TIME
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let mut ran = 0;
++    for (label, warp) in [("hardware", false), ("warp", true)] {
++        let Ok(host) = Host::new(warp) else {
++            eprintln!("no SM 6.6 {label} device; skipped");
++            continue;
++        };
++        let (root, pso) = match host.compute_pipeline(shader) {
++            Ok(p) => p,
++            // A mask read as a number needs the console's wave size,
++            // which WARP does not run.
++            Err(e) if warp => {
++                eprintln!("skipped on WARP: {e}");
++                continue;
++            }
++            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
++        };
++        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
++        let views = [View::RawUav(LANES as u32)];
++        let words = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![(0, Root::Constants(ud))],
++                    views: &views,
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
++        assert_eq!(words[0], want, "{label}");
++        ran += 1;
++    }
++    if ran == 0 {
++        eprintln!("no SM 6.6 device with a 32-lane wave; not run");
++    }
++}
++
++/// The console's result: `inside` for the lanes below 10, `outside` for
++/// the others.
++fn below_ten(inside: u32, outside: u32) -> [u32; LANES] {
++    std::array::from_fn(|l| if l < 10 { inside } else { outside })
++}
++
++/// `s_not_b32` of a compare in a branch sets the bits of the lanes outside
++/// the branch: 27 lanes are counted, 22 of which do not run there.
++#[test]
++fn a_negated_compare_counts_the_lanes_outside_its_branch() {
++    let shader = build(&branch(
++        &[],
++        &[
++            v_cmp_lanes_below(5), // lanes 0-4 of the 10 in the branch
++            s_not_b32(20, VCC_LO),
++            s_bcnt1_i32_b32(4, 20),
++            v_mov_b32(1, 4),
++        ],
++        &[],
++    ));
++    check(&shader, &below_ten(27, 0));
++}
++
++/// The lanes that skipped a branch, as the saved EXEC without the current
++/// one (`s_andn2_b32 s20, s6, exec_lo`), read as a number in the branch.
++#[test]
++fn the_lanes_that_skipped_a_branch_read_as_a_number_inside_it() {
++    let shader = build(&branch(
++        &[],
++        &[s_andn2_b32(20, 6, EXEC_LO), v_mov_b32(1, 20)],
++        &[],
++    ));
++    check(&shader, &below_ten(!0x3FF, 0));
++}
++
++/// A compare written in a branch and read as a number after EXEC is
++/// restored, through the join of its value and the 0 the other path keeps.
++#[test]
++fn a_compare_from_a_branch_reads_as_a_number_after_the_join() {
++    let shader = build(&branch(
++        &[s_mov_b32(20, 0x80)],
++        &[v_cmp_lanes_below(5), s_mov_b32(20, VCC_LO)],
++        &[v_mov_b32(1, 20)],
++    ));
++    check(&shader, &[0x1F; LANES]);
++}
++
++/// The lanes that skip a branch keep the -1 written before it only where no
++/// lane enters; once one does, the wave's s20 is the branch's compare,
++/// clear in them. Taking each lane's own path would give them -1.
++#[test]
++fn a_number_before_a_branch_that_writes_a_mask_is_refused() {
++    let words = branch(
++        &[s_mov_b32(20, 0xC1)],
++        &[v_cmp_lanes_below(5), s_mov_b32(20, VCC_LO)],
++        &[v_mov_b32(1, 20)],
++    );
++    let e = lowered(&words).err().expect("lowered");
++    assert!(e.to_string().contains("lane mask"), "{e}");
++}
++
++/// Both arms of an if/else write s20: the wave leaves through the else
++/// arm, so on the console the lanes of the then arm read its compare
++/// (clear in them), not their own.
++#[test]
++fn a_mask_both_arms_write_is_refused() {
++    let then_arm = [v_cmp_lanes_below(5), s_mov_b32(20, VCC_LO)];
++    let else_arm = [v_cmp_lanes_above(19), s_mov_b32(20, VCC_LO)];
++    let mut body = vec![
++        s_mov_b32(20, 0x80),
++        v_cmp_lanes_below(10),
++        s_and_saveexec_b32(6, VCC_LO),
++        s_xor_b32(6, EXEC_LO, 6),
++        s_cbranch_execz(then_arm.len() as u16),
++    ];
++    body.extend_from_slice(&then_arm);
++    body.extend_from_slice(&[
++        s_or_saveexec_b32(6, 6),
++        s_xor_b32(EXEC_LO, EXEC_LO, 6),
++        s_cbranch_execz(else_arm.len() as u16),
++    ]);
++    body.extend_from_slice(&else_arm);
++    body.extend_from_slice(&[s_or_b32(EXEC_LO, EXEC_LO, 6), v_mov_b32(1, 20)]);
++    let e = lowered(&program(&body)).err().expect("lowered");
++    assert!(e.to_string().contains("lane mask"), "{e}");
++}
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5fbd804b..787608a3f 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -1188,7 +1188,13 @@ impl<'a> Lower<'a> {
+             None => (v, false),
+         };
+         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+-        if !self.x.st.active.contains(&lo) {
++        // A mask also set in every lane that does not run where it is
++        // written: the ballot leaves those lanes out, so they are added.
++        // Compute only, where host lane n is console lane n.
++        let outside = !self.x.st.active.contains(&lo)
++            && self.x.st.outside.contains(&lo)
++            && matches!(self.x.native.io, StageIo::Cs(_));
++        if !self.x.st.active.contains(&lo) && !outside {
+             return Err("a lane mask holding lanes elsewhere read as data");
+         }
+         let (x, y) = match self.ballots.get(&lo) {
+@@ -1212,7 +1218,20 @@ impl<'a> Lower<'a> {
+                     .s
+                     .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                 self.s.flags |= flags::WAVE_OPS;
+-                let xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
++                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
++                if outside {
++                    let t = self.s.m.bool(true);
++                    let here = self
++                        .s
++                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[t]);
++                    let ones = self.s.m.i32(u32::MAX);
++                    let mut add = |word: V, n: u32| {
++                        let present = self.s.m.extract(at, here, n);
++                        let away = self.s.m.bin(at, Bin::Xor, present, ones);
++                        self.s.m.bin(at, Bin::Or, word, away)
++                    };
++                    xy = (add(xy.0, 0), add(xy.1, 1));
++                }
+                 self.ballots.insert(lo, xy);
+                 xy
+             }
+@@ -6932,10 +6951,16 @@ impl<'a> Lower<'a> {
+             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                 let Some(qb) = self.tail[q] else { continue };
+                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+-                let m =
+-                    *self.x.st.masks.get(&phi.args[n]).ok_or_else(|| {
+-                        unsupported(offset, "a lane-mask join of an untracked mask")
+-                    })?;
++                let arg = phi.args[n];
++                let st = self.x.st;
++                // A number joined in (a constant before a branch) only where
++                // the join was checked to hold per lane.
++                let checked = st.active.contains(&phi.value) || st.outside.contains(&phi.value);
++                let m = *st
++                    .masks
++                    .get(&arg)
++                    .or_else(|| st.numbers.get(&arg).filter(|_| checked))
++                    .ok_or_else(|| unsupported(offset, "a lane-mask join of an untracked mask"))?;
+                 let x = self.boolean(m, qb).map_err(|w| unsupported(offset, w))?;
+                 incoming.push((x, qb));
+             }
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 89652da8f..a10cf6e8a 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -79,6 +79,8 @@ mod bitcode;
+ mod container;
+ #[cfg(all(test, windows))]
+ mod diff_tests;
++#[cfg(all(test, windows))]
++mod lane_mask_tests;
+ #[cfg(all(windows, any(test, feature = "host")))]
+ pub mod host;
+ mod lower;
+diff --git a/crates/victory-shader/src/structure.rs b/crates/victory-shader/src/structure.rs
+index ae70179e7..47eac2324 100644
+--- a/crates/victory-shader/src/structure.rs
++++ b/crates/victory-shader/src/structure.rs
+@@ -350,9 +350,17 @@ pub struct Structured {
+     /// Wave64 masks: low dword's value by the high dword's.
+     pub highs: HashMap<Value, Value>,
+     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
+-    /// they are written: every such lane reaches the writing block, so a
+-    /// ballot there gives the mask as data.
++    /// they are written, or for a join only in lanes that reach it: every
++    /// such lane reaches the writing block, so a ballot there gives the
++    /// mask as data.
+     pub active: HashSet<Value>,
++    /// Masks (low dwords) set in every lane that does not run where they
++    /// are written (EXEC clear there, or not reaching a join): a ballot
++    /// there, with every lane it leaves out set, gives the mask as data.
++    pub outside: HashSet<Value>,
++    /// The lane's bit of other values read as masks (constants, numbers),
++    /// by their low dword's value: what a mask join takes in from them.
++    pub numbers: HashMap<Value, Bool>,
+ }
+ 
+ impl Structured {
+@@ -413,6 +421,8 @@ struct Lanes<'a> {
+     when: Vec<Option<Bool>>,
+     /// See [`Structured::active`].
+     active: HashSet<Value>,
++    /// See [`Structured::outside`].
++    outside: HashSet<Value>,
+ }
+ 
+ /// A mask join taken as `value` in every lane that reaches `block`: each
+@@ -476,6 +486,7 @@ impl<'a> Lanes<'a> {
+             first: vec![Bool::FALSE; blocks.len()],
+             when: vec![None; blocks.len()],
+             active: HashSet::new(),
++            outside: HashSet::new(),
+         })
+     }
+ 
+@@ -488,6 +499,7 @@ impl<'a> Lanes<'a> {
+         self.first.fill(Bool::FALSE);
+         self.when.fill(None);
+         self.active.clear();
++        self.outside.clear();
+     }
+ 
+     /// Lane masks, branch conditions and forward-edge knowledge, block by
+@@ -581,11 +593,86 @@ impl<'a> Lanes<'a> {
+         wrong
+     }
+ 
++    /// Mask joins read per lane: a ballot in the join's block sees the
++    /// lanes that reach it. Only before the first loop, where what a lane
++    /// knows on entering a block is exactly whether it gets there, and only
++    /// joins whose lanes all see the wave's value (`per_lane`).
++    fn joined_masks(&mut self, cond: &[Bool]) {
++        let first_loop = (0..self.order.len())
++            .find(|&i| {
++                let s = self.order[i];
++                self.incoming[s].iter().any(|&(q, _)| self.index[q] >= i)
++            })
++            .unwrap_or(usize::MAX);
++        let joins: Vec<(Key, usize, Bool)> = self
++            .masks
++            .iter()
++            .filter_map(|(&k, &m)| {
++                let &(block, _) = self.phis.get(&k.0).or_else(|| self.phis.get(&k.1))?;
++                (self.index[block] < first_loop).then_some((k, block, m))
++            })
++            .collect();
++        for (k, block, m) in joins {
++            if self.active.contains(&k.0)
++                || self.outside.contains(&k.0)
++                || !self.per_lane(k, block, cond)
++            {
++                continue;
++            }
++            let there = cond[block];
++            let away = self.b.not(there);
++            if self.b.implies(m, there) {
++                self.active.insert(k.0);
++            } else if self.b.implies(away, m) {
++                self.outside.insert(k.0);
++            }
++        }
++    }
++
++    /// Whether every lane's own incoming mask at join `k` is the wave's.
++    /// The wave arrives from the last predecessor, in program order, that
++    /// any lane reaches; so a lane arriving over an edge must find there
++    /// the mask of every edge from that one on (`s20 = 0; if (..) s20 = vcc`
++    /// holds, where vcc is clear in the lanes that skip; `s20 = -1` before
++    /// it does not).
++    fn per_lane(&mut self, k: Key, block: usize, cond: &[Bool]) -> bool {
++        let p = self.p;
++        let target = &p.blocks[block];
++        let (lo, hi) = (self.phis.get(&k.0).copied(), self.phis.get(&k.1).copied());
++        let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
++            phi.map_or(own, |(_, i)| target.phis[i].args[n])
++        };
++        let mut edges = Vec::new();
++        for n in 0..target.preds.len() {
++            let (q, taken) = self.incoming[block][n];
++            if p.blocks[q].offset >= target.offset {
++                return false;
++            }
++            let e = self.edge(cond[q], q, taken);
++            let m = self.mask((arg(lo, k.0, n), arg(hi, k.1, n))).0;
++            edges.push((p.blocks[q].offset, e, m));
++        }
++        for &(at, e, m) in &edges {
++            for &(from, _, other) in &edges {
++                if from < at {
++                    continue;
++                }
++                let differ = self.b.xor(m, other);
++                let same = self.b.not(differ);
++                if !self.b.implies(e, same) {
++                    return false;
++                }
++            }
++        }
++        true
++    }
++
+     fn finish(
+         mut self,
+         execs: &[Vec<Option<Bool>>],
+         cond: &[Bool],
+     ) -> Result<Structured, ShaderError> {
++        self.joined_masks(cond);
+         let blocks = &self.p.blocks;
+         let b = &mut self.b;
+         let guards = blocks
+@@ -634,6 +721,8 @@ impl<'a> Lanes<'a> {
+                 .collect(),
+             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
+             active: self.active,
++            outside: self.outside,
++            numbers: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+             bools: self.b,
+             exits,
+             guards,
+@@ -937,6 +1026,13 @@ impl<'a> Lanes<'a> {
+                             || exec.is_some_and(|e| self.b.implies(m, e))
+                         {
+                             self.active.insert(k.0);
++                        } else if let Some(e) = exec {
++                            // Set wherever EXEC is clear (`s_not` of a compare,
++                            // the lanes a branch left out).
++                            let off = self.b.not(e);
++                            if self.b.implies(off, m) {
++                                self.outside.insert(k.0);
++                            }
+                         }
+                     }
+                     if let (Some(scc), Some(m)) = (inst.write(Reg::Scc), r.scc) {
+@@ -982,6 +1078,17 @@ impl<'a> Lanes<'a> {
+                 {
+                     self.mask(k);
+                 }
++                // So is a join read as a number (`v_mov_b32 v1, s20` after
++                // a branch that wrote a compare to s20).
++                for op in &v.src {
++                    if let Operand::Scalar { code, .. } = *op
++                        && code != NULL
++                        && let Some(k) = self.key(|r| inst.read(r), code)
++                        && (self.phis.contains_key(&k.0) || self.phis.contains_key(&k.1))
++                    {
++                        self.mask(k);
++                    }
++                }
+                 if name.starts_with("v_cmpx") {
+                     if let Some(k) = self.key(|r| inst.write(r), EXEC) {
+                         lane(self, k);
+
+From a8557570a869245f2b65cc20a8b8dcba8a5808be Mon Sep 17 00:00:00 2001
+From: marquezini <felipemarquesini10@gmail.com>
+Date: Tue, 24 Nov 2026 14:55:43 -0300
+Subject: [PATCH 2/3] Shader tests: run the lane-mask tests only where 32-lane
+ waves run
+
+The CI's adapter, like WARP, runs no fixed wave size of 32, so creating
+the pipeline failed there. Each device is now asked for its wave lane
+range (D3D12_OPTIONS1) and skipped without 32.
+---
+ .../src/emit/lane_mask_tests.rs               | 41 ++++++++++++++-----
+ 1 file changed, 30 insertions(+), 11 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lane_mask_tests.rs b/crates/victory-shader/src/emit/lane_mask_tests.rs
+index 19658dd9f..7b11337be 100644
+--- a/crates/victory-shader/src/emit/lane_mask_tests.rs
++++ b/crates/victory-shader/src/emit/lane_mask_tests.rs
+@@ -3,6 +3,10 @@
+ //! programs lowered to DXIL, validated by `dxil.dll` when present, and run
+ //! on the host GPU and WARP against the console's result, lane by lane.
+ 
++use windows::Win32::Graphics::Direct3D12::{
++    D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
++};
++
+ use super::host::{Dispatch, Host, Root, View};
+ use super::{HostShader, lower, validator};
+ use crate::native::{
+@@ -164,8 +168,24 @@ fn build(words: &[u32]) -> HostShader {
+     shader
+ }
+ 
++/// Whether `host` can run waves of 32 lanes (`WaveSize(32)`).
++fn runs_32_lane_waves(host: &Host) -> bool {
++    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
++    // SAFETY: `o` is the structure D3D12_FEATURE_D3D12_OPTIONS1 fills, of
++    // the size given.
++    let read = unsafe {
++        host.device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS1,
++            (&raw mut o).cast(),
++            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
++        )
++    };
++    read.is_ok() && o.WaveOps.as_bool() && (o.WaveLaneCountMin..=o.WaveLaneCountMax).contains(&32)
++}
++
+ /// Runs `shader` on the hardware GPU and on WARP (each skipped without a
+-/// device) and checks that every lane stored `want[lane]`.
++/// device that runs 32-lane waves) and checks that every lane stored
++/// `want[lane]`.
+ fn check(shader: &HostShader, want: &[u32; LANES]) {
+     let _one = super::valu_tests::ONE_AT_A_TIME
+         .lock()
+@@ -176,16 +196,15 @@ fn check(shader: &HostShader, want: &[u32; LANES]) {
+             eprintln!("no SM 6.6 {label} device; skipped");
+             continue;
+         };
+-        let (root, pso) = match host.compute_pipeline(shader) {
+-            Ok(p) => p,
+-            // A mask read as a number needs the console's wave size,
+-            // which WARP does not run.
+-            Err(e) if warp => {
+-                eprintln!("skipped on WARP: {e}");
+-                continue;
+-            }
+-            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+-        };
++        // A mask read as a number needs the console's wave size of 32,
++        // which WARP and some adapters do not run.
++        if !runs_32_lane_waves(&host) {
++            eprintln!("{label}: no 32-lane waves; skipped");
++            continue;
++        }
++        let (root, pso) = host
++            .compute_pipeline(shader)
++            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+         let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+         let views = [View::RawUav(LANES as u32)];
+         let words = host
+
+From 7b7d5fdb588ec3918abdfe002aa9d241e6b60318 Mon Sep 17 00:00:00 2001
+From: marquezini <felipemarquesini10@gmail.com>
+Date: Tue, 24 Nov 2026 14:53:17 -0300
+Subject: [PATCH 3/3] Shaders: a mask built up in a loop every lane runs the
+ same way
+
+A mask ORed together over a loop (`s20 |= v_cmp(...)` with a scalar
+counter) and read after it failed with "a lane-mask join of an untracked
+mask": the join at the loop's head takes in the 0 written before it,
+which is no mask. When no branch in the loop depends on the lane, each
+lane goes round as often as the wave and enters the head over the wave's
+edge, so its own value there is the wave's; such joins, and the forward
+joins checked edge by edge, are now recorded as per-lane joins, and only
+those take in a number by its lane bit. A loop that lanes leave after
+different passes is still refused.
+---
+ .../src/emit/lane_mask_tests.rs               | 65 +++++++++++++++++++
+ crates/victory-shader/src/emit/lower.rs       |  6 +-
+ crates/victory-shader/src/structure.rs        | 61 +++++++++++++++--
+ 3 files changed, 125 insertions(+), 7 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lane_mask_tests.rs b/crates/victory-shader/src/emit/lane_mask_tests.rs
+index 7b11337be..1029a7555 100644
+--- a/crates/victory-shader/src/emit/lane_mask_tests.rs
++++ b/crates/victory-shader/src/emit/lane_mask_tests.rs
+@@ -313,3 +313,68 @@ fn a_mask_both_arms_write_is_refused() {
+     let e = lowered(&program(&body)).err().expect("lowered");
+     assert!(e.to_string().contains("lane mask"), "{e}");
+ }
++
++const fn sopc(op: u32, src0: u32, src1: u32) -> u32 {
++    0xBF00_0000 | op << 16 | src1 << 8 | src0
++}
++const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
++    0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
++}
++/// A scalar branch `words` back or forward from the next instruction.
++const fn sopp(op: u32, words: i16) -> u32 {
++    0xBF80_0000 | op << 16 | words as u16 as u32
++}
++
++/// `s20 |= (v0 == s21)` while s21 counts up from 0, then EXEC restored
++/// and `tail`. The loop runs three times in every lane (`s_cmp_lt_u32
++/// s21, 3; s_cbranch_scc1`), or with `narrow` until no lane is above s21
++/// (`v_cmpx_lt_u32 exec_lo, s21, v0; s_cbranch_execnz`).
++fn accumulating_loop(narrow: bool, tail: &[u32]) -> Vec<u32> {
++    let mut body = vec![
++        s_mov_b32(20, 0x80),
++        s_mov_b32(21, 0x80),
++        s_mov_b32(6, EXEC_LO),
++        vopc(0xC2, 21, 0),        // v_cmp_eq_u32 vcc_lo, s21, v0
++        s_or_b32(20, 20, VCC_LO), // s20 |= vcc_lo
++        sop2(0x02, 21, 21, 0x81), // s_add_i32 s21, s21, 1
++    ];
++    if narrow {
++        // Lanes above s21 go round again: a lane leaves after its own pass.
++        body.push(vopc(0xD1, 21, 0)); // v_cmpx_lt_u32 exec_lo, s21, v0
++        body.push(sopp(0x09, -5)); // s_cbranch_execnz
++    } else {
++        body.push(sopc(0x0A, 21, 0x83)); // s_cmp_lt_u32 s21, 3
++        body.push(sopp(0x05, -5)); // s_cbranch_scc1
++    }
++    body.push(s_mov_b32(EXEC_LO, 6));
++    body.extend_from_slice(tail);
++    program(&body)
++}
++
++/// A mask built up over a loop that every lane runs as many times: each
++/// pass ORs in the lane the counter names.
++#[test]
++fn a_mask_built_up_in_a_uniform_loop_reads_as_a_number() {
++    let shader = build(&accumulating_loop(false, &[v_mov_b32(1, 20)]));
++    check(&shader, &[0x7; LANES]);
++}
++
++/// The same loop counted with `s_bcnt1_i32_b32`.
++#[test]
++fn a_mask_built_up_in_a_uniform_loop_counts_its_lanes() {
++    let shader = build(&accumulating_loop(
++        false,
++        &[s_bcnt1_i32_b32(4, 20), v_mov_b32(1, 4)],
++    ));
++    check(&shader, &[3; LANES]);
++}
++
++/// When lanes leave the loop after different passes, the wave's s20 keeps
++/// growing after a lane has left, so a lane's own copy is not the wave's.
++#[test]
++fn a_mask_built_up_in_a_loop_lanes_leave_apart_is_refused() {
++    let e = lowered(&accumulating_loop(true, &[v_mov_b32(1, 20)]))
++        .err()
++        .expect("lowered");
++    assert!(e.to_string().contains("mask"), "{e}");
++}
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 787608a3f..89dffa02d 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -6953,9 +6953,9 @@ impl<'a> Lower<'a> {
+                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                 let arg = phi.args[n];
+                 let st = self.x.st;
+-                // A number joined in (a constant before a branch) only where
+-                // the join was checked to hold per lane.
+-                let checked = st.active.contains(&phi.value) || st.outside.contains(&phi.value);
++                // A number joined in (a constant before a branch or a loop)
++                // only where the join was checked to hold per lane.
++                let checked = st.per_lane_joins.contains(&phi.value);
+                 let m = *st
+                     .masks
+                     .get(&arg)
+diff --git a/crates/victory-shader/src/structure.rs b/crates/victory-shader/src/structure.rs
+index 47eac2324..47db5deeb 100644
+--- a/crates/victory-shader/src/structure.rs
++++ b/crates/victory-shader/src/structure.rs
+@@ -361,6 +361,10 @@ pub struct Structured {
+     /// The lane's bit of other values read as masks (constants, numbers),
+     /// by their low dword's value: what a mask join takes in from them.
+     pub numbers: HashMap<Value, Bool>,
++    /// Joins (phi values) where every lane's own incoming value is the
++    /// wave's: forward joins checked edge by edge, and the joins at the
++    /// head of a loop that every lane runs the same way.
++    pub per_lane_joins: HashSet<Value>,
+ }
+ 
+ impl Structured {
+@@ -423,6 +427,8 @@ struct Lanes<'a> {
+     active: HashSet<Value>,
+     /// See [`Structured::outside`].
+     outside: HashSet<Value>,
++    /// See [`Structured::per_lane_joins`].
++    per_lane_joins: HashSet<Value>,
+ }
+ 
+ /// A mask join taken as `value` in every lane that reaches `block`: each
+@@ -487,6 +493,7 @@ impl<'a> Lanes<'a> {
+             when: vec![None; blocks.len()],
+             active: HashSet::new(),
+             outside: HashSet::new(),
++            per_lane_joins: HashSet::new(),
+         })
+     }
+ 
+@@ -500,6 +507,7 @@ impl<'a> Lanes<'a> {
+         self.when.fill(None);
+         self.active.clear();
+         self.outside.clear();
++        self.per_lane_joins.clear();
+     }
+ 
+     /// Lane masks, branch conditions and forward-edge knowledge, block by
+@@ -612,11 +620,16 @@ impl<'a> Lanes<'a> {
+                 (self.index[block] < first_loop).then_some((k, block, m))
+             })
+             .collect();
++        for header in self.uniform_loops() {
++            let values = self.p.blocks[header].phis.iter().map(|phi| phi.value);
++            self.per_lane_joins.extend(values);
++        }
+         for (k, block, m) in joins {
+-            if self.active.contains(&k.0)
+-                || self.outside.contains(&k.0)
+-                || !self.per_lane(k, block, cond)
+-            {
++            if !self.per_lane(k, block, cond) {
++                continue;
++            }
++            self.per_lane_joins.extend([k.0, k.1]);
++            if self.active.contains(&k.0) || self.outside.contains(&k.0) {
+                 continue;
+             }
+             let there = cond[block];
+@@ -629,6 +642,45 @@ impl<'a> Lanes<'a> {
+         }
+     }
+ 
++    /// The heads of loops that every lane runs the same way: no branch in
++    /// the loop depends on the lane (a scalar counter, an SCC test), so each
++    /// lane goes round as often as the wave and enters the head over the
++    /// wave's edge.
++    fn uniform_loops(&self) -> Vec<usize> {
++        let p = self.p;
++        let mut heads = Vec::new();
++        for (i, &head) in self.order.iter().enumerate() {
++            let latches = self.incoming[head]
++                .iter()
++                .filter(|&&(q, _)| self.index[q] >= i)
++                .map(|&(q, _)| q);
++            let mut body = HashSet::from([head]);
++            let mut work: Vec<usize> = latches.collect();
++            if work.is_empty() {
++                continue;
++            }
++            while let Some(b) = work.pop() {
++                if body.insert(b) {
++                    work.extend(p.blocks[b].preds.iter().copied());
++                }
++            }
++            let same_way = body.iter().all(|&b| match p.blocks[b].exit {
++                Exit::Branch { .. } => self.when[b].is_some_and(|w| {
++                    self.b
++                        .support(w)
++                        .iter()
++                        .all(|a| matches!(a, Atom::Uniform(_)))
++                }),
++                Exit::Indirect => false,
++                Exit::Jump(_) | Exit::End => true,
++            });
++            if same_way {
++                heads.push(head);
++            }
++        }
++        heads
++    }
++
+     /// Whether every lane's own incoming mask at join `k` is the wave's.
+     /// The wave arrives from the last predecessor, in program order, that
+     /// any lane reaches; so a lane arriving over an edge must find there
+@@ -723,6 +775,7 @@ impl<'a> Lanes<'a> {
+             active: self.active,
+             outside: self.outside,
+             numbers: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
++            per_lane_joins: self.per_lane_joins,
+             bools: self.b,
+             exits,
+             guards,

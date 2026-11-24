@@ -101,3 +101,41 @@ before waiting, so setup passes that miss their first frame can be preloaded
 on a later run. #308 extends whole-wave simulation. Focused checks passed:
 three whole-wave section tests, five wave simulation tests, four pipeline queue
 tests, including repeated-request fairness. The release build succeeded.
+
+
+## Scene shader and descriptor update
+
+The last pre-update world log (`render4`) executed 1,752 draws/frame but
+dropped 3,314 direct and 2,846 indirect operations, with 1,379 pipelines
+being made. It still refused pixel `98bd9f9ae5f9c7e3` (direct barycentrics),
+compute `e535cfd7baac93b8` (byte/half LDS stores), and scalar descriptor reads.
+These identify concrete gaps before the scene can be claimed visible.
+
+This update removes direct barycentric and byte/half LDS refusal paths,
+supports mixed flat/interpolated rows, and extends descriptor-data reads and
+uniform-loop lane masks. Initial command-list pipelines now bind immediately.
+Resolved host descriptor heap identities prevent stale bindings after title
+pointer reuse. Completed command lists can return dynamic descriptor slots
+under pressure; running lists retain their slots, and a reclaimed list cannot
+execute again until reset. Original upstream patches and adaptation scopes
+are listed in UPSTREAM.md.
+
+Focused verification: 35 passed, zero failed. This comprises seven barycentric
+checks, one mixed-interpolation DXIL check, eight LDS checks, initial-pipeline
+and heap-identity regressions, ten lane-mask checks, two heap-reclamation
+checks, one lazy mask check, three descriptor lease checks and one raw scalar
+descriptor check. The draw test checked 292 triangle pixels for each of the
+perspective and linear cases on both RTX 3060 and WARP. Byte/half LDS tests
+ran on hardware. WARP explicitly skipped unsupported 32-lane mask cases.
+The broader workspace suite was not rerun for this update.
+
+Online reports were checked against primary evidence in
+[NVIDIA issue #71](https://github.com/Marvisak/VIctory/issues/71) and
+[AMD/Linux issue #752](https://github.com/Marvisak/VIctory/issues/752).
+They describe mesh work reaching the GPU while the scene can remain dark;
+neither alone proves the models render in this fork. The reports motivated
+the descriptor pressure and compute-path fixes. #1405's shader-written view
+copy/state stack remains deferred: it overlaps the fork's raw aliases,
+resource retirement and host uploads and needs a separate integration.
+Mesh lane-mask reads and other unsupported descriptor/address patterns can
+still drop world draws. No new full-title capture is claimed by these tests.

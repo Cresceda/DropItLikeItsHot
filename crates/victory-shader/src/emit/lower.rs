@@ -231,6 +231,9 @@ struct Lower<'a> {
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
+    /// Rows with mixed interpolation modes, lowered through vertex attributes.
+    manual_rows: Option<u64>,
+    barycentrics: Vec<(u8, usize)>,
     handles: HashMap<(usize, Site, u8, bool, u32), V>,
     /// Runtime stride table entries read in a block, by the descriptor's
     /// load: the raw slot, the stride and the bias.
@@ -740,6 +743,8 @@ impl<'a> Lower<'a> {
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
+            manual_rows: None,
+            barycentrics: Vec::new(),
             handles: HashMap::new(),
             entries: HashMap::new(),
             edges: HashMap::new(),
@@ -1363,6 +1368,7 @@ impl<'a> Lower<'a> {
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
                 Reg::V(_) => match io_inputs.get(&v) {
+                    Some(Input::Barycentric { .. }) => continue,
                     Some(&input) => self.input(input),
                     // Registers no one set read as zero (the validator
                     // refuses reads of undef).
@@ -1385,7 +1391,15 @@ impl<'a> Lower<'a> {
                     None => Val::Missing("a vertex input the signature lacks"),
                 };
             }
-            Input::Barycentric { .. } => return Val::Missing("barycentrics read directly"),
+            Input::Barycentric { kind, index } => {
+                let Some(mode) = interp_mode(kind) else {
+                    return Val::Missing("pull-model barycentrics read directly");
+                };
+                return match self.barycentrics(mode) {
+                    Ok(id) => self.load_any_input(id, index + 1),
+                    Err(_) => Val::Missing("barycentrics of two sample positions read directly"),
+                };
+            }
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
@@ -1528,6 +1542,20 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Loads `v` if it is an input loaded on first use: barycentrics, which
+    /// most programs read only through interpolation (no value read).
+    fn load_lazy(&mut self, v: Value) -> bool {
+        let Some(&(_, input @ Input::Barycentric { .. })) =
+            self.x.io.inputs.iter().find(|i| i.0 == v)
+        else {
+            return false;
+        };
+        let val = self.input(input);
+        self.vals.insert(v, val);
+        true
+    }
+
+
     /// The DXIL form of an IR value.
     fn get(&mut self, v: Value) -> Result<Val, Why> {
         if self.phi_at.contains_key(&v) {
@@ -1546,6 +1574,9 @@ impl<'a> Lower<'a> {
             let val = self.user(param, dword);
             self.vals.insert(v, val);
             return Ok(val);
+        }
+        if self.load_lazy(v) {
+            return self.get(v);
         }
         Err("a value defined after its use")
     }
@@ -1719,6 +1750,11 @@ impl<'a> Lower<'a> {
             && self.x.st.outside.contains(&lo)
             && matches!(self.x.native.io, StageIo::Cs(_));
         if !self.x.st.active.contains(&lo) && !outside {
+            if self.mask_data == MaskData::Console
+                && let Some(r) = self.non_active_console_mask(lo, high)?
+            {
+                return Ok(r);
+            }
             return Err("a lane mask holding lanes elsewhere read as data");
         }
         let (x, y) = match self.ballots.get(&lo) {
@@ -1761,6 +1797,95 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// Computes one dword of a non-active console lane mask lazily from its
+    /// defining bitwise scalar operation without emitting `waveActiveBallot`
+    /// in the narrower block (and without touching unused control-flow masks).
+    fn non_active_console_mask(&mut self, lo: Value, high: bool) -> Result<Option<V>, Why> {
+        let Some(&b) = self.def_block.get(&lo) else {
+            return Ok(None);
+        };
+        let Some(inst) = self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|&(_, w)| w == lo))
+        else {
+            return Ok(None);
+        };
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return Ok(None);
+        };
+        let width = if self.x.native.wave64 { "_b64" } else { "_b32" };
+        let Some(op) = inst.name().strip_prefix("s_").and_then(|s| s.strip_suffix(width)) else {
+            return Ok(None);
+        };
+        if !matches!(
+            op,
+            "mov" | "not" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor"
+        ) {
+            return Ok(None);
+        }
+        if !self.balloting.insert(lo) {
+            return Err("a lane mask whose lanes depend on its own value");
+        }
+        let h = u8::from(high);
+        let half = |l: &mut Self, k: usize| -> Result<V, Why> {
+            match src.get(k) {
+                Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                    let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
+                    l.i32_of(v)
+                }
+                Some(op) if h == 0 => l.operand(inst, op),
+                Some(Operand::Const(k)) => {
+                    let x = crate::resource::inline(*k).ok_or("a special operand")?;
+                    Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
+                }
+                _ => Ok(l.s.m.i32(0)),
+            }
+        };
+        let res = (|| {
+            let c = self.cur;
+            let ones = self.s.m.i32(u32::MAX);
+            match op {
+                "mov" => half(self, 0),
+                "not" => {
+                    let a = half(self, 0)?;
+                    Ok(self.s.m.bin(c, Bin::Xor, a, ones))
+                }
+                _ => {
+                    let (a, bb) = (half(self, 0)?, half(self, 1)?);
+                    Ok(match op {
+                        "and" => self.s.m.bin(c, Bin::And, a, bb),
+                        "or" => self.s.m.bin(c, Bin::Or, a, bb),
+                        "xor" => self.s.m.bin(c, Bin::Xor, a, bb),
+                        "andn2" => {
+                            let nb = self.s.m.bin(c, Bin::Xor, bb, ones);
+                            self.s.m.bin(c, Bin::And, a, nb)
+                        }
+                        "orn2" => {
+                            let nb = self.s.m.bin(c, Bin::Xor, bb, ones);
+                            self.s.m.bin(c, Bin::Or, a, nb)
+                        }
+                        "nand" => {
+                            let x = self.s.m.bin(c, Bin::And, a, bb);
+                            self.s.m.bin(c, Bin::Xor, x, ones)
+                        }
+                        "nor" => {
+                            let x = self.s.m.bin(c, Bin::Or, a, bb);
+                            self.s.m.bin(c, Bin::Xor, x, ones)
+                        }
+                        "xnor" => {
+                            let x = self.s.m.bin(c, Bin::Xor, a, bb);
+                            self.s.m.bin(c, Bin::Xor, x, ones)
+                        }
+                        _ => unreachable!(),
+                    })
+                }
+            }
+        })();
+        self.balloting.remove(&lo);
+        res.map(Some)
     }
 
     // ---- operands ----
@@ -2988,6 +3113,19 @@ impl<'a> Lower<'a> {
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
+        // A byte or half: its dword, and the part's bit offset in it (the
+        // address taken as aligned to the part's size).
+        let part = |l: &mut Self, bytes: u32| -> (V, V) {
+            let c = l.cur;
+            let o = l.s.m.i32(bytes);
+            let at = l.s.m.bin(c, Bin::Add, a, o);
+            let (two, three) = (l.s.m.i32(2), l.s.m.i32(3));
+            let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let lds = l.s.lds();
+            let p = l.s.m.element(c, lds, index);
+            let byte = l.s.m.bin(c, Bin::And, at, three);
+            (p, l.s.m.bin(c, Bin::Shl, byte, three))
+        };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
             Some("b96") => 3,
@@ -3010,7 +3148,21 @@ impl<'a> Lower<'a> {
             } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
                 vec![(offset, width(name))]
             } else {
-                return Err("an LDS read of bytes or halves");
+                // A byte or half, zero- or sign-extended to the dword. The
+                // d16 forms, which keep half of the register, are not done.
+                let (bits, signed) =
+                    lds_read_part(rest).ok_or("an LDS read into half a register")?;
+                let reg = dst_reg.ok_or("an LDS read result")?;
+                let (p, shift) = part(self, offset);
+                let c = self.cur;
+                let word = self.s.m.load(c, p);
+                let x = self.s.m.bin(c, Bin::LShr, word, shift);
+                let up = self.s.m.i32(32 - bits);
+                let x = self.s.m.bin(c, Bin::Shl, x, up);
+                let down = if signed { Bin::AShr } else { Bin::LShr };
+                let x = self.s.m.bin(c, down, x, up);
+                self.write(inst, Reg::V(reg), x, guard);
+                return Ok(());
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
             let mut n = 0;
@@ -3030,7 +3182,32 @@ impl<'a> Lower<'a> {
             } else if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
                 vec![(offset, width(name))]
             } else {
-                return Err("an LDS write of bytes or halves");
+                // A byte or half of the data (its high half with d16_hi)
+                // into its dword. Two atomics, so that lanes writing the
+                // other parts of the same dword keep theirs: one clears the
+                // part, one sets it.
+                let (bits, high) = lds_write_part(rest).ok_or("an LDS write of this width")?;
+                let x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
+                let (p, shift) = part(self, offset);
+                let c = self.cur;
+                let x = if high {
+                    let k16 = self.s.m.i32(16);
+                    self.s.m.bin(c, Bin::LShr, x, k16)
+                } else {
+                    x
+                };
+                let ones = self.s.m.i32(if bits == 8 { 0xFF } else { 0xFFFF });
+                let x = self.s.m.bin(c, Bin::And, x, ones);
+                let set = self.s.m.bin(c, Bin::Shl, x, shift);
+                let mask = self.s.m.bin(c, Bin::Shl, ones, shift);
+                let all = self.s.m.i32(u32::MAX);
+                let keep = self.s.m.bin(c, Bin::Xor, mask, all);
+                let at = self.begin_guarded(guard);
+                use super::bitcode::Rmw;
+                self.s.m.atomic(self.cur, Rmw::And, p, keep);
+                self.s.m.atomic(self.cur, Rmw::Or, p, set);
+                self.end_guarded(at, &[]);
+                return Ok(());
             };
             let mut stores = Vec::new();
             for (e, (off, w)) in elements.into_iter().enumerate() {
@@ -3947,7 +4124,17 @@ impl<'a> Lower<'a> {
                     }
                     (props, None)
                 }
-                _ => return Err("a scalar memory read as data"),
+                Fields::Smem { .. } => match used.map(|u| u.kind) {
+                    Some(ResourceType::Srv) => ((11 | u, 0), None),
+                    Some(ResourceType::Cbv) => {
+                        return Err("a constant buffer's descriptor read as data");
+                    }
+                    _ => return Err("a descriptor read as data and by a scalar load"),
+                },
+                Fields::Flat { .. } => {
+                    return Err("a descriptor read as data and by a global access");
+                }
+                _ => return Err("a descriptor read as data and by another instruction"),
             };
             (src, uav, props, image)
         } else {
@@ -7155,6 +7342,141 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The pixel input rows whose elements need more than one
+    /// interpolation mode: a D3D12 row has one (an element's, or every
+    /// element packed into it). Their elements are declared flat
+    /// (nointerpolation); an interpolation of one is the vertex values
+    /// weighted by `SV_Barycentrics`, as the console's v_interp computes it.
+    fn manual_rows(&mut self) -> u64 {
+        if let Some(rows) = self.manual_rows {
+            return rows;
+        }
+        let StageIo::Ps { inputs, .. } = &self.x.native.io else {
+            self.manual_rows = Some(0);
+            return 0;
+        };
+        // Per row, a bit per mode its reads need.
+        let mut modes: HashMap<u32, u16> = HashMap::new();
+        for interp in self.interps.values() {
+            let (attribute, mode) = match **interp {
+                Interp::Interpolated {
+                    attribute,
+                    barycentric,
+                    ..
+                } => match interp_mode(barycentric) {
+                    Some(mode) => (attribute, mode),
+                    None => continue,
+                },
+                Interp::Vertex { attribute, .. } => (attribute, 1),
+            };
+            let row2 = inputs
+                .iter()
+                .find(|i| i.row == attribute.row && i.fp16 && i.pack2)
+                .map(|i| i.row2);
+            for row in [Some(attribute.row), row2].into_iter().flatten() {
+                *modes.entry(u32::from(row)).or_default() |= 1 << mode;
+            }
+        }
+        // Integers and system values (the front face) are never interpolated.
+        for e in &self.s.inputs {
+            if let Some(row) = e.row
+                && e.kind != 3
+                && (e.kind != 0 || e.comp != 9)
+                && let Some(m) = modes.get_mut(&row)
+            {
+                *m |= 1 << 1;
+            }
+        }
+        let rows = modes
+            .iter()
+            .filter(|&(&r, m)| m.count_ones() > 1 && r < 64)
+            .fold(0u64, |rows, (&r, _)| rows | 1 << r);
+        for e in &mut self.s.inputs {
+            if e.row.is_some_and(|r| r < 64 && rows >> r & 1 != 0) {
+                e.interp = 1;
+            }
+        }
+        self.manual_rows = Some(rows);
+        rows
+    }
+
+    /// The `SV_Barycentrics` input interpolated as `mode`.
+    fn barycentrics(&mut self, mode: u8) -> Result<usize, Why> {
+        if let Some(&(_, id)) = self.barycentrics.iter().find(|b| b.0 == mode) {
+            return Ok(id);
+        }
+        // D3D12 allows two: one perspective, one not.
+        let perspective = |m: u8| matches!(m, 2 | 3 | 6);
+        if self
+            .barycentrics
+            .iter()
+            .any(|b| perspective(b.0) == perspective(mode))
+        {
+            return Err("two barycentric modes of one kind");
+        }
+        self.s.inputs.push(SigElement {
+            name: "SV_Barycentrics".into(),
+            index: self.barycentrics.len() as u32,
+            kind: 28,
+            comp: 9,
+            interp: mode,
+            row: None,
+            col: 0,
+            cols: 3,
+            usage: 0,
+            half: false,
+        });
+        self.s.flags |= flags::BARYCENTRICS;
+        let id = self.s.inputs.len() - 1;
+        self.barycentrics.push((mode, id));
+        Ok(id)
+    }
+
+    /// Input `id`'s channel `col` interpolated by hand: the three vertex
+    /// values weighted by the barycentrics of `mode`.
+    fn interpolate(&mut self, id: usize, col: u8, mode: u8) -> Result<V, Why> {
+        if self.s.inputs[id].comp != 9 {
+            return Err("an interpolated integer input");
+        }
+        let b = self.barycentrics(mode)?;
+        self.s.inputs[id].usage |= 1 << col;
+        let entry = self.s.entry;
+        let mut sum = None;
+        for k in 0..3u8 {
+            let Val::I32(w) = self.load_any_input(b, k) else {
+                return Err("an input");
+            };
+            let w = self.s.m.cast(entry, Cast::Bitcast, w, self.s.t.f32);
+            let args = [
+                self.s.m.i32(id as u32),
+                self.s.m.i32(0),
+                self.s.m.i8(col),
+                self.s.m.i8(k),
+            ];
+            let a = self.s.op(
+                entry,
+                "attributeAtVertex.f32",
+                Attr::ReadNone,
+                self.s.t.f32,
+                137,
+                &args,
+            );
+            sum = Some(match sum {
+                None => self.s.m.bin(entry, Bin::Mul, a, w),
+                Some(s) => self.s.op(
+                    entry,
+                    "tertiary.f32",
+                    Attr::ReadNone,
+                    self.s.t.f32,
+                    46,
+                    &[a, w, s],
+                ),
+            });
+        }
+        let sum = sum.expect("three vertices");
+        Ok(self.s.m.cast(entry, Cast::Bitcast, sum, self.s.t.i32))
+    }
+
     fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         let Some(&interp) = self.interps.get(&site) else {
             return Err("the first half of an interpolation");
@@ -7166,15 +7488,7 @@ impl<'a> Lower<'a> {
                 ..
             } => (
                 attribute,
-                match barycentric {
-                    Barycentric::PerspectiveCenter => 2,
-                    Barycentric::PerspectiveCentroid => 3,
-                    Barycentric::PerspectiveSample => 6,
-                    Barycentric::LinearCenter => 4,
-                    Barycentric::LinearCentroid => 5,
-                    Barycentric::LinearSample => 7,
-                    Barycentric::PerspectivePullModel => return Err("pull-model interpolation"),
-                },
+                interp_mode(*barycentric).ok_or("pull-model interpolation")?,
             ),
             // P0, the provoking vertex: a flat (nointerpolation) input.
             Interp::Vertex {
@@ -7191,11 +7505,22 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = dst else {
             return Err("an interpolation");
         };
+        let manual = self.manual_rows();
         // A channel of an input element, interpolated as `mode` says.
         let channel = |l: &mut Self, row: u8, ch: u8| -> Result<V, Why> {
             let (id, col) = l
                 .find_input(row, ch)
                 .ok_or("an input the signature lacks")?;
+            if row < 64 && manual >> row & 1 != 0 {
+                // Declared flat: P0 as loaded, an interpolation by hand.
+                if mode != 1 {
+                    return l.interpolate(id, col, mode);
+                }
+                return match l.load_any_input(id, col) {
+                    Val::I32(x) => Ok(x),
+                    _ => Err("an input"),
+                };
+            }
             let e = &mut l.s.inputs[id];
             if e.interp != mode && e.usage != 0 {
                 return Err("one input interpolated two ways");
@@ -9327,6 +9652,9 @@ impl<'a> Lower<'a> {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
+                if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
+                    self.load_lazy(arg);
+                }
                 let x = match (self.vals.get(&arg).copied(), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Bit(_)), false) if self.read_phis.contains(&phi.value) => {
@@ -9368,9 +9696,9 @@ impl<'a> Lower<'a> {
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let st = self.x.st;
-                // A number joined in (a constant before a branch) only where
-                // the join was checked to hold per lane.
-                let checked = st.active.contains(&phi.value) || st.outside.contains(&phi.value);
+                // A number joined in (a constant before a branch or a loop)
+                // only where the join was checked to hold per lane.
+                let checked = st.per_lane_joins.contains(&phi.value);
                 let m = *st
                     .masks
                     .get(&arg)
@@ -9384,6 +9712,20 @@ impl<'a> Lower<'a> {
         }
         Ok(())
     }
+}
+
+/// The DXIL interpolation mode of a barycentric kind (none for the pull
+/// model, which D3D12 lacks).
+fn interp_mode(b: Barycentric) -> Option<u8> {
+    Some(match b {
+        Barycentric::PerspectiveCenter => 2,
+        Barycentric::PerspectiveCentroid => 3,
+        Barycentric::PerspectiveSample => 6,
+        Barycentric::LinearCenter => 4,
+        Barycentric::LinearCentroid => 5,
+        Barycentric::LinearSample => 7,
+        Barycentric::PerspectivePullModel => return None,
+    })
 }
 
 #[cfg(test)]
@@ -9589,9 +9931,7 @@ mod tests {
             S_ENDPGM,
         ];
 
-        let code: Vec<u8> = words.iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
         let native = NativeProgram {
             stage: HwStage::Cs,
@@ -9608,9 +9948,12 @@ mod tests {
 
         let p = ir::build(&native.code, false, 256).unwrap();
 
-        assert!(p.blocks.iter()
-            .flat_map(|b| &b.insts)
-            .any(|i| i.name() == "v_perm_b32"));
+        assert!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| i.name() == "v_perm_b32")
+        );
 
         let st = structure::structure(&p).unwrap();
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -9691,6 +10034,27 @@ mod tests {
             }]
         };
         lower_with(&words, layout(), used()).unwrap();
+    }
+
+    #[test]
+    fn non_active_console_mask_sop_lowers_bitwise() {
+        // Compute shader (wave32): two masks computed under the entry EXEC,
+        // then EXEC is narrowed via v_cmpx, and s_and_b32 combines the two
+        // outer masks before s_bcnt1_i32_b32 reads the result as data.
+        let words = [
+            0x7D84_0300u32, // v_cmp_eq_u32 vcc, v0, v1
+            0xBE80_036A,    // s_mov_b32 s0, vcc
+            0x7D88_0500,    // v_cmp_gt_u32 vcc, v0, v2
+            0xBE81_036A,    // s_mov_b32 s1, vcc
+            0x7DA4_0080,    // v_cmpx_eq_u32 exec, 0, v0
+            0x8702_0100,    // s_and_b32 s2, s0, s1
+            0xBE83_0F02,    // s_bcnt1_i32_b32 s3, s2
+            0x7E00_0203,    // v_mov_b32 v0, s3
+            0xD834_0000,
+            0x0000_0000, // ds_write_b32 v0, v0
+            S_ENDPGM,
+        ];
+        lowers(&words, 0x8001).unwrap();
     }
 
     /// Tables of 2D textures at s0 and samplers at s1.
@@ -9817,6 +10181,51 @@ mod tests {
         assert_eq!(refusal(&words), refusal(&direct));
         words[8] = 0xBF07_8000; // read the group id instead; the timestamp is dead
         lowers(&words, group_ids_xy).expect("dead timestamp");
+    }
+
+    /// DS `op vdst, vaddr, vdata0 offset:offset`.
+    const fn ds(op: u32, vdst: u32, addr: u32, data0: u32, offset: u32) -> [u32; 2] {
+        [
+            0x36 << 26 | op << 18 | offset,
+            vdst << 24 | data0 << 8 | addr,
+        ]
+    }
+
+    /// One 512-byte block of LDS.
+    const LDS_512: u32 = 1 << 15;
+
+    #[test]
+    fn lds_bytes_and_halves_lower() {
+        let mut words = vec![
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E04_02C1, // v_mov_b32 v2, -1
+        ];
+        // ds_write_b8, ds_write_b16, ds_write_b8_d16_hi, ds_write_b16_d16_hi
+        for (op, offset) in [(0x1e, 1), (0x1f, 2), (0xa0, 3), (0xa1, 0)] {
+            words.extend(ds(op, 0, 5, 2, offset));
+        }
+        // ds_read_i8, ds_read_u8, ds_read_i16, ds_read_u16, each stored back
+        // (ds_write_b32) so that the read has an effect.
+        for (i, op) in [0x39, 0x3a, 0x3b, 0x3c].into_iter().enumerate() {
+            words.extend(ds(op, 3, 5, 0, 2));
+            words.extend(ds(0x0d, 0, 5, 3, 4 + 4 * i as u32));
+        }
+        words.push(S_ENDPGM);
+        lowers(&words, LDS_512).unwrap();
+    }
+
+    #[test]
+    fn lds_reads_into_half_a_register_are_refused() {
+        let mut words = vec![0x7E0A_0280]; // v_mov_b32 v5, 0
+        words.extend(ds(0xa6, 3, 5, 0, 2)); // ds_read_u16_d16 v3, v5 offset:2
+        words.extend(ds(0x0d, 0, 5, 3, 4)); // ds_write_b32 v5, v3 offset:4
+        words.push(S_ENDPGM);
+        match lowers(&words, LDS_512) {
+            Err(crate::ShaderError::Unsupported { what, .. }) => {
+                assert_eq!(what, "an LDS read into half a register");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -10031,5 +10440,30 @@ mod select_tests {
                 assert_eq!(wave_ops, uses_select);
             }
         }
+    }
+}
+
+/// The part a `ds_read` of a byte or half reads, from what follows
+/// `ds_read`: (bits, sign-extended). `None` for other widths and for the
+/// d16 forms, which write half of the register and keep the other.
+fn lds_read_part(rest: &str) -> Option<(u32, bool)> {
+    match rest {
+        "_u8" => Some((8, false)),
+        "_i8" => Some((8, true)),
+        "_u16" => Some((16, false)),
+        "_i16" => Some((16, true)),
+        _ => None,
+    }
+}
+
+/// The part a `ds_write` of a byte or half writes, from what follows
+/// `ds_write`: (bits, taken from the data's high half).
+fn lds_write_part(rest: &str) -> Option<(u32, bool)> {
+    match rest {
+        "_b8" => Some((8, false)),
+        "_b16" => Some((16, false)),
+        "_b8_d16_hi" => Some((8, true)),
+        "_b16_d16_hi" => Some((16, true)),
+        _ => None,
     }
 }
