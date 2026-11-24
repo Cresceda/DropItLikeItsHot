@@ -154,6 +154,7 @@ pub(crate) struct State {
     heaps: [usize; 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
+    title_roots: [usize; 2],
     vertex: [VertexView; 32],
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
@@ -209,13 +210,18 @@ impl Drop for State {
 }
 
 impl State {
+    /// A list whose transient tables were recycled must be reset before reuse.
+    pub(crate) fn may_run(&self) -> bool {
+        !self.tables_gone
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
     /// asks for 12,500 tables; held until the resets they ran the 131,072
     /// slots out, and up to 4,900 draws a frame went without their tables.
-    /// shortcut: a list the title runs a second time without a reset then
-    /// reads slots others may have taken (logged once).
+    /// A second submission without reset is rejected by the queue, since its
+    /// old GPU handles can now belong to another list.
     pub(crate) fn tables_done(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
@@ -224,13 +230,14 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
+        let had_tables = !self.dynamic.is_empty();
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
-        self.tables_gone = true;
+        self.tables_gone |= had_tables;
     }
 }
 
@@ -440,6 +447,15 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+    }
+
+    pub(crate) fn set_root_signature(&mut self, compute: bool, signature: This) {
+        let slot = &mut self.title_roots[usize::from(compute)];
+        let signature = signature as usize;
+        if *slot != signature {
+            *slot = signature;
+            self.roots(compute).clear();
+        }
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -847,24 +863,42 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    fn sync_heaps(
+        &mut self,
+        list: &HostList,
+        resolved: [Option<ID3D12DescriptorHeap>; 2],
+    ) -> bool {
+        let mut wanted = [0usize; 2];
+        for (slot, heap) in wanted.iter_mut().zip(&resolved) {
+            if let Some(h) = heap {
+                *slot = h.as_raw() as usize;
+            }
+        }
+        if self.host_heaps == wanted {
+            return false;
+        }
+        let heaps: Vec<Option<ID3D12DescriptorHeap>> =
+            resolved.into_iter().filter(Option::is_some).collect();
+        heaps.iter().flatten().for_each(|h| list.keep(h));
+        // SAFETY: an open list and shader-visible heaps.
+        unsafe { list.list.SetDescriptorHeaps(&heaps) };
+        self.host_heaps = wanted;
+        self.host_roots = [0; 2];
+        true
+    }
+
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+        let mut resolved: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        for (slot, &h) in resolved.iter_mut().zip(&self.heaps) {
+            if h != 0 && let Some(host) = crate::descriptor::heap(h as This).host() {
+                *slot = Some(host.heap.clone());
+            }
         }
+        self.sync_heaps(list, resolved);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -2702,4 +2736,84 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
     unsafe { list.list.OMSetStencilRef(reference) };
+}
+
+#[cfg(test)]
+mod heap_binding_tests {
+    use super::*;
+
+    #[test]
+    fn sync_heaps_detects_new_host_heap_at_same_title_address() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let list = host.new_list().expect("open host list");
+        let make_heap = || -> ID3D12DescriptorHeap {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            // SAFETY: valid descriptor heap description on a live device.
+            unsafe { host.device.CreateDescriptorHeap(&desc) }.expect("descriptor heap")
+        };
+
+        let heap1 = make_heap();
+        let heap2 = make_heap();
+        assert_ne!(heap1.as_raw(), heap2.as_raw());
+
+        let mut state = State::default();
+        // Same title heap pointer recorded across both bindings (simulating ABA reuse).
+        state.heaps = [0x1000, 0];
+        state.host_roots = [0xAAAA, 0xBBBB];
+
+        assert!(state.sync_heaps(&list, [Some(heap1.clone()), None]));
+        assert_eq!(state.host_heaps, [heap1.as_raw() as usize, 0]);
+        assert_eq!(state.host_roots, [0, 0]);
+
+        // Re-binding the exact same host heap is a no-op and preserves bound roots.
+        state.host_roots = [0x1111, 0x2222];
+        assert!(!state.sync_heaps(&list, [Some(heap1.clone()), None]));
+        assert_eq!(state.host_roots, [0x1111, 0x2222]);
+
+        // Re-binding a new host heap at the same title pointer triggers SetDescriptorHeaps
+        // and clears cached host_roots.
+        assert!(state.sync_heaps(&list, [Some(heap2.clone()), None]));
+        assert_eq!(state.host_heaps, [heap2.as_raw() as usize, 0]);
+        assert_eq!(state.host_roots, [0, 0]);
+    }
+}
+
+
+
+#[cfg(test)]
+mod root_signature_tests {
+    use super::*;
+
+    #[test]
+    fn changing_root_signatures_invalidates_only_the_matching_bindings() {
+        let mut state = State::default();
+        let first = std::ptr::without_provenance(1);
+        let second = std::ptr::without_provenance(2);
+
+        state.set_root_signature(false, first);
+        state.set_root_signature(true, first);
+        state.set_table(false, 0, 0x1000);
+        state.set_view(false, 1, 0x2000);
+        state.set_constants(false, 2, &[42], 0);
+        state.set_constants(true, 0, &[7], 0);
+
+        state.set_root_signature(false, first);
+        assert!(matches!(&state.graphics[..], [
+            Root::Table(0x1000), Root::View(0x2000), Root::Constants(values)
+        ] if values == &[42]));
+
+        state.set_root_signature(false, second);
+        assert!(state.graphics.is_empty());
+        assert!(matches!(&state.compute[..], [Root::Constants(values)] if values == &[7]));
+
+        state.set_root_signature(true, std::ptr::null());
+        assert!(state.compute.is_empty());
+    }
 }

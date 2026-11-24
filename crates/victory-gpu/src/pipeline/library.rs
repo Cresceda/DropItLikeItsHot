@@ -670,12 +670,31 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Each writer owns its staging file, including across runtime processes.
+    // A crashed writer's file must never be truncated or published by another.
+    let name = path.file_name().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let (tmp, mut file) = loop {
+        let mut name = name.to_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
-/// Title pipeline keys requested by draws or dispatches (this run and the last).
+/// Title pipeline keys drawn or dispatched with (this run and the last).
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -693,12 +712,12 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     used
 }
 
-/// Whether the title pipeline with `key` was requested in this or an earlier run.
+/// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
+/// The title pipeline with `key` was drawn or dispatched with.
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
@@ -834,5 +853,36 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+}
+
+#[cfg(test)]
+mod macca_cache_tests {
+    use super::*;
+    #[test]
+    fn failed_cache_publication_removes_only_its_own_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("existing-directory");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomically(&path, b"cannot replace a directory").is_err());
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod macca_staging_ownership_test {
+    use super::*;
+    #[test]
+    fn cache_publication_preserves_another_writers_staging_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-pipelines.bin");
+        let abandoned = path.with_extension("tmp");
+        std::fs::write(&abandoned, b"other writer").unwrap();
+        write_atomically(&path, b"first complete blob").unwrap();
+        write_atomically(&path, b"second complete blob").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second complete blob");
+        assert_eq!(std::fs::read(&abandoned).unwrap(), b"other writer");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

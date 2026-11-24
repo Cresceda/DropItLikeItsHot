@@ -521,6 +521,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // The fork returns completed lists' transient descriptors immediately.
+        // Reusing their recorded GPU handles would read another list's slots.
+        let runnable: Vec<_> = lists.iter().copied().filter(|&l| crate::list::may_run(l)).collect();
+        if runnable.len() != lists.len() {
+            tracing::warn!(skipped = lists.len() - runnable.len(), "lists with recycled descriptor tables require a reset");
+        }
+        let lists = runnable.as_slice();
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
