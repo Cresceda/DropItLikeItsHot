@@ -88,3 +88,16 @@ tests and one optimized-clear/cache test passed. The comparison sampler test
 uses R32F, which supports comparison filtering; the upstream RGBA32F fixture
 was not a valid comparison-filter target. Root SRV fixtures supply the size
 user data required by MACCA's bounded-access implementation.
+
+The second CI, [run 45463150798](https://github.com/FulGerNet/macca-cl/actions/runs/45463150798),
+passed. Its live run entered the world, remained running until manually stopped
+for the next update, and still displayed black. It is not a successful 3D result.
+The log continued to show over a thousand queued pipelines, plus unsupported
+scalar descriptor reads, a mesh lane-mask read, direct barycentric reads and a
+byte/half LDS store. Misaligned buffer views also remain unsupported.
+
+The follow-up fixes first-use queue fairness and records requested pipelines
+before waiting, so setup passes that miss their first frame can be preloaded
+on a later run. #308 extends whole-wave simulation. Focused checks passed:
+three whole-wave section tests, five wave simulation tests, four pipeline queue
+tests, including repeated-request fairness. The release build succeeded.

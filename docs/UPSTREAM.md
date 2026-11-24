@@ -89,3 +89,16 @@ executable fingerprint already prevents reusing translations across builds.
 XCL's separate translator, SSA optimization and CFG reconstruction are not
 included. #1405 was reviewed but not integrated; its buffer-state/aligned-copy
 stack needs further reconciliation with MACCA's runtime raw aliases.
+
+## Pipeline scheduling follow-up
+
+Adapted [VIctory #308](https://github.com/Marvisak/VIctory/pull/308), by Claude,
+including its original headers in `docs/patches/victory-308.patch`
+(SHA-256 `4bcef0098847a340122dac6514032a217d9616b71ccf9d92dca71b5789867ff8`). This follows
+lane writes and scalar steps in whole-wave sections, while preserving the
+multi-wave and per-lane lowering integrated above.
+
+MACCA's queue now keeps FIFO order within first-use work. A repeated draw can
+promote speculative work once, but cannot repeatedly move an already urgent
+pipeline in front of older urgent work. A first request is remembered for early
+compilation even if that frame's wait budget expires before it completes.

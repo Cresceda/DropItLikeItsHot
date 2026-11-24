@@ -30,7 +30,7 @@ pub(crate) struct Pending {
     queued: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
-    /// whether a draw has used it yet.
+    /// whether a draw has requested it yet.
     key: String,
     used: AtomicBool,
 }
@@ -108,15 +108,16 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // A setup pass may run only once. Remember its first request even if
+    // this frame exhausts the compilation budget before it becomes ready.
+    if !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
     if p.made.get().is_none() {
         start(p, true);
         wait(p, crate::frame::current());
     }
-    let made = p.made.get()?.as_ref();
-    if made.is_some() && !p.used.swap(true, Ordering::Relaxed) {
-        super::library::note_used(&p.key);
-    }
-    made
+    p.made.get()?.as_ref()
 }
 
 /// Queues `p` for the workers, once.
@@ -162,16 +163,20 @@ fn wait(p: &Pending, frame: u64) {
 /// Bounded compilation concurrency, with first-use work ahead of speculative preloads.
 #[derive(Default)]
 struct WorkQueue {
-    jobs: Mutex<std::collections::VecDeque<Arc<Pending>>>,
+    jobs: Mutex<std::collections::VecDeque<(Arc<Pending>, bool)>>,
     ready: Condvar,
 }
 
 impl WorkQueue {
     fn promote(&self, pending: &Arc<Pending>) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = jobs.iter().position(|p| Arc::ptr_eq(p, pending)) {
-            let job = jobs.remove(index).unwrap();
-            jobs.push_front(job);
+        if let Some(index) = jobs.iter().position(|(p, _)| Arc::ptr_eq(p, pending)) {
+            // Repeated draws must not move an already urgent job ahead of
+            // earlier first-use work: that can starve world setup passes.
+            if jobs[index].1 { return; }
+            let (job, _) = jobs.remove(index).unwrap();
+            let at = jobs.iter().position(|(_, urgent)| !urgent).unwrap_or(jobs.len());
+            jobs.insert(at, (job, true));
             self.ready.notify_one();
         }
     }
@@ -208,7 +213,7 @@ fn work_queue() -> &'static Arc<WorkQueue> {
                             while jobs.is_empty() {
                                 jobs = queue.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
                             }
-                            jobs.pop_front().unwrap()
+                            jobs.pop_front().unwrap().0
                         };
                         // A released title pipeline should not consume driver memory just for a preload.
                         if Arc::strong_count(&p) > 1 { p.make(); }
@@ -232,7 +237,12 @@ fn work_queue() -> &'static Arc<WorkQueue> {
 fn queue(p: Arc<Pending>, priority: bool) {
     let queue = work_queue();
     let mut jobs = queue.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    if priority { jobs.push_front(p); } else { jobs.push_back(p); }
+    let at = if priority {
+        jobs.iter().position(|(_, urgent)| !urgent).unwrap_or(jobs.len())
+    } else {
+        jobs.len()
+    };
+    jobs.insert(at, (p, priority));
     queue.ready.notify_one();
 }
 
@@ -273,11 +283,28 @@ mod tests {
         let q = WorkQueue::default();
         let a = Arc::new(Pending::new(Vec::new(), None));
         let b = Arc::new(Pending::new(Vec::new(), None));
-        q.jobs.lock().unwrap().extend([a.clone(), b.clone()]);
+        q.jobs.lock().unwrap().extend([(a.clone(), false), (b.clone(), false)]);
         q.promote(&b);
         let mut jobs = q.jobs.lock().unwrap();
-        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap(), &b));
-        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap(), &a));
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap().0, &b));
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap().0, &a));
+    }
+
+    #[test]
+    fn repeated_draws_do_not_reorder_first_use_work() {
+        let q = WorkQueue::default();
+        let a = Arc::new(Pending::new(Vec::new(), None));
+        let b = Arc::new(Pending::new(Vec::new(), None));
+        let preload = Arc::new(Pending::new(Vec::new(), None));
+        q.jobs.lock().unwrap().extend([
+            (a.clone(), true), (preload.clone(), false), (b.clone(), false),
+        ]);
+        q.promote(&b);
+        q.promote(&b);
+        let mut jobs = q.jobs.lock().unwrap();
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap().0, &a));
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap().0, &b));
+        assert!(Arc::ptr_eq(&jobs.pop_front().unwrap().0, &preload));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
