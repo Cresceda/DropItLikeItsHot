@@ -8,13 +8,14 @@ use clap::ValueEnum;
 pub(crate) enum Profile {
     Balanced,
     Diagnostic,
+    HardwareDiagnostic,
 }
 
 pub(crate) fn inherited_profile() -> Profile {
-    if std::env::var("MACCA_CL_PROFILE").as_deref() == Ok("diagnostic") {
-        Profile::Diagnostic
-    } else {
-        Profile::Balanced
+    match std::env::var("MACCA_CL_PROFILE").as_deref() {
+        Ok("diagnostic") => Profile::Diagnostic,
+        Ok("hardware-diagnostic") => Profile::HardwareDiagnostic,
+        _ => Profile::Balanced,
     }
 }
 
@@ -33,14 +34,18 @@ pub(crate) fn configure(profile: Profile, requested: Option<&Path>) -> Result<()
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("MACCA-CL")))
         .context("set --storage-root or MACCA_CL_HOME to an absolute writable directory")?;
     let (data, cache) = storage_paths(&root)?;
-    if profile == Profile::Diagnostic {
+    if profile != Profile::Balanced {
         anyhow::ensure!(cfg!(feature = "diagnostics"), "diagnostic profile requires a build with --features diagnostics");
     }
     // SAFETY: called once by main, before logging or worker threads exist.
     // Always isolate this fork from inherited stock VIctory storage paths.
     unsafe {
         std::env::set_var("MACCA_CL_HOME", &root);
-        std::env::set_var("MACCA_CL_PROFILE", if profile == Profile::Diagnostic { "diagnostic" } else { "balanced" });
+        std::env::set_var("MACCA_CL_PROFILE", match profile {
+            Profile::Balanced => "balanced",
+            Profile::Diagnostic => "diagnostic",
+            Profile::HardwareDiagnostic => "hardware-diagnostic",
+        });
         std::env::set_var("VICTORY_DATA_DIR", data);
         std::env::set_var("VICTORY_CACHE_DIR", cache);
         std::env::set_var("VICTORY_PIPELINE_THREADS", "2");
@@ -48,7 +53,9 @@ pub(crate) fn configure(profile: Profile, requested: Option<&Path>) -> Result<()
         for key in ["VICTORY_KEYS", "VICTORY_STACKS", "VICTORY_WATCH", "VICTORY_CRASH_SAVE",
                     "VICTORY_CAPTURE", "VICTORY_CAPTURE_FRAMES", "VICTORY_DUMP_TARGETS",
                     "VICTORY_SKIP_PIPELINES", "VICTORY_AUDIO_CAPTURE", "VICTORY_D3D12_GBV"] {
-            std::env::remove_var(key);
+            if profile == Profile::Balanced {
+                std::env::remove_var(key);
+            }
         }
         match profile {
             Profile::Balanced => {
@@ -59,6 +66,11 @@ pub(crate) fn configure(profile: Profile, requested: Option<&Path>) -> Result<()
             Profile::Diagnostic => {
                 std::env::set_var("VICTORY_D3D12_WARP", "1");
                 std::env::set_var("VICTORY_D3D12_DEBUG", "1");
+                std::env::set_var("VICTORY_D3D12_DRED", "1");
+            }
+            Profile::HardwareDiagnostic => {
+                std::env::remove_var("VICTORY_D3D12_WARP");
+                std::env::remove_var("VICTORY_D3D12_DEBUG");
                 std::env::set_var("VICTORY_D3D12_DRED", "1");
             }
         }

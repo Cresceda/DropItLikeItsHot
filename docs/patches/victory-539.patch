@@ -1,0 +1,313 @@
+From b528ab46fc0036af0430ea774e132a3c330664cc Mon Sep 17 00:00:00 2001
+From: Saitken91 <98485913+SAitken91@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 22:30:17 -0600
+Subject: [PATCH 1/4] Shaders: 64-bit image atomics
+
+Image atomics with two data dwords per value (an R32G32 view) were
+refused as "a 64-bit image atomic", stopping 653 programs of the
+title's shaders.rpf. They now become DXIL's i64 atomicBinOp and
+atomicCompareExchange on the same texture UAV, with the shader flags
+and SFI0 bits for 64-bit atomics on typed and on heap resources (the
+bits DXC sets for the same HLSL). Returned values (glc) are split back
+into the VGPR pair.
+
+translate --validate on shaders.rpf: vertex/pixel 12172 -> 12690
+validated, compute 1670 -> 1672; no new validator errors. The rest of
+the 653 now stop at other unsupported cases further in.
+
+Hosts need AtomicInt64OnTypedResourceSupported (OPTIONS9) and
+AtomicInt64OnDescriptorHeapResourceSupported (OPTIONS11); checked on an
+RX 6950 XT. Not yet exercised in the world at runtime.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs  | 90 ++++++++++++++++++++++--
+ crates/victory-shader/src/emit/shader.rs |  8 +++
+ 2 files changed, 92 insertions(+), 6 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5fbd804b..428f62d6d 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5574,6 +5574,80 @@ impl<'a> Lower<'a> {
+         self.s.m.bin(c, Bin::Or, old, x)
+     }
+ 
++    /// A 64-bit image atomic: each value a VGPR pair, low dword first, on a
++    /// 64-bit integer texture UAV (the console's R32G32 view; its handle
++    /// is tagged U32 as DXC tags one). `code` is the DXIL binary operation,
++    /// `u32::MAX` a compare-exchange.
++    #[allow(clippy::too_many_arguments)]
++    fn image_atomic64(
++        &mut self,
++        inst: &Inst,
++        site: Site,
++        src: &Source,
++        kind: u32,
++        cs: Vec<V>,
++        reg: u8,
++        guard: Option<V>,
++        op: &str,
++        code: u32,
++    ) -> Result<(), Why> {
++        let Fields::Image { cache, .. } = &inst.fields else {
++            unreachable!()
++        };
++        let c = self.cur;
++        let i64t = self.s.m.int(64);
++        self.s.flags |= flags::INT64 | flags::ATOMIC_INT64_TYPED;
++        if matches!(src, Source::Loaded { .. }) {
++            self.s.flags |= flags::ATOMIC_INT64_HEAP;
++        }
++        let pair = |l: &mut Self, r: u8| -> Result<V, Why> {
++            let lo = l.i32_of(inst.read(Reg::V(r)).ok_or("image atomic data")?)?;
++            let hi = l.i32_of(inst.read(Reg::V(r + 1)).ok_or("image atomic data")?)?;
++            let lo = l.s.m.cast(c, Cast::ZExt, lo, i64t);
++            let hi = l.s.m.cast(c, Cast::ZExt, hi, i64t);
++            let k32 = l.s.m.int_const(i64t, 32);
++            let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
++            Ok(l.s.m.bin(c, Bin::Or, lo, hi))
++        };
++        // Lanes the guard skips keep their registers.
++        let old = pair(self, reg)?;
++        let mut value = old;
++        if op == "sub" {
++            let z = self.s.m.int_const(i64t, 0);
++            value = self.s.m.bin(c, Bin::Sub, z, value);
++        }
++        let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
++        let at = self.begin_guarded(guard);
++        let mut args = vec![h];
++        let r = if code == u32::MAX {
++            // cmpswap: data is (new, compare), a pair each.
++            let cmp = pair(self, reg + 2)?;
++            args.extend(cs);
++            args.extend([cmp, value]);
++            self.s.op(
++                self.cur,
++                "atomicCompareExchange.i64",
++                Attr::NoUnwind,
++                i64t,
++                79,
++                &args,
++            )
++        } else {
++            args.push(self.s.m.i32(code));
++            args.extend(cs);
++            args.push(value);
++            self.s
++                .op(self.cur, "atomicBinOp.i64", Attr::NoUnwind, i64t, 78, &args)
++        };
++        let r = self.end_guarded(at, &[(r, old)])[0];
++        if cache.glc {
++            let (lo, hi) = self.split64(r);
++            self.write(inst, Reg::V(reg), lo, None);
++            self.write(inst, Reg::V(reg + 1), hi, None);
++        }
++        Ok(())
++    }
++
+     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+         let Fields::Image {
+             data,
+@@ -5673,12 +5747,13 @@ impl<'a> Lower<'a> {
+             if *d16 || *a16 {
+                 return Err("a 16-bit image atomic");
+             }
+-            // dmask: the data dwords (cmpswap: twice the value's).
+-            // shortcut: 64-bit image atomics (two dwords, an R32G32 view)
+-            // need the host's 64-bit typed atomics; they stop the program.
+-            if *dmask != if code == u32::MAX { 3 } else { 1 } {
+-                return Err("a 64-bit image atomic");
+-            }
++            // dmask: the data dwords (cmpswap: twice the value's). Two
++            // dwords per value are a 64-bit atomic on an R32G32 view.
++            let wide = match (*dmask, code == u32::MAX) {
++                (1, false) | (3, true) => false,
++                (3, false) | (0xF, true) => true,
++                _ => return Err("an image atomic's data mask"),
++            };
+             let iu = self.s.m.undef(self.s.t.i32);
+             let mut cs = vec![iu; 3];
+             for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+@@ -5687,6 +5762,9 @@ impl<'a> Lower<'a> {
+             let Operand::Vector { reg, .. } = *data else {
+                 return Err("image atomic data");
+             };
++            if wide {
++                return self.image_atomic64(inst, site, src, kind, cs, reg, guard, op, code);
++            }
+             let vals = self.vgprs(inst, data, if code == u32::MAX { 2 } else { 1 })?;
+             let mut value = vals[0];
+             if op == "sub" {
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index dd2eb7513..1c22b7c8d 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -20,8 +20,10 @@ pub(crate) mod flags {
+     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+     pub const WAVE_OPS: u64 = 1 << 19;
+     pub const INT64: u64 = 1 << 20;
++    pub const ATOMIC_INT64_TYPED: u64 = 1 << 27;
+     pub const RESOURCE_HEAP: u64 = 1 << 30;
+     pub const SAMPLER_HEAP: u64 = 1 << 31;
++    pub const ATOMIC_INT64_HEAP: u64 = 1 << 32;
+ }
+ 
+ pub(crate) struct Types {
+@@ -578,9 +580,15 @@ impl Shader {
+         if self.flags & flags::INT64 != 0 {
+             features |= 0x8000;
+         }
++        if self.flags & flags::ATOMIC_INT64_TYPED != 0 {
++            features |= 0x40_0000;
++        }
+         if self.flags & flags::RESOURCE_HEAP != 0 {
+             features |= 0x200_0000;
+         }
++        if self.flags & flags::ATOMIC_INT64_HEAP != 0 {
++            features |= 0x1000_0000;
++        }
+         if self.flags & flags::SAMPLER_HEAP != 0 {
+             features |= 0x400_0000;
+         }
+
+From a7efb5e8903ede187f3c6bc2847d19c515ac84a6 Mon Sep 17 00:00:00 2001
+From: Saitken91 <98485913+SAitken91@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:46:34 -0600
+Subject: [PATCH 2/4] Shaders: own heap handle for 64-bit image atomics
+
+handle() keys its cache by resource kind only, so an image atomic that
+followed a size query of the same view (getDimensions on a float4
+handle) reused that handle: the i64 atomic ran on a RWTexture2D<float4>
+annotation ({4098, 1033}) instead of DXC's {4098, 261}. Reported by
+jeremygold02 on #539. The 64-bit path now makes its own heap handle; the
+general fix of the cache key is #177.
+
+translate --validate on shaders.rpf unchanged (vertex/pixel 12690,
+compute 1672).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 428f62d6d..7708fbd0a 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5616,7 +5616,17 @@ impl<'a> Lower<'a> {
+             let z = self.s.m.int_const(i64t, 0);
+             value = self.s.m.bin(c, Bin::Sub, z, value);
+         }
+-        let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
++        // A heap handle of its own: `handle` keys its cache by resource kind
++        // only, so a float4 handle of the same view (a size query, say)
++        // would come back with the wrong element type.
++        let props = (kind | 0x1000, 0x105);
++        let h = match src {
++            Source::Loaded { load, first } => {
++                let index = self.heap_index(*load, *first, false)?;
++                self.s.heap_handle(self.cur, index, false, props)
++            }
++            _ => self.handle(site, src, false, props)?,
++        };
+         let at = self.begin_guarded(guard);
+         let mut args = vec![h];
+         let r = if code == u32::MAX {
+
+From 909393a652ee4d1b9f116bd82852a06668a563d2 Mon Sep 17 00:00:00 2001
+From: Saitken91 <98485913+SAitken91@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 04:05:05 -0600
+Subject: [PATCH 3/4] Shaders: per-lane heap handles for 64-bit image atomics
+ in waterfall loops
+
+Main's heap_handle now takes whether the index may differ between lanes
+(#566, waterfall loops over per-lane descriptors). The 64-bit atomic
+path builds its own heap handle, so it passes the same answer handle()
+does: per lane when the descriptor load belongs to a waterfall loop.
+
+translate --validate on shaders.rpf against main ffe310e: VS/PS
+12155 -> 12673, CS 1417 -> 1419; no 64-bit image atomic refusals or
+"Flags must match usage" errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 7708fbd0a..c5f471feb 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5623,7 +5623,9 @@ impl<'a> Lower<'a> {
+         let h = match src {
+             Source::Loaded { load, first } => {
+                 let index = self.heap_index(*load, *first, false)?;
+-                self.s.heap_handle(self.cur, index, false, props)
++                // Per lane in a waterfall loop, as `handle` makes it.
++                let per_lane = self.x.res.waterfall.loads.contains(load);
++                self.s.heap_handle(self.cur, index, false, per_lane, props)
+             }
+             _ => self.handle(site, src, false, props)?,
+         };
+
+From 719079f2b73831a51d5dbe4218948eeaa9c447db Mon Sep 17 00:00:00 2001
+From: Saitken91 <98485913+SAitken91@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 04:44:51 -0600
+Subject: [PATCH 4/4] Shaders: 64-bit image atomics on any heap source; compare
+ built before the guard
+
+Two edge cases alexander-src found in image_atomic64 (#539 review):
+
+- ATOMIC_INT64_HEAP was set only for Source::Loaded, but handle() makes
+  heap handles for Phi, Select, Fetched, Lanes and LanePhi sources too;
+  an atomic through one of those would fail "Flags must match usage".
+  The flag is now set for every source but a root view (Built).
+- A guarded cmpswap built its compare pair after begin_guarded, while
+  `pair` writes into the block it captured before the guard: a compare
+  word that needs code in the guarded block would be used before it is
+  defined. The compare is now built before the guard, like the value.
+
+translate --validate on shaders.rpf unchanged (VS/PS 12673, CS 1419 on
+main ffe310e); no 64-bit image atomic or "Flags must match" errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/lower.rs | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index c5f471feb..065218484 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5597,7 +5597,8 @@ impl<'a> Lower<'a> {
+         let c = self.cur;
+         let i64t = self.s.m.int(64);
+         self.s.flags |= flags::INT64 | flags::ATOMIC_INT64_TYPED;
+-        if matches!(src, Source::Loaded { .. }) {
++        // Every source but a root view is a heap handle (see `handle`).
++        if !matches!(src, Source::Built { .. }) {
+             self.s.flags |= flags::ATOMIC_INT64_HEAP;
+         }
+         let pair = |l: &mut Self, r: u8| -> Result<V, Why> {
+@@ -5629,11 +5630,16 @@ impl<'a> Lower<'a> {
+             }
+             _ => self.handle(site, src, false, props)?,
+         };
++        // cmpswap: data is (new, compare), a pair each; built before the
++        // guard, in the block `pair` writes to.
++        let cmp = if code == u32::MAX {
++            Some(pair(self, reg + 2)?)
++        } else {
++            None
++        };
+         let at = self.begin_guarded(guard);
+         let mut args = vec![h];
+-        let r = if code == u32::MAX {
+-            // cmpswap: data is (new, compare), a pair each.
+-            let cmp = pair(self, reg + 2)?;
++        let r = if let Some(cmp) = cmp {
+             args.extend(cs);
+             args.extend([cmp, value]);
+             self.s.op(

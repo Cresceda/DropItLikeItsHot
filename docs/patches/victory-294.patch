@@ -1,0 +1,2167 @@
+From bffaefd5860df59d7408d3c0563754f65cf6a4af Mon Sep 17 00:00:00 2001
+From: wrothgaril <211408787+wrothgaril@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:57:30 +0100
+Subject: [PATCH 1/2] GPU & shader: full Root SRV extent refresh, safe fallback
+ VAs, and Root UAVs
+
+- Refresh the full remaining Shadow buffer extent for Root SRVs and Root UAVs instead of truncating at 1 MiB (keeping Root CBVs at the 64 KiB D3D12 limit).
+
+- Guard shadow::find/loose against low (<0x10000) and uncommitted addresses, and bind permanently-alive 4 MiB zeroed/sink fallback GPU VAs instead of skipping Set*Root*View when a root view is unset, null, or unmapped.
+
+- Support Root UAVs (u<slot>, space1 RWByteAddressBuffer) end-to-end across victory-shader (descriptor handle, global_store_dword*, s_load_dword* on root descriptors, PSV0/dx.resources metadata, SFI0/ShaderFlags UAVsAtEveryStage=1<<16), shader_cache (VSH2), pipeline::host (deduplicating shared (kind, slot) root views across stages), and draw (binding, gpu_writes write-back, and post-draw/dispatch UAV barriers).
+
+- Add unit, dxil.dll validation, WARP, and host GPU tests covering >1 MiB Root SRV dirty-page refresh, null/unmapped fallback VAs, cross-stage root view deduplication, and Root UAV execution/write-back.
+---
+ crates/victory-gpu/src/draw.rs               | 603 ++++++++++++++++++-
+ crates/victory-gpu/src/pipeline.rs           |  27 +-
+ crates/victory-gpu/src/pipeline/host.rs      | 213 ++++++-
+ crates/victory-gpu/src/shader_cache.rs       |   9 +-
+ crates/victory-gpu/src/shadow.rs             |  19 +-
+ crates/victory-shader/src/emit/host.rs       |  38 +-
+ crates/victory-shader/src/emit/lower.rs      | 160 +++--
+ crates/victory-shader/src/emit/mod.rs        |  14 +-
+ crates/victory-shader/src/emit/shader.rs     |  89 ++-
+ crates/victory-shader/src/emit/valu_tests.rs | 309 ++++++++++
+ 10 files changed, 1365 insertions(+), 116 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index b6e043b7a..414c5420a 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -129,24 +129,99 @@ pub(crate) fn dispatched() -> u64 {
+     DISPATCHED.load(Ordering::Relaxed)
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum RootView {
++    Cbv,
++    Srv,
++    Uav,
++}
++
++/// Permanently mapped zero-filled read-only fallback buffer (for unset or
++/// unmapped root CBVs/SRVs) and writable sink buffer (for unset or unmapped
++/// root UAVs, kept separate so shader writes never dirty the zero buffer).
++fn fallback_root_va(uav: bool) -> Option<u64> {
++    const SIZE: u64 = 4 << 20;
++    static ZERO: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
++    static SINK: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
++    let slot = if uav { &SINK } else { &ZERO };
++    slot.get_or_init(|| {
++        let host = crate::host::host()?;
++        let (buffer, data) = if uav {
++            host.shared_buffer(SIZE)?
++        } else {
++            host.upload_buffer(SIZE)?
++        };
++        let label = if uav {
++            "fallback sink root uav"
++        } else {
++            "fallback zero root view"
++        };
++        crate::host::name(&buffer, || label.into());
++        // SAFETY: `data` points to `SIZE` mapped writable bytes, and `buffer` is live.
++        let gpu = unsafe {
++            data.write_bytes(0, SIZE as usize);
++            buffer.GetGPUVirtualAddress()
++        };
++        Some((buffer, gpu))
++    })
++    .as_ref()
++    .map(|&(_, gpu)| gpu)
++}
++
+ /// The host address of a root view: its buffer's host copy, or for a
+ /// constant buffer not 256-byte aligned there (the console needs 16) a
+-/// copy in upload memory.
+-/// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
+-/// other views as 1 MiB (both cut at their buffer's end).
+-fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
++/// copy in upload memory. Constant buffers refresh up to the D3D12 64 KiB
++/// maximum; SRVs and UAVs refresh the full remaining extent of the backing
++/// buffer (dirty-page watched) and UAVs also schedule write-back.
++fn root_view(list: &HostList, address: u64, kind: RootView) -> Option<u64> {
++    if address == 0 {
++        return None;
++    }
+     let shadow = crate::shadow::find(address, 1)?;
+-    let len = shadow
+-        .left(address)
+-        .min(if srv { 1 << 20 } else { 1 << 16 });
+     let gpu = shadow.gpu(address);
+-    if srv || gpu % 256 == 0 {
+-        shadow.refresh(list, address, len);
+-        return Some(gpu);
++    match kind {
++        RootView::Cbv => {
++            let len = shadow.left(address).min(1 << 16);
++            if gpu.is_multiple_of(256) {
++                shadow.refresh(list, address, len);
++                return Some(gpu);
++            }
++            let (gpu, to) = list.scratch(len)?;
++            list.defer_fill(to, address as *const u8, len as usize);
++            Some(gpu)
++        }
++        RootView::Srv => {
++            if !gpu.is_multiple_of(4) {
++                return None;
++            }
++            let len = shadow.left(address);
++            shadow.refresh(list, address, len);
++            Some(gpu)
++        }
++        RootView::Uav => {
++            if !gpu.is_multiple_of(4) {
++                return None;
++            }
++            let len = shadow.left(address);
++            shadow.refresh(list, address, len);
++            shadow.gpu_writes(list, address, len);
++            Some(gpu)
++        }
+     }
+-    let (gpu, to) = list.scratch(len)?;
+-    list.defer_fill(to, address as *const u8, len as usize);
+-    Some(gpu)
++}
++
++fn emit_uav_barrier(list: &HostList) {
++    let barrier = D3D12_RESOURCE_BARRIER {
++        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++        Anonymous: D3D12_RESOURCE_BARRIER_0 {
++            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
++                pResource: std::mem::ManuallyDrop::new(None),
++            }),
++        },
++    };
++    // SAFETY: an open command list and a global UAV barrier.
++    unsafe { list.list.ResourceBarrier(&[barrier]) };
+ }
+ 
+ macro_rules! once {
+@@ -341,7 +416,10 @@ impl State {
+             return false;
+         };
+         if p.compute || p.mesh != mesh {
+-            once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
++            once!(
++                mesh,
++                "a draw or mesh dispatch with another kind of pipeline"
++            );
+             return false;
+         }
+         self.bind(list, p, false);
+@@ -444,6 +522,7 @@ impl State {
+             list.keep(&p.pso);
+             list.keep(&p.root);
+         }
++        let mut bound_params = 0u64;
+         for stage in &p.stages {
+             let t = stage.translated();
+             let made = self.tables(list, &t.used, compute);
+@@ -467,23 +546,77 @@ impl State {
+                     }
+                 }
+             }
+-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
++            for (views, kind) in [
++                (&stage.root_cbvs, RootView::Cbv),
++                (&stage.root_srvs, RootView::Srv),
++                (&stage.root_uavs, RootView::Uav),
++            ] {
+                 for &(slot, param) in views {
+-                    let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+-                    else {
+-                        once!(slot, "a shader reads a root view the title did not set");
+-                        continue;
+-                    };
+-                    let Some(gpu) = root_view(list, *address, srv) else {
+-                        continue;
++                    if param < 64 {
++                        if bound_params & (1u64 << param) != 0 {
++                            continue;
++                        }
++                        bound_params |= 1u64 << param;
++                    }
++                    let uav = kind == RootView::Uav;
++                    let gpu = match self.roots_ref(compute).get(usize::from(slot)) {
++                        Some(&Root::View(address)) if address != 0 => {
++                            match root_view(list, address, kind) {
++                                Some(gpu) => gpu,
++                                None => {
++                                    once!(
++                                        slot,
++                                        address = format_args!("{address:#x}"),
++                                        ?kind,
++                                        "root view outside mapped title memory; binding zeroed fallback"
++                                    );
++                                    let Some(gpu) = fallback_root_va(uav) else {
++                                        continue;
++                                    };
++                                    gpu
++                                }
++                            }
++                        }
++                        Some(Root::View(_)) => {
++                            once!(
++                                slot,
++                                ?kind,
++                                "null root view address; binding zeroed fallback"
++                            );
++                            let Some(gpu) = fallback_root_va(uav) else {
++                                continue;
++                            };
++                            gpu
++                        }
++                        _ => {
++                            once!(
++                                slot,
++                                ?kind,
++                                "a shader reads a root view the title did not set; binding zeroed fallback"
++                            );
++                            let Some(gpu) = fallback_root_va(uav) else {
++                                continue;
++                            };
++                            gpu
++                        }
+                     };
+-                    // SAFETY: an open list; the address is in live memory.
++                    // SAFETY: an open list; `gpu` lies in a live host or fallback buffer.
+                     unsafe {
+-                        match (compute, srv) {
+-                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+-                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+-                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+-                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
++                        match (compute, kind) {
++                            (false, RootView::Cbv) => {
++                                l.SetGraphicsRootConstantBufferView(param, gpu)
++                            }
++                            (false, RootView::Srv) => {
++                                l.SetGraphicsRootShaderResourceView(param, gpu)
++                            }
++                            (false, RootView::Uav) => {
++                                l.SetGraphicsRootUnorderedAccessView(param, gpu)
++                            }
++                            (true, RootView::Cbv) => l.SetComputeRootConstantBufferView(param, gpu),
++                            (true, RootView::Srv) => l.SetComputeRootShaderResourceView(param, gpu),
++                            (true, RootView::Uav) => {
++                                l.SetComputeRootUnorderedAccessView(param, gpu)
++                            }
+                         }
+                     }
+                 }
+@@ -518,6 +651,9 @@ impl State {
+         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+         // SAFETY: an open list with everything set.
+         unsafe { list.list.Dispatch(x, y, z) };
++        if p.has_root_uavs() {
++            emit_uav_barrier(list);
++        }
+         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+@@ -546,7 +682,12 @@ impl State {
+                     let _ = write!(text, " [heap {index}: {slot}]");
+                 }
+             }
+-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs) {
++            for &(slot, _) in stage
++                .root_cbvs
++                .iter()
++                .chain(&stage.root_srvs)
++                .chain(&stage.root_uavs)
++            {
+                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
+                     let host = crate::shadow::find(*address, 1)
+                         .map(|s| (s.gpu(*address), s.left(*address)));
+@@ -570,6 +711,11 @@ impl State {
+                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                     // SAFETY: an open list with everything set.
+                     unsafe { l6.DispatchMesh(x, 1, 1) };
++                    if crate::pipeline::host_pipeline(self.pipeline as This)
++                        .is_some_and(|p| p.has_root_uavs())
++                    {
++                        emit_uav_barrier(list);
++                    }
+                     DRAWN.fetch_add(1, Ordering::Relaxed);
+                     true
+                 }
+@@ -826,6 +972,11 @@ impl State {
+                 list.list
+                     .DrawInstanced(count, instances, from, first_instance)
+             };
++            if crate::pipeline::host_pipeline(self.pipeline as This)
++                .is_some_and(|p| p.has_root_uavs())
++            {
++                emit_uav_barrier(list);
++            }
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
+         if !ran {
+@@ -913,6 +1064,11 @@ impl State {
+                 list.list
+                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+             };
++            if crate::pipeline::host_pipeline(self.pipeline as This)
++                .is_some_and(|p| p.has_root_uavs())
++            {
++                emit_uav_barrier(list);
++            }
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
+         if !ran {
+@@ -1001,13 +1157,19 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             match crate::pipeline::host_pipeline(self.pipeline as This) {
+                 None => crate::pipeline::note_drop(self.pipeline as This),
+-                Some(p) => why(&format!("prepare failed (compute {}, mesh {})", p.compute, p.mesh)),
++                Some(p) => why(&format!(
++                    "prepare failed (compute {}, mesh {})",
++                    p.compute, p.mesh
++                )),
+             }
+             return false;
+         }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+-            self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
++            self.op_text(
++                format!("indirect kind {kind} max {max} at {arguments:#x}"),
++                kind == DISPATCH,
++            )
+         });
+         // SAFETY: an open list with everything set; the buffers are host
+         // copies the list keeps alive (refresh), the signature is cached.
+@@ -1022,6 +1184,10 @@ impl State {
+             )
+         };
+         crate::indirect::done(list, &args.buffer);
++        if crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.has_root_uavs())
++        {
++            emit_uav_barrier(list);
++        }
+         if kind == DISPATCH {
+             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+         } else {
+@@ -1124,7 +1290,10 @@ fn describe(view: Option<&View>) -> String {
+         crate::resource::host_resource(r).map(|t| {
+             // SAFETY: a live resource.
+             let d = unsafe { t.GetDesc() };
+-            format!("{}x{} f{} flags {:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)
++            format!(
++                "{}x{} f{} flags {:#x}",
++                d.Width, d.Height, d.Format.0, d.Flags.0
++            )
+         })
+     };
+     match view {
+@@ -1180,3 +1349,373 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+     // SAFETY: an open list.
+     unsafe { list.list.OMSetStencilRef(reference) };
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use victory_shader::native::{ComputeIo, StageIo};
++    use victory_shader::{
++        Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
++    };
++    use windows_sys::Win32::System::Memory::{
++        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
++        VirtualFree,
++    };
++
++    const MEM_WRITE_WATCH: u32 = 0x20_0000;
++
++    struct Allocation {
++        ptr: *mut u8,
++    }
++
++    impl Allocation {
++        fn watched(len: usize) -> Self {
++            // SAFETY: allocates a fresh write-watched virtual range freed in Drop.
++            let ptr = unsafe {
++                VirtualAlloc(
++                    std::ptr::null(),
++                    len,
++                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
++                    PAGE_READWRITE,
++                )
++            }
++            .cast::<u8>();
++            assert!(!ptr.is_null());
++            Self { ptr }
++        }
++
++        fn reserved_unmapped(len: usize) -> Self {
++            // SAFETY: reserves an uncommitted VA range so accesses are unmapped.
++            let ptr = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) }
++                .cast::<u8>();
++            assert!(!ptr.is_null());
++            Self { ptr }
++        }
++
++        fn addr(&self) -> u64 {
++            self.ptr as u64
++        }
++    }
++
++    impl Drop for Allocation {
++        fn drop(&mut self) {
++            // SAFETY: `self.ptr` came from `VirtualAlloc`.
++            unsafe {
++                VirtualFree(self.ptr.cast(), 0, MEM_RELEASE);
++            }
++        }
++    }
++
++    /// Synthetic GFX10 compute shader reading Root CBV (slot 0, dword 0) and
++    /// Root SRV (slot 1, byte offset `+1.5 MiB`), and storing `cbv ^ srv ^
++    /// 0xA5A5_5A5A` to Root UAV (slot 2, byte offset `+1.5 MiB`).
++    fn build_root_view_cs() -> (victory_shader::emit::HostShader, Vec<UsedResource>) {
++        let s_mov_b32 =
++            |sdst: u8, src0: u8| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32;
++        let s_load_dword = |dst: u8, base: u8, byte_off: u32| -> [u32; 2] {
++            [
++                0x3D << 26 | (dst as u32) << 6 | (base as u32 >> 1),
++                125 << 25 | (byte_off & 0x1F_FFFF),
++            ]
++        };
++        let vop1 = |op: u16, vdst: u8, src0: u16| -> u32 {
++            0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
++        };
++        let buffer_load_dword_offen = |vdst: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
++            [
++                0x38 << 26 | 0x0C << 18 | (1 << 12),
++                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdst as u32) << 8 | vaddr as u32,
++            ]
++        };
++        let buffer_store_dword_offen = |vdata: u8, vaddr: u8, srsrc: u8| -> [u32; 2] {
++            [
++                0x38 << 26 | 0x1C << 18 | (1 << 12),
++                0x80 << 24
++                    | ((srsrc as u32 >> 2) & 0x1F) << 16
++                    | (vdata as u32) << 8
++                    | vaddr as u32,
++            ]
++        };
++
++        let mut words = Vec::new();
++        // s[0:1] = CBV 0, s[2:3] = SRV 1, s[4:5] = UAV 2.
++        words.extend_from_slice(&s_load_dword(6, 0, 0));
++        // SRV descriptor in s[8:11], UAV descriptor in s[12:15].
++        words.push(s_mov_b32(8, 2));
++        words.push(s_mov_b32(9, 3));
++        words.push(s_mov_b32(10, 0xC1));
++        words.extend_from_slice(&[s_mov_b32(11, 0xFF), 0x3101_4FAC]);
++        words.push(s_mov_b32(12, 4));
++        words.push(s_mov_b32(13, 5));
++        words.push(s_mov_b32(14, 0xC1));
++        words.extend_from_slice(&[s_mov_b32(15, 0xFF), 0x3101_4FAC]);
++        let vop2 = |op: u8, vdst: u8, src0: u16, vsrc1: u8| -> u32 {
++            (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
++        };
++        // v0 = 0x18_0000 (+1.5 MiB); v1 = srv[0x18_0000]; v2 = s6 ^ v1 ^ 0xA5A5_5A5A.
++        words.extend_from_slice(&[vop1(0x001, 0, 0xFF), 0x0018_0000]);
++        words.extend_from_slice(&buffer_load_dword_offen(1, 0, 8));
++        words.push(vop2(0x1D, 2, 6, 1)); // v_xor_b32 v2, s6, v1
++        words.extend_from_slice(&[vop2(0x1D, 2, 0xFF, 2), 0xA5A5_5A5A]); // v_xor_b32 v2, literal, v2
++        words.extend_from_slice(&buffer_store_dword_offen(2, 0, 12));
++        words.push(0xBF81_0000); // s_endpgm
++
++        let used = vec![
++            UsedResource {
++                kind: ResourceType::Cbv,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 0,
++                slot: 0,
++            },
++            UsedResource {
++                kind: ResourceType::Srv,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 2,
++                slot: 1,
++            },
++            UsedResource {
++                kind: ResourceType::Uav,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 4,
++                slot: 2,
++            },
++        ];
++        let native = NativeProgram {
++            stage: HwStage::Cs,
++            wave64: false,
++            vgprs: 8,
++            layout: vec![
++                RootParam {
++                    root: RootType::Descriptor,
++                    table_offset_dwords: 0,
++                    sgprs: 2,
++                    base_register: 0,
++                    user_data: 0,
++                    slot: 0,
++                },
++                RootParam {
++                    root: RootType::Descriptor,
++                    table_offset_dwords: 0,
++                    sgprs: 2,
++                    base_register: 1,
++                    user_data: 2,
++                    slot: 1,
++                },
++                RootParam {
++                    root: RootType::Descriptor,
++                    table_offset_dwords: 0,
++                    sgprs: 2,
++                    base_register: 2,
++                    user_data: 4,
++                    slot: 2,
++                },
++            ],
++            used: used.clone(),
++            io: StageIo::Cs(ComputeIo {
++                rsrc2: 6 << 1,
++                threads: [1, 1, 1],
++            }),
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let p = victory_shader::ir::build(&native.code, false, 8).unwrap();
++        let res = victory_shader::resource::track(&p, &native.layout, native.stage).unwrap();
++        let io = victory_shader::io::raise(&p, &native).unwrap();
++        let st = victory_shader::structure::structure(&p).unwrap();
++        let c = Container {
++            digest: [0; 16],
++            version: (1, 0),
++            parts: Vec::new(),
++        };
++        let shader = victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
++        (shader, used)
++    }
++
++    #[test]
++    fn null_and_unmapped_root_views_use_safe_distinct_fallbacks() {
++        assert!(crate::shadow::find(0, 1).is_none());
++        assert!(crate::shadow::find(0x1000, 64).is_none());
++        assert!(crate::shadow::find(u64::MAX - 16, 1).is_none());
++        assert!(crate::shadow::find(u64::MAX - (1 << 20), 1).is_none());
++
++        let unmapped = Allocation::reserved_unmapped(8 << 20);
++        let mid = unmapped.addr() + (4 << 20);
++        assert!(crate::shadow::find(mid, 64).is_none());
++
++        let Some(host) = crate::host::host() else {
++            return;
++        };
++        let list = host.new_list().expect("new_list");
++        assert!(root_view(&list, 0, RootView::Cbv).is_none());
++        assert!(root_view(&list, 0, RootView::Srv).is_none());
++        assert!(root_view(&list, 0, RootView::Uav).is_none());
++        assert!(root_view(&list, mid, RootView::Srv).is_none());
++        assert!(root_view(&list, mid, RootView::Uav).is_none());
++        assert!(root_view(&list, u64::MAX - 16, RootView::Srv).is_none());
++        assert!(root_view(&list, u64::MAX - 16, RootView::Uav).is_none());
++
++        let zero_va = fallback_root_va(false).expect("zero fallback VA");
++        let sink_va = fallback_root_va(true).expect("sink fallback VA");
++        assert_ne!(zero_va, 0);
++        assert_ne!(sink_va, 0);
++        assert_ne!(zero_va, sink_va);
++        assert!(zero_va.is_multiple_of(256));
++        assert!(sink_va.is_multiple_of(256));
++        list.close();
++    }
++
++    #[test]
++    fn root_srv_refreshes_dirty_data_past_one_mib() {
++        let Some(host) = crate::host::host() else {
++            return;
++        };
++        let len = 2 << 20;
++        let alloc = Allocation::watched(len);
++        let base = alloc.addr();
++        let resource_id = alloc.ptr as usize;
++        crate::shadow::register(resource_id, base, len as u64);
++
++        let off_a = 0x18_0000usize; // +1.5 MiB
++        let off_b = 0x1C_0000usize; // +1.75 MiB
++        // SAFETY: `off_a` and `off_b` lie within the 2 MiB committed allocation.
++        unsafe {
++            alloc.ptr.add(off_a).cast::<u32>().write(0xCAFE_1234);
++        }
++
++        let list = host.new_list().expect("new_list");
++        let shadow = crate::shadow::find(base, 4).expect("shadow");
++        assert_eq!(
++            root_view(&list, base, RootView::Srv),
++            Some(shadow.gpu(base))
++        );
++        list.close();
++        host.execute(&[&list]);
++        assert_eq!(shadow.read_u32(off_a), 0xCAFE_1234);
++
++        // Second submission mutates another page past +1 MiB and verifies
++        // incremental dirty-page refresh updates it too.
++        list.reset();
++        // SAFETY: within the 2 MiB allocation.
++        unsafe {
++            alloc.ptr.add(off_b).cast::<u32>().write(0xBEEF_5678);
++        }
++        assert_eq!(
++            root_view(&list, base, RootView::Srv),
++            Some(shadow.gpu(base))
++        );
++        list.close();
++        host.execute(&[&list]);
++        assert_eq!(shadow.read_u32(off_a), 0xCAFE_1234);
++        assert_eq!(shadow.read_u32(off_b), 0xBEEF_5678);
++
++        crate::shadow::unregister(resource_id, base);
++    }
++
++    #[test]
++    fn dispatch_binds_fallbacks_and_copies_root_uav_writes_back() {
++        let Some(host) = crate::host::host() else {
++            return;
++        };
++        let (shader, used) = build_root_view_cs();
++        let pso = crate::pipeline::test_compute_pipeline(shader, used);
++
++        let unmapped = Allocation::reserved_unmapped(8 << 20);
++        let mid_unmapped = unmapped.addr() + (4 << 20);
++
++        let len = 2 << 20;
++        let srv_buf = Allocation::watched(len);
++        let uav_buf = Allocation::watched(len);
++        let cbv_buf = Allocation::watched(64 << 10);
++        crate::shadow::register(srv_buf.ptr as usize, srv_buf.addr(), len as u64);
++        crate::shadow::register(uav_buf.ptr as usize, uav_buf.addr(), len as u64);
++        crate::shadow::register(cbv_buf.ptr as usize, cbv_buf.addr(), 64 << 10);
++
++        let off = 0x18_0000usize; // +1.5 MiB
++        // SAFETY: offsets are inside the committed allocations.
++        unsafe {
++            cbv_buf.ptr.cast::<u32>().write(0x1357_2468);
++            srv_buf.ptr.add(off).cast::<u32>().write(0xDEAD_BEEF);
++        }
++
++        // 1) Dispatch with slot 0 unset, slot 1 = null (0x0), slot 2 = unmapped VA:
++        //    ZERO fallback serves CBV/SRV as 0, SINK absorbs the UAV store at +1.5 MiB
++        //    without faulting or dirtying ZERO.
++        let list = host.new_list().expect("new_list");
++        let mut state = State::default();
++        state.set_pipeline(pso);
++        state.set_view(true, 1, 0);
++        state.set_view(true, 2, mid_unmapped);
++        state.dispatch(&list, 1, 1, 1);
++        list.close();
++        host.execute(&[&list]);
++
++        // 2) Dispatch with CBV & SRV still unbound (verifying ZERO remained 0!)
++        //    and UAV bound to `uav_buf`: uav_buf[+1.5 MiB] must receive
++        //    0 ^ 0 ^ 0xA5A5_5A5A = 0xA5A5_5A5A in CPU title memory.
++        list.reset();
++        state.reset(pso);
++        state.set_view(true, 2, uav_buf.addr());
++        state.dispatch(&list, 1, 1, 1);
++        list.close();
++        host.execute(&[&list]);
++        // SAFETY: reading back the u32 at `+1.5 MiB` in title memory.
++        let from_zero = unsafe { uav_buf.ptr.add(off).cast::<u32>().read() };
++        assert_eq!(
++            from_zero, 0xA5A5_5A5A,
++            "sink UAV write must not dirty the zero fallback buffer"
++        );
++
++        // 3) Dispatch with all three root views bound (SRV reading +1.5 MiB and
++        //    UAV writing +1.5 MiB) and verify full extent refresh + write-back.
++        list.reset();
++        state.reset(pso);
++        state.set_view(true, 0, cbv_buf.addr());
++        state.set_view(true, 1, srv_buf.addr());
++        state.set_view(true, 2, uav_buf.addr());
++        state.dispatch(&list, 1, 1, 1);
++        list.close();
++        host.execute(&[&list]);
++        // SAFETY: reading back the u32 at `+1.5 MiB` in title memory.
++        let got = unsafe { uav_buf.ptr.add(off).cast::<u32>().read() };
++        assert_eq!(got, 0x1357_2468 ^ 0xDEAD_BEEF ^ 0xA5A5_5A5A);
++
++        // 4) Indirect dispatch (`execute_indirect`) with Root UAVs bound also
++        //    emits its UAV barrier cleanly and copies updated writes back.
++        let args_buf = Allocation::watched(64 << 10);
++        crate::shadow::register(args_buf.ptr as usize, args_buf.addr(), 64 << 10);
++        // SAFETY: updating CBV[0] and writing [1, 1, 1] dispatch args inside committed allocations.
++        unsafe {
++            cbv_buf.ptr.cast::<u32>().write(0x2468_ACE0);
++            args_buf.ptr.cast::<[u32; 3]>().write([1, 1, 1]);
++        }
++        list.reset();
++        state.reset(pso);
++        state.set_view(true, 0, cbv_buf.addr());
++        state.set_view(true, 1, srv_buf.addr());
++        state.set_view(true, 2, uav_buf.addr());
++        assert!(state.execute_indirect(&list, (2, 12, 1), args_buf.addr(), None));
++        list.close();
++        host.execute(&[&list]);
++        // SAFETY: reading back the u32 at `+1.5 MiB` in title memory.
++        let indirect_got = unsafe { uav_buf.ptr.add(off).cast::<u32>().read() };
++        assert_eq!(indirect_got, 0x2468_ACE0 ^ 0xDEAD_BEEF ^ 0xA5A5_5A5A);
++        crate::shadow::unregister(args_buf.ptr as usize, args_buf.addr());
++
++        crate::shadow::unregister(srv_buf.ptr as usize, srv_buf.addr());
++        crate::shadow::unregister(uav_buf.ptr as usize, uav_buf.addr());
++        crate::shadow::unregister(cbv_buf.ptr as usize, cbv_buf.addr());
++        let release = crate::object::slot::<extern "system" fn(This) -> u32>(pso, 0x10);
++        assert_eq!(release(pso), 0);
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline.rs b/crates/victory-gpu/src/pipeline.rs
+index d488d0343..4da0ab12a 100644
+--- a/crates/victory-gpu/src/pipeline.rs
++++ b/crates/victory-gpu/src/pipeline.rs
+@@ -275,7 +275,10 @@ pub(crate) fn note_drop(this: This) {
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub(crate) fn note_why(why: String) {
+     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
++    *drops
++        .get_or_insert_with(HashMap::new)
++        .entry(why)
++        .or_default() += 1;
+ }
+ 
+ /// The drops counted since the last call, most first (diagnostics).
+@@ -501,6 +504,28 @@ pub fn save_pipeline_cache() {
+     library::save(true);
+ }
+ 
++#[cfg(all(test, windows))]
++pub(crate) fn test_compute_pipeline(
++    host: victory_shader::emit::HostShader,
++    used: Vec<victory_shader::UsedResource>,
++) -> This {
++    let hash = blake3::hash(&host.dxil).to_hex()[..16].to_owned();
++    let translated = OnceLock::new();
++    let _ = translated.set(Some(Translated { host, used }));
++    let shader = Arc::new(Shader {
++        stage: "compute",
++        hash,
++        container: Vec::new(),
++        translated,
++    });
++    let mut out = std::ptr::null();
++    assert_eq!(
++        hand_out(vec![shader], None, &PIPELINE_IIDS[0], &mut out),
++        crate::object::S_OK
++    );
++    out
++}
++
+ #[cfg(test)]
+ mod tests {
+     #[cfg(all(windows, feature = "diagnostics"))]
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 00aa9aa10..048a436b5 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -179,7 +179,12 @@ impl GraphicsState {
+             .map(|(e, name)| {
+                 format!(
+                     "{name:?} {} {} {} {} {} {}",
+-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
++                    e.SemanticIndex,
++                    e.Format.0,
++                    e.InputSlot,
++                    e.AlignedByteOffset,
++                    e.InputSlotClass.0,
++                    e.InstanceDataStepRate
+                 )
+             })
+             .collect();
+@@ -251,6 +256,7 @@ pub(crate) struct Stage {
+     /// Root parameters of its root views: (title root parameter, ours).
+     pub(crate) root_cbvs: Vec<(u8, u32)>,
+     pub(crate) root_srvs: Vec<(u8, u32)>,
++    pub(crate) root_uavs: Vec<(u8, u32)>,
+ }
+ 
+ impl Stage {
+@@ -289,6 +295,10 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
+ }
+ 
+ impl HostPipeline {
++    pub(crate) fn has_root_uavs(&self) -> bool {
++        self.stages.iter().any(|s| !s.root_uavs.is_empty())
++    }
++
+     /// A host pipeline for vertex and pixel shaders with the graphics
+     /// state `g`, or for one compute shader.
+     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+@@ -321,7 +331,10 @@ impl HostPipeline {
+             stages
+         };
+         if mesh.is_some() && !host()?.mesh_shaders() {
+-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
++            return refuse(
++                "the host GPU has no mesh shaders (or no shader model 6.6)",
++                shaders,
++            );
+         }
+         for (s, _) in &stages {
+             s.translated()?;
+@@ -332,6 +345,7 @@ impl HostPipeline {
+         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+         let mut samplers = Vec::new();
+         let mut bound = Vec::new();
++        let mut root_views: Vec<((i32, u8), u32)> = Vec::new();
+         for &(shader, visibility) in &stages {
+             let t = &shader.translated()?.host;
+             let mut stage = Stage {
+@@ -339,6 +353,7 @@ impl HostPipeline {
+                 user_data: None,
+                 root_cbvs: Vec::new(),
+                 root_srvs: Vec::new(),
++                root_uavs: Vec::new(),
+             };
+             let dwords = t.user_data_dwords();
+             if dwords > 0 {
+@@ -366,20 +381,18 @@ impl HostPipeline {
+                     D3D12_ROOT_PARAMETER_TYPE_SRV,
+                     &mut stage.root_srvs,
+                 ),
++                (
++                    &t.root_uavs,
++                    D3D12_ROOT_PARAMETER_TYPE_UAV,
++                    &mut stage.root_uavs,
++                ),
+             ] {
+                 for &slot in slots {
+-                    out.push((slot, params.len() as u32));
+-                    params.push(D3D12_ROOT_PARAMETER1 {
+-                        ParameterType: kind,
+-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+-                                ShaderRegister: u32::from(slot),
+-                                RegisterSpace: ROOT_CBV_SPACE,
+-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+-                            },
+-                        },
+-                        ShaderVisibility: visibility,
+-                    });
++                    let param =
++                        push_root_view(&mut params, &mut root_views, kind, slot, visibility);
++                    if !out.contains(&(slot, param)) {
++                        out.push((slot, param));
++                    }
+                 }
+             }
+             for (n, s) in t.static_samplers.iter().enumerate() {
+@@ -401,13 +414,14 @@ impl HostPipeline {
+             }
+             bound.push(stage);
+         }
+-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+-            Ok(root) => root,
+-            Err(e) => {
+-                tracing::warn!(error = %e, ?shaders, "host root signature refused");
+-                return None;
+-            }
+-        };
++        let (root, root_blob) =
++            match root_signature(&host.device, &params, &samplers, compute.is_some()) {
++                Ok(root) => root,
++                Err(e) => {
++                    tracing::warn!(error = %e, ?shaders, "host root signature refused");
++                    return None;
++                }
++            };
+         let code = |i: usize| {
+             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+                 D3D12_SHADER_BYTECODE::default(),
+@@ -585,15 +599,27 @@ fn mesh_pipeline(
+         samples: Sub<DXGI_SAMPLE_DESC>,
+     }
+     let mut stream = Stream {
+-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
++        root: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
++            root.as_raw(),
++        ),
+         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
++        mask: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
++            g.sample_mask,
++        ),
+         raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
++        targets: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
++            g.targets,
++        ),
++        dsv: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
++            g.depth_format,
++        ),
+         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+     };
+     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+@@ -616,7 +642,40 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+         return Vec::new();
+     }
+     // SAFETY: a translation's own bytes, alive while its shader is.
+-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
++    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
++        .to_vec()
++}
++
++/// Adds or reuses a root view parameter for `(kind, slot)`, widening its
++/// visibility to `ALL` when shared across multiple shader stages so shared
++/// root descriptors do not consume extra root signature dwords.
++fn push_root_view(
++    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
++    seen: &mut Vec<((i32, u8), u32)>,
++    kind: D3D12_ROOT_PARAMETER_TYPE,
++    slot: u8,
++    visibility: D3D12_SHADER_VISIBILITY,
++) -> u32 {
++    if let Some(&(_, existing)) = seen.iter().find(|&&(k, _)| k == (kind.0, slot)) {
++        if params[existing as usize].ShaderVisibility != visibility {
++            params[existing as usize].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
++        }
++        return existing;
++    }
++    let index = params.len() as u32;
++    seen.push(((kind.0, slot), index));
++    params.push(D3D12_ROOT_PARAMETER1 {
++        ParameterType: kind,
++        Anonymous: D3D12_ROOT_PARAMETER1_0 {
++            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                ShaderRegister: u32::from(slot),
++                RegisterSpace: ROOT_CBV_SPACE,
++                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++            },
++        },
++        ShaderVisibility: visibility,
++    });
++    index
+ }
+ 
+ fn root_signature(
+@@ -665,3 +724,105 @@ fn root_signature(
+         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Dxgi::{
++        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
++    };
++
++    #[test]
++    fn root_views_deduplicate_across_stages_and_create_on_warp() {
++        let mut params = Vec::new();
++        let mut seen = Vec::new();
++
++        // Vertex stage declares CBV 0, SRV 1, UAV 2.
++        let v_cbv = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_CBV,
++            0,
++            D3D12_SHADER_VISIBILITY_VERTEX,
++        );
++        let v_srv = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_SRV,
++            1,
++            D3D12_SHADER_VISIBILITY_VERTEX,
++        );
++        let v_uav = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_UAV,
++            2,
++            D3D12_SHADER_VISIBILITY_VERTEX,
++        );
++        assert_eq!((v_cbv, v_srv, v_uav), (0, 1, 2));
++        assert_eq!(params[2].ShaderVisibility, D3D12_SHADER_VISIBILITY_VERTEX);
++
++        // Pixel stage shares CBV 0 and UAV 2, declares SRV 2 (same slot,
++        // different kind -> separate parameter), and pixel-only UAV 5.
++        let p_cbv = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_CBV,
++            0,
++            D3D12_SHADER_VISIBILITY_PIXEL,
++        );
++        let p_uav_shared = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_UAV,
++            2,
++            D3D12_SHADER_VISIBILITY_PIXEL,
++        );
++        let p_srv_same_slot = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_SRV,
++            2,
++            D3D12_SHADER_VISIBILITY_PIXEL,
++        );
++        let p_uav_only = push_root_view(
++            &mut params,
++            &mut seen,
++            D3D12_ROOT_PARAMETER_TYPE_UAV,
++            5,
++            D3D12_SHADER_VISIBILITY_PIXEL,
++        );
++
++        assert_eq!(p_cbv, v_cbv);
++        assert_eq!(p_uav_shared, v_uav);
++        assert_eq!(p_srv_same_slot, 3);
++        assert_eq!(p_uav_only, 4);
++        assert_eq!(params.len(), 5);
++        assert_eq!(params[0].ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
++        assert_eq!(params[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_VERTEX);
++        assert_eq!(params[2].ShaderVisibility, D3D12_SHADER_VISIBILITY_ALL);
++        assert_eq!(params[3].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
++        assert_eq!(params[4].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
++
++        // Create the root signature on WARP (and on host() when available).
++        // SAFETY: plain DXGI/D3D12 device creation on the WARP software adapter.
++        let warp_device = unsafe {
++            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
++                .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
++                .and_then(|a| {
++                    let mut dev: Option<ID3D12Device> = None;
++                    D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev)?;
++                    dev.ok_or_else(windows::core::Error::empty)
++                })
++        };
++        if let Ok(dev) = warp_device {
++            root_signature(&dev, &params, &[], false)
++                .expect("WARP CreateRootSignature with deduplicated CBV/SRV/UAV root views");
++        }
++        if let Some(h) = host() {
++            root_signature(&h.device, &params, &[], false)
++                .expect("host CreateRootSignature with deduplicated CBV/SRV/UAV root views");
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 0cba938f0..a3beb16ae 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -131,7 +131,7 @@ fn cached(
+     (converter.translate)(container)
+ }
+ 
+-const MAGIC: &[u8; 4] = b"VSH1";
++const MAGIC: &[u8; 4] = b"VSH2";
+ const STAGES: [HwStage; 8] = [
+     HwStage::Ls,
+     HwStage::Hs,
+@@ -206,7 +206,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
+             word(&mut out, v);
+         }
+     }
+-    for slots in [&s.root_cbvs, &s.root_srvs] {
++    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+         word(&mut out, slots.len() as u32);
+         out.extend(slots);
+     }
+@@ -266,6 +266,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+     }
+     let root_cbvs = r.list()?;
+     let root_srvs = r.list()?;
++    let root_uavs = r.list()?;
+     r.0.is_empty().then_some(HostShader {
+         stage,
+         dxil,
+@@ -274,6 +275,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+         static_samplers,
+         root_cbvs,
+         root_srvs,
++        root_uavs,
+     })
+ }
+ 
+@@ -300,6 +302,7 @@ mod tests {
+             ])],
+             root_cbvs: vec![2],
+             root_srvs: vec![0, 3],
++            root_uavs: vec![1],
+         }
+     }
+ 
+@@ -324,7 +327,7 @@ mod tests {
+ 
+         // A damaged entry is a miss, translated and stored again.
+         for e in walk(dir.path()) {
+-            std::fs::write(e, b"VSH1 broken").unwrap();
++            std::fs::write(e, b"VSH2 broken").unwrap();
+         }
+         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+         assert_eq!(runs.load(Ordering::Relaxed), 3);
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index c7b390b1d..a2daaef5f 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -99,6 +99,13 @@ impl Shadow {
+         address - self.start
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn read_u32(&self, offset: usize) -> u32 {
++        assert!(offset + 4 <= self.len as usize);
++        // SAFETY: `offset..offset + 4` lies within the mapped host buffer.
++        unsafe { self.data.add(offset).cast::<u32>().read_unaligned() }
++    }
++
+     /// Brings `len` bytes at `address` up to date when `list` is submitted,
+     /// and keeps the copy alive until the list is reset.
+     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+@@ -155,7 +162,8 @@ impl Shadow {
+             .push((address, address + len));
+         let (from, to) = self.inside(address, len);
+         // SAFETY: inside the mapping.
+-        let host = |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
++        let host =
++            |a: usize, b: usize| unsafe { std::slice::from_raw_parts(self.data.add(a), b - a) };
+         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+         let (start, end) = match &*before {
+             Some((at, bytes)) => ((*at).min(from), (at + bytes.len()).max(to)),
+@@ -396,6 +404,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
+ /// The copy of the innermost title buffer holding `[address, address +
+ /// len)`, made on first use.
+ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
++    if address < 0x10000 {
++        return None;
++    }
+     let end = address.checked_add(len.max(1))?;
+     let mut map = buffers();
+     let key = map
+@@ -447,11 +458,15 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
+ 
+ fn loose(address: u64, end: u64) -> Option<Arc<Shadow>> {
+     let start = address & !(WINDOW - 1);
+-    let len = end.next_multiple_of(WINDOW) - start;
++    let end = end.max(address.saturating_add(64 << 10));
++    let len = end.checked_next_multiple_of(WINDOW)? - start;
+     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(shadow) = map.get(&(start, len)) {
+         return Some(shadow.clone());
+     }
++    if !crate::texture::committed(address as *const u8, 1) {
++        return None;
++    }
+     let (buffer, data) = host()?.shared_buffer(len)?;
+     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+     // SAFETY: a live buffer.
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index dabd4a4dc..4c8464184 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -132,21 +132,23 @@ impl Host {
+                 ShaderVisibility: vis,
+             })
+             .collect();
+-        let mut views: Vec<(u8, bool)> = stages
++        let mut views: Vec<(u8, u8)> = stages
+             .iter()
+             .flat_map(|(s, _)| {
+-                let cbvs = s.root_cbvs.iter().map(|&r| (r, false));
+-                cbvs.chain(s.root_srvs.iter().map(|&r| (r, true)))
++                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0u8));
++                let srvs = s.root_srvs.iter().map(|&r| (r, 1u8));
++                cbvs.chain(srvs)
++                    .chain(s.root_uavs.iter().map(|&r| (r, 2u8)))
+             })
+             .collect();
+         views.sort_unstable();
+         views.dedup();
+-        for (slot, srv) in views {
++        for (slot, kind) in views {
+             params.push(D3D12_ROOT_PARAMETER1 {
+-                ParameterType: if srv {
+-                    D3D12_ROOT_PARAMETER_TYPE_SRV
+-                } else {
+-                    D3D12_ROOT_PARAMETER_TYPE_CBV
++                ParameterType: match kind {
++                    0 => D3D12_ROOT_PARAMETER_TYPE_CBV,
++                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
++                    _ => D3D12_ROOT_PARAMETER_TYPE_UAV,
+                 },
+                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+@@ -528,6 +530,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
+         static_samplers: Vec::new(),
+         root_cbvs: Vec::new(),
+         root_srvs: Vec::new(),
++        root_uavs: Vec::new(),
+     }
+ }
+ 
+@@ -546,6 +549,8 @@ pub enum Root {
+         srv: bool,
+         data: Vec<u32>,
+     },
++    /// A root UAV over a zeroed buffer of this many dwords ([`Host::dispatch`] only).
++    Uav(u32),
+ }
+ 
+ /// Bindings for [`Host::draw`]: root arguments and the heap contents.
+@@ -783,7 +788,7 @@ impl Host {
+                         at.ptr += (index * size) as u64;
+                         list.SetGraphicsRootDescriptorTable(*param, at);
+                     }
+-                    Root::View { .. } => return Err("root views in a draw".into()),
++                    Root::View { .. } | Root::Uav(_) => return Err("root views in a draw".into()),
+                 }
+             }
+             list.OMSetRenderTargets(1, Some(&rtv), false, None);
+@@ -1318,6 +1323,21 @@ impl Host {
+                         }
+                         keep.push(b);
+                     }
++                    Root::Uav(n) => {
++                        let bytes = u64::from(*n) * 4;
++                        let b = make(
++                            D3D12_HEAP_TYPE_DEFAULT,
++                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
++                            D3D12_RESOURCE_STATE_COMMON,
++                        )?;
++                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
++                        let rb = make(
++                            D3D12_HEAP_TYPE_READBACK,
++                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
++                            D3D12_RESOURCE_STATE_COPY_DEST,
++                        )?;
++                        uavs.push((b, None, *n, rb));
++                    }
+                 }
+             }
+             let [x, y, z] = d.groups;
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index ca5e8988a..9f93eddb2 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -35,6 +35,7 @@ pub(crate) struct Lowered {
+     pub cmp_samplers: u64,
+     pub root_cbvs: Vec<u8>,
+     pub root_srvs: Vec<u8>,
++    pub root_uavs: Vec<u8>,
+     pub user_data: Vec<UserData>,
+     pub samplers: Vec<[u32; 4]>,
+ }
+@@ -337,8 +338,10 @@ impl<'a> Lower<'a> {
+         s.outputs = x.outputs.clone();
+         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+         let writes_uavs = insts().any(|i| {
+-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+-                && (i.name().contains("store") || i.name().contains("atomic"))
++            matches!(
++                i.fields,
++                Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
++            ) && (i.name().contains("store") || i.name().contains("atomic"))
+         });
+         let mut console_lanes = false;
+         if let StageIo::Cs(cs) = x.native.io {
+@@ -558,13 +561,62 @@ impl<'a> Lower<'a> {
+         Ok(self.s.m.load(c, at))
+     }
+ 
+-    /// A global memory load (`global_load_*`): from the program's constant
+-    /// table, or from a root SRV at the address the title sets.
++    /// A global memory access (`global_load_*`, `global_store_*`): from the
++    /// program's constant table, or from a root SRV/UAV at the address the
++    /// title sets.
+     fn flat(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+-        let Fields::Flat { dst, .. } = &inst.fields else {
++        let Fields::Flat { dst, data, .. } = &inst.fields else {
+             unreachable!()
+         };
+         let name = inst.name();
++        if let Some(rest) = name.strip_prefix("global_store_") {
++            let n = match rest {
++                "dword" => 1u32,
++                "dwordx2" => 2,
++                "dwordx3" => 3,
++                "dwordx4" => 4,
++                _ => return Err("a global memory write"),
++            };
++            let a = *self
++                .scalar
++                .get(&(b, i))
++                .ok_or("an untracked global address")?;
++            if a.param == CODE {
++                return Err("a global memory write");
++            }
++            let guard = self.guard(b, i)?;
++            let vals = self.vgprs(inst, data.as_ref().ok_or("a global store value")?, n as u8)?;
++            let c = self.cur;
++            let mut off = self.s.m.i32(a.offset);
++            if let Some(d) = a.dynamic {
++                let d = self.i32_of(d)?;
++                off = self.s.m.bin(c, Bin::Add, off, d);
++            }
++            let src = Source::Built {
++                address: a,
++                bits: 0,
++                words: [0, 0],
++            };
++            let h = self.handle((b, i), &src, false, (11 | 0x1000, 0))?;
++            let iu = self.s.m.undef(self.s.t.i32);
++            let mut args = vec![h, off, iu];
++            args.extend(&vals);
++            args.resize(3 + 4, iu);
++            args.push(self.s.m.i8((1u8 << n) - 1));
++            args.push(self.s.m.i32(4));
++            let at = self.begin_guarded(guard);
++            let void = self.s.t.void;
++            self.s.op(
++                self.cur,
++                "rawBufferStore.i32",
++                Attr::NoUnwind,
++                void,
++                140,
++                &args,
++            );
++            self.end_guarded(at, &[]);
++            return Ok(());
++        }
+         let rest = name
+             .strip_prefix("global_load_")
+             .ok_or("a global memory write")?;
+@@ -601,7 +653,15 @@ impl<'a> Lower<'a> {
+                 bits: 0,
+                 words: [0, 0],
+             };
+-            Some(self.handle((b, i), &src, false, (11, 0))?)
++            let u = if self
++                .used_kind(&src)
++                .is_some_and(|u| u.kind == ResourceType::Uav)
++            {
++                0x1000
++            } else {
++                0
++            };
++            Some(self.handle((b, i), &src, false, (11 | u, 0))?)
+         };
+         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
+             match h {
+@@ -882,11 +942,13 @@ impl<'a> Lower<'a> {
+         self.s.samplers = self.samplers.len() as u32;
+         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
++        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+         let cmp_samplers = self.s.cmp_samplers;
+         Ok(Lowered {
+             cmp_samplers,
+             root_cbvs,
+             root_srvs,
++            root_uavs,
+             dxil: self.s.finish(),
+             user_data,
+             samplers: self.samplers,
+@@ -2723,7 +2785,21 @@ impl<'a> Lower<'a> {
+         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
+             return self.code_smem(inst, a);
+         }
+-        let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
++        let root_desc = self.scalar.get(&site).copied().and_then(|a| {
++            (self.x.native.layout.get(a.param)?.root == RootType::Descriptor).then_some(
++                Source::Built {
++                    address: a,
++                    bits: 0,
++                    words: [0, 0],
++                },
++            )
++        });
++        let Some(rest) = name.strip_prefix("s_buffer_load_dword").or_else(|| {
++            root_desc
++                .is_some()
++                .then(|| name.strip_prefix("s_load_dword"))
++                .flatten()
++        }) else {
+             return self.descriptor_data(inst, site);
+         };
+         let count = match rest {
+@@ -2737,23 +2813,34 @@ impl<'a> Lower<'a> {
+         let Some(Operand::Scalar { code, .. }) = *data else {
+             return Err("a scalar buffer load");
+         };
+-        let src = self
+-            .descriptors
+-            .get(&(site, false))
+-            .copied()
+-            .ok_or("an untracked descriptor")?;
+-        let kind = self.used_kind(src);
+         let c = self.cur;
+-        let (base, extra) = self.built_offset(src)?;
+-        let offset = &((*offset as u32).wrapping_add(base) as i32);
+-        let mut addr = self.s.m.i32(*offset as u32);
+-        if let Some(x) = extra {
+-            addr = self.s.m.bin(c, Bin::Add, addr, x);
+-        }
+-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+-            let so = self.operand(inst, soffset)?;
+-            addr = self.s.m.bin(c, Bin::Add, addr, so);
+-        }
++        let (src, addr, constant) = if let Some(ref built) = root_desc {
++            let (base, extra) = self.built_offset(built)?;
++            let mut addr = self.s.m.i32(base);
++            if let Some(x) = extra {
++                addr = self.s.m.bin(c, Bin::Add, addr, x);
++            }
++            (built, addr, extra.is_none().then_some(base))
++        } else {
++            let src = self
++                .descriptors
++                .get(&(site, false))
++                .copied()
++                .ok_or("an untracked descriptor")?;
++            let (base, extra) = self.built_offset(src)?;
++            let off = (*offset as u32).wrapping_add(base);
++            let mut addr = self.s.m.i32(off);
++            if let Some(x) = extra {
++                addr = self.s.m.bin(c, Bin::Add, addr, x);
++            }
++            let has_soff = !matches!(soffset, Operand::Scalar { code: NULL, .. });
++            if has_soff {
++                let so = self.operand(inst, soffset)?;
++                addr = self.s.m.bin(c, Bin::Add, addr, so);
++            }
++            (src, addr, (!has_soff && extra.is_none()).then_some(off))
++        };
++        let kind = self.used_kind(src);
+         if matches!(src, Source::Built { address, .. } if address.param == CODE) {
+             // A descriptor built around a table in the code.
+             for k in 0..count {
+@@ -2764,8 +2851,16 @@ impl<'a> Lower<'a> {
+             }
+             return Ok(());
+         }
+-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+-            let h = self.handle(site, src, false, (11, 0))?;
++        if matches!(
++            kind,
++            Some(u) if matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
++        ) {
++            let u = if kind.is_some_and(|u| u.kind == ResourceType::Uav) {
++                0x1000
++            } else {
++                0
++            };
++            let h = self.handle(site, src, false, (11 | u, 0))?;
+             for k in 0..count {
+                 let off = self.s.m.i32(4 * k);
+                 let a = self.s.m.bin(c, Bin::Add, addr, off);
+@@ -2786,14 +2881,6 @@ impl<'a> Lower<'a> {
+             return Ok(());
+         }
+         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+-        let constant = match addr {
+-            V::Const(_)
+-                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
+-            {
+-                Some(*offset as u32)
+-            }
+-            _ => None,
+-        };
+         let mut rows: HashMap<u32, V> = HashMap::new();
+         for k in 0..count {
+             let x = match constant {
+@@ -3261,7 +3348,12 @@ impl<'a> Lower<'a> {
+                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
+                         Ok(self.s.root_srv_handle(rp.slot))
+                     }
+-                    _ => Err("a root UAV or typed root view"),
++                    (RootType::Descriptor, Some(ResourceType::Uav) | None, p)
++                        if p == 11 | 0x1000 =>
++                    {
++                        Ok(self.s.root_uav_handle(rp.slot))
++                    }
++                    _ => Err("a typed root view"),
+                 }
+             }
+             Source::Phi { block, args } => {
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 0df12339d..baa7aadd9 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -25,10 +25,10 @@
+ //!   sampler description). Comparison sampling (added 2026-11-23): an
+ //!   immediate sampler it uses has a comparison filter there (bit 0x80);
+ //!   a heap sampler it uses must be a comparison sampler on the host.
+-//! * **Root CBVs and root SRVs** (raw buffers) as root descriptors
+-//!   `b<i>` / `t<i>` in [`ROOT_CBV_SPACE`], `i` the title's root parameter
+-//!   index ([`HostShader::root_cbvs`], [`HostShader::root_srvs`]); the
+-//!   address the title sets is the buffer's.
++//! * **Root CBVs, root SRVs and root UAVs** (raw buffers) as root descriptors
++//!   `b<i>` / `t<i>` / `u<i>` in [`ROOT_CBV_SPACE`], `i` the title's root
++//!   parameter index ([`HostShader::root_cbvs`], [`HostShader::root_srvs`],
++//!   [`HostShader::root_uavs`]); the address the title sets is the buffer's.
+ //! * **Vertex fetch** (added 2026-11-23). Grand Theft Auto VI's mesh and
+ //!   vertex programs fetch vertices themselves with typed-format loads
+ //!   (`tbuffer_load_format_*`): the format (8_8_8_8 unorm, 16_16 snorm,
+@@ -154,6 +154,9 @@ pub struct HostShader {
+     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
+     /// [`ROOT_CBV_SPACE`].
+     pub root_srvs: Vec<u8>,
++    /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
++    /// [`ROOT_CBV_SPACE`].
++    pub root_uavs: Vec<u8>,
+ }
+ 
+ impl HostShader {
+@@ -296,6 +299,7 @@ pub fn emit(
+         samplers: l.samplers,
+         root_cbvs: l.root_cbvs,
+         root_srvs: l.root_srvs,
++        root_uavs: l.root_uavs,
+     })
+ }
+ 
+@@ -490,6 +494,7 @@ mod tests {
+             static_samplers: Vec::new(),
+             root_cbvs: Vec::new(),
+             root_srvs: Vec::new(),
++            root_uavs: Vec::new(),
+         };
+         let file = |var: &str, stage| {
+             std::env::var(var).ok().map(|p| super::HostShader {
+@@ -500,6 +505,7 @@ mod tests {
+                 static_samplers: Vec::new(),
+                 root_cbvs: Vec::new(),
+                 root_srvs: Vec::new(),
++                root_uavs: Vec::new(),
+             })
+         };
+         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 8389c17be..9141507b4 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -9,14 +9,16 @@ use super::container::{self, Binding, Psv, SigElement};
+ pub const USER_DATA_SPACE: u32 = 0;
+ /// Where immediate samplers are bound: `s<n>` in this space.
+ pub const SAMPLER_SPACE: u32 = 0;
+-/// Where root CBVs and SRVs are bound: `b<root parameter index>` and
+-/// `t<root parameter index>` in this space.
++/// Where root CBVs, SRVs and UAVs are bound: `b<root parameter index>`,
++/// `t<root parameter index>` and `u<root parameter index>` in this space.
+ pub const ROOT_CBV_SPACE: u32 = 1;
+ 
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+     pub const RAW_BUFFERS: u64 = 1 << 4;
+     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
++    pub const UAVS_64: u64 = 1 << 15;
++    pub const UAVS_AT_EVERY_STAGE: u64 = 1 << 16;
+     pub const WAVE_OPS: u64 = 1 << 19;
+     pub const INT64: u64 = 1 << 20;
+     pub const RESOURCE_HEAP: u64 = 1 << 30;
+@@ -64,6 +66,8 @@ pub(crate) struct Shader {
+     pub root_cbvs: Vec<(u8, V)>,
+     /// Root SRVs (raw buffers) read, likewise.
+     pub root_srvs: Vec<(u8, V)>,
++    /// Root UAVs (raw buffers) read or written, likewise.
++    pub root_uavs: Vec<(u8, V)>,
+     pub flags: u64,
+     /// A compute shader with this thread-group size.
+     pub threads: Option<[u32; 3]>,
+@@ -117,6 +121,7 @@ impl Shader {
+             cmp_samplers: 0,
+             root_cbvs: Vec::new(),
+             root_srvs: Vec::new(),
++            root_uavs: Vec::new(),
+             flags: 0,
+             threads: None,
+             wave_size: None,
+@@ -232,6 +237,30 @@ impl Shader {
+         h
+     }
+ 
++    /// The handle of the root UAV (a raw buffer) of root parameter `slot`.
++    pub fn root_uav_handle(&mut self, slot: u8) -> V {
++        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
++            return h;
++        }
++        let r = self.m.i32(u32::from(slot));
++        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
++        let bind = self.m.aggregate(self.t.bind, &bind);
++        let f = self.m.bool(false);
++        let block = self.entry;
++        let h = self.op(
++            block,
++            "createHandleFromBinding",
++            Attr::ReadNone,
++            self.t.handle,
++            217,
++            &[bind, r, f],
++        );
++        let h = self.annotate(block, h, 11 | 0x1000, 0);
++        self.flags |= flags::RAW_BUFFERS;
++        self.root_uavs.push((slot, h));
++        h
++    }
++
+     /// The handle of immediate sampler `n` (a comparison sampler when its
+     /// bit in `cmp_samplers` is set).
+     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+@@ -305,6 +334,7 @@ impl Shader {
+             || self.samplers > 0
+             || !self.root_cbvs.is_empty()
+             || !self.root_srvs.is_empty()
++            || !self.root_uavs.is_empty()
+         {
+             let empty = self.m.md_str("");
+             let mut cbvs = None;
+@@ -388,6 +418,48 @@ impl Shader {
+                 }
+                 srvs = Some(self.m.md_node(list));
+             }
++            let mut uavs = None;
++            if !self.root_uavs.is_empty() {
++                if self.mesh.is_some() || (self.threads.is_none() && !self.pixel) {
++                    self.flags |= flags::UAVS_AT_EVERY_STAGE;
++                }
++                if self.root_uavs.len() > 8 {
++                    self.flags |= flags::UAVS_64;
++                }
++                let ty = self
++                    .m
++                    .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
++                let p = self.m.ptr(ty);
++                let u = self.m.undef(p);
++                let f = {
++                    let c = self.m.bool(false);
++                    Some(self.m.md_value(c))
++                };
++                let mut list = Vec::new();
++                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
++                    let ops = vec![
++                        Some(i32c(&mut self, n as u32)),
++                        Some(self.m.md_value(u)),
++                        Some(empty),
++                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
++                        Some(i32c(&mut self, u32::from(slot))),
++                        Some(i32c(&mut self, 1)),
++                        Some(i32c(&mut self, 11)),
++                        f,
++                        f,
++                        f,
++                        None,
++                    ];
++                    list.push(Some(self.m.md_node(ops)));
++                    bindings.push(Binding {
++                        kind: 7,
++                        space: ROOT_CBV_SPACE,
++                        register: u32::from(slot),
++                        dxil_kind: 11,
++                    });
++                }
++                uavs = Some(self.m.md_node(list));
++            }
+             let mut samplers = None;
+             if self.samplers > 0 {
+                 let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
+@@ -417,12 +489,13 @@ impl Shader {
+                 }
+                 samplers = Some(self.m.md_node(list));
+             }
+-            resources = Some(self.m.md_node(vec![srvs, None, cbvs, samplers]));
+-            // PSV0 lists them as the module does: CBVs, samplers, SRVs.
++            resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
++            // PSV0 lists them as the module does: CBVs, samplers, SRVs, UAVs.
+             bindings.sort_by_key(|b| match b.kind {
+                 2 => 0,
+                 1 => 1,
+-                _ => 2,
++                4 => 2,
++                _ => 3,
+             });
+         }
+         if let Some(r) = resources {
+@@ -549,6 +622,12 @@ impl Shader {
+         dxil.extend(&bitcode);
+ 
+         let mut features = 0u64;
++        if self.flags & flags::UAVS_AT_EVERY_STAGE != 0 {
++            features |= 0x4;
++        }
++        if self.flags & flags::UAVS_64 != 0 {
++            features |= 0x8;
++        }
+         if self.flags & flags::TYPED_UAV_LOADS != 0 {
+             features |= 0x800;
+         }
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 1b95ca6e4..c474ceb4f 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -147,6 +147,7 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
+         static_samplers: Vec::new(),
+         root_cbvs: lowered.root_cbvs,
+         root_srvs: lowered.root_srvs,
++        root_uavs: lowered.root_uavs,
+     };
+ 
+     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+@@ -673,3 +674,311 @@ fn bfe_signed_and_unsigned_match_rdna2() {
+         );
+     });
+ }
++
++#[test]
++fn root_uav_validates_and_dispatches_on_gpu_and_warp() {
++    let s_load_dword = |dst: u8, base: u8, byte_off: u32| -> [u32; 2] {
++        [
++            0x3D << 26 | (dst as u32) << 6 | (base as u32 >> 1),
++            125 << 25 | (byte_off & 0x1F_FFFF),
++        ]
++    };
++    let buffer_load_dword = |vdst: u8, srsrc: u8, byte_off: u16| -> [u32; 2] {
++        [
++            0x38 << 26 | 0x0C << 18 | (byte_off as u32 & 0xFFF),
++            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdst as u32) << 8,
++        ]
++    };
++    let buffer_atomic_add_rtn = |vdata: u8, srsrc: u8, byte_off: u16| -> [u32; 2] {
++        [
++            0x38 << 26 | 0x32 << 18 | (1 << 14) | (byte_off as u32 & 0xFFF),
++            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
++        ]
++    };
++    let global_store_dword = |vaddr: u8, vdata: u8, saddr: u8, byte_off: u16| -> [u32; 2] {
++        [
++            0x37 << 26 | 0x1C << 18 | (2 << 14) | (byte_off as u32 & 0xFFF),
++            (saddr as u32) << 16 | (vdata as u32) << 8 | vaddr as u32,
++        ]
++    };
++
++    let mut words = Vec::new();
++    // s[0:1] = Root CBV (slot 0), s[2:3] = Root SRV (slot 1), s[4:5] = Root UAV (slot 2).
++    words.extend_from_slice(&s_load_dword(6, 0, 8)); // s6 = cbv[2]
++    words.extend_from_slice(&s_load_dword(7, 2, 4)); // s7 = srv[1]
++    // Build a raw buffer descriptor around Root UAV s[4:5] in s[8:11].
++    words.push(s_mov_b32(8, 4));
++    words.push(s_mov_b32(9, 5));
++    words.push(s_mov_b32(10, 0xC1)); // -1
++    words.extend_from_slice(&[s_mov_b32(11, 0xFF), 0x3101_4FAC]);
++    // uav[0] = s6 via global_store_dword.
++    words.push(vop1(0x001, 0, 0x80)); // v0 = 0
++    words.push(vop1(0x001, 1, sgpr(6))); // v1 = s6
++    words.extend_from_slice(&global_store_dword(0, 1, 4, 0));
++    // uav[1] = s7 via buffer_store_dword, then atomic_add 17 (old value -> v3).
++    words.push(vop1(0x001, 2, sgpr(7))); // v2 = s7
++    words.extend_from_slice(&buffer_store_dword(2, 8, 4));
++    words.push(vop1(0x001, 3, 128 + 17)); // v3 = 17
++    words.extend_from_slice(&buffer_atomic_add_rtn(3, 8, 4));
++    // v4 = uav[0] via buffer_load_dword; uav[2] = v3 ^ v4.
++    words.extend_from_slice(&buffer_load_dword(4, 8, 0));
++    let vop2 = |op: u8, vdst: u8, src0: u16, vsrc1: u8| -> u32 {
++        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
++    };
++    words.push(vop2(0x1D, 5, vgpr(3), 4)); // v_xor_b32 v5, v3, v4
++    words.extend_from_slice(&buffer_store_dword(5, 8, 8));
++    words.push(S_ENDPGM);
++
++    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++    let native = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: false,
++        vgprs: 8,
++        layout: vec![
++            RootParam {
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                sgprs: 2,
++                base_register: 0,
++                user_data: 0,
++                slot: 0,
++            },
++            RootParam {
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                sgprs: 2,
++                base_register: 1,
++                user_data: 2,
++                slot: 1,
++            },
++            RootParam {
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                sgprs: 2,
++                base_register: 2,
++                user_data: 4,
++                slot: 2,
++            },
++        ],
++        used: vec![
++            UsedResource {
++                kind: ResourceType::Cbv,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 0,
++                slot: 0,
++            },
++            UsedResource {
++                kind: ResourceType::Srv,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 2,
++                slot: 1,
++            },
++            UsedResource {
++                kind: ResourceType::Uav,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 4,
++                slot: 2,
++            },
++        ],
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 6 << 1,
++            threads: [1, 1, 1],
++        }),
++        code,
++    };
++
++    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++    let res = resource::track(&p, &native.layout, native.stage).expect("resource::track");
++    let io = io::raise(&p, &native).expect("io::raise");
++    let st = structure::structure(&p).expect("structure");
++    let container = crate::dxbc::build(&[]);
++    let c = crate::Container::parse(&container).expect("container");
++    let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
++
++    assert_eq!(shader.root_cbvs, vec![0]);
++    assert_eq!(shader.root_srvs, vec![1]);
++    assert_eq!(shader.root_uavs, vec![2]);
++
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        let mut copy = shader.dxil.clone();
++        let ours = copy[4..20].to_vec();
++        v.validate(&mut copy).expect("DXIL validation failed");
++        assert_eq!(copy[4..20], ours[..], "container hash mismatch");
++    }
++
++    let mut ran = 0;
++    for (label, warp) in [("hardware", false), ("warp", true)] {
++        let Ok(host) = Host::new(warp) else {
++            continue;
++        };
++        let (root, pso) = host
++            .compute_pipeline(&shader)
++            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
++        // Root parameter 0 is user data; sorted root views follow at 1 (CBV 0), 2 (SRV 1), 3 (UAV 2).
++        let out = host
++            .dispatch(
++                &root,
++                &pso,
++                &Dispatch {
++                    roots: vec![
++                        (0, Root::Constants(vec![0; 4])),
++                        (
++                            1,
++                            Root::View {
++                                srv: false,
++                                data: vec![0x1111_1111, 0x2222_2222, 0xCAFE_BEEF, 0],
++                            },
++                        ),
++                        (
++                            2,
++                            Root::View {
++                                srv: true,
++                                data: vec![0, 0x1000, 0, 0],
++                            },
++                        ),
++                        (3, Root::Uav(4)),
++                    ],
++                    views: &[],
++                    samplers: &[],
++                    groups: [1, 1, 1],
++                },
++            )
++            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
++        assert_eq!(
++            &out[0][..3],
++            &[0xCAFE_BEEF, 0x1011, 0x1000 ^ 0xCAFE_BEEF],
++            "{label}: unexpected Root UAV readback"
++        );
++        ran += 1;
++    }
++    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
++}
++
++#[test]
++fn root_uav_graphics_stages_validate_and_build_pso() {
++    use super::bitcode::{Attr, Term};
++    use super::container::SigElement;
++    use super::shader::Shader;
++
++    let make_stage = |pixel: bool, slots: &[u8]| -> HostShader {
++        let mut s = Shader::new(pixel);
++        let b = s.entry;
++        let iu = s.m.undef(s.t.i32);
++        for (k, &slot) in slots.iter().enumerate() {
++            let h = s.root_uav_handle(slot);
++            let args = [
++                h,
++                s.m.i32((k * 4) as u32),
++                iu,
++                s.m.i32(0x1234_0000 + u32::from(slot)),
++                iu,
++                iu,
++                iu,
++                s.m.i8(1),
++                s.m.i32(4),
++            ];
++            s.op(
++                b,
++                "rawBufferStore.i32",
++                Attr::NoUnwind,
++                s.t.void,
++                140,
++                &args,
++            );
++        }
++        let out = SigElement {
++            name: if pixel { "SV_Target" } else { "SV_Position" }.into(),
++            index: 0,
++            kind: if pixel { 16 } else { 3 },
++            comp: 9,
++            interp: if pixel { 0 } else { 4 },
++            row: Some(0),
++            col: 0,
++            cols: 4,
++            usage: 15,
++            half: false,
++        };
++        for col in 0..4u8 {
++            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.f32(0)];
++            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
++        }
++        s.outputs.push(out);
++        if pixel {
++            s.inputs.push(SigElement {
++                name: "SV_Position".into(),
++                index: 0,
++                kind: 3,
++                comp: 9,
++                interp: 4,
++                row: Some(0),
++                col: 0,
++                cols: 4,
++                usage: 0,
++                half: false,
++            });
++        }
++        s.m.terminate(b, Term::Ret);
++        HostShader {
++            stage: if pixel { HwStage::Ps } else { HwStage::Vs },
++            dxil: s.finish(),
++            user_data: Vec::new(),
++            samplers: Vec::new(),
++            static_samplers: Vec::new(),
++            root_cbvs: Vec::new(),
++            root_srvs: Vec::new(),
++            root_uavs: slots.to_vec(),
++        }
++    };
++
++    let vs = make_stage(false, &[2]);
++    let ps = make_stage(true, &[2, 3]);
++
++    // Vertex shaders writing UAVs must stamp SFI0 UAVsAtEveryStage (0x4).
++    let vs_c = crate::Container::parse(&vs.dxil).unwrap();
++    let sfi0 = u64::from_le_bytes(
++        vs_c.part(crate::FourCC::SFI0)
++            .unwrap()
++            .data
++            .try_into()
++            .unwrap(),
++    );
++    assert_ne!(
++        sfi0 & 0x4,
++        0,
++        "VS with Root UAV must set SFI0 UAVsAtEveryStage"
++    );
++
++    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++        for (name, sh) in [("vs", &vs), ("ps", &ps)] {
++            let mut copy = sh.dxil.clone();
++            let ours = copy[4..20].to_vec();
++            v.validate(&mut copy)
++                .unwrap_or_else(|e| panic!("{name}: DXIL validation failed: {e}"));
++            assert_eq!(copy[4..20], ours[..], "{name}: container hash mismatch");
++        }
++    }
++
++    let mut ran = 0;
++    for (label, warp) in [("hardware", false), ("warp", true)] {
++        let Ok(host) = Host::new(warp) else {
++            continue;
++        };
++        host.pipeline(&vs, &ps).unwrap_or_else(|e| {
++            panic!("{label}: graphics pipeline with shared Root UAV failed: {e}")
++        });
++        ran += 1;
++    }
++    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
++}
+
+From 0050ce50fd58c14501eb0390993bac35c0f8386c Mon Sep 17 00:00:00 2001
+From: wrothgaril <211408787+wrothgaril@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 04:39:10 +0100
+Subject: [PATCH 2/2] GPU: cap root SRV/UAV refresh and copy-back ranges
+
+Root SRVs and UAVs took the whole rest of their buffer's host copy, so a
+root UAV near the start of a very large backing copy kept and compared
+that whole range on every submission. A root view has no size and the
+translated shader does not report its range yet, so bound them: root
+SRVs refresh at most 4 MiB, root UAVs refresh, snapshot and copy back at
+most 2 MiB, constant buffers keep the 64 KiB D3D12 maximum. A cut is
+logged once per view kind.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/draw.rs | 52 ++++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 414c5420a..4843ef7f1 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -171,8 +171,9 @@ fn fallback_root_va(uav: bool) -> Option<u64> {
+ /// The host address of a root view: its buffer's host copy, or for a
+ /// constant buffer not 256-byte aligned there (the console needs 16) a
+ /// copy in upload memory. Constant buffers refresh up to the D3D12 64 KiB
+-/// maximum; SRVs and UAVs refresh the full remaining extent of the backing
+-/// buffer (dirty-page watched) and UAVs also schedule write-back.
++/// maximum; SRVs and UAVs refresh up to [`ROOT_SRV_MAX`] / [`ROOT_UAV_MAX`]
++/// of the backing buffer (dirty-page watched) and UAVs also schedule
++/// write-back of that range (see [`root_len`]).
+ fn root_view(list: &HostList, address: u64, kind: RootView) -> Option<u64> {
+     if address == 0 {
+         return None;
+@@ -181,7 +182,7 @@ fn root_view(list: &HostList, address: u64, kind: RootView) -> Option<u64> {
+     let gpu = shadow.gpu(address);
+     match kind {
+         RootView::Cbv => {
+-            let len = shadow.left(address).min(1 << 16);
++            let len = root_len(shadow.left(address), RootView::Cbv);
+             if gpu.is_multiple_of(256) {
+                 shadow.refresh(list, address, len);
+                 return Some(gpu);
+@@ -194,7 +195,7 @@ fn root_view(list: &HostList, address: u64, kind: RootView) -> Option<u64> {
+             if !gpu.is_multiple_of(4) {
+                 return None;
+             }
+-            let len = shadow.left(address);
++            let len = root_len(shadow.left(address), RootView::Srv);
+             shadow.refresh(list, address, len);
+             Some(gpu)
+         }
+@@ -202,7 +203,7 @@ fn root_view(list: &HostList, address: u64, kind: RootView) -> Option<u64> {
+             if !gpu.is_multiple_of(4) {
+                 return None;
+             }
+-            let len = shadow.left(address);
++            let len = root_len(shadow.left(address), RootView::Uav);
+             shadow.refresh(list, address, len);
+             shadow.gpu_writes(list, address, len);
+             Some(gpu)
+@@ -231,6 +232,35 @@ macro_rules! once {
+     }};
+ }
+ 
++/// Largest root SRV range refreshed per bind.
++const ROOT_SRV_MAX: u64 = 4 << 20;
++/// Largest root UAV range refreshed, kept and copied back per submission.
++const ROOT_UAV_MAX: u64 = 2 << 20;
++
++/// The bytes of a root view's buffer copy (`left` remaining after its
++/// address) that a bind refreshes: constant buffers up to the D3D12 64 KiB
++/// maximum, SRVs and UAVs up to their caps, warning once when a cap cuts.
++///
++/// shortcut: a root view has no size, and the translated shader does not
++/// yet report the range it reads or writes, so SRVs and UAVs are capped
++/// rather than taking the rest of the copy: behind most title buffers is
++/// one host copy of well over 100 MiB, and a UAV's range is kept and
++/// compared on every submission. The UAV cap is the smaller for that.
++fn root_len(left: u64, kind: RootView) -> u64 {
++    let cap = match kind {
++        RootView::Cbv => return left.min(1 << 16),
++        RootView::Srv => ROOT_SRV_MAX,
++        RootView::Uav => ROOT_UAV_MAX,
++    };
++    if left > cap {
++        match kind {
++            RootView::Srv => once!(left, cap, "a root SRV cut to its refresh cap"),
++            _ => once!(left, cap, "a root UAV cut to its refresh and copy-back cap"),
++        }
++    }
++    left.min(cap)
++}
++
+ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
+     let slot = slot as usize;
+     if roots.len() <= slot {
+@@ -1575,6 +1605,18 @@ mod tests {
+         list.close();
+     }
+ 
++    #[test]
++    fn root_view_ranges_are_capped() {
++        let big = 1 << 30;
++        assert_eq!(root_len(big, RootView::Cbv), 64 << 10);
++        assert_eq!(root_len(big, RootView::Srv), ROOT_SRV_MAX);
++        assert_eq!(root_len(big, RootView::Uav), ROOT_UAV_MAX);
++        // A shorter remaining extent is taken whole.
++        for kind in [RootView::Cbv, RootView::Srv, RootView::Uav] {
++            assert_eq!(root_len(4096, kind), 4096);
++        }
++    }
++
+     #[test]
+     fn root_srv_refreshes_dirty_data_past_one_mib() {
+         let Some(host) = crate::host::host() else {

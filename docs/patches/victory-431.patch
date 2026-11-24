@@ -1,0 +1,283 @@
+From 133609b31c654ec20e62f0c7bc0db756175e99cd Mon Sep 17 00:00:00 2001
+From: AntoninMichelq <142305559+AntoninMichelq@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 01:39:08 +0000
+Subject: [PATCH 1/2] GPU: free textures and slot resources only after running
+ submissions
+
+The title's descriptor writes and texture releases reach the host at
+once, from its own threads, while the host runs a submission for most of
+a second in the world. A descriptor slot rewritten then dropped the
+resource it held, and a released title texture dropped its host copy,
+while the running submission still read them: device-removed data showed
+a page fault inside a freed 1024x1024 BC7 texture, about 65 s into the
+world (DXGI_ERROR_DEVICE_HUNG, RX 7600).
+
+Those objects now go to a retired list tagged with the submission count
+and are dropped when that submission has been waited for (at once if
+none is running).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AZ9pSD61BBk7E79WkryEQA
+---
+ crates/victory-gpu/src/descriptor/host.rs |  6 ++-
+ crates/victory-gpu/src/host.rs            | 49 +++++++++++++++++++++++
+ crates/victory-gpu/src/resource.rs        |  4 ++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 43dba2428..62d11551c 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -279,7 +279,11 @@ impl HostHeap {
+     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(slot) = kept.get_mut(index as usize) {
+-            *slot = resource;
++            // A running submission may still read the old resource through
++            // this slot.
++            if let Some(old) = std::mem::replace(slot, resource) {
++                crate::host::retire(old);
++            }
+         }
+     }
+ 
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index c04128274..b075eb5ad 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -64,6 +64,52 @@ unsafe impl Sync for Host {}
+ /// Time spent in submissions since the last frame-rate line, in
+ /// microseconds: preparing them on the CPU (title memory copies, texture
+ /// detiling), then waiting for the GPU.
++/// Host objects the title let go of while a submission may still use them
++/// (a texture its descriptors name, a descriptor slot's old resource), by
++/// the submission count they wait for. The title's descriptor writes and
++/// releases reach the host at once, from its own threads, while the host
++/// runs a submission for most of a second in the world: freeing there was
++/// a GPU page fault on the freed texture (DXGI_ERROR_DEVICE_HUNG,
++/// 2026-11-24, RX 7600).
++static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
++/// Submissions started and finished (waited for).
++static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// A retired object, dropped on whatever thread finishes the submission.
++struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
++// SAFETY: what is retired is D3D12 objects (free-threaded) and the
++// reference-counted wrappers holding them, dropped once.
++unsafe impl Send for Retired {}
++
++/// Drops `object` once every submission running now has finished: at once
++/// if none is.
++pub(crate) fn retire<T: 'static>(object: T) {
++    let started = STARTED.load(Ordering::Acquire);
++    if started <= FINISHED.load(Ordering::Acquire) {
++        drop(object);
++        return;
++    }
++    RETIRED
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push((started, Retired(Box::new(object))));
++}
++
++/// Drops what waited for submissions up to `finished`.
++fn bury(finished: u64) {
++    let done: Vec<(u64, Retired)> = {
++        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
++        if retired.is_empty() {
++            return;
++        }
++        let (done, keep) = std::mem::take(&mut *retired).into_iter().partition(|(at, _)| *at <= finished);
++        *retired = keep;
++        done
++    };
++    drop(done);
++}
++
+ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
+     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+ 
+@@ -492,6 +538,7 @@ impl Host {
+         // One submission at a time from preparation to copy-back: snapshots
+         // and the ranges shaders write are per host copy, not per submission.
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+         let started = std::time::Instant::now();
+         #[cfg(feature = "diagnostics")]
+         crate::copystat::add(crate::copystat::C::Submissions, 1);
+@@ -552,6 +599,8 @@ impl Host {
+             let _ = (i, started);
+         }
+         let _ = &firsts;
++        FINISHED.store(this_submission, Ordering::Release);
++        bury(this_submission);
+         let gpu = prepared.elapsed();
+         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 46c5c71ab..93245e7f0 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -973,6 +973,10 @@ impl Drop for Resource {
+                 );
+             }
+         }
++        // A running submission may still read the host copy.
++        if let Some(host) = self.host.take() {
++            crate::host::retire(host);
++        }
+         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+         if self.desc.dimension == BUFFER {
+
+From 23ced703f072075936abe863d8d6f1eb2990309c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 01:51:59 +0000
+Subject: [PATCH 2/2] GPU: make a texture's host copy on first use, not at
+ creation
+
+The world's peak counted 3,630 host textures, 8.9 GB, against a 7 GB
+video memory budget on an 8 GB card: the driver moves the excess to
+system memory, where it counts against the commit limit. A texture the
+title makes and the GPU never uses (no view, target, copy or barrier)
+now costs nothing; the creation state and clear value are kept for the
+copy made on first use.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AZ9pSCvCZuokASx7f59sAG
+---
+ crates/victory-gpu/src/resource.rs | 62 ++++++++++++++++++++++--------
+ 1 file changed, 46 insertions(+), 16 deletions(-)
+
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 93245e7f0..864d0b361 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -746,9 +746,37 @@ struct Resource {
+     heap_flags: u32,
+     backing: Backing,
+     /// Textures also live on the host GPU (decision 0007); buffers do not
+-    /// yet.
++    /// yet. Made on first use (a view, a target, a copy, a barrier), not
++    /// at creation: a texture the title makes and never has the GPU use
++    /// costs no host memory (the world makes thousands; their host copies
++    /// took about 9 GB, past an 8 GB card's budget, 2026-11-24).
+     #[cfg(windows)]
+-    host: Option<std::sync::Arc<HostTexture>>,
++    host: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
++    /// The creation state and clear value the host copy is made with.
++    #[cfg(windows)]
++    made_with: (u32, Option<[u32; 5]>),
++}
++
++#[cfg(windows)]
++impl Resource {
++    /// The host copy, made now if this is its first use.
++    fn host(&self) -> Option<&std::sync::Arc<HostTexture>> {
++        self.host
++            .get_or_init(|| {
++                let (state, clear) = self.made_with;
++                let clear = clear
++                    .as_ref()
++                    .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
++                let texture = host_texture(&self.desc, state, clear)?;
++                let state =
++                    crate::host::legal_state(&texture, crate::host::texture_state(state));
++                Some(std::sync::Arc::new(HostTexture {
++                    texture,
++                    state: state.into(),
++                }))
++            })
++            .as_ref()
++    }
+ }
+ 
+ /// A title texture's host copy and the state it is in. The title's barriers
+@@ -768,7 +796,7 @@ pub(crate) struct HostTexture {
+ #[cfg(windows)]
+ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
+     use windows::core::Interface;
+-    let host = resource(this).host.as_ref()?;
++    let host = resource(this).host()?;
+     let before = host
+         .state
+         .swap(wanted, std::sync::atomic::Ordering::Relaxed);
+@@ -783,7 +811,7 @@ pub(crate) fn host_resource<'a>(
+     if this.is_null() {
+         return None;
+     }
+-    resource(this).host.as_deref().map(|h| &h.texture)
++    resource(this).host().map(|h| &h.texture)
+ }
+ 
+ /// A title texture's host copy, shared, for a list to hold.
+@@ -792,7 +820,7 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
+     if this.is_null() {
+         return None;
+     }
+-    resource(this).host.clone()
++    resource(this).host().cloned()
+ }
+ 
+ /// A host texture like the title's: same description, in GPU memory,
+@@ -927,8 +955,13 @@ fn hand_out_resource(
+ ) -> HRESULT {
+     #[cfg(not(windows))]
+     let _ = (state, clear);
++    // The clear value is the caller's only during the call.
+     #[cfg(windows)]
+-    let host = host_texture(&desc, state, clear);
++    let made_with = (
++        state,
++        // SAFETY: the title passes a whole clear value (5 words) or null.
++        (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
++    );
+     let resource = Box::new(Resource {
+         object: Object::new(&RESOURCE_FUNCTIONS),
+         desc,
+@@ -936,13 +969,9 @@ fn hand_out_resource(
+         heap_flags,
+         backing,
+         #[cfg(windows)]
+-        host: host.map(|texture| {
+-            let state = crate::host::legal_state(&texture, crate::host::texture_state(state));
+-            std::sync::Arc::new(HostTexture {
+-                texture,
+-                state: state.into(),
+-            })
+-        }),
++        host: std::sync::OnceLock::new(),
++        #[cfg(windows)]
++        made_with,
+     });
+     #[cfg(windows)]
+     if desc.dimension == BUFFER {
+@@ -958,7 +987,8 @@ impl Drop for Resource {
+         #[cfg(feature = "diagnostics")]
+         if self
+             .host
+-            .as_ref()
++            .get()
++            .and_then(Option::as_ref)
+             .is_some_and(|h| std::sync::Arc::strong_count(h) > 1)
+         {
+             // Before lists held their textures, this freed a texture that
+@@ -974,7 +1004,7 @@ impl Drop for Resource {
+             }
+         }
+         // A running submission may still read the host copy.
+-        if let Some(host) = self.host.take() {
++        if let Some(host) = self.host.take().flatten() {
+             crate::host::retire(host);
+         }
+         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
+@@ -1178,7 +1208,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+         return None;
+     }
+     map.insert((address, *desc), out as usize);
+-    resource(out).host.is_some().then_some(out)
++    resource(out).host().is_some().then_some(out)
+ }
+ 
+ pub(crate) extern "system" fn create_placed(

@@ -1,0 +1,3756 @@
+From 4322b61328e158b4f7619333a163148a92de22c8 Mon Sep 17 00:00:00 2001
+From: Nikita Romanovich <romanovicnikita1@gmail.com>
+Date: Tue, 24 Nov 2026 04:14:06 +0300
+Subject: [PATCH 1/8] Shaders, GPU: add runtime stride table for structured
+ buffers (#155)
+
+---
+ crates/victory-gpu/src/descriptor/host.rs    | 184 ++++++++++++++++---
+ crates/victory-gpu/src/draw.rs               |  38 +++-
+ crates/victory-gpu/src/pipeline/host.rs      |  69 +++++--
+ crates/victory-gpu/src/shader_cache.rs       |   6 +-
+ crates/victory-shader/src/emit/host.rs       |  14 ++
+ crates/victory-shader/src/emit/lower.rs      | 115 ++++++++++--
+ crates/victory-shader/src/emit/mod.rs        | 153 ++++++++++++++-
+ crates/victory-shader/src/emit/shader.rs     |  53 +++++-
+ crates/victory-shader/src/emit/valu_tests.rs |   1 +
+ 9 files changed, 563 insertions(+), 70 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 43dba2428..124476671 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -30,6 +30,63 @@ pub(crate) struct HostHeap {
+     /// Where the search for free dynamic slots starts, and which are taken
+     /// (by lists not yet reset).
+     next: Mutex<(u32, Vec<bool>)>,
++    /// Per-slot element byte stride (`u32`) for structured buffers whose
++    /// stride shader analysis could not recover statically.
++    strides: Option<StrideTable>,
++}
++
++struct StrideTable {
++    _resource: ID3D12Resource,
++    ptr: usize,
++    gpu: u64,
++    len: u32,
++}
++
++impl StrideTable {
++    fn new(device: &ID3D12Device, len: u32) -> Option<Self> {
++        let bytes = (u64::from(len) * 4).max(4);
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: bytes,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut resource: Option<ID3D12Resource> = None;
++        let mut p = std::ptr::null_mut();
++        // SAFETY: plain committed upload buffer creation and persistent CPU map.
++        let gpu = unsafe {
++            device
++                .CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES {
++                        Type: D3D12_HEAP_TYPE_UPLOAD,
++                        ..Default::default()
++                    },
++                    D3D12_HEAP_FLAG_NONE,
++                    &desc,
++                    D3D12_RESOURCE_STATE_GENERIC_READ,
++                    None,
++                    &mut resource,
++                )
++                .ok()?;
++            let res = resource.as_ref()?;
++            res.Map(0, None, Some(&mut p)).ok()?;
++            std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
++            res.GetGPUVirtualAddress()
++        };
++        Some(Self {
++            _resource: resource?,
++            ptr: p as usize,
++            gpu,
++            len,
++        })
++    }
+ }
+ 
+ /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
+@@ -48,7 +105,11 @@ pub(crate) fn near_heaps(va: u64) -> String {
+         } else if va < start + bytes {
+             format!("inside, slot {}", (va - start) / step)
+         } else {
+-            format!("{:#x} past its end (slot {})", va - start - bytes, (va - start) / step)
++            format!(
++                "{:#x} past its end (slot {})",
++                va - start - bytes,
++                (va - start) / step
++            )
+         };
+         text.push_str(&format!("; {kind} heap {start:#x}+{bytes:#x}: {place}"));
+     }
+@@ -114,6 +175,11 @@ impl HostHeap {
+             u64::from(step),
+             sampler,
+         ));
++        let strides = if sampler {
++            None
++        } else {
++            StrideTable::new(&host.device, count + extra)
++        };
+         let h = HostHeap {
+             heap,
+             cpu,
+@@ -123,6 +189,7 @@ impl HostHeap {
+             made: Mutex::new(vec![0; count as usize]),
+             kept: Mutex::new(vec![None; (count + extra) as usize]),
+             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
++            strides,
+         };
+         // A slot never written is undefined: shaders reading one (a slot
+         // the title wrote in a way we do not know, or a table entry no
+@@ -132,7 +199,10 @@ impl HostHeap {
+         if let Err(e) = h.fill_null(kind, count + extra) {
+             tracing::warn!(error = %e, "host descriptor heap not made null");
+         }
+-        tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
++        tracing::debug!(
++            ms = started.elapsed().as_millis(),
++            "host descriptor heap made null"
++        );
+         Some(h)
+     }
+ 
+@@ -144,11 +214,12 @@ impl HostHeap {
+         // SAFETY: plain heap creation and copies inside live heaps.
+         unsafe {
+             let block: ID3D12DescriptorHeap =
+-                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+-                    Type: kind,
+-                    NumDescriptors: BLOCK,
+-                    ..Default::default()
+-                })?;
++                host.device
++                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                        Type: kind,
++                        NumDescriptors: BLOCK,
++                        ..Default::default()
++                    })?;
+             let start = block.GetCPUDescriptorHandleForHeapStart();
+             let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                 ptr: start.ptr + (i * self.step) as usize,
+@@ -161,13 +232,15 @@ impl HostHeap {
+             let mut filled = 1;
+             while filled < BLOCK {
+                 let n = filled.min(BLOCK - filled);
+-                host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
++                host.device
++                    .CopyDescriptorsSimple(n, at(filled), start, kind);
+                 filled += n;
+             }
+             let mut done = 0;
+             while done < total {
+                 let n = BLOCK.min(total - done);
+-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
++                host.device
++                    .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                 done += n;
+             }
+         }
+@@ -226,7 +299,9 @@ impl HostHeap {
+         }
+         let Some(first) = found else {
+             static ONCE: std::sync::Once = std::sync::Once::new();
+-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
++            ONCE.call_once(|| {
++                tracing::warn!(n, "no free dynamic descriptor slots: a table is not made")
++            });
+             return None;
+         };
+         taken[first..first + n].fill(true);
+@@ -259,10 +334,12 @@ impl HostHeap {
+     /// host cannot.
+     pub(crate) fn make_at(&self, index: u32, view: &View) {
+         let kept = make(view, self.cpu(index));
+-        if kept.is_none() {
++        let ok = kept.is_some();
++        if !ok {
+             null_for(view, self.cpu(index));
+         }
+         self.keep(index, kept.flatten());
++        self.set_stride(index, if ok { view_stride(view) } else { 0 });
+     }
+ 
+     /// Makes slot `index` read nothing: a null view, or a plain sampler.
+@@ -273,6 +350,7 @@ impl HostHeap {
+             null_view(self.cpu(index));
+         }
+         self.keep(index, None);
++        self.set_stride(index, 0);
+     }
+ 
+     /// Slot `index` now views `resource` (or nothing of the host's).
+@@ -283,10 +361,25 @@ impl HostHeap {
+         }
+     }
+ 
++    fn set_stride(&self, index: u32, stride: u32) {
++        if let Some(t) = &self.strides
++            && index < t.len
++        {
++            // SAFETY: `t.ptr` points to a live mapped UPLOAD buffer of `t.len` dwords.
++            unsafe { *(t.ptr as *mut u32).add(index as usize) = stride };
++        }
++    }
++
++    /// GPU virtual address of the per-slot element byte stride table.
++    pub(crate) fn stride_table_gpu(&self) -> Option<u64> {
++        self.strides.as_ref().map(|t| t.gpu)
++    }
++
+     /// Makes slot `index` (a dynamic one) a constant buffer view of host
+     /// memory (the list's own, which it holds).
+     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+         self.keep(index, None);
++        self.set_stride(index, 0);
+         let Some(host) = host() else { return };
+         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+             BufferLocation: gpu,
+@@ -347,10 +440,12 @@ impl HostHeap {
+             } else {
+                 make(&view, self.cpu(index))
+             };
+-            if kept.is_none() && !self.sampler {
++            let ok = kept.is_some();
++            if !ok && !self.sampler {
+                 null_for(&view, self.cpu(index));
+             }
+             self.keep(index, kept.flatten());
++            self.set_stride(index, if ok { view_stride(&view) } else { 0 });
+         }
+         Some(view)
+     }
+@@ -360,7 +455,11 @@ impl HostHeap {
+     /// a slot never made or left null.
+     #[cfg(feature = "diagnostics")]
+     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+-        let key = *self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize)?;
++        let key = *self
++            .made
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .get(index as usize)?;
+         if key == 0 {
+             return Some("null".into());
+         }
+@@ -452,18 +551,44 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
+     ))
+ }
+ 
+-/// [`buffer_range`] of an unordered access view of memory at `base`.
+-fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+-    let desc = uav_desc(words);
++fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
+     // SAFETY: a buffer view's union member.
+     let buffer = unsafe { desc.Anonymous.Buffer };
+-    let element = if buffer.StructureByteStride > 0 {
+-        u64::from(buffer.StructureByteStride)
++    if buffer.StructureByteStride > 0 {
++        Some(u64::from(buffer.StructureByteStride))
+     } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+-        4
++        Some(4)
+     } else {
+-        crate::resource::element(desc.Format.0 as u32)?.0
++        crate::resource::element(desc.Format.0 as u32).map(|(bytes, _)| bytes)
++    }
++}
++
++/// Element byte stride of `view` for the runtime stride table (`0` for
++/// non-buffer views or descriptors without a known element size).
++fn view_stride(view: &View) -> u32 {
++    let bytes = match view {
++        View::Shader(_, Some(desc)) => element_size(&srv_desc(desc)),
++        View::Placed(false, resource, desc) if resource[0] == 1 => desc[..10]
++            .try_into()
++            .ok()
++            .map_or(0, |w: &[u32; 10]| element_size(&srv_desc(w))),
++        View::Unordered(_, _, Some(desc)) => uav_element_size(&uav_desc(desc)).unwrap_or(0),
++        View::Placed(true, resource, desc) if resource[0] == 1 => desc[..10]
++            .try_into()
++            .ok()
++            .and_then(|w: &[u32; 10]| uav_element_size(&uav_desc(w)))
++            .unwrap_or(0),
++        _ => 0,
+     };
++    u32::try_from(bytes).unwrap_or(0)
++}
++
++/// [`buffer_range`] of an unordered access view of memory at `base`.
++fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
++    let desc = uav_desc(words);
++    // SAFETY: a buffer view's union member.
++    let buffer = unsafe { desc.Anonymous.Buffer };
++    let element = uav_element_size(&desc)?;
+     Some((
+         base + buffer.FirstElement * element,
+         u64::from(buffer.NumElements) * element,
+@@ -531,7 +656,11 @@ fn buffer_uav(
+     };
+     let offset = shadow.offset(address);
+     if element == 0 || offset % element != 0 {
+-        once!(offset, element, "unordered buffer view not on an element of its host copy");
++        once!(
++            offset,
++            element,
++            "unordered buffer view not on an element of its host copy"
++        );
+         return None;
+     }
+     buffer.FirstElement += offset / element;
+@@ -539,8 +668,12 @@ fn buffer_uav(
+     let host = host()?;
+     // SAFETY: a live buffer and a slot of our heap.
+     unsafe {
+-        host.device
+-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
++        host.device.CreateUnorderedAccessView(
++            &shadow.buffer,
++            None::<&ID3D12Resource>,
++            Some(&desc),
++            at,
++        )
+     };
+     Some(Some(shadow.buffer.clone()))
+ }
+@@ -697,7 +830,10 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+                 // shortcut: unordered access to a texture the title placed
+                 // itself is not mirrored; give it a resource as shader
+                 // views of such textures get when a dispatch writes one.
+-                once!(dimension = resource[0], "placed unordered texture view not mirrored");
++                once!(
++                    dimension = resource[0],
++                    "placed unordered texture view not mirrored"
++                );
+                 return None;
+             }
+             // The resource description's width, after the alignment.
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index b6e043b7a..0d9c642cd 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -341,7 +341,10 @@ impl State {
+             return false;
+         };
+         if p.compute || p.mesh != mesh {
+-            once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
++            once!(
++                mesh,
++                "a draw or mesh dispatch with another kind of pipeline"
++            );
+             return false;
+         }
+         self.bind(list, p, false);
+@@ -488,6 +491,24 @@ impl State {
+                     }
+                 }
+             }
++            if let Some(param) = stage.stride_table {
++                let gpu = (self.heaps[0] != 0)
++                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
++                    .flatten()
++                    .and_then(|h| h.stride_table_gpu());
++                if let Some(gpu) = gpu {
++                    // SAFETY: an open list; the stride table buffer lives with the host heap.
++                    unsafe {
++                        if compute {
++                            l.SetComputeRootShaderResourceView(param, gpu);
++                        } else {
++                            l.SetGraphicsRootShaderResourceView(param, gpu);
++                        }
++                    }
++                } else {
++                    once!("a shader reads the runtime stride table without a host view heap");
++                }
++            }
+         }
+     }
+ 
+@@ -1001,13 +1022,19 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             match crate::pipeline::host_pipeline(self.pipeline as This) {
+                 None => crate::pipeline::note_drop(self.pipeline as This),
+-                Some(p) => why(&format!("prepare failed (compute {}, mesh {})", p.compute, p.mesh)),
++                Some(p) => why(&format!(
++                    "prepare failed (compute {}, mesh {})",
++                    p.compute, p.mesh
++                )),
+             }
+             return false;
+         }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+-            self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
++            self.op_text(
++                format!("indirect kind {kind} max {max} at {arguments:#x}"),
++                kind == DISPATCH,
++            )
+         });
+         // SAFETY: an open list with everything set; the buffers are host
+         // copies the list keeps alive (refresh), the signature is cached.
+@@ -1124,7 +1151,10 @@ fn describe(view: Option<&View>) -> String {
+         crate::resource::host_resource(r).map(|t| {
+             // SAFETY: a live resource.
+             let d = unsafe { t.GetDesc() };
+-            format!("{}x{} f{} flags {:#x}", d.Width, d.Height, d.Format.0, d.Flags.0)
++            format!(
++                "{}x{} f{} flags {:#x}",
++                d.Width, d.Height, d.Format.0, d.Flags.0
++            )
+         })
+     };
+     match view {
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 00aa9aa10..81169d698 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -8,7 +8,7 @@
+ use std::ffi::{CStr, CString};
+ use std::sync::Arc;
+ 
+-use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
++use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
+ use windows::Win32::Graphics::Direct3D::ID3DBlob;
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+@@ -179,7 +179,12 @@ impl GraphicsState {
+             .map(|(e, name)| {
+                 format!(
+                     "{name:?} {} {} {} {} {} {}",
+-                    e.SemanticIndex, e.Format.0, e.InputSlot, e.AlignedByteOffset, e.InputSlotClass.0, e.InstanceDataStepRate
++                    e.SemanticIndex,
++                    e.Format.0,
++                    e.InputSlot,
++                    e.AlignedByteOffset,
++                    e.InputSlotClass.0,
++                    e.InstanceDataStepRate
+                 )
+             })
+             .collect();
+@@ -251,6 +256,8 @@ pub(crate) struct Stage {
+     /// Root parameters of its root views: (title root parameter, ours).
+     pub(crate) root_cbvs: Vec<(u8, u32)>,
+     pub(crate) root_srvs: Vec<(u8, u32)>,
++    /// Root parameter of the runtime stride table (`t0`, [`STRIDE_SPACE`]).
++    pub(crate) stride_table: Option<u32>,
+ }
+ 
+ impl Stage {
+@@ -321,7 +328,10 @@ impl HostPipeline {
+             stages
+         };
+         if mesh.is_some() && !host()?.mesh_shaders() {
+-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
++            return refuse(
++                "the host GPU has no mesh shaders (or no shader model 6.6)",
++                shaders,
++            );
+         }
+         for (s, _) in &stages {
+             s.translated()?;
+@@ -339,6 +349,7 @@ impl HostPipeline {
+                 user_data: None,
+                 root_cbvs: Vec::new(),
+                 root_srvs: Vec::new(),
++                stride_table: None,
+             };
+             let dwords = t.user_data_dwords();
+             if dwords > 0 {
+@@ -382,6 +393,20 @@ impl HostPipeline {
+                     });
+                 }
+             }
++            if t.stride_table {
++                stage.stride_table = Some(params.len() as u32);
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: 0,
++                            RegisterSpace: STRIDE_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: visibility,
++                });
++            }
+             for (n, s) in t.static_samplers.iter().enumerate() {
+                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                     Filter: D3D12_FILTER(s.filter as i32),
+@@ -401,13 +426,14 @@ impl HostPipeline {
+             }
+             bound.push(stage);
+         }
+-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+-            Ok(root) => root,
+-            Err(e) => {
+-                tracing::warn!(error = %e, ?shaders, "host root signature refused");
+-                return None;
+-            }
+-        };
++        let (root, root_blob) =
++            match root_signature(&host.device, &params, &samplers, compute.is_some()) {
++                Ok(root) => root,
++                Err(e) => {
++                    tracing::warn!(error = %e, ?shaders, "host root signature refused");
++                    return None;
++                }
++            };
+         let code = |i: usize| {
+             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
+                 D3D12_SHADER_BYTECODE::default(),
+@@ -585,15 +611,27 @@ fn mesh_pipeline(
+         samples: Sub<DXGI_SAMPLE_DESC>,
+     }
+     let mut stream = Stream {
+-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
++        root: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
++            root.as_raw(),
++        ),
+         ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
+         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
+         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+-        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
++        mask: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
++            g.sample_mask,
++        ),
+         raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+         depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth),
+-        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
+-        dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
++        targets: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
++            g.targets,
++        ),
++        dsv: Sub(
++            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
++            g.depth_format,
++        ),
+         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+     };
+     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+@@ -616,7 +654,8 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+         return Vec::new();
+     }
+     // SAFETY: a translation's own bytes, alive while its shader is.
+-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
++    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
++        .to_vec()
+ }
+ 
+ fn root_signature(
+diff --git a/crates/victory-gpu/src/shader_cache.rs b/crates/victory-gpu/src/shader_cache.rs
+index 0cba938f0..1071c7862 100644
+--- a/crates/victory-gpu/src/shader_cache.rs
++++ b/crates/victory-gpu/src/shader_cache.rs
+@@ -131,7 +131,7 @@ fn cached(
+     (converter.translate)(container)
+ }
+ 
+-const MAGIC: &[u8; 4] = b"VSH1";
++const MAGIC: &[u8; 4] = b"VSH2";
+ const STAGES: [HwStage; 8] = [
+     HwStage::Ls,
+     HwStage::Hs,
+@@ -210,6 +210,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
+         word(&mut out, slots.len() as u32);
+         out.extend(slots);
+     }
++    word(&mut out, u32::from(s.stride_table));
+     out
+ }
+ 
+@@ -266,6 +267,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+     }
+     let root_cbvs = r.list()?;
+     let root_srvs = r.list()?;
++    let stride_table = r.word()? != 0;
+     r.0.is_empty().then_some(HostShader {
+         stage,
+         dxil,
+@@ -274,6 +276,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+         static_samplers,
+         root_cbvs,
+         root_srvs,
++        stride_table,
+     })
+ }
+ 
+@@ -300,6 +303,7 @@ mod tests {
+             ])],
+             root_cbvs: vec![2],
+             root_srvs: vec![0, 3],
++            stride_table: true,
+         }
+     }
+ 
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index dabd4a4dc..930efb1ac 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -158,6 +158,19 @@ impl Host {
+                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+             });
+         }
++        if stages.iter().any(|(s, _)| s.stride_table) {
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                        ShaderRegister: 0,
++                        RegisterSpace: super::STRIDE_SPACE,
++                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            });
++        }
+         let mut samplers = Vec::new();
+         for &(s, vis) in stages {
+             for (n, d) in s.static_samplers.iter().enumerate() {
+@@ -528,6 +541,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
+         static_samplers: Vec::new(),
+         root_cbvs: Vec::new(),
+         root_srvs: Vec::new(),
++        stride_table: false,
+     }
+ }
+ 
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index ca5e8988a..e133659ed 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -35,6 +35,7 @@ pub(crate) struct Lowered {
+     pub cmp_samplers: u64,
+     pub root_cbvs: Vec<u8>,
+     pub root_srvs: Vec<u8>,
++    pub stride_table: bool,
+     pub user_data: Vec<UserData>,
+     pub samplers: Vec<[u32; 4]>,
+ }
+@@ -882,11 +883,13 @@ impl<'a> Lower<'a> {
+         self.s.samplers = self.samplers.len() as u32;
+         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
++        let stride_table = self.s.stride_table.is_some();
+         let cmp_samplers = self.s.cmp_samplers;
+         Ok(Lowered {
+             cmp_samplers,
+             root_cbvs,
+             root_srvs,
++            stride_table,
+             dxil: self.s.finish(),
+             user_data,
+             samplers: self.samplers,
+@@ -3290,6 +3293,63 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
++    /// The view-heap slot of `src` when it comes from a descriptor table or
++    /// heap (`Loaded` or `Phi` of `Loaded`).
++    fn heap_slot(&mut self, src: &Source, sampler: bool) -> Result<V, Why> {
++        match src {
++            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
++            Source::Phi { block, args } => {
++                let mut incoming = Vec::new();
++                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
++                    if self.block[q].is_none() {
++                        continue;
++                    }
++                    let (Some(tail), Source::Loaded { load, first }) = (self.tail[q], arg) else {
++                        return Err("a descriptor chosen by control flow");
++                    };
++                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
++                    let here = std::mem::replace(&mut self.cur, at);
++                    let index = self.heap_index(*load, *first, sampler);
++                    self.cur = here;
++                    incoming.push((index?, at));
++                }
++                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
++                let phi = self.s.m.phi(join, self.s.t.i32);
++                self.s.m.set_phi(phi, incoming);
++                Ok(phi)
++            }
++            _ => Err("a descriptor outside the heaps"),
++        }
++    }
++
++    /// Byte offset `index * stride + off` for a structured buffer whose
++    /// stride was not recovered statically, reading `stride` from the host's
++    /// runtime stride table (`t0`, [`super::STRIDE_SPACE`]).
++    fn runtime_stride_offset(&mut self, src: &Source, index: V, off: V) -> Result<V, Why> {
++        let slot = self
++            .heap_slot(src, false)
++            .map_err(|_| "a structured buffer of unknown stride")?;
++        let c = self.cur;
++        let table = self.s.stride_table_handle();
++        let four = self.s.m.i32(4);
++        let addr = self.s.m.bin(c, Bin::Mul, slot, four);
++        let iu = self.s.m.undef(self.s.t.i32);
++        let mask = self.s.m.i8(1);
++        let align = self.s.m.i32(4);
++        let res = self.s.op(
++            c,
++            "rawBufferLoad.f32",
++            Attr::ReadOnly,
++            self.s.t.res_ret,
++            139,
++            &[table, addr, iu, mask, align],
++        );
++        let stride_f = self.s.m.extract(c, res, 0);
++        let stride = self.as_int(stride_f);
++        let elem_off = self.s.m.bin(c, Bin::Mul, index, stride);
++        Ok(self.s.m.bin(c, Bin::Add, elem_off, off))
++    }
++
+     /// The heap index of the descriptor at dword `first` of what the scalar
+     /// load at `load` reads, computed in the current block.
+     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
+@@ -5904,11 +5964,15 @@ impl<'a> Lower<'a> {
+             let (h, coords) = match index {
+                 Some(index) => {
+                     let stride = used.map_or(0, |u| u.stride);
+-                    if stride < 4 || !stride.is_multiple_of(4) {
+-                        return Err("a structured buffer of unknown stride");
++                    if stride >= 4 && stride.is_multiple_of(4) {
++                        (
++                            self.handle(site, src, false, (12 | u, stride))?,
++                            [index, off, iu],
++                        )
++                    } else {
++                        let byte = self.runtime_stride_offset(src, index, off)?;
++                        (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
+                     }
+-                    let h = self.handle(site, src, false, (12 | u, stride))?;
+-                    (h, [index, off, iu])
+                 }
+                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+             };
+@@ -5987,11 +6051,14 @@ impl<'a> Lower<'a> {
+                 match index {
+                     Some(index) => {
+                         let stride = used.map_or(0, |u| u.stride);
+-                        if stride < 4 || !stride.is_multiple_of(4) {
+-                            return Err("a structured buffer of unknown stride");
++                        if stride >= 4 && stride.is_multiple_of(4) {
++                            args.push(self.handle(site, src, false, (12 | u, stride))?);
++                            args.extend([index, off]);
++                        } else {
++                            let byte = self.runtime_stride_offset(src, index, off)?;
++                            args.push(self.handle(site, src, false, (11 | u, 0))?);
++                            args.extend([byte, iu]);
+                         }
+-                        args.push(self.handle(site, src, false, (12 | u, stride))?);
+-                        args.extend([index, off]);
+                     }
+                     None => {
+                         args.push(self.handle(site, src, false, (11 | u, 0))?);
+@@ -6048,18 +6115,28 @@ impl<'a> Lower<'a> {
+             match index {
+                 Some(index) => {
+                     let stride = used.map_or(0, |u| u.stride);
+-                    if stride < 4 || !stride.is_multiple_of(4) {
+-                        return Err("a structured buffer of unknown stride");
++                    if stride >= 4 && stride.is_multiple_of(4) {
++                        let h = self.handle(site, src, false, (12 | u, stride))?;
++                        self.s.op(
++                            c,
++                            "rawBufferLoad.f32",
++                            Attr::ReadOnly,
++                            self.s.t.res_ret,
++                            139,
++                            &[h, index, off, mask, align],
++                        )
++                    } else {
++                        let byte = self.runtime_stride_offset(src, index, off)?;
++                        let h = self.handle(site, src, false, (11 | u, 0))?;
++                        self.s.op(
++                            c,
++                            "rawBufferLoad.f32",
++                            Attr::ReadOnly,
++                            self.s.t.res_ret,
++                            139,
++                            &[h, byte, iu, mask, align],
++                        )
+                     }
+-                    let h = self.handle(site, src, false, (12 | u, stride))?;
+-                    self.s.op(
+-                        c,
+-                        "rawBufferLoad.f32",
+-                        Attr::ReadOnly,
+-                        self.s.t.res_ret,
+-                        139,
+-                        &[h, index, off, mask, align],
+-                    )
+                 }
+                 None => {
+                     let h = self.handle(site, src, false, (11 | u, 0))?;
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index 0df12339d..faf4a73ef 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -95,7 +95,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
++pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
+ 
+ /// The loop limit without an override: 2^20.
+ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+@@ -154,6 +154,9 @@ pub struct HostShader {
+     /// Root SRVs (raw buffers) the shader reads: `t<index>` in
+     /// [`ROOT_CBV_SPACE`].
+     pub root_srvs: Vec<u8>,
++    /// True when the shader reads the runtime stride table (`t0` in
++    /// [`STRIDE_SPACE`]).
++    pub stride_table: bool,
+ }
+ 
+ impl HostShader {
+@@ -296,6 +299,7 @@ pub fn emit(
+         samplers: l.samplers,
+         root_cbvs: l.root_cbvs,
+         root_srvs: l.root_srvs,
++        stride_table: l.stride_table,
+     })
+ }
+ 
+@@ -490,6 +494,7 @@ mod tests {
+             static_samplers: Vec::new(),
+             root_cbvs: Vec::new(),
+             root_srvs: Vec::new(),
++            stride_table: false,
+         };
+         let file = |var: &str, stage| {
+             std::env::var(var).ok().map(|p| super::HostShader {
+@@ -500,6 +505,7 @@ mod tests {
+                 static_samplers: Vec::new(),
+                 root_cbvs: Vec::new(),
+                 root_srvs: Vec::new(),
++                stride_table: false,
+             })
+         };
+         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
+@@ -594,4 +600,149 @@ mod tests {
+         // Translated or refused with a reason; it must not panic.
+         let _ = super::emit(&c, &native, &p, &st, &io, &res);
+     }
++
++    #[test]
++    fn structured_buffer_unknown_stride_uses_runtime_stride_table() {
++        let words: &[u32] = &[
++            0xBE85_0380, // s_mov_b32 s5, 0
++            0xF408_0202,
++            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
++            0xF408_0302,
++            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
++            0x7E00_0282, // v_mov_b32 v0, 2
++            0x7E02_0284, // v_mov_b32 v1, 4
++            0xE030_3000,
++            0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++            0x7E00_0281, // v_mov_b32 v0, 1
++            0x7E02_0288, // v_mov_b32 v1, 8
++            0xE070_3000,
++            0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
++            0x7E00_0282, // v_mov_b32 v0, 2
++            0x7E02_0280, // v_mov_b32 v1, 0
++            0x7E06_028A, // v_mov_b32 v3, 10
++            0xE0C8_3000,
++            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
++            0xE0C8_3000,
++            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
++            0xBF81_0000, // s_endpgm
++        ];
++        let native = super::NativeProgram {
++            stage: super::HwStage::Cs,
++            wave64: false,
++            vgprs: 4,
++            layout: vec![
++                crate::RootParam {
++                    root: crate::RootType::Constants,
++                    table_offset_dwords: 0,
++                    sgprs: 4,
++                    base_register: 0,
++                    user_data: 0,
++                    slot: 0,
++                },
++                crate::RootParam {
++                    root: crate::RootType::Table,
++                    table_offset_dwords: 0,
++                    sgprs: 1,
++                    base_register: 0,
++                    user_data: 4,
++                    slot: 1,
++                },
++            ],
++            used: vec![
++                crate::UsedResource {
++                    kind: crate::ResourceType::Srv,
++                    root: crate::RootType::Table,
++                    table_offset_dwords: 0,
++                    lower_bound: 0,
++                    stride: 0,
++                    dwords: 4,
++                    user_data: 4,
++                    slot: 1,
++                },
++                crate::UsedResource {
++                    kind: crate::ResourceType::Uav,
++                    root: crate::RootType::Table,
++                    table_offset_dwords: 8,
++                    lower_bound: 0,
++                    stride: 0,
++                    dwords: 4,
++                    user_data: 4,
++                    slot: 1,
++                },
++            ],
++            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
++                rsrc2: 5 << 1,
++                threads: [1, 1, 1],
++            }),
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
++        let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
++        let io = crate::io::raise(&p, &native).unwrap();
++        let st = crate::structure::structure(&p).unwrap();
++        let l = super::lower::lower(&super::lower::Parts {
++            native: &native,
++            p: &p,
++            st: &st,
++            io: &io,
++            res: &res,
++            inputs: Vec::new(),
++            outputs: Vec::new(),
++            prims: Vec::new(),
++            mesh_stride: 0,
++        })
++        .unwrap();
++        assert!(l.stride_table);
++        let mut dxil = l.dxil;
++        #[cfg(windows)]
++        if let Ok(mut v) = super::validator::Validator::load(
++            super::validator::Validator::default_path().as_deref(),
++        ) {
++            v.validate(&mut dxil).unwrap();
++        }
++        #[cfg(windows)]
++        if let Ok(host) = super::host::Host::new(false) {
++            let cs = super::HostShader {
++                stage: super::HwStage::Cs,
++                dxil,
++                user_data: l.user_data,
++                samplers: Vec::new(),
++                static_samplers: Vec::new(),
++                root_cbvs: l.root_cbvs,
++                root_srvs: l.root_srvs,
++                stride_table: l.stride_table,
++            };
++            let (root, pso) = host.compute_pipeline(&cs).unwrap();
++            let srv_data: Vec<u32> = (100..112).collect();
++            let out = host
++                .dispatch(
++                    &root,
++                    &pso,
++                    &super::host::Dispatch {
++                        roots: vec![
++                            (0, super::host::Root::Constants(vec![0, 0, 0, 0, 0])),
++                            (
++                                1,
++                                super::host::Root::View {
++                                    srv: true,
++                                    data: vec![12, 12],
++                                },
++                            ),
++                        ],
++                        views: &[
++                            super::host::View::Buffer {
++                                data: &srv_data,
++                                stride: super::host::Stride::Raw,
++                            },
++                            super::host::View::RawUav(64),
++                        ],
++                        samplers: &[],
++                        groups: [1, 1, 1],
++                    },
++                )
++                .unwrap();
++            assert_eq!(out[0][5], 107);
++            assert_eq!(out[0][6], 20);
++        }
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index 8389c17be..b9e0d33e3 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -12,6 +12,9 @@ pub const SAMPLER_SPACE: u32 = 0;
+ /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
+ /// `t<root parameter index>` in this space.
+ pub const ROOT_CBV_SPACE: u32 = 1;
++/// Where the host's runtime stride table is bound: `t0` in this space
++/// (one `u32` element stride per view-heap slot).
++pub const STRIDE_SPACE: u32 = 2;
+ 
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+@@ -64,6 +67,8 @@ pub(crate) struct Shader {
+     pub root_cbvs: Vec<(u8, V)>,
+     /// Root SRVs (raw buffers) read, likewise.
+     pub root_srvs: Vec<(u8, V)>,
++    /// Handle of the runtime stride table (`t0`, [`STRIDE_SPACE`]), if read.
++    pub stride_table: Option<V>,
+     pub flags: u64,
+     /// A compute shader with this thread-group size.
+     pub threads: Option<[u32; 3]>,
+@@ -117,6 +122,7 @@ impl Shader {
+             cmp_samplers: 0,
+             root_cbvs: Vec::new(),
+             root_srvs: Vec::new(),
++            stride_table: None,
+             flags: 0,
+             threads: None,
+             wave_size: None,
+@@ -232,6 +238,32 @@ impl Shader {
+         h
+     }
+ 
++    /// The handle of the host's runtime stride table (`t0` in
++    /// [`STRIDE_SPACE`], a raw buffer of `u32` byte strides indexed by
++    /// view-heap slot).
++    pub fn stride_table_handle(&mut self) -> V {
++        if let Some(h) = self.stride_table {
++            return h;
++        }
++        let z = self.m.i32(0);
++        let bind = [z, z, self.m.i32(STRIDE_SPACE), self.m.i8(0)];
++        let bind = self.m.aggregate(self.t.bind, &bind);
++        let f = self.m.bool(false);
++        let block = self.entry;
++        let h = self.op(
++            block,
++            "createHandleFromBinding",
++            Attr::ReadNone,
++            self.t.handle,
++            217,
++            &[bind, z, f],
++        );
++        let h = self.annotate(block, h, 11, 0);
++        self.flags |= flags::RAW_BUFFERS;
++        self.stride_table = Some(h);
++        h
++    }
++
+     /// The handle of immediate sampler `n` (a comparison sampler when its
+     /// bit in `cmp_samplers` is set).
+     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+@@ -305,6 +337,7 @@ impl Shader {
+             || self.samplers > 0
+             || !self.root_cbvs.is_empty()
+             || !self.root_srvs.is_empty()
++            || self.stride_table.is_some()
+         {
+             let empty = self.m.md_str("");
+             let mut cbvs = None;
+@@ -359,20 +392,28 @@ impl Shader {
+                 cbvs = Some(self.m.md_node(cbv_list));
+             }
+             let mut srvs = None;
+-            if !self.root_srvs.is_empty() {
++            if !self.root_srvs.is_empty() || self.stride_table.is_some() {
++                let mut specs: Vec<(u32, u32)> = self
++                    .root_srvs
++                    .iter()
++                    .map(|&(slot, _)| (ROOT_CBV_SPACE, u32::from(slot)))
++                    .collect();
++                if self.stride_table.is_some() {
++                    specs.push((STRIDE_SPACE, 0));
++                }
+                 let ty = self
+                     .m
+                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+                 let p = self.m.ptr(ty);
+                 let u = self.m.undef(p);
+                 let mut list = Vec::new();
+-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
++                for (n, (space, reg)) in specs.into_iter().enumerate() {
+                     let ops = vec![
+                         Some(i32c(&mut self, n as u32)),
+                         Some(self.m.md_value(u)),
+                         Some(empty),
+-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+-                        Some(i32c(&mut self, u32::from(slot))),
++                        Some(i32c(&mut self, space)),
++                        Some(i32c(&mut self, reg)),
+                         Some(i32c(&mut self, 1)),
+                         Some(i32c(&mut self, 11)),
+                         Some(i32c(&mut self, 0)),
+@@ -381,8 +422,8 @@ impl Shader {
+                     list.push(Some(self.m.md_node(ops)));
+                     bindings.push(Binding {
+                         kind: 4,
+-                        space: ROOT_CBV_SPACE,
+-                        register: u32::from(slot),
++                        space,
++                        register: reg,
+                         dxil_kind: 11,
+                     });
+                 }
+diff --git a/crates/victory-shader/src/emit/valu_tests.rs b/crates/victory-shader/src/emit/valu_tests.rs
+index 1b95ca6e4..7e23c8485 100644
+--- a/crates/victory-shader/src/emit/valu_tests.rs
++++ b/crates/victory-shader/src/emit/valu_tests.rs
+@@ -147,6 +147,7 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
+         static_samplers: Vec::new(),
+         root_cbvs: lowered.root_cbvs,
+         root_srvs: lowered.root_srvs,
++        stride_table: lowered.stride_table,
+     };
+ 
+     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+
+From fc07d59e4159ad7536819fbf87cf488f90f243d7 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 08:41:53 +0200
+Subject: [PATCH 2/8] Shaders: unknown-stride buffers are read through a raw
+ view the table names
+
+A buffer read whose element stride is not known at translation takes a
+raw handle and a byte offset from the runtime stride table. The handle
+was of the slot the title's view is in, and a raw handle over a
+structured or typed view is undefined in D3D12: for the load of
+[index 2, offset 4] an RTX 5070 reads dword 21 of a structured view of
+12 bytes (dword 7 asked for) and dword 36 of one of 16 bytes or a typed
+RGBA32F one (dword 9 asked for), where a Radeon and WARP read the bytes
+asked for. No handle of another kind is right everywhere either: with a
+structured handle whose declared stride differs from the view's, the RTX
+5070 addresses by the view's stride and the Radeon and WARP by the
+declared one.
+
+The table's entry per slot is now a StrideEntry of two dwords: the
+stride, and the heap slot holding a raw view of the bytes the slot's
+view reads (none: the slot's own view is raw), with the bytes from that
+raw view's start to the view's first byte (raw views start on 16 bytes
+on the host). The shader reads, stores and runs atomics through a raw
+handle of the slot named, so the handle's kind always matches the view.
+RawWindow gives the host the raw view for a byte range.
+
+The GPU side writes the new entries without raw slots yet, which reads
+as before.
+
+The test binds raw, structured (12, 16, 20 bytes) and typed (RGBA32F,
+R32_UINT) views, as shader views for the load and as unordered access
+views for the store and the atomics, with their raw views beside them,
+on the hardware adapter and WARP; a second one takes the descriptor
+from a join of two loads.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/descriptor/host.rs |  38 ++-
+ crates/victory-shader/src/emit/host.rs    |  72 ++++-
+ crates/victory-shader/src/emit/lower.rs   |  86 ++++--
+ crates/victory-shader/src/emit/mod.rs     | 348 +++++++++++++++++-----
+ crates/victory-shader/src/emit/shader.rs  |  74 ++++-
+ 5 files changed, 511 insertions(+), 107 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 124476671..9607cf66c 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -7,6 +7,7 @@
+ 
+ use std::sync::Mutex;
+ 
++use victory_shader::emit::StrideEntry;
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ 
+@@ -30,8 +31,8 @@ pub(crate) struct HostHeap {
+     /// Where the search for free dynamic slots starts, and which are taken
+     /// (by lists not yet reset).
+     next: Mutex<(u32, Vec<bool>)>,
+-    /// Per-slot element byte stride (`u32`) for structured buffers whose
+-    /// stride shader analysis could not recover statically.
++    /// Per slot, what shaders need to read a buffer whose stride shader
++    /// analysis could not recover statically ([`StrideEntry`]).
+     strides: Option<StrideTable>,
+ }
+ 
+@@ -44,7 +45,7 @@ struct StrideTable {
+ 
+ impl StrideTable {
+     fn new(device: &ID3D12Device, len: u32) -> Option<Self> {
+-        let bytes = (u64::from(len) * 4).max(4);
++        let bytes = (u64::from(len) * u64::from(StrideEntry::BYTES)).max(8);
+         let desc = D3D12_RESOURCE_DESC {
+             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+             Width: bytes,
+@@ -339,7 +340,7 @@ impl HostHeap {
+             null_for(view, self.cpu(index));
+         }
+         self.keep(index, kept.flatten());
+-        self.set_stride(index, if ok { view_stride(view) } else { 0 });
++        self.set_entry(index, entry(ok.then(|| view_stride(view))));
+     }
+ 
+     /// Makes slot `index` read nothing: a null view, or a plain sampler.
+@@ -350,7 +351,7 @@ impl HostHeap {
+             null_view(self.cpu(index));
+         }
+         self.keep(index, None);
+-        self.set_stride(index, 0);
++        self.set_entry(index, StrideEntry::default());
+     }
+ 
+     /// Slot `index` now views `resource` (or nothing of the host's).
+@@ -361,16 +362,22 @@ impl HostHeap {
+         }
+     }
+ 
+-    fn set_stride(&self, index: u32, stride: u32) {
++    fn set_entry(&self, index: u32, entry: StrideEntry) {
+         if let Some(t) = &self.strides
+             && index < t.len
+         {
+-            // SAFETY: `t.ptr` points to a live mapped UPLOAD buffer of `t.len` dwords.
+-            unsafe { *(t.ptr as *mut u32).add(index as usize) = stride };
++            // SAFETY: `t.ptr` points to a live mapped UPLOAD buffer of
++            // `t.len` entries of two dwords.
++            unsafe {
++                (t.ptr as *mut [u32; 2])
++                    .add(index as usize)
++                    .write(entry.words());
++            }
+         }
+     }
+ 
+-    /// GPU virtual address of the per-slot element byte stride table.
++    /// GPU virtual address of the runtime stride table: a [`StrideEntry`]
++    /// per slot.
+     pub(crate) fn stride_table_gpu(&self) -> Option<u64> {
+         self.strides.as_ref().map(|t| t.gpu)
+     }
+@@ -379,7 +386,7 @@ impl HostHeap {
+     /// memory (the list's own, which it holds).
+     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+         self.keep(index, None);
+-        self.set_stride(index, 0);
++        self.set_entry(index, StrideEntry::default());
+         let Some(host) = host() else { return };
+         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+             BufferLocation: gpu,
+@@ -445,7 +452,7 @@ impl HostHeap {
+                 null_for(&view, self.cpu(index));
+             }
+             self.keep(index, kept.flatten());
+-            self.set_stride(index, if ok { view_stride(&view) } else { 0 });
++            self.set_entry(index, entry(ok.then(|| view_stride(&view))));
+         }
+         Some(view)
+     }
+@@ -563,6 +570,15 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
+     }
+ }
+ 
++/// The runtime stride table's entry for a slot whose view has this element
++/// byte stride (none: the host did not make the view).
++fn entry(stride: Option<u32>) -> StrideEntry {
++    StrideEntry {
++        stride: stride.unwrap_or(0),
++        ..StrideEntry::default()
++    }
++}
++
+ /// Element byte stride of `view` for the runtime stride table (`0` for
+ /// non-buffer views or descriptors without a known element size).
+ fn view_stride(view: &View) -> u32 {
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index 930efb1ac..ba1001384 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -938,6 +938,12 @@ pub enum View<'a> {
+     Cbv(&'a [u32]),
+     /// A buffer SRV over these dwords.
+     Buffer { data: &'a [u32], stride: Stride },
++    /// A buffer UAV of this many dwords, zeroed, viewed as the stride says.
++    BufferUav(u32, Stride),
++    /// A raw view of the whole buffer the view at this (earlier) heap index
++    /// is made on, an SRV or a UAV as that view is: what the GPU side makes
++    /// for the runtime stride table. Not among the UAVs read back.
++    RawAlias(usize),
+ }
+ 
+ /// How [`View::Buffer`] is viewed.
+@@ -1095,9 +1101,12 @@ impl Host {
+             let mut keep = Vec::new();
+             // UAVs: (resource, dwords or texture size, readback buffer).
+             let mut uavs = Vec::new();
++            // Buffer views by heap index: (buffer, dwords, unordered).
++            let mut buffers: Vec<Option<(ID3D12Resource, u32, bool)>> = Vec::new();
+             for (i, v) in d.views.iter().enumerate() {
+                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
+                 at.ptr += i * view_size;
++                buffers.push(None);
+                 match *v {
+                     View::Texture(..) | View::Cube(..) => {
+                         let (w, h, texels, faces) = match *v {
+@@ -1166,17 +1175,31 @@ impl Host {
+                         );
+                         keep.push(tex);
+                     }
+-                    View::RawUav(_) | View::HalfUav(_) => {
+-                        // (dwords, format, elements, flags)
+-                        let (n, format, elements, flags) = match *v {
++                    View::RawUav(_) | View::HalfUav(_) | View::BufferUav(..) => {
++                        // (dwords, format, elements, element bytes, flags)
++                        let (n, format, elements, stride, flags) = match *v {
+                             View::HalfUav(e) => (
+                                 2 * e,
+                                 DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 e,
++                                0,
+                                 D3D12_BUFFER_UAV_FLAG_NONE,
+                             ),
+-                            View::RawUav(n) => {
+-                                (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
++                            View::RawUav(n) | View::BufferUav(n, Stride::Raw) => {
++                                (n, DXGI_FORMAT_R32_TYPELESS, n, 0, D3D12_BUFFER_UAV_FLAG_RAW)
++                            }
++                            View::BufferUav(n, Stride::Typed) => (
++                                n,
++                                DXGI_FORMAT_R32G32B32A32_FLOAT,
++                                n / 4,
++                                0,
++                                D3D12_BUFFER_UAV_FLAG_NONE,
++                            ),
++                            View::BufferUav(n, Stride::Structured(s)) => {
++                                (n, DXGI_FORMAT_UNKNOWN, n * 4 / s, s, D3D12_BUFFER_UAV_FLAG_NONE)
++                            }
++                            View::BufferUav(n, Stride::Format(f, bytes)) => {
++                                (n, f, n * 4 / bytes, 0, D3D12_BUFFER_UAV_FLAG_NONE)
+                             }
+                             _ => unreachable!(),
+                         };
+@@ -1192,12 +1215,14 @@ impl Host {
+                             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                 Buffer: D3D12_BUFFER_UAV {
+                                     NumElements: elements,
++                                    StructureByteStride: stride,
+                                     Flags: flags,
+                                     ..Default::default()
+                                 },
+                             },
+                         };
+                         dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
++                        buffers[i] = Some((b.clone(), n, true));
+                         let rb = make(
+                             D3D12_HEAP_TYPE_READBACK,
+                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+@@ -1293,8 +1318,45 @@ impl Host {
+                             },
+                         };
+                         dev.CreateShaderResourceView(&b, Some(&desc), at);
++                        buffers[i] = Some((b.clone(), data.len() as u32, false));
+                         keep.push(b);
+                     }
++                    View::RawAlias(of) => {
++                        let (b, n, unordered) = buffers
++                            .get(of)
++                            .cloned()
++                            .flatten()
++                            .ok_or("a raw alias of no earlier buffer view")?;
++                        if unordered {
++                            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++                                Format: DXGI_FORMAT_R32_TYPELESS,
++                                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
++                                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                                    Buffer: D3D12_BUFFER_UAV {
++                                        NumElements: n,
++                                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
++                                        ..Default::default()
++                                    },
++                                },
++                            };
++                            dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
++                        } else {
++                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                                Format: DXGI_FORMAT_R32_TYPELESS,
++                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
++                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                                    Buffer: D3D12_BUFFER_SRV {
++                                        FirstElement: 0,
++                                        NumElements: n,
++                                        StructureByteStride: 0,
++                                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
++                                    },
++                                },
++                            };
++                            dev.CreateShaderResourceView(&b, Some(&desc), at);
++                        }
++                    }
+                 }
+             }
+             for (i, s) in d.samplers.iter().enumerate() {
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index e133659ed..51c516c7d 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -156,6 +156,9 @@ struct Lower<'a> {
+     exports: HashMap<Site, &'a Export>,
+     interps: HashMap<Site, &'a Interp>,
+     handles: HashMap<(usize, Site, u8, bool, u32), V>,
++    /// Runtime stride table entries read in a block, by the descriptor's
++    /// load: the raw slot, the stride and the bias.
++    entries: HashMap<(usize, Site, u8), [V; 3]>,
+     /// Blocks splitting the edge from one IR block to another.
+     edges: HashMap<(usize, usize), usize>,
+     /// Per IR block: a `done` export is behind every lane entering it.
+@@ -461,6 +464,7 @@ impl<'a> Lower<'a> {
+             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
+             handles: HashMap::new(),
++            entries: HashMap::new(),
+             edges: HashMap::new(),
+             exported: vec![false; p.blocks.len()],
+             rpo: vec![usize::MAX; p.blocks.len()],
+@@ -3322,19 +3326,28 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
+-    /// Byte offset `index * stride + off` for a structured buffer whose
+-    /// stride was not recovered statically, reading `stride` from the host's
+-    /// runtime stride table (`t0`, [`super::STRIDE_SPACE`]).
+-    fn runtime_stride_offset(&mut self, src: &Source, index: V, off: V) -> Result<V, Why> {
++    /// The entry of the host's runtime stride table (`t0`,
++    /// [`super::STRIDE_SPACE`]) for the view-heap slot of `src`, read in the
++    /// current block: the slot holding a raw view of the buffer's bytes
++    /// (the slot itself when the table names none), the stride and the bias
++    /// ([`super::StrideEntry`]).
++    fn stride_entry(&mut self, src: &Source) -> Result<[V; 3], Why> {
++        let key = match src {
++            Source::Loaded { load, first } => Some((self.cur, *load, *first)),
++            _ => None,
++        };
++        if let Some(e) = key.and_then(|k| self.entries.get(&k)) {
++            return Ok(*e);
++        }
+         let slot = self
+             .heap_slot(src, false)
+             .map_err(|_| "a structured buffer of unknown stride")?;
+         let c = self.cur;
+         let table = self.s.stride_table_handle();
+-        let four = self.s.m.i32(4);
+-        let addr = self.s.m.bin(c, Bin::Mul, slot, four);
++        let bytes = self.s.m.i32(super::StrideEntry::BYTES);
++        let addr = self.s.m.bin(c, Bin::Mul, slot, bytes);
+         let iu = self.s.m.undef(self.s.t.i32);
+-        let mask = self.s.m.i8(1);
++        let mask = self.s.m.i8(3);
+         let align = self.s.m.i32(4);
+         let res = self.s.op(
+             c,
+@@ -3344,10 +3357,50 @@ impl<'a> Lower<'a> {
+             139,
+             &[table, addr, iu, mask, align],
+         );
+-        let stride_f = self.s.m.extract(c, res, 0);
+-        let stride = self.as_int(stride_f);
+-        let elem_off = self.s.m.bin(c, Bin::Mul, index, stride);
+-        Ok(self.s.m.bin(c, Bin::Add, elem_off, off))
++        let stride = self.s.m.extract(c, res, 0);
++        let stride = self.as_int(stride);
++        let word = self.s.m.extract(c, res, 1);
++        let word = self.as_int(word);
++        // The raw slot plus one under the bias; 0: the slot itself.
++        let low = self.s.m.i32(super::StrideEntry::RAW_SLOTS);
++        let named = self.s.m.bin(c, Bin::And, word, low);
++        let zero = self.s.m.i32(0);
++        let own = self.s.m.cmp(c, pred::EQ, named, zero);
++        let one = self.s.m.i32(1);
++        let named = self.s.m.bin(c, Bin::Sub, named, one);
++        let raw = self.s.m.select(c, own, slot, named);
++        let k = self.s.m.i32(28);
++        let bias = self.s.m.bin(c, Bin::LShr, word, k);
++        let e = [raw, stride, bias];
++        if let Some(k) = key {
++            self.entries.insert(k, e);
++        }
++        Ok(e)
++    }
++
++    /// The raw handle (`props`: 11, with the UAV bit for one written) and
++    /// the byte offset of `off` in element `index` of a buffer whose stride
++    /// was not recovered statically. Both come from the host's runtime
++    /// stride table: the handle is of the slot the table names, which holds
++    /// a raw view of the buffer's bytes whatever view the title made (raw,
++    /// structured or typed), and the byte is `index * stride + off` past
++    /// that view's bias.
++    /// shortcut: the console reads zeros (and drops writes) where `off` and
++    /// the access pass the element's end; here they reach the next element,
++    /// as the statically known strides' structured accesses may.
++    fn runtime_view(
++        &mut self,
++        src: &Source,
++        index: V,
++        off: V,
++        props: u32,
++    ) -> Result<(V, V), Why> {
++        let [raw, stride, bias] = self.stride_entry(src)?;
++        let c = self.cur;
++        let element = self.s.m.bin(c, Bin::Mul, index, stride);
++        let byte = self.s.m.bin(c, Bin::Add, element, off);
++        let byte = self.s.m.bin(c, Bin::Add, byte, bias);
++        Ok((self.s.heap_handle(c, raw, false, (props, 0)), byte))
+     }
+ 
+     /// The heap index of the descriptor at dword `first` of what the scalar
+@@ -5970,8 +6023,8 @@ impl<'a> Lower<'a> {
+                             [index, off, iu],
+                         )
+                     } else {
+-                        let byte = self.runtime_stride_offset(src, index, off)?;
+-                        (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
++                        let (h, byte) = self.runtime_view(src, index, off, 11 | u)?;
++                        (h, [byte, iu, iu])
+                     }
+                 }
+                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+@@ -6055,8 +6108,8 @@ impl<'a> Lower<'a> {
+                             args.push(self.handle(site, src, false, (12 | u, stride))?);
+                             args.extend([index, off]);
+                         } else {
+-                            let byte = self.runtime_stride_offset(src, index, off)?;
+-                            args.push(self.handle(site, src, false, (11 | u, 0))?);
++                            let (h, byte) = self.runtime_view(src, index, off, 11 | u)?;
++                            args.push(h);
+                             args.extend([byte, iu]);
+                         }
+                     }
+@@ -6126,8 +6179,7 @@ impl<'a> Lower<'a> {
+                             &[h, index, off, mask, align],
+                         )
+                     } else {
+-                        let byte = self.runtime_stride_offset(src, index, off)?;
+-                        let h = self.handle(site, src, false, (11 | u, 0))?;
++                        let (h, byte) = self.runtime_view(src, index, off, 11 | u)?;
+                         self.s.op(
+                             c,
+                             "rawBufferLoad.f32",
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index faf4a73ef..bc2d9cefa 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -95,7 +95,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use shader::{ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
++pub use shader::{
++    ROOT_CBV_SPACE, RawWindow, SAMPLER_SPACE, STRIDE_SPACE, StrideEntry, USER_DATA_SPACE,
++};
+ 
+ /// The loop limit without an override: 2^20.
+ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+@@ -601,31 +603,21 @@ mod tests {
+         let _ = super::emit(&c, &native, &p, &st, &io, &res);
+     }
+ 
+-    #[test]
+-    fn structured_buffer_unknown_stride_uses_runtime_stride_table() {
+-        let words: &[u32] = &[
+-            0xBE85_0380, // s_mov_b32 s5, 0
+-            0xF408_0202,
+-            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+-            0xF408_0302,
+-            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
+-            0x7E00_0282, // v_mov_b32 v0, 2
+-            0x7E02_0284, // v_mov_b32 v1, 4
+-            0xE030_3000,
+-            0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
+-            0x7E00_0281, // v_mov_b32 v0, 1
+-            0x7E02_0288, // v_mov_b32 v1, 8
+-            0xE070_3000,
+-            0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
+-            0x7E00_0282, // v_mov_b32 v0, 2
+-            0x7E02_0280, // v_mov_b32 v1, 0
+-            0x7E06_028A, // v_mov_b32 v3, 10
+-            0xE0C8_3000,
+-            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
+-            0xE0C8_3000,
+-            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
+-            0xBF81_0000, // s_endpgm
+-        ];
++    /// A compute program over a table at `s4` (user data dwords `s0..s3`
++    /// before it): a shader view at table dword 0 (and whatever follows up
++    /// to `uav`), an unordered access view at table dword `uav`, neither
++    /// with a stride known here.
++    fn unknown_stride_program(words: &[u32], uav: u32) -> super::lower::Lowered {
++        let used = |kind, table_offset_dwords| crate::UsedResource {
++            kind,
++            root: crate::RootType::Table,
++            table_offset_dwords,
++            lower_bound: 0,
++            stride: 0,
++            dwords: 4,
++            user_data: 4,
++            slot: 1,
++        };
+         let native = super::NativeProgram {
+             stage: super::HwStage::Cs,
+             wave64: false,
+@@ -649,26 +641,8 @@ mod tests {
+                 },
+             ],
+             used: vec![
+-                crate::UsedResource {
+-                    kind: crate::ResourceType::Srv,
+-                    root: crate::RootType::Table,
+-                    table_offset_dwords: 0,
+-                    lower_bound: 0,
+-                    stride: 0,
+-                    dwords: 4,
+-                    user_data: 4,
+-                    slot: 1,
+-                },
+-                crate::UsedResource {
+-                    kind: crate::ResourceType::Uav,
+-                    root: crate::RootType::Table,
+-                    table_offset_dwords: 8,
+-                    lower_bound: 0,
+-                    stride: 0,
+-                    dwords: 4,
+-                    user_data: 4,
+-                    slot: 1,
+-                },
++                used(crate::ResourceType::Srv, 0),
++                used(crate::ResourceType::Uav, uav),
+             ],
+             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                 rsrc2: 5 << 1,
+@@ -680,7 +654,7 @@ mod tests {
+         let res = crate::resource::track(&p, &native.layout, native.stage).unwrap();
+         let io = crate::io::raise(&p, &native).unwrap();
+         let st = crate::structure::structure(&p).unwrap();
+-        let l = super::lower::lower(&super::lower::Parts {
++        let mut l = super::lower::lower(&super::lower::Parts {
+             native: &native,
+             p: &p,
+             st: &st,
+@@ -693,56 +667,286 @@ mod tests {
+         })
+         .unwrap();
+         assert!(l.stride_table);
+-        let mut dxil = l.dxil;
+         #[cfg(windows)]
+         if let Ok(mut v) = super::validator::Validator::load(
+             super::validator::Validator::default_path().as_deref(),
+         ) {
+-            v.validate(&mut dxil).unwrap();
++            v.validate(&mut l.dxil).unwrap();
+         }
+-        #[cfg(windows)]
+-        if let Ok(host) = super::host::Host::new(false) {
+-            let cs = super::HostShader {
+-                stage: super::HwStage::Cs,
+-                dxil,
+-                user_data: l.user_data,
+-                samplers: Vec::new(),
+-                static_samplers: Vec::new(),
+-                root_cbvs: l.root_cbvs,
+-                root_srvs: l.root_srvs,
+-                stride_table: l.stride_table,
++        l
++    }
++
++    #[cfg(windows)]
++    fn compute_shader(l: super::lower::Lowered) -> super::HostShader {
++        super::HostShader {
++            stage: super::HwStage::Cs,
++            dxil: l.dxil,
++            user_data: l.user_data,
++            samplers: Vec::new(),
++            static_samplers: Vec::new(),
++            root_cbvs: l.root_cbvs,
++            root_srvs: l.root_srvs,
++            stride_table: l.stride_table,
++        }
++    }
++
++    /// The hardware adapter and WARP, those there are.
++    #[cfg(windows)]
++    fn hosts() -> Vec<(&'static str, super::host::Host)> {
++        [("the default adapter", false), ("WARP", true)]
++            .into_iter()
++            .filter_map(|(name, warp)| Some((name, super::host::Host::new(warp).ok()?)))
++            .collect()
++    }
++
++    /// A buffer read without a stride known at translation reads the bytes
++    /// the console reads, whatever view the title put in the slot: raw,
++    /// structured of any stride, or typed. The shader reads the raw view the
++    /// runtime stride table names for the slot (the slot itself for a raw
++    /// one), never the slot's own view through a handle of another kind,
++    /// which the RTX 5070 answers with other dwords than WARP and a Radeon
++    /// (121 for the 107 of the structured view of 12 bytes below).
++    ///
++    /// Checked for every kind on `host`: a load, a store and atomics.
++    #[cfg(windows)]
++    fn unknown_stride_views_read_their_bytes(name: &str, host: &super::host::Host) {
++        use super::StrideEntry;
++        use super::host::{Dispatch, Root, Stride, View};
++        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
++
++        let words: &[u32] = &[
++            0xBE85_0380, // s_mov_b32 s5, 0
++            0xF408_0202,
++            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
++            0xF408_0302,
++            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20
++            0x7E00_0282, // v_mov_b32 v0, 2
++            0x7E02_0284, // v_mov_b32 v1, 4
++            0xE030_3000,
++            0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++            0x7E00_0281, // v_mov_b32 v0, 1
++            0x7E02_0288, // v_mov_b32 v1, 8
++            0xE070_3000,
++            0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
++            0x7E00_0282, // v_mov_b32 v0, 2
++            0x7E02_0280, // v_mov_b32 v1, 0
++            0x7E06_028A, // v_mov_b32 v3, 10
++            0xE0C8_3000,
++            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
++            0xE0C8_3000,
++            0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
++            0xBF81_0000, // s_endpgm
++        ];
++        let cs = compute_shader(unknown_stride_program(words, 8));
++        let (root, pso) = host.compute_pipeline(&cs).unwrap();
++        let data: Vec<u32> = (100..164).collect();
++        // The view in the slot, the stride the host writes for it, and the
++        // bias of its raw view (none: the slot's own view, a raw one).
++        let kinds: [(&str, Stride, u32, Option<u32>); 9] = [
++            ("raw", Stride::Raw, 4, None),
++            // (The console's descriptor carries a stride for raw views too.)
++            ("raw, stride 12", Stride::Raw, 12, None),
++            ("structured 12", Stride::Structured(12), 12, Some(0)),
++            ("structured 16", Stride::Structured(16), 16, Some(0)),
++            ("structured 20", Stride::Structured(20), 20, Some(0)),
++            ("typed RGBA32F", Stride::Typed, 16, Some(0)),
++            ("typed R32_UINT", Stride::Format(DXGI_FORMAT_R32_UINT, 4), 4, Some(0)),
++            // A view starting 4 and 12 bytes into its raw view.
++            ("structured 12, bias 4", Stride::Structured(12), 12, Some(4)),
++            ("structured 16, bias 12", Stride::Structured(16), 16, Some(12)),
++        ];
++        for (kind, view, stride, bias) in kinds {
++            // Heap: the shader view, the unordered one, their raw views.
++            let entry = |raw_slot: u32| StrideEntry {
++                stride,
++                raw_slot: bias.map(|_| raw_slot),
++                bias: bias.unwrap_or(0),
+             };
+-            let (root, pso) = host.compute_pipeline(&cs).unwrap();
+-            let srv_data: Vec<u32> = (100..112).collect();
++            let table: Vec<u32> = [entry(2), entry(3)]
++                .into_iter()
++                .flat_map(StrideEntry::words)
++                .collect();
+             let out = host
+                 .dispatch(
+                     &root,
+                     &pso,
+-                    &super::host::Dispatch {
++                    &Dispatch {
+                         roots: vec![
+-                            (0, super::host::Root::Constants(vec![0, 0, 0, 0, 0])),
++                            (0, Root::Constants(vec![0, 0, 0, 0, 0])),
+                             (
+                                 1,
+-                                super::host::Root::View {
++                                Root::View {
+                                     srv: true,
+-                                    data: vec![12, 12],
++                                    data: table,
+                                 },
+                             ),
+                         ],
+                         views: &[
+-                            super::host::View::Buffer {
+-                                data: &srv_data,
+-                                stride: super::host::Stride::Raw,
++                            View::Buffer {
++                                data: &data,
++                                stride: view,
+                             },
+-                            super::host::View::RawUav(64),
++                            View::BufferUav(64, view),
++                            View::RawAlias(0),
++                            View::RawAlias(1),
+                         ],
+                         samplers: &[],
+                         groups: [1, 1, 1],
+                     },
+                 )
+                 .unwrap();
+-            assert_eq!(out[0][5], 107);
+-            assert_eq!(out[0][6], 20);
++            let at = |index: u32, off: u32| ((bias.unwrap_or(0) + index * stride + off) / 4) as usize;
++            // The load of [2, 4], stored at [1, 8]; 10 added twice at [2, 0].
++            let mut want = vec![0; 64];
++            want[at(1, 8)] = data[at(2, 4)];
++            want[at(2, 0)] = 20;
++            assert_eq!(out[0], want, "{kind} on {name}");
++        }
++    }
++
++    #[test]
++    fn structured_buffer_unknown_stride_uses_runtime_stride_table() {
++        // Translated and validated on every host; run where there is a GPU.
++        let _ = unknown_stride_program(
++            &[
++                0xBE85_0380, // s_mov_b32 s5, 0
++                0xF408_0202,
++                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
++                0x7E00_0282, // v_mov_b32 v0, 2
++                0x7E02_0284, // v_mov_b32 v1, 4
++                0xE030_3000,
++                0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++                0xBF81_0000, // s_endpgm
++            ],
++            8,
++        );
++        #[cfg(windows)]
++        for (name, host) in hosts() {
++            unknown_stride_views_read_their_bytes(name, &host);
++        }
++    }
++
++    /// The descriptor of an unknown-stride read chosen by control flow: the
++    /// table entry read is the chosen slot's.
++    #[test]
++    fn unknown_stride_descriptor_chosen_by_control_flow() {
++        let words: &[u32] = &[
++            0xBE85_0380, // s_mov_b32 s5, 0
++            0xBF06_8000, // s_cmp_eq_u32 s0, 0
++            0xBF85_0003, // s_cbranch_scc1 -> 0x18
++            0xF408_0202,
++            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
++            0xBF82_0002, // s_branch -> 0x20
++            0xF408_0202,
++            0xFA00_0020, // 0x18: s_load_dwordx4 s[8:11], s[4:5], 0x20
++            0xF408_0302,
++            0xFA00_0040, // 0x20: s_load_dwordx4 s[12:15], s[4:5], 0x40
++            0x7E00_0282, // v_mov_b32 v0, 2
++            0x7E02_0284, // v_mov_b32 v1, 4
++            0xE030_3000,
++            0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++            0x7E00_0281, // v_mov_b32 v0, 1
++            0x7E02_0288, // v_mov_b32 v1, 8
++            0xE070_3000,
++            0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
++            0xBF81_0000, // s_endpgm
++        ];
++        let l = unknown_stride_program(words, 16);
++        #[cfg(not(windows))]
++        let _ = l;
++        #[cfg(windows)]
++        {
++            use super::StrideEntry;
++            use super::host::{Dispatch, Root, Stride, View};
++            let cs = compute_shader(l);
++            let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
++            // Slots 0 and 1: structured views of 12 and 16 bytes, their raw
++            // views in slots 3 and 4; slot 2: a raw unordered view.
++            let entry = |stride, raw_slot| StrideEntry {
++                stride,
++                raw_slot,
++                bias: 0,
++            };
++            let table: Vec<u32> = [entry(12, Some(3)), entry(16, Some(4)), entry(4, None)]
++                .into_iter()
++                .flat_map(StrideEntry::words)
++                .collect();
++            for (name, host) in hosts() {
++                let (root, pso) = host.compute_pipeline(&cs).unwrap();
++                // s0: 1 takes the first load, 0 the second.
++                for (s0, want) in [(1, 107), (0, 209)] {
++                    let out = host
++                        .dispatch(
++                            &root,
++                            &pso,
++                            &Dispatch {
++                                roots: vec![
++                                    (0, Root::Constants(vec![s0, 0, 0, 0, 0])),
++                                    (
++                                        1,
++                                        Root::View {
++                                            srv: true,
++                                            data: table.clone(),
++                                        },
++                                    ),
++                                ],
++                                views: &[
++                                    View::Buffer {
++                                        data: &a,
++                                        stride: Stride::Structured(12),
++                                    },
++                                    View::Buffer {
++                                        data: &b,
++                                        stride: Stride::Structured(16),
++                                    },
++                                    View::RawUav(16),
++                                    View::RawAlias(0),
++                                    View::RawAlias(1),
++                                ],
++                                samplers: &[],
++                                groups: [1, 1, 1],
++                            },
++                        )
++                        .unwrap();
++                    // Stored at [1, 8] of the raw view: stride 4, dword 3.
++                    assert_eq!(out[0][3], want, "s0 = {s0} on {name}");
++                }
++            }
+         }
+     }
++
++    #[test]
++    fn stride_entries_name_the_raw_view_and_its_bias() {
++        use super::{RawWindow, StrideEntry};
++        // No raw slot: the slot's own view, whatever the table held before.
++        assert_eq!(StrideEntry::default().words(), [0, 0]);
++        let own = StrideEntry {
++            stride: 4,
++            raw_slot: None,
++            bias: 0,
++        };
++        assert_eq!(own.words(), [4, 0]);
++        let aliased = StrideEntry {
++            stride: 12,
++            raw_slot: Some(0),
++            bias: 12,
++        };
++        assert_eq!(aliased.words(), [12, 1 | 12 << 28]);
++        // A view on 16 bytes starts its raw view; one 4 to 12 bytes past
++        // starts it early, and the raw view covers the bytes before too.
++        let window = |first, dwords, bias| {
++            Some(RawWindow {
++                first,
++                dwords,
++                bias,
++            })
++        };
++        assert_eq!(RawWindow::covering(32, 24), window(8, 6, 0));
++        assert_eq!(RawWindow::covering(36, 24), window(8, 7, 4));
++        assert_eq!(RawWindow::covering(44, 22), window(8, 9, 12));
++        assert_eq!(RawWindow::covering(0, 0), window(0, 1, 0));
++        // Off a dword: no raw view reads it.
++        assert_eq!(RawWindow::covering(34, 24), None);
++        assert_eq!(RawWindow::covering(16, 4 << 32), None);
++    }
+ }
+diff --git a/crates/victory-shader/src/emit/shader.rs b/crates/victory-shader/src/emit/shader.rs
+index b9e0d33e3..a29750d0d 100644
+--- a/crates/victory-shader/src/emit/shader.rs
++++ b/crates/victory-shader/src/emit/shader.rs
+@@ -13,9 +13,79 @@ pub const SAMPLER_SPACE: u32 = 0;
+ /// `t<root parameter index>` in this space.
+ pub const ROOT_CBV_SPACE: u32 = 1;
+ /// Where the host's runtime stride table is bound: `t0` in this space
+-/// (one `u32` element stride per view-heap slot).
++/// (one [`StrideEntry`] per view-heap slot).
+ pub const STRIDE_SPACE: u32 = 2;
+ 
++/// What the host writes per view-heap slot in the runtime stride table, for
++/// buffers a shader reads without a stride known when it was translated.
++///
++/// The shader reads such a buffer through a raw handle, and a raw handle
++/// reads a raw view only: over a structured or typed view D3D12 leaves the
++/// result undefined (an RTX 5070 reads other dwords than a Radeon or WARP
++/// do). So the host makes a raw view of the same bytes in another slot for
++/// every buffer view that is not raw, and says here where it is.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct StrideEntry {
++    /// Bytes per element of the view in the slot (0: no buffer view).
++    pub stride: u32,
++    /// The heap slot holding a raw view of the bytes the slot's view reads;
++    /// none when the slot's own view is raw (or reads nothing).
++    pub raw_slot: Option<u32>,
++    /// Bytes from the start of that raw view to the slot's view's first
++    /// byte: a multiple of 4 below 16 ([`RawWindow`]).
++    pub bias: u32,
++}
++
++impl StrideEntry {
++    /// Bytes per entry in the table: slot `i`'s entry is at `i * BYTES`.
++    pub const BYTES: u32 = 8;
++    /// The raw slots an entry can name.
++    pub const RAW_SLOTS: u32 = (1 << 28) - 1;
++
++    /// The entry as the shader reads it: the stride, then the raw slot plus
++    /// one in the low 28 bits (0: the slot itself) under the bias. A table
++    /// of zeros sends every slot to itself.
++    pub fn words(self) -> [u32; 2] {
++        debug_assert!(self.bias < 16);
++        let raw = self.raw_slot.map_or(0, |s| {
++            debug_assert!(s < Self::RAW_SLOTS);
++            s + 1
++        });
++        [self.stride, raw | self.bias << 28]
++    }
++}
++
++/// A raw view covering bytes `[start, start + len)` of a buffer.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RawWindow {
++    /// The view's first element (4 bytes each).
++    pub first: u64,
++    /// Its element count.
++    pub dwords: u32,
++    /// Bytes from the view's start to `start` ([`StrideEntry::bias`]).
++    pub bias: u32,
++}
++
++impl RawWindow {
++    /// The window for bytes `[start, start + len)`. The host wants raw
++    /// views to start on 16 bytes (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`), the
++    /// console on 4, so the view starts up to 12 bytes early and the shader
++    /// adds the difference. None for a start off a dword (raw loads drop
++    /// the low address bits) or a view too long to count.
++    pub fn covering(start: u64, len: u64) -> Option<RawWindow> {
++        if !start.is_multiple_of(4) {
++            return None;
++        }
++        let bias = start % 16;
++        let dwords = u32::try_from((bias + len).div_ceil(4).max(1)).ok()?;
++        Some(RawWindow {
++            first: (start - bias) / 4,
++            dwords,
++            bias: bias as u32,
++        })
++    }
++}
++
+ /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
+ pub(crate) mod flags {
+     pub const RAW_BUFFERS: u64 = 1 << 4;
+@@ -239,7 +309,7 @@ impl Shader {
+     }
+ 
+     /// The handle of the host's runtime stride table (`t0` in
+-    /// [`STRIDE_SPACE`], a raw buffer of `u32` byte strides indexed by
++    /// [`STRIDE_SPACE`], a raw buffer of [`StrideEntry`] words indexed by
+     /// view-heap slot).
+     pub fn stride_table_handle(&mut self) -> V {
+         if let Some(h) = self.stride_table {
+
+From 5708fa1c3a08d4c330e6fbf6883227ec4a74ab97 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 08:56:18 +0200
+Subject: [PATCH 3/8] Shaders: test unknown-stride reads of a slot chosen at
+ run time
+
+The programs that read a buffer without a known stride pick its heap
+slot at run time, so the runtime stride table has to be looked up by the
+slot the shader computes, and the view in it can differ from one thread
+group to the next.
+
+A new test loads the heap slot from a buffer per thread group (a scalar
+load whose offset is the loaded value), with a structured view of 12
+bytes in one slot and one of 16 bytes in the other: the four lanes of
+each group read the bytes of the view their group chose, in one dispatch
+and again with the choice swapped. A lane reading past the three
+elements of the first view reads zero, not the buffer's next bytes.
+
+The test host's raw views now cover a window of the buffer (as
+RawWindow gives the host for a view's elements) rather than all of it,
+which is what ends the read there; the view kinds test takes its raw
+views and entries from the same function, with views starting 4 and 12
+bytes into their raw views.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/host.rs  |  22 +-
+ crates/victory-shader/src/emit/lower.rs |   3 +-
+ crates/victory-shader/src/emit/mod.rs   | 262 ++++++++++++++++++++----
+ 3 files changed, 233 insertions(+), 54 deletions(-)
+
+diff --git a/crates/victory-shader/src/emit/host.rs b/crates/victory-shader/src/emit/host.rs
+index ba1001384..c3252be8b 100644
+--- a/crates/victory-shader/src/emit/host.rs
++++ b/crates/victory-shader/src/emit/host.rs
+@@ -921,6 +921,7 @@ fn transition(
+ 
+ /// A view in the heap for [`Host::dispatch`].
+ #[cfg(test)]
++#[derive(Clone, Copy)]
+ pub enum View<'a> {
+     /// An RGBA32F texture SRV (width, height, texels).
+     Texture(u32, u32, &'a [[f32; 4]]),
+@@ -940,10 +941,11 @@ pub enum View<'a> {
+     Buffer { data: &'a [u32], stride: Stride },
+     /// A buffer UAV of this many dwords, zeroed, viewed as the stride says.
+     BufferUav(u32, Stride),
+-    /// A raw view of the whole buffer the view at this (earlier) heap index
+-    /// is made on, an SRV or a UAV as that view is: what the GPU side makes
+-    /// for the runtime stride table. Not among the UAVs read back.
+-    RawAlias(usize),
++    /// A raw view of `dwords` dwords from dword `first` of the buffer the
++    /// view at the (earlier) heap index `of` is made on, an SRV or a UAV as
++    /// that view is: what the GPU side makes for the runtime stride table
++    /// ([`super::RawWindow`]). Not among the UAVs read back.
++    RawAlias { of: usize, first: u32, dwords: u32 },
+ }
+ 
+ /// How [`View::Buffer`] is viewed.
+@@ -1321,19 +1323,23 @@ impl Host {
+                         buffers[i] = Some((b.clone(), data.len() as u32, false));
+                         keep.push(b);
+                     }
+-                    View::RawAlias(of) => {
++                    View::RawAlias { of, first, dwords } => {
+                         let (b, n, unordered) = buffers
+                             .get(of)
+                             .cloned()
+                             .flatten()
+                             .ok_or("a raw alias of no earlier buffer view")?;
++                        if first + dwords > n {
++                            return Err("a raw alias past its buffer".into());
++                        }
+                         if unordered {
+                             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                 Format: DXGI_FORMAT_R32_TYPELESS,
+                                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                     Buffer: D3D12_BUFFER_UAV {
+-                                        NumElements: n,
++                                        FirstElement: u64::from(first),
++                                        NumElements: dwords,
+                                         Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                         ..Default::default()
+                                     },
+@@ -1347,8 +1353,8 @@ impl Host {
+                                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                     Buffer: D3D12_BUFFER_SRV {
+-                                        FirstElement: 0,
+-                                        NumElements: n,
++                                        FirstElement: u64::from(first),
++                                        NumElements: dwords,
+                                         StructureByteStride: 0,
+                                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                     },
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index 51c516c7d..92c48a2c2 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -3384,7 +3384,8 @@ impl<'a> Lower<'a> {
+     /// stride table: the handle is of the slot the table names, which holds
+     /// a raw view of the buffer's bytes whatever view the title made (raw,
+     /// structured or typed), and the byte is `index * stride + off` past
+-    /// that view's bias.
++    /// that view's bias. The raw view ends with the title's view, so an
++    /// index past its elements reads zeros (and its writes are dropped).
+     /// shortcut: the console reads zeros (and drops writes) where `off` and
+     /// the access pass the element's end; here they reach the next element,
+     /// as the statically known strides' structured accesses may.
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index bc2d9cefa..7df518699 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -607,7 +607,11 @@ mod tests {
+     /// before it): a shader view at table dword 0 (and whatever follows up
+     /// to `uav`), an unordered access view at table dword `uav`, neither
+     /// with a stride known here.
+-    fn unknown_stride_program(words: &[u32], uav: u32) -> super::lower::Lowered {
++    fn unknown_stride_program(
++        words: &[u32],
++        uav: u32,
++        compute: crate::native::ComputeIo,
++    ) -> super::lower::Lowered {
+         let used = |kind, table_offset_dwords| crate::UsedResource {
+             kind,
+             root: crate::RootType::Table,
+@@ -644,10 +648,7 @@ mod tests {
+                 used(crate::ResourceType::Srv, 0),
+                 used(crate::ResourceType::Uav, uav),
+             ],
+-            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+-                rsrc2: 5 << 1,
+-                threads: [1, 1, 1],
+-            }),
++            io: crate::native::StageIo::Cs(compute),
+             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+         };
+         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+@@ -676,6 +677,12 @@ mod tests {
+         l
+     }
+ 
++    /// One thread, user SGPRs `s0..s4`.
++    const ONE_THREAD: crate::native::ComputeIo = crate::native::ComputeIo {
++        rsrc2: 5 << 1,
++        threads: [1, 1, 1],
++    };
++
+     #[cfg(windows)]
+     fn compute_shader(l: super::lower::Lowered) -> super::HostShader {
+         super::HostShader {
+@@ -699,6 +706,35 @@ mod tests {
+             .collect()
+     }
+ 
++    /// What the GPU side makes for a buffer view of `count` elements of
++    /// `stride` bytes from element `first` of the buffer in heap slot `of`:
++    /// the raw view of those bytes (to go in heap slot `raw_slot`) and the
++    /// slot's runtime stride table entry.
++    #[cfg(windows)]
++    fn raw_view_of(
++        of: usize,
++        raw_slot: u32,
++        (first, count, stride): (u32, u32, u32),
++    ) -> (super::host::View<'static>, super::StrideEntry) {
++        let window = super::RawWindow::covering(
++            u64::from(first * stride),
++            u64::from(count * stride),
++        )
++        .unwrap();
++        (
++            super::host::View::RawAlias {
++                of,
++                first: window.first as u32,
++                dwords: window.dwords,
++            },
++            super::StrideEntry {
++                stride,
++                raw_slot: Some(raw_slot),
++                bias: window.bias,
++            },
++        )
++    }
++
+     /// A buffer read without a stride known at translation reads the bytes
+     /// the console reads, whatever view the title put in the slot: raw,
+     /// structured of any stride, or typed. The shader reads the raw view the
+@@ -737,35 +773,63 @@ mod tests {
+             0x8003_0300, // buffer_atomic_add v3, v[0:1], s[12:15], 0 idxen offen
+             0xBF81_0000, // s_endpgm
+         ];
+-        let cs = compute_shader(unknown_stride_program(words, 8));
++        let cs = compute_shader(unknown_stride_program(words, 8, ONE_THREAD));
+         let (root, pso) = host.compute_pipeline(&cs).unwrap();
+         let data: Vec<u32> = (100..164).collect();
+-        // The view in the slot, the stride the host writes for it, and the
+-        // bias of its raw view (none: the slot's own view, a raw one).
+-        let kinds: [(&str, Stride, u32, Option<u32>); 9] = [
++        // The view in the slot, its stride, and the elements it has of the
++        // buffer (first, count); none: a raw view, read in its own slot.
++        let kinds = [
+             ("raw", Stride::Raw, 4, None),
+             // (The console's descriptor carries a stride for raw views too.)
+             ("raw, stride 12", Stride::Raw, 12, None),
+-            ("structured 12", Stride::Structured(12), 12, Some(0)),
+-            ("structured 16", Stride::Structured(16), 16, Some(0)),
+-            ("structured 20", Stride::Structured(20), 20, Some(0)),
+-            ("typed RGBA32F", Stride::Typed, 16, Some(0)),
+-            ("typed R32_UINT", Stride::Format(DXGI_FORMAT_R32_UINT, 4), 4, Some(0)),
+-            // A view starting 4 and 12 bytes into its raw view.
+-            ("structured 12, bias 4", Stride::Structured(12), 12, Some(4)),
+-            ("structured 16, bias 12", Stride::Structured(16), 16, Some(12)),
++            ("structured 12", Stride::Structured(12), 12, Some((0, 21))),
++            ("structured 16", Stride::Structured(16), 16, Some((0, 16))),
++            ("structured 20", Stride::Structured(20), 20, Some((0, 12))),
++            ("typed RGBA32F", Stride::Typed, 16, Some((0, 16))),
++            (
++                "typed R32_UINT",
++                Stride::Format(DXGI_FORMAT_R32_UINT, 4),
++                4,
++                Some((0, 64)),
++            ),
++            // Views starting 4 and 12 bytes into their raw views.
++            (
++                "structured 12 from element 3",
++                Stride::Structured(12),
++                12,
++                Some((3, 10)),
++            ),
++            (
++                "structured 20 from element 3",
++                Stride::Structured(20),
++                20,
++                Some((3, 6)),
++            ),
+         ];
+-        for (kind, view, stride, bias) in kinds {
++        for (kind, view, stride, elements) in kinds {
+             // Heap: the shader view, the unordered one, their raw views.
+-            let entry = |raw_slot: u32| StrideEntry {
+-                stride,
+-                raw_slot: bias.map(|_| raw_slot),
+-                bias: bias.unwrap_or(0),
+-            };
+-            let table: Vec<u32> = [entry(2), entry(3)]
+-                .into_iter()
+-                .flat_map(StrideEntry::words)
+-                .collect();
++            let mut views = vec![
++                View::Buffer {
++                    data: &data,
++                    stride: view,
++                },
++                View::BufferUav(64, view),
++            ];
++            let mut table = Vec::new();
++            for slot in 0..2 {
++                let entry = match elements {
++                    Some((first, count)) => {
++                        let (raw, entry) = raw_view_of(slot, 2 + slot as u32, (first, count, stride));
++                        views.push(raw);
++                        entry
++                    }
++                    None => StrideEntry {
++                        stride,
++                        ..StrideEntry::default()
++                    },
++                };
++                table.extend(entry.words());
++            }
+             let out = host
+                 .dispatch(
+                     &root,
+@@ -781,21 +845,14 @@ mod tests {
+                                 },
+                             ),
+                         ],
+-                        views: &[
+-                            View::Buffer {
+-                                data: &data,
+-                                stride: view,
+-                            },
+-                            View::BufferUav(64, view),
+-                            View::RawAlias(0),
+-                            View::RawAlias(1),
+-                        ],
++                        views: &views,
+                         samplers: &[],
+                         groups: [1, 1, 1],
+                     },
+                 )
+                 .unwrap();
+-            let at = |index: u32, off: u32| ((bias.unwrap_or(0) + index * stride + off) / 4) as usize;
++            let first = elements.map_or(0, |e| e.0);
++            let at = |index: u32, off: u32| (((first + index) * stride + off) / 4) as usize;
+             // The load of [2, 4], stored at [1, 8]; 10 added twice at [2, 0].
+             let mut want = vec![0; 64];
+             want[at(1, 8)] = data[at(2, 4)];
+@@ -819,6 +876,7 @@ mod tests {
+                 0xBF81_0000, // s_endpgm
+             ],
+             8,
++            ONE_THREAD,
+         );
+         #[cfg(windows)]
+         for (name, host) in hosts() {
+@@ -826,6 +884,119 @@ mod tests {
+         }
+     }
+ 
++    /// The heap slot of an unknown-stride read loaded from a buffer at run
++    /// time, per thread group: each group's lanes read the bytes of the
++    /// view in the slot their group chose (a structured view of 12 bytes in
++    /// one, of 16 in the other), since the table entry is looked up by the
++    /// same computed slot the handle is made from. A lane reading past the
++    /// chosen view's elements reads zero, not the buffer's next bytes: the
++    /// raw view ends where the view does.
++    #[test]
++    fn unknown_stride_views_chosen_by_a_loaded_heap_index() {
++        let words: &[u32] = &[
++            0xBE94_0304, // s_mov_b32 s20, s4
++            0xBE95_0380, // s_mov_b32 s21, 0
++            0xF408_040A,
++            0xFA00_0000, // s_load_dwordx4 s[16:19], s[20:21], 0x0
++            0x8F07_8205, // s_lshl_b32 s7, s5, 2
++            0xF420_0188,
++            0x0E00_0000, // s_buffer_load_dword s6, s[16:19], s7
++            0x8F06_8506, // s_lshl_b32 s6, s6, 5
++            0xF408_020A,
++            0x0C00_0000, // s_load_dwordx4 s[8:11], s[20:21], s6
++            0xF408_030A,
++            0xFA00_0020, // s_load_dwordx4 s[12:15], s[20:21], 0x20
++            0x7E02_0284, // v_mov_b32 v1, 4
++            0xE030_3000,
++            0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++            0x8F07_8405, // s_lshl_b32 s7, s5, 4
++            0x7E02_0207, // v_mov_b32 v1, s7
++            0xE070_3000,
++            0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
++            0xBF81_0000, // s_endpgm
++        ];
++        // Four threads (v0: the thread's id), the group's id in s5 after
++        // the user SGPRs s0..s4.
++        let l = unknown_stride_program(
++            words,
++            8,
++            crate::native::ComputeIo {
++                rsrc2: 5 << 1 | 1 << 7,
++                threads: [4, 1, 1],
++            },
++        );
++        #[cfg(not(windows))]
++        let _ = l;
++        #[cfg(windows)]
++        {
++            use super::StrideEntry;
++            use super::host::{Dispatch, Root, Stride, View};
++            let cs = compute_shader(l);
++            let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
++            // Slot 2: three elements of 12 bytes; slot 3: four of 16 bytes
++            // from element 1; their raw views in slots 4 and 5.
++            let (raw_a, entry_a) = raw_view_of(2, 4, (0, 3, 12));
++            let (raw_b, entry_b) = raw_view_of(3, 5, (1, 4, 16));
++            let raw = StrideEntry {
++                stride: 4,
++                ..StrideEntry::default()
++            };
++            let table: Vec<u32> = [raw, raw, entry_a, entry_b]
++                .into_iter()
++                .flat_map(StrideEntry::words)
++                .collect();
++            // Lane `l` reads [l, 4]: of the first view dwords 1, 4, 7 and
++            // (past its three elements) nothing, of the second 5, 9, 13, 17.
++            let of_a = [101, 104, 107, 0];
++            let of_b = [205, 209, 213, 217];
++            for (name, host) in hosts() {
++                let (root, pso) = host.compute_pipeline(&cs).unwrap();
++                // The slot each of the two groups reads, in the buffer in
++                // slot 0.
++                for (slots, want) in [([2, 3], [of_a, of_b]), ([3, 2], [of_b, of_a])] {
++                    let out = host
++                        .dispatch(
++                            &root,
++                            &pso,
++                            &Dispatch {
++                                roots: vec![
++                                    (0, Root::Constants(vec![0, 0, 0, 0, 0])),
++                                    (
++                                        1,
++                                        Root::View {
++                                            srv: true,
++                                            data: table.clone(),
++                                        },
++                                    ),
++                                ],
++                                views: &[
++                                    View::Buffer {
++                                        data: &slots,
++                                        stride: Stride::Raw,
++                                    },
++                                    View::RawUav(8),
++                                    View::Buffer {
++                                        data: &a,
++                                        stride: Stride::Structured(12),
++                                    },
++                                    View::Buffer {
++                                        data: &b,
++                                        stride: Stride::Structured(16),
++                                    },
++                                    raw_a,
++                                    raw_b,
++                                ],
++                                samplers: &[],
++                                groups: [2, 1, 1],
++                            },
++                        )
++                        .unwrap();
++                    assert_eq!(out[0], want.concat(), "slots {slots:?} on {name}");
++                }
++            }
++        }
++    }
++
+     /// The descriptor of an unknown-stride read chosen by control flow: the
+     /// table entry read is the chosen slot's.
+     #[test]
+@@ -851,7 +1022,7 @@ mod tests {
+             0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
+             0xBF81_0000, // s_endpgm
+         ];
+-        let l = unknown_stride_program(words, 16);
++        let l = unknown_stride_program(words, 16, ONE_THREAD);
+         #[cfg(not(windows))]
+         let _ = l;
+         #[cfg(windows)]
+@@ -862,12 +1033,13 @@ mod tests {
+             let (a, b): (Vec<u32>, Vec<u32>) = ((100..164).collect(), (200..264).collect());
+             // Slots 0 and 1: structured views of 12 and 16 bytes, their raw
+             // views in slots 3 and 4; slot 2: a raw unordered view.
+-            let entry = |stride, raw_slot| StrideEntry {
+-                stride,
+-                raw_slot,
+-                bias: 0,
++            let (raw_a, entry_a) = raw_view_of(0, 3, (0, 21, 12));
++            let (raw_b, entry_b) = raw_view_of(1, 4, (0, 16, 16));
++            let raw = StrideEntry {
++                stride: 4,
++                ..StrideEntry::default()
+             };
+-            let table: Vec<u32> = [entry(12, Some(3)), entry(16, Some(4)), entry(4, None)]
++            let table: Vec<u32> = [entry_a, entry_b, raw]
+                 .into_iter()
+                 .flat_map(StrideEntry::words)
+                 .collect();
+@@ -900,8 +1072,8 @@ mod tests {
+                                         stride: Stride::Structured(16),
+                                     },
+                                     View::RawUav(16),
+-                                    View::RawAlias(0),
+-                                    View::RawAlias(1),
++                                    raw_a,
++                                    raw_b,
+                                 ],
+                                 samplers: &[],
+                                 groups: [1, 1, 1],
+
+From 30a93f97356e4c4d3b283e62f549fd117bee0919 Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 08:56:19 +0200
+Subject: [PATCH 4/8] GPU: structured and typed buffer views get a raw view for
+ unknown-stride reads
+
+A shader that reads a buffer without knowing its stride takes a raw
+handle of the slot the runtime stride table names. The host heap now
+makes that slot: when it makes a structured or typed buffer view (for a
+shader or for unordered access), it also makes a raw view of the same
+bytes of the same host copy in a pool of 65,536 slots after the dynamic
+ones, and writes the slot, the stride and the bytes from the raw view's
+start to the view's first byte (raw views start on 16 bytes) into the
+slot's entry. A raw view keeps its own slot. The raw view ends with the
+view's last element, so reads past it give zeros.
+
+The entry and the raw view are written wherever the slot's descriptor
+is (tables made for a draw, title slots a draw reads through a table,
+slots made null), so they are as current as the descriptor; a slot made
+again reuses its raw view slot, and one made null, raw or constant, or
+a dynamic slot given back, returns it to the pool. Views the host
+cannot make raw (starting off a dword of the copy, or with the pool
+full) point at a null raw view and are logged once.
+
+The test makes placed structured, typed and raw views in a host heap
+and runs the translated program of victory-shader's run-time slot test
+on it: each thread group reads the bytes of the view in the slot it
+chose, zeros past the view's end, and the new view's bytes after the
+slots are made again.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ crates/victory-gpu/src/descriptor.rs          |   2 +
+ crates/victory-gpu/src/descriptor/host.rs     | 367 +++++++++++++++++-
+ .../src/descriptor/raw_view_tests.rs          | 362 +++++++++++++++++
+ 3 files changed, 711 insertions(+), 20 deletions(-)
+ create mode 100644 crates/victory-gpu/src/descriptor/raw_view_tests.rs
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 9ae83bdd2..4dd9eac97 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
+ 
+ #[cfg(windows)]
+ pub(crate) mod host;
++#[cfg(all(test, windows))]
++mod raw_view_tests;
+ 
+ const HEAP_IIDS: [Iid; 4] = [
+     guid(
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 9607cf66c..3e832e5b1 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -5,9 +5,10 @@
+ //! writes it (view creation and descriptor copies) and again when a draw
+ //! reads it through a table and finds the slot changed.
+ 
++use std::collections::HashMap;
+ use std::sync::Mutex;
+ 
+-use victory_shader::emit::StrideEntry;
++use victory_shader::emit::{RawWindow, StrideEntry};
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ 
+@@ -34,8 +35,37 @@ pub(crate) struct HostHeap {
+     /// Per slot, what shaders need to read a buffer whose stride shader
+     /// analysis could not recover statically ([`StrideEntry`]).
+     strides: Option<StrideTable>,
++    /// The first of the [`ALIASES`] slots after the dynamic ones (view
++    /// heaps), and which slots have a raw view there.
++    alias_base: u32,
++    aliases: Mutex<Aliases>,
+ }
+ 
++/// The raw views of the bytes structured and typed buffer views read, for
++/// shaders that read such a buffer without knowing its stride: they take a
++/// raw handle, which reads a raw view only (over the title's own view the
++/// host GPUs disagree: an RTX 5070 reads other dwords than a Radeon). The
++/// runtime stride table names the slot.
++struct Aliases {
++    /// The pool slot of each heap slot that has a raw view.
++    of: HashMap<u32, u32>,
++    /// Pool slots given back.
++    free: Vec<u32>,
++    /// Pool slots from here on were never taken.
++    next: u32,
++}
++
++/// Slots past the dynamic ones in a view heap for [`Aliases`]: one per
++/// structured or typed buffer view in the heap at a time.
++/// shortcut: a heap holding more such views at once leaves the rest without
++/// a raw view (they read zeros through the unknown-stride path, with a
++/// warning); the count is a guess, not a measured need.
++const ALIASES: u32 = 1 << 16;
++
++/// The pool's first slots: null raw views (a shader view, an unordered
++/// access one) for views that cannot have a raw view of their own.
++const NULL_ALIASES: u32 = 2;
++
+ struct StrideTable {
+     _resource: ID3D12Resource,
+     ptr: usize,
+@@ -146,14 +176,18 @@ impl HostHeap {
+                     })
+             }
+         };
++        let aliases = if sampler { 0 } else { ALIASES };
+         let extra = if sampler { 0 } else { DYNAMIC };
+-        let (heap, count) = match make(count + extra) {
++        let (heap, count) = match make(count + extra + aliases) {
+             Ok(heap) => (heap, count),
+-            Err(e) if !sampler && count + extra > PORTABLE_VIEWS => {
++            Err(e) if !sampler && count + extra + aliases > PORTABLE_VIEWS => {
+                 // shortcut: descriptors past the host's limit are left out;
+                 // a title that reaches them needs remapping.
+                 tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
+-                (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - extra)
++                (
++                    make(PORTABLE_VIEWS).ok()?,
++                    PORTABLE_VIEWS - extra - aliases,
++                )
+             }
+             Err(e) => {
+                 tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+@@ -172,7 +206,7 @@ impl HostHeap {
+         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+             gpu,
+-            u64::from(count + extra) * u64::from(step),
++            u64::from(count + extra + aliases) * u64::from(step),
+             u64::from(step),
+             sampler,
+         ));
+@@ -191,15 +225,25 @@ impl HostHeap {
+             kept: Mutex::new(vec![None; (count + extra) as usize]),
+             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
+             strides,
++            alias_base: count + extra,
++            aliases: Mutex::new(Aliases {
++                of: HashMap::new(),
++                free: Vec::new(),
++                next: NULL_ALIASES,
++            }),
+         };
+         // A slot never written is undefined: shaders reading one (a slot
+         // the title wrote in a way we do not know, or a table entry no
+         // used-resource entry names) read a wild address. Every slot starts
+         // null instead.
+         let started = std::time::Instant::now();
+-        if let Err(e) = h.fill_null(kind, count + extra) {
++        if let Err(e) = h.fill_null(kind, count + extra + aliases) {
+             tracing::warn!(error = %e, "host descriptor heap not made null");
+         }
++        if !sampler {
++            null_buffer_view(h.cpu(h.alias_base));
++            null_raw_uav(h.cpu(h.alias_base + 1));
++        }
+         tracing::debug!(
+             ms = started.elapsed().as_millis(),
+             "host descriptor heap made null"
+@@ -329,18 +373,22 @@ impl HostHeap {
+         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+             slots.fill(false);
+         }
++        drop(guard);
++        // Their raw views go back too: the list that read them is done.
++        for index in first..first.saturating_add(n).min(self.alias_base) {
++            self.forget_view(index);
++        }
+     }
+ 
+     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
+     /// host cannot.
+     pub(crate) fn make_at(&self, index: u32, view: &View) {
+         let kept = make(view, self.cpu(index));
+-        let ok = kept.is_some();
+-        if !ok {
++        if kept.is_none() {
+             null_for(view, self.cpu(index));
+         }
++        self.note_view(index, view, kept.as_ref());
+         self.keep(index, kept.flatten());
+-        self.set_entry(index, entry(ok.then(|| view_stride(view))));
+     }
+ 
+     /// Makes slot `index` read nothing: a null view, or a plain sampler.
+@@ -351,7 +399,7 @@ impl HostHeap {
+             null_view(self.cpu(index));
+         }
+         self.keep(index, None);
+-        self.set_entry(index, StrideEntry::default());
++        self.forget_view(index);
+     }
+ 
+     /// Slot `index` now views `resource` (or nothing of the host's).
+@@ -386,7 +434,7 @@ impl HostHeap {
+     /// memory (the list's own, which it holds).
+     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+         self.keep(index, None);
+-        self.set_entry(index, StrideEntry::default());
++        self.forget_view(index);
+         let Some(host) = host() else { return };
+         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+             BufferLocation: gpu,
+@@ -447,12 +495,11 @@ impl HostHeap {
+             } else {
+                 make(&view, self.cpu(index))
+             };
+-            let ok = kept.is_some();
+-            if !ok && !self.sampler {
++            if kept.is_none() && !self.sampler {
+                 null_for(&view, self.cpu(index));
+             }
++            self.note_view(index, &view, kept.as_ref());
+             self.keep(index, kept.flatten());
+-            self.set_entry(index, entry(ok.then(|| view_stride(&view))));
+         }
+         Some(view)
+     }
+@@ -570,12 +617,266 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
+     }
+ }
+ 
+-/// The runtime stride table's entry for a slot whose view has this element
+-/// byte stride (none: the host did not make the view).
+-fn entry(stride: Option<u32>) -> StrideEntry {
+-    StrideEntry {
+-        stride: stride.unwrap_or(0),
+-        ..StrideEntry::default()
++impl HostHeap {
++    /// Slot `index` was just made from `view` (`made`: what [`make`] gave):
++    /// writes its runtime stride table entry, and for a structured or typed
++    /// buffer view makes the raw view of the same bytes the entry names.
++    fn note_view(&self, index: u32, view: &View, made: Option<&Kept>) {
++        if self.strides.is_none() {
++            return;
++        }
++        let Some(kept) = made else {
++            // A null view: nothing to read through any handle.
++            return self.forget_view(index);
++        };
++        let stride = view_stride(view);
++        let entry = match viewed_bytes(view, kept.as_ref()) {
++            // Not a buffer view, or a raw one: the slot's own view.
++            Viewed::Own => {
++                self.unalias(index);
++                StrideEntry {
++                    stride,
++                    ..StrideEntry::default()
++                }
++            }
++            Viewed::Bytes {
++                buffer,
++                start,
++                len,
++                unordered,
++            } => {
++                let (raw_slot, bias) = self.alias(index, &buffer, start, len, unordered);
++                StrideEntry {
++                    stride,
++                    raw_slot: Some(raw_slot),
++                    bias,
++                }
++            }
++            Viewed::Unknown => {
++                once!("a buffer view whose bytes in its host copy are not found has no raw view");
++                self.unalias(index);
++                StrideEntry {
++                    stride,
++                    raw_slot: Some(self.null_alias(view_is_unordered(view))),
++                    bias: 0,
++                }
++            }
++        };
++        self.set_entry(index, entry);
++    }
++
++    /// Slot `index`'s runtime stride table entry, as shaders read it.
++    #[cfg(test)]
++    pub(crate) fn entry_words(&self, index: u32) -> [u32; 2] {
++        let t = self.strides.as_ref().expect("a view heap's table");
++        assert!(index < t.len);
++        // SAFETY: as in `set_entry`.
++        unsafe { (t.ptr as *const [u32; 2]).add(index as usize).read() }
++    }
++
++    /// The first slot of the raw view pool.
++    #[cfg(test)]
++    pub(crate) fn alias_base(&self) -> u32 {
++        self.alias_base
++    }
++
++    /// Slot `index` holds no view shaders read through the runtime stride
++    /// table: its entry is cleared and its raw view given back.
++    fn forget_view(&self, index: u32) {
++        if self.strides.is_none() {
++            return;
++        }
++        self.unalias(index);
++        self.set_entry(index, StrideEntry::default());
++    }
++
++    /// The slot of the null raw view standing in for a raw view the host
++    /// cannot make: reads give zeros, writes are dropped.
++    fn null_alias(&self, unordered: bool) -> u32 {
++        self.alias_base + u32::from(unordered)
++    }
++
++    /// Gives back the raw view slot of `index`, if it has one.
++    fn unalias(&self, index: u32) {
++        let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(slot) = a.of.remove(&index) {
++            a.free.push(slot);
++        }
++    }
++
++    /// Makes the raw view of bytes `[start, start + len)` of `buffer` for
++    /// slot `index` (in the slot it already has for one, or a free one): the
++    /// heap slot it is in, and the bytes from its start to `start`.
++    ///
++    /// The raw view ends with the view's last element, so reads past it
++    /// give zeros and writes are dropped, as through the view itself.
++    /// shortcut: it ends on the dword holding the last byte and starts up
++    /// to 12 bytes before the first (raw views start on 16 bytes); only an
++    /// offset wrapping below the view's start reaches those bytes.
++    fn alias(
++        &self,
++        index: u32,
++        buffer: &ID3D12Resource,
++        start: u64,
++        len: u64,
++        unordered: bool,
++    ) -> (u32, u32) {
++        let Some(window) = RawWindow::covering(start, len) else {
++            // shortcut: a view starting off a dword of its host copy (an
++            // element size that is not a multiple of 4) has no raw view; a
++            // raw load could not address its bytes either.
++            once!(start, len, "a buffer view off the dwords of its host copy has no raw view");
++            self.unalias(index);
++            return (self.null_alias(unordered), 0);
++        };
++        let slot = {
++            let mut a = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
++            let slot = match a.of.get(&index) {
++                Some(&slot) => Some(slot),
++                None => a.free.pop().or_else(|| {
++                    (a.next < ALIASES).then(|| {
++                        a.next += 1;
++                        a.next - 1
++                    })
++                }),
++            };
++            let Some(slot) = slot else {
++                once!(
++                    "no free raw view slots: a buffer read without a known stride reads zeros"
++                );
++                return (self.null_alias(unordered), 0);
++            };
++            a.of.insert(index, slot);
++            self.alias_base + slot
++        };
++        let Some(host) = host() else {
++            return (self.null_alias(unordered), 0);
++        };
++        // SAFETY: a live buffer holding the range (the slot's own view was
++        // just made on it) and a slot of our heap.
++        unsafe {
++            if unordered {
++                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++                    Format: DXGI_FORMAT_R32_TYPELESS,
++                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
++                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++                        Buffer: D3D12_BUFFER_UAV {
++                            FirstElement: window.first,
++                            NumElements: window.dwords,
++                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
++                            ..Default::default()
++                        },
++                    },
++                };
++                host.device.CreateUnorderedAccessView(
++                    buffer,
++                    None::<&ID3D12Resource>,
++                    Some(&desc),
++                    self.cpu(slot),
++                );
++            } else {
++                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++                    Format: DXGI_FORMAT_R32_TYPELESS,
++                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
++                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                        Buffer: D3D12_BUFFER_SRV {
++                            FirstElement: window.first,
++                            NumElements: window.dwords,
++                            StructureByteStride: 0,
++                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
++                        },
++                    },
++                };
++                host.device
++                    .CreateShaderResourceView(buffer, Some(&desc), self.cpu(slot));
++            }
++        }
++        (slot, window.bias)
++    }
++}
++
++/// What a view the host made reads, for its raw view.
++enum Viewed {
++    /// Not a buffer, or through a raw view already.
++    Own,
++    /// These bytes of this host buffer (the view's own), read or also
++    /// written.
++    Bytes {
++        buffer: ID3D12Resource,
++        start: u64,
++        len: u64,
++        unordered: bool,
++    },
++    /// A structured or typed buffer view whose host buffer is not the one
++    /// the bytes are found in now.
++    Unknown,
++}
++
++/// Whether `view` is for unordered access.
++fn view_is_unordered(view: &View) -> bool {
++    matches!(view, View::Unordered(..) | View::Placed(true, ..))
++}
++
++/// The bytes of its host copy the structured or typed buffer view `view`
++/// reads: as [`make`] places it (`kept`: the resource it made the view on),
++/// from the first element's byte in the copy for the view's length.
++fn viewed_bytes(view: &View, kept: Option<&ID3D12Resource>) -> Viewed {
++    use windows::core::Interface;
++    const BUFFER: u32 = 1;
++    // The title buffer's address and length, and the view's description.
++    let (base, len, words, unordered): (u64, u64, &[u32; 10], bool) = match view {
++        View::Shader(r, Some(desc)) | View::Unordered(r, _, Some(desc)) => {
++            let r = *r as crate::object::This;
++            if crate::resource::host_resource(r).is_some() {
++                return Viewed::Own;
++            }
++            let Some((data, len)) = crate::resource::buffer_bytes(r) else {
++                return Viewed::Own;
++            };
++            (data as u64, len, desc, view_is_unordered(view))
++        }
++        View::Placed(unordered, resource, desc) if resource[0] == BUFFER => {
++            let Ok(words) = desc[..10].try_into() else {
++                return Viewed::Own;
++            };
++            (
++                u64::from(desc[10]) | u64::from(desc[11]) << 32,
++                u64::from(resource[4]) | u64::from(resource[5]) << 32,
++                words,
++                *unordered,
++            )
++        }
++        _ => return Viewed::Own,
++    };
++    // (first element, elements, bytes per element), none for a raw view.
++    let elements = if unordered {
++        let desc = uav_desc(words);
++        // SAFETY: a buffer view's union member.
++        let b = unsafe { desc.Anonymous.Buffer };
++        (b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 == 0)
++            .then(|| (b.FirstElement, b.NumElements, uav_element_size(&desc).unwrap_or(0)))
++    } else {
++        let desc = srv_desc(words);
++        // SAFETY: a buffer view's union member.
++        let b = unsafe { desc.Anonymous.Buffer };
++        (b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0)
++            .then(|| (b.FirstElement, b.NumElements, element_size(&desc)))
++    };
++    let Some((first, count, element)) = elements else {
++        return Viewed::Own;
++    };
++    let (Some(kept), Some(shadow)) = (kept, crate::shadow::find(base, len)) else {
++        return Viewed::Unknown;
++    };
++    if element == 0 || shadow.buffer.as_raw() != kept.as_raw() {
++        return Viewed::Unknown;
++    }
++    Viewed::Bytes {
++        buffer: shadow.buffer.clone(),
++        start: shadow.offset(base) + first * element,
++        len: u64::from(count) * element,
++        unordered,
+     }
+ }
+ 
+@@ -953,6 +1254,32 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+     };
+ }
+ 
++/// A raw unordered access view of a buffer that drops writes and reads
++/// zeros.
++fn null_raw_uav(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
++    let Some(host) = host() else { return };
++    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
++        Format: DXGI_FORMAT_R32_TYPELESS,
++        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
++        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++            Buffer: D3D12_BUFFER_UAV {
++                NumElements: 1,
++                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
++                ..Default::default()
++            },
++        },
++    };
++    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
++    unsafe {
++        host.device.CreateUnorderedAccessView(
++            None::<&ID3D12Resource>,
++            None::<&ID3D12Resource>,
++            Some(&desc),
++            at,
++        )
++    };
++}
++
+ /// A texture view that reads zeros with the dimension (and mip and array
+ /// counts) of the title's description `words`; 2D if it names none.
+ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+diff --git a/crates/victory-gpu/src/descriptor/raw_view_tests.rs b/crates/victory-gpu/src/descriptor/raw_view_tests.rs
+new file mode 100644
+index 000000000..b385cd60e
+--- /dev/null
++++ b/crates/victory-gpu/src/descriptor/raw_view_tests.rs
+@@ -0,0 +1,362 @@
++//! The raw views a host view heap keeps for the runtime stride table
++//! ([`victory_shader::emit::StrideEntry`]), read by a translated program:
++//! the heap's own slots, entries and raw views, run on the host GPU.
++
++use victory_shader::emit::{HostShader, STRIDE_SPACE, StrideEntry, USER_DATA_SPACE};
++use victory_shader::native::{ComputeIo, StageIo};
++use victory_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
++use windows::Win32::Graphics::Direct3D::ID3DBlob;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Interface;
++
++use super::View;
++use super::host::HostHeap;
++use crate::host::host;
++
++const R32_TYPELESS: u32 = 39;
++const R32G32B32A32_FLOAT: u32 = 2;
++/// `D3D12_BUFFER_SRV_FLAG_RAW` and `D3D12_BUFFER_UAV_FLAG_RAW`.
++const RAW: u32 = 1;
++/// Bytes of each title buffer below.
++const WIDTH: u32 = 0x1000;
++/// Title memory outside buffer objects is copied in windows of this size.
++const WINDOW: u64 = 4 << 20;
++
++/// A buffer view of memory the title placed itself: `count` elements from
++/// element `first` of the buffer at `address`, in `format` (0 with a
++/// `stride` for a structured view, typeless with [`RAW`] for a raw one).
++fn placed(
++    unordered: bool,
++    address: u64,
++    (format, stride, flags): (u32, u32, u32),
++    (first, count): (u32, u32),
++) -> View {
++    // The resource description: a buffer of WIDTH bytes.
++    let mut resource = [0; 14];
++    (resource[0], resource[4]) = (1, WIDTH);
++    let mut desc = [0; 16];
++    // Format, then the buffer dimension (1 for both kinds of view).
++    (desc[0], desc[1]) = (format, 1);
++    if unordered {
++        // First element (64 bits), count, stride, counter offset, flags.
++        (desc[2], desc[4], desc[5], desc[8]) = (first, count, stride, flags);
++    } else {
++        // The default component mapping, then first element (64 bits),
++        // count, stride, flags.
++        desc[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++        (desc[4], desc[6], desc[7], desc[8]) = (first, count, stride, flags);
++    }
++    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
++    View::Placed(unordered, resource, desc)
++}
++
++/// The compute program of `victory-shader`'s
++/// `unknown_stride_views_chosen_by_a_loaded_heap_index`: each of two thread
++/// groups loads its view's heap slot from the buffer in table slot 0, and
++/// its four lanes read `[lane, 4]` of that view and store it at
++/// `[lane, 16 * group]` of the view in table slot 1, neither with a stride
++/// known at translation.
++fn program() -> HostShader {
++    let words: &[u32] = &[
++        0xBE94_0304, // s_mov_b32 s20, s4
++        0xBE95_0380, // s_mov_b32 s21, 0
++        0xF408_040A,
++        0xFA00_0000, // s_load_dwordx4 s[16:19], s[20:21], 0x0
++        0x8F07_8205, // s_lshl_b32 s7, s5, 2
++        0xF420_0188,
++        0x0E00_0000, // s_buffer_load_dword s6, s[16:19], s7
++        0x8F06_8506, // s_lshl_b32 s6, s6, 5
++        0xF408_020A,
++        0x0C00_0000, // s_load_dwordx4 s[8:11], s[20:21], s6
++        0xF408_030A,
++        0xFA00_0020, // s_load_dwordx4 s[12:15], s[20:21], 0x20
++        0x7E02_0284, // v_mov_b32 v1, 4
++        0xE030_3000,
++        0x8002_0200, // buffer_load_dword v2, v[0:1], s[8:11], 0 idxen offen
++        0x8F07_8405, // s_lshl_b32 s7, s5, 4
++        0x7E02_0207, // v_mov_b32 v1, s7
++        0xE070_3000,
++        0x8003_0200, // buffer_store_dword v2, v[0:1], s[12:15], 0 idxen offen
++        0xBF81_0000, // s_endpgm
++    ];
++    let used = |kind, table_offset_dwords| UsedResource {
++        kind,
++        root: RootType::Table,
++        table_offset_dwords,
++        lower_bound: 0,
++        stride: 0,
++        dwords: 4,
++        user_data: 4,
++        slot: 1,
++    };
++    let param = |root, sgprs, user_data, slot| RootParam {
++        root,
++        table_offset_dwords: 0,
++        sgprs,
++        base_register: 0,
++        user_data,
++        slot,
++    };
++    let native = NativeProgram {
++        stage: HwStage::Cs,
++        wave64: false,
++        vgprs: 4,
++        layout: vec![
++            param(RootType::Constants, 4, 0, 0),
++            param(RootType::Table, 1, 4, 1),
++        ],
++        used: vec![used(ResourceType::Srv, 0), used(ResourceType::Uav, 8)],
++        // Four threads (v0: the thread's id), the group's id in s5 after
++        // the user SGPRs s0..s4.
++        io: StageIo::Cs(ComputeIo {
++            rsrc2: 5 << 1 | 1 << 7,
++            threads: [4, 1, 1],
++        }),
++        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++    };
++    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
++    let res = victory_shader::resource::track(&p, &native.layout, native.stage).unwrap();
++    let io = victory_shader::io::raise(&p, &native).unwrap();
++    let st = victory_shader::structure::structure(&p).unwrap();
++    // An empty container (no signature parts): the tag, a digest, version
++    // 1, its size, no parts.
++    let mut container = b"DXBC".to_vec();
++    container.extend([0; 16]);
++    container.extend([1u32, 32, 0].into_iter().flat_map(u32::to_le_bytes));
++    let c = victory_shader::Container::parse(&container).unwrap();
++    let cs = victory_shader::emit::emit(&c, &native, &p, &st, &io, &res).unwrap();
++    assert!(cs.stride_table);
++    cs
++}
++
++/// The root signature and pipeline of `cs`: its user data as root constants
++/// (parameter 0), the runtime stride table as a root view (parameter 1),
++/// the heaps indexed directly, as `pipeline::host` makes them.
++fn pipeline(
++    device: &ID3D12Device,
++    cs: &HostShader,
++) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
++    let params = [
++        D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Constants: D3D12_ROOT_CONSTANTS {
++                    ShaderRegister: 0,
++                    RegisterSpace: USER_DATA_SPACE,
++                    Num32BitValues: cs.user_data_dwords(),
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        },
++        D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                    ShaderRegister: 0,
++                    RegisterSpace: STRIDE_SPACE,
++                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        },
++    ];
++    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                NumParameters: params.len() as u32,
++                pParameters: params.as_ptr(),
++                NumStaticSamplers: 0,
++                pStaticSamplers: std::ptr::null(),
++                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
++                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
++            },
++        },
++    };
++    // SAFETY: the descriptions point at live data; the blob is read before
++    // it is released.
++    unsafe {
++        let mut blob: Option<ID3DBlob> = None;
++        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
++        let blob = blob.ok_or_else(windows::core::Error::empty)?;
++        let bytes =
++            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
++        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::transmute_copy(&root),
++            CS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: cs.dxil.as_ptr().cast(),
++                BytecodeLength: cs.dxil.len(),
++            },
++            ..Default::default()
++        })?;
++        Ok((root, pso))
++    }
++}
++
++/// Runs two thread groups of the pipeline over `heap` (table at slot 0)
++/// and waits for them.
++fn dispatch(
++    device: &ID3D12Device,
++    heap: &HostHeap,
++    root: &ID3D12RootSignature,
++    pso: &ID3D12PipelineState,
++    user_data: u32,
++) -> windows::core::Result<()> {
++    let zeros = vec![0u32; user_data as usize];
++    // SAFETY: an open list with every root argument set; the heap, its
++    // table and the buffers its views read outlive the wait.
++    unsafe {
++        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++            ..Default::default()
++        })?;
++        let alloc: ID3D12CommandAllocator =
++            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++        let list: ID3D12GraphicsCommandList =
++            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)?;
++        list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
++        list.SetComputeRootSignature(root);
++        list.SetComputeRoot32BitConstants(0, user_data, zeros.as_ptr().cast(), 0);
++        list.SetComputeRootShaderResourceView(1, heap.stride_table_gpu().expect("a table"));
++        list.Dispatch(2, 1, 1);
++        list.Close()?;
++        queue.ExecuteCommandLists(&[Some(list.cast()?)]);
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
++        queue.Signal(&fence, 1)?;
++        while fence.GetCompletedValue() < 1 {
++            device.GetDeviceRemovedReason()?;
++            std::thread::yield_now();
++        }
++    }
++    Ok(())
++}
++
++/// The host heap gives every structured and typed buffer view a raw view
++/// of the same bytes and names it in the slot's runtime stride table
++/// entry, so a program that reads a buffer without knowing its stride, in a
++/// slot it picks at run time, reads the bytes of whatever view the title
++/// put there, and zeros past that view's last element. Rebinding a slot
++/// rewrites its entry and raw view.
++#[test]
++fn unknown_stride_reads_reach_the_bytes_of_the_view_in_the_slot() {
++    let Some(heap) = HostHeap::new(false, 8) else {
++        return; // no host GPU
++    };
++    let host = host().expect("the heap's host");
++    let device = &host.device;
++    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
++        HighestShaderModel: D3D_SHADER_MODEL_6_6,
++    };
++    // SAFETY: a feature query into a struct of its size.
++    let queried = unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_SHADER_MODEL,
++            (&raw mut model).cast(),
++            size_of_val(&model) as u32,
++        )
++    };
++    if queried.is_err() || model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
++        return; // translated shaders need SM 6.6
++    }
++    // Title memory in two windows the host copies apart: what the program
++    // reads in the first, what it writes in the second. (Nothing here
++    // brings the copies up to date; the test fills them itself.)
++    let memory = vec![0u8; 2 * WINDOW as usize + 0x1_0000];
++    let read = (memory.as_ptr() as u64).next_multiple_of(WINDOW);
++    let written = read + WINDOW;
++    // (The host makes a structured view only where its elements fall on
++    // its copy's: the data starts a multiple of 12, 16 and 20 bytes in.)
++    let (slots, data) = (read, read + 0xF000);
++    let copy = |address: u64| -> *mut u32 {
++        let shadow = crate::shadow::find(address, u64::from(WIDTH)).expect("a host copy");
++        let mut p = std::ptr::null_mut();
++        // SAFETY: the copy is CPU-visible; it stays mapped while it lives.
++        unsafe { shadow.buffer.Map(0, None, Some(&mut p)) }.expect("a mapped copy");
++        // SAFETY: the address lies in the copy.
++        unsafe { p.cast::<u8>().add(shadow.offset(address) as usize).cast() }
++    };
++    let (slots_copy, data_copy, out) = (copy(slots), copy(data), copy(written));
++    // SAFETY: WIDTH bytes of each copy.
++    unsafe {
++        for i in 0..WIDTH as usize / 4 {
++            data_copy.add(i).write(100 + i as u32);
++        }
++    }
++
++    // Slot 0: the heap slots the two groups read, a raw view. Slot 1: what
++    // they write, elements of 4 bytes from element 5 (20 bytes in).
++    let structured = |stride| (0, stride, 0);
++    let raw = (R32_TYPELESS, 0, RAW);
++    heap.make_at(0, &placed(false, slots, raw, (0, 16)));
++    heap.make_at(1, &placed(true, written, structured(4), (5, 8)));
++    // Slot 2: three elements of 12 bytes from element 3 (36 bytes in).
++    // Slot 3: four RGBA32F elements from element 2 (32 bytes in).
++    heap.make_at(2, &placed(false, data, structured(12), (3, 3)));
++    heap.make_at(3, &placed(false, data, (R32G32B32A32_FLOAT, 0, 0), (2, 4)));
++
++    // Raw views have their own slots; the others one each in the pool
++    // after the heap's two null raw views, 4 bytes early where the view
++    // does not start on 16 bytes.
++    let pool = heap.alias_base() + 2;
++    let entry = |stride, raw_slot, bias| {
++        StrideEntry {
++            stride,
++            raw_slot,
++            bias,
++        }
++        .words()
++    };
++    assert_eq!(heap.entry_words(0), entry(4, None, 0));
++    assert_eq!(heap.entry_words(1), entry(4, Some(pool), 4));
++    assert_eq!(heap.entry_words(2), entry(12, Some(pool + 1), 4));
++    assert_eq!(heap.entry_words(3), entry(16, Some(pool + 2), 0));
++
++    let cs = program();
++    let (root, pso) = pipeline(device, &cs).expect("a pipeline");
++    let run = |chosen: [u32; 2]| -> [u32; 8] {
++        // SAFETY: the copies' first dwords, and the written view's 8
++        // elements from byte 20.
++        unsafe {
++            slots_copy.cast::<[u32; 2]>().write(chosen);
++            out.add(5).cast::<[u32; 8]>().write([0; 8]);
++            dispatch(device, &heap, &root, &pso, cs.user_data_dwords()).expect("a dispatch");
++            out.add(5).cast::<[u32; 8]>().read()
++        }
++    };
++    // Lane l reads [l, 4]: of slot 2 dwords 10, 13, 16 and (past its three
++    // elements) nothing; of slot 3 dwords 9, 13, 17, 21.
++    let (twelve, typed) = ([110, 113, 116, 0], [109, 113, 117, 121]);
++    assert_eq!(run([2, 3]), [twelve, typed].concat()[..]);
++    assert_eq!(run([3, 2]), [typed, twelve].concat()[..]);
++
++    // The title rebinds the slots: slot 2 to four elements of 20 bytes from
++    // element 1 (in the raw view slot it had), slot 3 to a raw view from
++    // dword 8 (its own slot; its raw view slot goes back to the pool).
++    heap.make_at(2, &placed(false, data, structured(20), (1, 4)));
++    heap.make_at(3, &placed(false, data, raw, (8, 64)));
++    assert_eq!(heap.entry_words(2), entry(20, Some(pool + 1), 4));
++    assert_eq!(heap.entry_words(3), entry(4, None, 0));
++    let (twenty, plain) = ([106, 111, 116, 121], [109, 110, 111, 112]);
++    assert_eq!(run([2, 3]), [twenty, plain].concat()[..]);
++
++    // A slot made null reads nothing through its own slot, and the next
++    // view to need a raw view takes the slot given back.
++    heap.make_null(2);
++    assert_eq!(heap.entry_words(2), [0, 0]);
++    assert_eq!(run([2, 3]), [[0; 4], plain].concat()[..]);
++    heap.make_at(4, &placed(false, data, structured(16), (1, 2)));
++    assert_eq!(heap.entry_words(4), entry(16, Some(pool + 1), 0));
++    heap.make_at(5, &placed(false, data, structured(8), (2, 2)));
++    assert_eq!(heap.entry_words(5), entry(8, Some(pool + 2), 0));
++
++    // Dynamic slots give their raw views back when their list is done.
++    let first = heap.dynamic(2).expect("dynamic slots");
++    heap.make_at(first, &placed(false, data, structured(12), (0, 4)));
++    assert_eq!(heap.entry_words(first), entry(12, Some(pool + 3), 0));
++    heap.release(first, 2);
++    assert_eq!(heap.entry_words(first), [0, 0]);
++    heap.make_at(6, &placed(false, data, structured(12), (0, 4)));
++    assert_eq!(heap.entry_words(6), entry(12, Some(pool + 3), 0));
++    drop(memory);
++}
+
+From 4e0308631339c9aca2cc29db987edad33f814441 Mon Sep 17 00:00:00 2001
+From: Swarm <swarm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:09:59 -0500
+Subject: [PATCH 5/8] Clear retiring alias entries before descriptor slots can
+ be leased
+
+---
+ crates/victory-gpu/src/descriptor/host.rs | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 3e832e5b1..62aa13ef5 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -368,16 +368,16 @@ impl HostHeap {
+         let Some(at) = first.checked_sub(self.count) else {
+             return;
+         };
++        // Clear the retiring list's aliases before another list can lease
++        // these slots and publish its own stride entries.
++        for index in first..first.saturating_add(n).min(self.alias_base) {
++            self.forget_view(index);
++        }
+         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+         let end = (at + n).min(DYNAMIC) as usize;
+         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+             slots.fill(false);
+         }
+-        drop(guard);
+-        // Their raw views go back too: the list that read them is done.
+-        for index in first..first.saturating_add(n).min(self.alias_base) {
+-            self.forget_view(index);
+-        }
+     }
+ 
+     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
+
+From fb8ea43df7b532fd07571506c04578690a7c7370 Mon Sep 17 00:00:00 2001
+From: Swarm <swarm@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 02:39:51 -0500
+Subject: [PATCH 6/8] Test that dynamic slots stay leased while aliases retire
+
+---
+ crates/victory-gpu/src/descriptor/host.rs     |  8 +++++--
+ .../src/descriptor/raw_view_tests.rs          | 23 +++++++++++++++++++
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 62aa13ef5..dea7538ef 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -365,13 +365,17 @@ impl HostHeap {
+     ///
+     /// [`dynamic`]: HostHeap::dynamic
+     pub(crate) fn release(&self, first: u32, n: u32) {
++        self.release_with(first, n, Self::forget_view);
++    }
++
++    pub(super) fn release_with(&self, first: u32, n: u32, mut clear: impl FnMut(&Self, u32)) {
+         let Some(at) = first.checked_sub(self.count) else {
+             return;
+         };
+         // Clear the retiring list's aliases before another list can lease
+         // these slots and publish its own stride entries.
+         for index in first..first.saturating_add(n).min(self.alias_base) {
+-            self.forget_view(index);
++            clear(self, index);
+         }
+         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+         let end = (at + n).min(DYNAMIC) as usize;
+@@ -682,7 +686,7 @@ impl HostHeap {
+ 
+     /// Slot `index` holds no view shaders read through the runtime stride
+     /// table: its entry is cleared and its raw view given back.
+-    fn forget_view(&self, index: u32) {
++    pub(super) fn forget_view(&self, index: u32) {
+         if self.strides.is_none() {
+             return;
+         }
+diff --git a/crates/victory-gpu/src/descriptor/raw_view_tests.rs b/crates/victory-gpu/src/descriptor/raw_view_tests.rs
+index b385cd60e..2c25cf73e 100644
+--- a/crates/victory-gpu/src/descriptor/raw_view_tests.rs
++++ b/crates/victory-gpu/src/descriptor/raw_view_tests.rs
+@@ -360,3 +360,26 @@ fn unknown_stride_reads_reach_the_bytes_of_the_view_in_the_slot() {
+     assert_eq!(heap.entry_words(6), entry(12, Some(pool + 3), 0));
+     drop(memory);
+ }
++
++/// Give the allocator a turn at the start of cleanup for the last leased
++/// slot. This exercises the release ordering without a scheduler race.
++#[test]
++fn retiring_slot_is_unavailable_until_its_alias_is_cleared() {
++    let Some(heap) = HostHeap::new(false, 1) else {
++        eprintln!("Skipping descriptor retirement test: no host view heap");
++        return;
++    };
++    let capacity = heap.alias_base() - heap.count();
++    let first = heap.dynamic(capacity).expect("empty dynamic pool");
++    let last = first + capacity - 1;
++    let mut during_cleanup = None;
++    heap.release_with(last, 1, |heap, index| {
++        assert_eq!(index, last);
++        during_cleanup = Some(heap.dynamic(1));
++        heap.forget_view(index);
++    });
++
++    assert_eq!(during_cleanup, Some(None), "slot reusable before cleanup");
++    assert_eq!(heap.dynamic(1), Some(last), "cleared slot was not returned");
++    eprintln!("Verified descriptor lease during and after alias cleanup");
++}
+
+From f99b792e0794a904c1669e709177b32c6c85e268 Mon Sep 17 00:00:00 2001
+From: Nikita Romanovich <romanovicnikita1@gmail.com>
+Date: Tue, 24 Nov 2026 11:30:45 +0300
+Subject: [PATCH 7/8] GPU, Shaders: fix stride table binding safety, buffer
+ view dimension clamps, and non-multiple-of-4 stride refusal
+
+---
+ crates/victory-gpu/src/descriptor/host.rs | 18 ++++++++++++++++++
+ crates/victory-gpu/src/draw.rs            | 17 ++++++++++-------
+ crates/victory-gpu/src/host.rs            |  2 +-
+ crates/victory-shader/src/emit/lower.rs   |  6 ++++++
+ 4 files changed, 35 insertions(+), 8 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 124476671..ad1131007 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -618,6 +618,15 @@ fn buffer_srv(
+         return None;
+     }
+     buffer.FirstElement += offset / element;
++    let remaining = shadow.left(address) / element;
++    buffer.NumElements = if buffer.NumElements == 0 {
++        remaining as u32
++    } else {
++        buffer.NumElements.min(remaining as u32)
++    };
++    if buffer.NumElements == 0 {
++        return None;
++    }
+     let host = host()?;
+     // SAFETY: a live buffer and a slot of our heap.
+     unsafe {
+@@ -665,6 +674,15 @@ fn buffer_uav(
+     }
+     buffer.FirstElement += offset / element;
+     buffer.CounterOffsetInBytes = 0;
++    let remaining = shadow.left(address) / element;
++    buffer.NumElements = if buffer.NumElements == 0 {
++        remaining as u32
++    } else {
++        buffer.NumElements.min(remaining as u32)
++    };
++    if buffer.NumElements == 0 {
++        return None;
++    }
+     let host = host()?;
+     // SAFETY: a live buffer and a slot of our heap.
+     unsafe {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 0d9c642cd..c42cea48f 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -347,7 +347,9 @@ impl State {
+             );
+             return false;
+         }
+-        self.bind(list, p, false);
++        if !self.bind(list, p, false) {
++            return false;
++        }
+         let l = &list.list;
+         // Vertex buffers the input layout reads.
+         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+@@ -406,7 +408,7 @@ impl State {
+     /// What draws and dispatches share: heaps, our root signature, the
+     /// pipeline, and per stage the user data, root views and the
+     /// descriptors its tables hold.
+-    fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
++    fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+         let l = &list.list;
+         // Heaps first: a root signature with directly indexed heaps must be
+         // set after them.
+@@ -507,9 +509,11 @@ impl State {
+                     }
+                 } else {
+                     once!("a shader reads the runtime stride table without a host view heap");
++                    return false;
+                 }
+             }
+         }
++        true
+     }
+ 
+     /// Runs a dispatch on the host.
+@@ -534,7 +538,9 @@ impl State {
+             once!("a dispatch with a graphics pipeline");
+             return;
+         }
+-        self.bind(list, p, true);
++        if !self.bind(list, p, true) {
++            return;
++        }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+         // SAFETY: an open list with everything set.
+@@ -1009,10 +1015,7 @@ impl State {
+             DRAW | INDEXED => self.topology != RECTANGLES && self.prepare(list, kind == INDEXED),
+             MESH => self.prepare_for(list, false, true),
+             DISPATCH => match crate::pipeline::host_pipeline(self.pipeline as This) {
+-                Some(p) if p.compute => {
+-                    self.bind(list, p, true);
+-                    true
+-                }
++                Some(p) if p.compute => self.bind(list, p, true),
+                 _ => false,
+             },
+             _ => false,
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 8277c9d20..fe05ad45a 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1971,7 +1971,7 @@ fn pump() {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++mod batch {
+     use super::Batch;
+     use std::sync::Arc;
+ 
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+index e133659ed..aa77f9daf 100644
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -5964,6 +5964,9 @@ impl<'a> Lower<'a> {
+             let (h, coords) = match index {
+                 Some(index) => {
+                     let stride = used.map_or(0, |u| u.stride);
++                    if stride != 0 && (stride < 4 || !stride.is_multiple_of(4)) {
++                        return Err("a structured buffer of unknown stride");
++                    }
+                     if stride >= 4 && stride.is_multiple_of(4) {
+                         (
+                             self.handle(site, src, false, (12 | u, stride))?,
+@@ -6115,6 +6118,9 @@ impl<'a> Lower<'a> {
+             match index {
+                 Some(index) => {
+                     let stride = used.map_or(0, |u| u.stride);
++                    if stride != 0 && (stride < 4 || !stride.is_multiple_of(4)) {
++                        return Err("a structured buffer of unknown stride");
++                    }
+                     if stride >= 4 && stride.is_multiple_of(4) {
+                         let h = self.handle(site, src, false, (12 | u, stride))?;
+                         self.s.op(
+
+From 1f3c184a36f2b201a52ee55ca52fe570de1441ad Mon Sep 17 00:00:00 2001
+From: "r4." <192970269+r4tedx@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 16:01:45 +0200
+Subject: [PATCH 8/8] Shaders: the unknown-stride GPU tests take the
+ one-at-a-time lock
+
+The three tests in emit/mod.rs that dispatch through `hosts()` ran
+without `valu_tests::ONE_AT_A_TIME`, so with WARP they could dispatch
+at the same time as another module's GPU test. Two GPU tests at once on
+WARP can end the test process with an access violation; that is how
+the shader test process died with 0xc0000005 on CI for 505d5b1.
+
+Locally, `VICTORY_WARP=1 cargo test -p victory-shader --lib` at the
+default thread count crashed 2 of 4 runs without this change, and
+passed 6 of 6 with it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/victory-shader/src/emit/mod.rs | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/crates/victory-shader/src/emit/mod.rs b/crates/victory-shader/src/emit/mod.rs
+index f14302ee7..ca961660c 100644
+--- a/crates/victory-shader/src/emit/mod.rs
++++ b/crates/victory-shader/src/emit/mod.rs
+@@ -849,6 +849,16 @@ mod tests {
+         }
+     }
+ 
++    /// Held while a test here dispatches: two GPU tests at once on WARP can
++    /// end the test process with an access violation (see
++    /// `valu_tests::ONE_AT_A_TIME`).
++    #[cfg(windows)]
++    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
++        super::valu_tests::ONE_AT_A_TIME
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++    }
++
+     /// The hardware adapter and WARP, those there are.
+     #[cfg(windows)]
+     fn hosts() -> Vec<(&'static str, super::host::Host)> {
+@@ -1031,6 +1041,8 @@ mod tests {
+             ONE_THREAD,
+         );
+         #[cfg(windows)]
++        let _one = one_at_a_time();
++        #[cfg(windows)]
+         for (name, host) in hosts() {
+             unknown_stride_views_read_their_bytes(name, &host);
+         }
+@@ -1101,6 +1113,7 @@ mod tests {
+             // (past its three elements) nothing, of the second 5, 9, 13, 17.
+             let of_a = [101, 104, 107, 0];
+             let of_b = [205, 209, 213, 217];
++            let _one = one_at_a_time();
+             for (name, host) in hosts() {
+                 let (root, pso) = host.compute_pipeline(&cs).unwrap();
+                 // The slot each of the two groups reads, in the buffer in
+@@ -1195,6 +1208,7 @@ mod tests {
+                 .into_iter()
+                 .flat_map(StrideEntry::words)
+                 .collect();
++            let _one = one_at_a_time();
+             for (name, host) in hosts() {
+                 let (root, pso) = host.compute_pipeline(&cs).unwrap();
+                 // s0: 1 takes the first load, 0 the second.

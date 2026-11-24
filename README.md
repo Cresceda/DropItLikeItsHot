@@ -22,6 +22,10 @@ inspection and import binding pass on the tested local title. World rendering,
 complete gameplay and FPS have not been validated by this fork. A successful
 build or launch does not establish that the game works.
 
+The November 24 rendering update adds host-aware wave64 translation, runtime
+buffer strides, full root SRV refresh, packed target conversion and resource
+lifetime fixes. See [the investigation and validation notes](docs/RENDERING-FIXES.md).
+
 ## Download and start
 
 Prebuilt Windows x64 executables are included in

@@ -60,6 +60,9 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+            target: crate::emit::Target::ANY,
+            console_cf: false,
+            per_lane_only: false,
         native: &native,
         p: &p,
         st: &st,
@@ -82,6 +85,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        stride_table: lowered.stride_table,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())

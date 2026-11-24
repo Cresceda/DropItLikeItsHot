@@ -1,0 +1,1163 @@
+From da580e4e477e71ab0a51633d24be8625a1bfc06f Mon Sep 17 00:00:00 2001
+From: Henrique Bueno <hsbueno99@gmail.com>
+Date: Mon, 23 Nov 2026 20:40:32 -0300
+Subject: [PATCH 1/2] gpu: packed 16-bit render targets are R8G8B8A8 where the
+ GPU cannot render to them
+
+AI-assisted (Claude Code)
+---
+ crates/victory-gpu/src/descriptor.rs      |  4 +-
+ crates/victory-gpu/src/descriptor/host.rs |  8 +++
+ crates/victory-gpu/src/pipeline/host.rs   |  2 +-
+ crates/victory-gpu/src/resource.rs        | 76 ++++++++++++++++++++++-
+ 4 files changed, 86 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/descriptor.rs b/crates/victory-gpu/src/descriptor.rs
+index 9ae83bdd2..8255fbc72 100644
+--- a/crates/victory-gpu/src/descriptor.rs
++++ b/crates/victory-gpu/src/descriptor.rs
+@@ -228,7 +228,9 @@ impl RtvRecord {
+                 0,
+             ]
+         };
+-        words[0] = crate::resource::pc_format(words[0]);
++        // Render target and depth views: a packed 16-bit target may be
++        // R8G8B8A8_UNORM on this GPU (`resource::target_format`).
++        words[0] = crate::resource::target_format(words[0]);
+         // SAFETY: both host view descriptions are 24 bytes in this layout.
+         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
+     }
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 46be86e8e..a6b61bb8d 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -586,6 +586,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
+     if view == 0 {
+         return !typeless;
+     }
++    // A packed 16-bit target made R8G8B8A8_UNORM on this GPU
++    // (`resource::target_format`): views name the format it has.
++    if view != own && crate::resource::target_format(view) == own {
++        if let Some(format) = format {
++            *format = d.Format;
++        }
++        return true;
++    }
+     if family(view) != family(own) {
+         once!(view, own, "view format of another family");
+         return false;
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 00aa9aa10..eac3b44ca 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -156,7 +156,7 @@ impl GraphicsState {
+                 15 => {
+                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
+                     for f in &mut self.targets.RTFormats {
+-                        f.0 = crate::resource::pc_format(f.0 as u32) as i32;
++                        f.0 = crate::resource::target_format(f.0 as u32) as i32;
+                     }
+                 }
+                 16 => {
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 46c5c71ab..b48093666 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -237,6 +237,69 @@ pub(crate) fn pc_format(format: u32) -> u32 {
+     }
+ }
+ 
++/// R8G8B8A8_UNORM, which stands in for a packed 16-bit render target the
++/// host cannot make (see [`target_format`]).
++const RGBA8_UNORM: u32 = 28;
++
++/// The console's packed 16-bit colour formats a title renders to:
++/// B5G5R5A1_UNORM (86) and B4G4R4A4_UNORM (115).
++const PACKED_16: [u32; 2] = [86, 115];
++
++/// Whether the host GPU lacks render-target or typed unordered-access
++/// support for `format` (asked once per format). NVIDIA has neither for
++/// B4G4R4A4 and no typed UAV for B5G5R5A1, which Grand Theft Auto VI's
++/// 2560x1440 UI targets need; AMD has both.
++#[cfg(windows)]
++fn host_lacks_target(format: u32) -> bool {
++    use std::sync::OnceLock;
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
++    static LACKS: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
++    let Some(i) = PACKED_16.iter().position(|&f| f == format) else {
++        return false;
++    };
++    *LACKS[i].get_or_init(|| {
++        let Some(host) = crate::host::host() else { return false };
++        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
++            Format: DXGI_FORMAT(format as i32),
++            ..Default::default()
++        };
++        // SAFETY: the structure the feature names, ours.
++        let asked = unsafe {
++            host.device.CheckFeatureSupport(
++                D3D12_FEATURE_FORMAT_SUPPORT,
++                (&raw mut support).cast(),
++                size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
++            )
++        };
++        let needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
++        let lacks = asked.is_err() || support.Support1.0 & needed != needed;
++        if lacks {
++            tracing::info!(format, "packed 16-bit render targets are R8G8B8A8_UNORM on this GPU");
++        }
++        lacks
++    })
++}
++
++#[cfg(not(windows))]
++fn host_lacks_target(_: u32) -> bool {
++    false
++}
++
++/// The format a render target or unordered-access texture of `format` is
++/// made in on the host, and that render target views and pipelines name:
++/// R8G8B8A8_UNORM for a packed 16-bit format the GPU cannot render to or
++/// write typed (each channel keeps its value, with more precision); else
++/// the format as the host has it. Textures only sampled keep theirs.
++pub(crate) fn target_format(format: u32) -> u32 {
++    let format = pc_format(format);
++    if PACKED_16.contains(&format) && host_lacks_target(format) {
++        RGBA8_UNORM
++    } else {
++        format
++    }
++}
++
+ /// The typeless format of a format's family (itself if it has none).
+ pub(crate) fn family(format: u32) -> u32 {
+     const FAMILIES: [(u32, u32); 22] = [
+@@ -822,7 +885,12 @@ fn host_texture(
+     if d.flags & DEPTH != 0 {
+         d.flags &= !UNORDERED;
+     }
+-    d.format = pc_format(d.format);
++    const RENDER_TARGET: u32 = 1;
++    d.format = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
++        target_format(d.format)
++    } else {
++        pc_format(d.format)
++    };
+     const DENY_SHADER_RESOURCE: u32 = 8;
+     if d.flags & DENY_SHADER_RESOURCE == 0
+         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
+@@ -839,7 +907,11 @@ fn host_texture(
+     let clear_value = (!clear.is_null()).then(|| {
+         // SAFETY: the title passes a whole clear value.
+         let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
+-        value[0] = pc_format(value[0]);
++        value[0] = if d.flags & (RENDER_TARGET | UNORDERED) != 0 {
++            target_format(value[0])
++        } else {
++            pc_format(value[0])
++        };
+         value
+     });
+     let heap = D3D12_HEAP_PROPERTIES {
+
+From 081afbd5382bb6aabaec5b28864c11cf00a15725 Mon Sep 17 00:00:00 2001
+From: Henrique Bueno <hsbueno99@gmail.com>
+Date: Mon, 23 Nov 2026 22:08:37 -0300
+Subject: [PATCH 2/2] gpu: convert and guard packed 16-bit transfers for
+ widened R8G8B8A8 targets
+
+- Buffer-to-texture CopyTextureRegion: widen packed 16-bit (86/115) placed footprints to R8G8B8A8_UNORM and expand texels on the CPU at submission (packed <-> RGBA8 helpers and unit tests added for uploads and readbacks).
+- texture::upload: detile widened packed 16-bit textures into a tight 2-byte buffer before expanding rows into the 4-byte host staging footprint.
+- GPU-to-GPU CopyResource, CopyTextureRegion, and ResolveSubresource: skip mixed native-packed <-> widened copies once per format before barriers or host_written, and map resolve formats through target_format.
+- view_format: return None for typed widened targets so null view descriptions inherit the host resource dimension.
+
+AI-assisted (Claude Code)
+---
+ crates/victory-gpu/src/list.rs     | 102 ++++-
+ crates/victory-gpu/src/resource.rs | 583 ++++++++++++++++++++++++++++-
+ crates/victory-gpu/src/texture.rs  | 150 +++++++-
+ 3 files changed, 811 insertions(+), 24 deletions(-)
+
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 78d6d736e..2fcf95ae1 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -446,6 +446,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+             crate::resource::host_resource(dst),
+             crate::resource::host_resource(src),
+         ) {
++            if crate::resource::skip_mixed_packed_copy("CopyResource", to, from) {
++                return;
++            }
+             ensure_state(list, dst, COPY_DEST);
+             ensure_state(list, src, COPY_SOURCE);
+             crate::texture::host_written(dst);
+@@ -478,6 +481,84 @@ pub(crate) struct CopyLocation {
+     footprint: crate::resource::PlacedFootprint,
+ }
+ 
++/// Stages a buffer-to-texture `CopyTextureRegion` source into an upload buffer
++/// filled at submission. When the destination was widened from a packed 16-bit
++/// format to `R8G8B8A8_UNORM` on this GPU, the upload footprint is widened and
++/// the texels are expanded on the CPU at submission.
++#[cfg(windows)]
++fn prepare_footprint_upload(
++    list: &crate::host::HostList,
++    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    src: CopyLocation,
++) -> Option<(
++    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    CopyLocation,
++    u64,
++)> {
++    use windows::core::Interface;
++    let host = crate::host::host()?;
++    let bytes = src.footprint.bytes()?;
++    let data = buffer_range(src.resource, src.footprint.offset, bytes)?;
++    // SAFETY: a live host resource.
++    let dst_fmt = unsafe { to.GetDesc() }.Format.0 as u32;
++    let src_fmt = crate::resource::pc_format(src.footprint.format);
++    let mut from = src;
++    if dst_fmt == crate::resource::RGBA8_UNORM && crate::resource::PACKED_16.contains(&src_fmt) {
++        if src.footprint.width == 0 || src.footprint.height == 0 || src.footprint.depth == 0 {
++            return None;
++        }
++        if u64::from(src.footprint.row_pitch) < u64::from(src.footprint.width) * 2 {
++            tracing::warn!(
++                footprint = ?src.footprint,
++                "packed 16-bit copy footprint row pitch is smaller than a row"
++            );
++            return None;
++        }
++        let row_pitch = u64::from(src.footprint.width)
++            .checked_mul(4)?
++            .next_multiple_of(256);
++        let widened = crate::resource::PlacedFootprint {
++            offset: 0,
++            format: crate::resource::RGBA8_UNORM,
++            row_pitch: u32::try_from(row_pitch).ok()?,
++            ..src.footprint
++        };
++        let dst_bytes = widened.bytes()?;
++        let lines =
++            usize::try_from(u64::from(src.footprint.height) * u64::from(src.footprint.depth))
++                .ok()?;
++        let (src_len, dst_len) = (
++            usize::try_from(bytes).ok()?,
++            usize::try_from(dst_bytes).ok()?,
++        );
++        let (buffer, staging) = list.upload(host, dst_bytes)?;
++        let (width, src_pitch, dst_pitch) = (
++            src.footprint.width as usize,
++            src.footprint.row_pitch as usize,
++            widened.row_pitch as usize,
++        );
++        let (src_at, dst_at) = (data as usize, staging as usize);
++        list.defer_host(move || {
++            let mut packed = vec![0u8; src_len];
++            crate::host::copy_mapped(packed.as_mut_ptr(), src_at as *const u8, src_len, false);
++            // SAFETY: `staging` is the persistent mapping of `buffer`, kept
++            // alive in the list's `uploads` until the list is reset.
++            let dst = unsafe { std::slice::from_raw_parts_mut(dst_at as *mut u8, dst_len) };
++            crate::resource::expand_packed16_rows(
++                src_fmt, width, lines, &packed, src_pitch, dst, dst_pitch,
++            );
++        });
++        from.resource = buffer.as_raw().cast_const().cast();
++        from.footprint = widened;
++        return Some((buffer, from, dst_bytes));
++    }
++    let (buffer, staging) = list.upload(host, bytes)?;
++    list.defer_copy(staging, data, bytes as usize);
++    from.resource = buffer.as_raw().cast_const().cast();
++    from.footprint.offset = 0;
++    Some((buffer, from, bytes))
++}
++
+ /// Texture to texture on the GPU; buffer to texture through an upload
+ /// buffer filled at submission. Texture to buffer (read back) is not done
+ /// yet.
+@@ -513,28 +594,25 @@ extern "system" fn copy_texture_region(
+         #[cfg(feature = "diagnostics")]
+         let mut read = None;
+         if src.kind == FOOTPRINT {
+-            let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
+-                return;
+-            };
+-            let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
+-                return;
+-            };
+-            let Some((buffer, staging)) = list.upload(host, bytes) else {
++            let Some((buffer, staged, bytes)) = prepare_footprint_upload(list, to, src) else {
+                 return;
+             };
+-            list.defer_copy(staging, data, bytes as usize);
+-            from.resource = buffer.as_raw().cast_const().cast();
+-            from.footprint.offset = 0;
++            from = staged;
+             #[cfg(feature = "diagnostics")]
+             {
+                 // SAFETY: a live buffer.
+                 read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+             }
++            #[cfg(not(feature = "diagnostics"))]
++            let _ = bytes;
+             _upload = buffer;
+         } else {
+             let Some(texture) = crate::resource::host_resource(src.resource) else {
+                 return;
+             };
++            if crate::resource::skip_mixed_packed_copy("CopyTextureRegion", to, texture) {
++                return;
++            }
+             ensure_state(list, src.resource, COPY_SOURCE);
+             from.resource = texture.as_raw().cast_const().cast();
+         }
+@@ -613,6 +691,9 @@ extern "system" fn resolve(
+             crate::resource::host_resource(src),
+         )
+     {
++        if crate::resource::skip_mixed_packed_copy("ResolveSubresource", to, from) {
++            return;
++        }
+         use windows::Win32::Foundation::RECT;
+         use windows::Win32::Graphics::Direct3D12::{
+             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+@@ -624,6 +705,7 @@ extern "system" fn resolve(
+         ensure_state(list, dst, RESOLVE_DEST);
+         ensure_state(list, src, RESOLVE_SOURCE);
+         crate::texture::host_written(dst);
++        let format = crate::resource::target_format(format);
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
+         // SAFETY: an open list and live textures; the region is inside both.
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index b48093666..596eb50a6 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -91,7 +91,7 @@ pub(crate) struct ResourceDesc {
+     height: u32,
+     depth_or_array_size: u16,
+     mip_levels: u16,
+-    format: u32,
++    pub(crate) format: u32,
+     sample_count: u32,
+     sample_quality: u32,
+     layout: u32,
+@@ -239,11 +239,11 @@ pub(crate) fn pc_format(format: u32) -> u32 {
+ 
+ /// R8G8B8A8_UNORM, which stands in for a packed 16-bit render target the
+ /// host cannot make (see [`target_format`]).
+-const RGBA8_UNORM: u32 = 28;
++pub(crate) const RGBA8_UNORM: u32 = 28;
+ 
+ /// The console's packed 16-bit colour formats a title renders to:
+ /// B5G5R5A1_UNORM (86) and B4G4R4A4_UNORM (115).
+-const PACKED_16: [u32; 2] = [86, 115];
++pub(crate) const PACKED_16: [u32; 2] = [86, 115];
+ 
+ /// Whether the host GPU lacks render-target or typed unordered-access
+ /// support for `format` (asked once per format). NVIDIA has neither for
+@@ -300,6 +300,195 @@ pub(crate) fn target_format(format: u32) -> u32 {
+     }
+ }
+ 
++/// Expands one packed 16-bit texel in DXGI `B5G5R5A1_UNORM` (86: B bits 0-4,
++/// G 5-9, R 10-14, A 15) or `B4G4R4A4_UNORM` (115: B 0-3, G 4-7, R 8-11, A
++/// 12-15) into `R8G8B8A8_UNORM` by bit replication.
++fn unpack_16(format: u32, packed: u16) -> [u8; 4] {
++    let bits = |shift: u32, width: u32| -> u8 { ((packed >> shift) & ((1 << width) - 1)) as u8 };
++    match format {
++        86 => {
++            let (r, g, b) = (bits(10, 5), bits(5, 5), bits(0, 5));
++            let a = if packed >> 15 != 0 { 255 } else { 0 };
++            [
++                (r << 3) | (r >> 2),
++                (g << 3) | (g >> 2),
++                (b << 3) | (b >> 2),
++                a,
++            ]
++        }
++        115 => {
++            let (r, g, b, a) = (bits(8, 4), bits(4, 4), bits(0, 4), bits(12, 4));
++            [(r << 4) | r, (g << 4) | g, (b << 4) | b, (a << 4) | a]
++        }
++        _ => unreachable!("only B5G5R5A1 and B4G4R4A4 are packed 16-bit"),
++    }
++}
++
++fn quantize_unorm(v: u8, max: u16) -> u16 {
++    (u16::from(v) * max + 127) / 255
++}
++
++/// Packs one `R8G8B8A8_UNORM` texel into DXGI `B5G5R5A1_UNORM` (86) or
++/// `B4G4R4A4_UNORM` (115).
++#[allow(dead_code)] // readback counterpart for texture-to-buffer copies (PR #67)
++fn pack_16(format: u32, rgba: [u8; 4]) -> u16 {
++    let [r, g, b, a] = rgba;
++    match format {
++        86 => {
++            quantize_unorm(b, 31)
++                | (quantize_unorm(g, 31) << 5)
++                | (quantize_unorm(r, 31) << 10)
++                | (quantize_unorm(a, 1) << 15)
++        }
++        115 => {
++            quantize_unorm(b, 15)
++                | (quantize_unorm(g, 15) << 4)
++                | (quantize_unorm(r, 15) << 8)
++                | (quantize_unorm(a, 15) << 12)
++        }
++        _ => unreachable!("only B5G5R5A1 and B4G4R4A4 are packed 16-bit"),
++    }
++}
++
++/// Expands `src` (`B5G5R5A1_UNORM` 86 or `B4G4R4A4_UNORM` 115, 2 bytes per
++/// texel) into `dst` (`R8G8B8A8_UNORM`, 4 bytes per texel).
++pub(crate) fn expand_packed16(format: u32, src: &[u8], dst: &mut [u8]) {
++    if !PACKED_16.contains(&format) {
++        return;
++    }
++    for (s, d) in src
++        .as_chunks::<2>()
++        .0
++        .iter()
++        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
++    {
++        *d = unpack_16(format, u16::from_le_bytes(*s));
++    }
++}
++
++/// Packs `src` (`R8G8B8A8_UNORM`, 4 bytes per texel) into `dst`
++/// (`B5G5R5A1_UNORM` 86 or `B4G4R4A4_UNORM` 115, 2 bytes per texel).
++#[allow(dead_code)] // readback counterpart for texture-to-buffer copies (PR #67)
++pub(crate) fn pack_rgba8_to_16(format: u32, src: &[u8], dst: &mut [u8]) {
++    if !PACKED_16.contains(&format) {
++        return;
++    }
++    for (s, d) in src
++        .as_chunks::<4>()
++        .0
++        .iter()
++        .zip(dst.as_chunks_mut::<2>().0.iter_mut())
++    {
++        *d = pack_16(format, *s).to_le_bytes();
++    }
++}
++
++fn for_rows(
++    width: usize,
++    lines: usize,
++    src: (&[u8], usize, usize),
++    dst: (&mut [u8], usize, usize),
++    mut row: impl FnMut(&[u8], &mut [u8]),
++) {
++    if width == 0 || lines == 0 {
++        return;
++    }
++    for line in 0..lines {
++        let s = &src.0[line * src.1..][..width * src.2];
++        let d = &mut dst.0[line * dst.1..][..width * dst.2];
++        row(s, d);
++    }
++}
++
++/// Expands `lines` rows of `width` texels in packed 16-bit `format`
++/// (`src_pitch` bytes apart) into `R8G8B8A8_UNORM` (`dst_pitch` bytes apart).
++pub(crate) fn expand_packed16_rows(
++    format: u32,
++    width: usize,
++    lines: usize,
++    src: &[u8],
++    src_pitch: usize,
++    dst: &mut [u8],
++    dst_pitch: usize,
++) {
++    if !PACKED_16.contains(&format) {
++        return;
++    }
++    for_rows(
++        width,
++        lines,
++        (src, src_pitch, 2),
++        (dst, dst_pitch, 4),
++        |s, d| {
++            expand_packed16(format, s, d);
++        },
++    );
++}
++
++/// Packs `lines` rows of `width` `R8G8B8A8_UNORM` texels (`src_pitch` bytes
++/// apart) into packed 16-bit `format` (`dst_pitch` bytes apart).
++#[allow(dead_code)] // readback counterpart for texture-to-buffer copies (PR #67)
++pub(crate) fn pack_rgba8_to_16_rows(
++    format: u32,
++    width: usize,
++    lines: usize,
++    src: &[u8],
++    src_pitch: usize,
++    dst: &mut [u8],
++    dst_pitch: usize,
++) {
++    if !PACKED_16.contains(&format) {
++        return;
++    }
++    for_rows(
++        width,
++        lines,
++        (src, src_pitch, 4),
++        (dst, dst_pitch, 2),
++        |s, d| {
++            pack_rgba8_to_16(format, s, d);
++        },
++    );
++}
++
++/// Whether a GPU-to-GPU copy or resolve between `to` and `from` mixes a
++/// native packed 16-bit texture with a widened (or different) format, logging
++/// once per packed format so callers can skip the command before recording
++/// barriers or marking the destination written.
++#[cfg(windows)]
++pub(crate) fn skip_mixed_packed_copy(
++    op: &str,
++    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
++) -> bool {
++    use std::sync::Once;
++    // SAFETY: live host resources.
++    let (to_fmt, from_fmt) =
++        unsafe { (to.GetDesc().Format.0 as u32, from.GetDesc().Format.0 as u32) };
++    if to_fmt == from_fmt {
++        return false;
++    }
++    let Some(packed) = [from_fmt, to_fmt]
++        .into_iter()
++        .find(|f| PACKED_16.contains(f))
++    else {
++        return false;
++    };
++    static ONCE: [Once; 2] = [Once::new(), Once::new()];
++    if let Some(i) = PACKED_16.iter().position(|&f| f == packed) {
++        ONCE[i].call_once(|| {
++            tracing::warn!(
++                op,
++                packed_format = packed,
++                to_format = to_fmt,
++                from_format = from_fmt,
++                "skipping GPU copy between packed 16-bit texture and widened R8G8B8A8_UNORM target"
++            );
++        });
++    }
++    true
++}
++
+ /// The typeless format of a format's family (itself if it has none).
+ pub(crate) fn family(format: u32) -> u32 {
+     const FAMILIES: [(u32, u32); 22] = [
+@@ -347,7 +536,9 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
+     let host = host_resource(this)?;
+     // SAFETY: a live resource.
+     let format = unsafe { host.GetDesc() }.Format.0 as u32;
+-    (format != own).then_some(own)
++    // Widened packed targets are typed R8G8B8A8_UNORM, so null view descs
++    // can stay null and inherit the resource's exact dimension.
++    (format != own && format != target_format(own)).then_some(own)
+ }
+ 
+ /// Depth formats with their typeless family: depth textures that shaders
+@@ -379,11 +570,11 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct PlacedFootprint {
+     pub(crate) offset: u64,
+-    format: u32,
+-    width: u32,
+-    height: u32,
+-    depth: u32,
+-    row_pitch: u32,
++    pub(crate) format: u32,
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) depth: u32,
++    pub(crate) row_pitch: u32,
+ }
+ 
+ impl PlacedFootprint {
+@@ -1913,4 +2104,378 @@ mod tests {
+         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
+         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+     }
++
++    #[test]
++    fn packed_16_conversion_matches_dxgi_layout() {
++        // B5G5R5A1_UNORM (86): B in bits 0-4, G 5-9, R 10-14, A 15.
++        let mut out = [0u8; 4];
++        for (packed, expected) in [
++            (0x0000u16, [0, 0, 0, 0]),
++            (0xffff, [255, 255, 255, 255]),
++            (0x8000, [0, 0, 0, 255]),
++            (0x7c00, [255, 0, 0, 0]),
++            (0x03e0, [0, 255, 0, 0]),
++            (0x001f, [0, 0, 255, 0]),
++            // Bit replication: v << 3 | v >> 2 (r=24->198, g=10->82, b=21->173).
++            (0x8000 | (24 << 10) | (10 << 5) | 21, [198, 82, 173, 255]),
++            ((1 << 10) | (16 << 5) | 2, [8, 132, 16, 0]),
++        ] {
++            expand_packed16(86, &packed.to_le_bytes(), &mut out);
++            assert_eq!(out, expected, "B5G5R5A1 {packed:#06x}");
++        }
++
++        // B4G4R4A4_UNORM (115): B in bits 0-3, G 4-7, R 8-11, A 12-15.
++        for (packed, expected) in [
++            (0x0000u16, [0, 0, 0, 0]),
++            (0xffff, [255, 255, 255, 255]),
++            (0xf000, [0, 0, 0, 255]),
++            (0x0f00, [255, 0, 0, 0]),
++            (0x00f0, [0, 255, 0, 0]),
++            (0x000f, [0, 0, 255, 0]),
++            (0xca73, [0xaa, 0x77, 0x33, 0xcc]),
++        ] {
++            expand_packed16(115, &packed.to_le_bytes(), &mut out);
++            assert_eq!(out, expected, "B4G4R4A4 {packed:#06x}");
++        }
++
++        // Every 16-bit value round-trips losslessly through RGBA8 and back.
++        for format in PACKED_16 {
++            let mut rgba = [0u8; 4];
++            let mut back = [0u8; 2];
++            for value in 0..=u16::MAX {
++                let raw = value.to_le_bytes();
++                expand_packed16(format, &raw, &mut rgba);
++                pack_rgba8_to_16(format, &rgba, &mut back);
++                assert_eq!(back, raw, "format {format} value {value:#06x}");
++            }
++        }
++
++        // Alpha thresholding on B5G5R5A1 and pitched multi-row expansion/packing.
++        let mut back = [0u8; 4];
++        pack_rgba8_to_16(86, &[0, 0, 0, 127, 0, 0, 0, 128], &mut back);
++        assert_eq!(
++            [
++                u16::from_le_bytes([back[0], back[1]]),
++                u16::from_le_bytes([back[2], back[3]]),
++            ],
++            [0x0000, 0x8000]
++        );
++
++        let src_rows = [
++            0x1fu8, 0x00, 0xe0, 0x03, 0xaa, 0xaa, // row 0: 2 texels + 2B pitch pad
++            0x00, 0x7c, 0x00, 0x80, // row 1: 2 texels (exact end, no pad)
++        ];
++        let mut dst_rows = [0u8; 16 + 8]; // pitch 16 on row 0, 8 bytes on row 1
++        expand_packed16_rows(86, 2, 2, &src_rows, 6, &mut dst_rows, 16);
++        assert_eq!(&dst_rows[0..8], &[0, 0, 255, 0, 0, 255, 0, 0]);
++        assert_eq!(&dst_rows[16..24], &[255, 0, 0, 0, 0, 0, 0, 255]);
++
++        let mut repacked = [0u8; 10];
++        pack_rgba8_to_16_rows(86, 2, 2, &dst_rows, 16, &mut repacked, 6);
++        assert_eq!(&repacked[0..4], &src_rows[0..4]);
++        assert_eq!(&repacked[6..10], &src_rows[6..10]);
++    }
++
++    #[test]
++    fn target_format_is_identity_for_non_packed_formats() {
++        for format in 0..=200u32 {
++            if PACKED_16.contains(&format) {
++                assert!(
++                    [format, RGBA8_UNORM].contains(&target_format(format)),
++                    "unexpected target format for {format}"
++                );
++            } else if (118..=120).contains(&format) {
++                assert_eq!(target_format(format), format - 118 + 45);
++            } else {
++                assert_eq!(target_format(format), format, "format {format}");
++            }
++        }
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn packed_16_targets_copy_and_skip_mixed_transfers() {
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::core::Interface;
++        let Some(host) = crate::host::host() else {
++            return; // no host GPU here
++        };
++        let null = std::ptr::null();
++        let iid = &RESOURCE_IIDS[0];
++        const COPY_DEST: u32 = 0x400;
++        let make_tex = |format, flags, samples| {
++            let mut out = null;
++            let desc = ResourceDesc {
++                flags,
++                sample_count: samples,
++                ..texture(4, 4, format, 1)
++            };
++            assert_eq!(
++                create_committed(
++                    null,
++                    &PROPERTIES,
++                    0,
++                    &desc,
++                    COPY_DEST,
++                    null.cast(),
++                    iid,
++                    &mut out
++                ),
++                S_OK
++            );
++            out
++        };
++
++        let queue_iid = guid(
++            0x0ec870a6,
++            0x5d7e,
++            0x4c22,
++            [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
++        );
++        let allocator_iid = guid(
++            0x6102dee4,
++            0xaf59,
++            0x4b09,
++            [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24],
++        );
++        let list_iid = guid(
++            0x5b160d0f,
++            0xac1b,
++            0x4185,
++            [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55],
++        );
++        let (mut queue, mut allocator, mut list) = (null, null, null);
++        let queue_desc = [0u32; 4];
++        assert_eq!(
++            crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue),
++            S_OK
++        );
++        assert_eq!(
++            crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator),
++            S_OK
++        );
++        assert_eq!(
++            crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list),
++            S_OK
++        );
++
++        #[repr(C)]
++        struct Location {
++            resource: This,
++            kind: u32,
++            footprint: PlacedFootprint,
++        }
++        type CopyRegion =
++            extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
++        type CopyRes = extern "system" fn(This, This, This);
++        type Resolve = extern "system" fn(This, This, u32, This, u32, u32);
++        type Close = extern "system" fn(This) -> HRESULT;
++        type Reset = extern "system" fn(This, This, This) -> HRESULT;
++        type Execute = extern "system" fn(This, u32, *const This);
++
++        for fmt in PACKED_16 {
++            let rt = make_tex(fmt, 1 | 4, 1);
++            let rt2 = make_tex(fmt, 1, 1);
++            let msaa_rt = make_tex(fmt, 1, 4);
++            let sampled = make_tex(fmt, 0, 1);
++            let mut source = null;
++            assert_eq!(
++                create_committed(
++                    null,
++                    &PROPERTIES,
++                    0,
++                    &buffer(2048),
++                    0,
++                    null.cast(),
++                    iid,
++                    &mut source
++                ),
++                S_OK
++            );
++            let (data, _) = buffer_bytes(source).unwrap();
++            // SAFETY: the buffer holds 2048 bytes.
++            let bytes = unsafe { std::slice::from_raw_parts_mut(data, 2048) };
++            // Non-zero buffer offset (512) with 4x4 packed 16-bit texels.
++            let texels: [u16; 16] = [
++                0x0000, 0xffff, 0x8000, 0x7c00, 0x03e0, 0x001f, 0xca73, 0x92a5, 0x1234, 0x5678,
++                0x9abc, 0xdef0, 0x8421, 0x4210, 0x0f0f, 0xf0f0,
++            ];
++            for row in 0..4 {
++                let at = 512 + row * 256;
++                for col in 0..4 {
++                    let le = texels[row * 4 + col].to_le_bytes();
++                    bytes[at + col * 2..at + col * 2 + 2].copy_from_slice(&le);
++                }
++            }
++            let src_fp = PlacedFootprint {
++                offset: 512,
++                format: fmt,
++                width: 4,
++                height: 4,
++                depth: 1,
++                row_pitch: 256,
++            };
++            let to = Location {
++                resource: rt,
++                kind: 0,
++                footprint: PlacedFootprint {
++                    offset: 0,
++                    ..src_fp
++                },
++            };
++            let from = Location {
++                resource: source,
++                kind: 1,
++                footprint: src_fp,
++            };
++            slot::<CopyRegion>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
++            assert_eq!(slot::<Close>(list, 0x48)(list), S_OK);
++            slot::<Execute>(queue, 0x50)(queue, 1, &list);
++
++            // Read back from the host copy in its effective host format.
++            let host_image = host_resource(rt).unwrap();
++            // SAFETY: live host textures.
++            let (host_fmt, sampled_fmt) = unsafe {
++                (
++                    host_image.GetDesc().Format.0 as u32,
++                    host_resource(sampled).unwrap().GetDesc().Format.0 as u32,
++                )
++            };
++            assert_eq!(host_fmt, target_format(fmt));
++            assert_eq!(sampled_fmt, fmt);
++            assert_eq!(view_format(rt), None);
++
++            let readback_heap = D3D12_HEAP_PROPERTIES {
++                Type: D3D12_HEAP_TYPE_READBACK,
++                ..Default::default()
++            };
++            let readback_desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: 1024,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                    Count: 1,
++                    Quality: 0,
++                },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                ..Default::default()
++            };
++            let mut readback: Option<ID3D12Resource> = None;
++            // SAFETY: plain creation of a readback buffer.
++            unsafe {
++                host.device
++                    .CreateCommittedResource(
++                        &readback_heap,
++                        D3D12_HEAP_FLAG_NONE,
++                        &readback_desc,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        None,
++                        &mut readback,
++                    )
++                    .unwrap();
++            }
++            let readback = readback.unwrap();
++            let back = host.new_list().unwrap();
++            let (_, before) = host_transition(rt, 0x800).unwrap();
++            let out_to = Location {
++                resource: readback.as_raw().cast_const().cast(),
++                kind: 1,
++                footprint: PlacedFootprint {
++                    offset: 0,
++                    format: host_fmt,
++                    width: 4,
++                    height: 4,
++                    depth: 1,
++                    row_pitch: 256,
++                },
++            };
++            let out_from = Location {
++                resource: host_image.as_raw().cast_const().cast(),
++                kind: 0,
++                footprint: to.footprint,
++            };
++            // SAFETY: an open list, live resources, locations in the host layout.
++            unsafe {
++                back.list.ResourceBarrier(&[crate::host::transition(
++                    host_image,
++                    D3D12_RESOURCE_STATES(before as i32),
++                    D3D12_RESOURCE_STATE_COPY_SOURCE,
++                )]);
++                back.list.CopyTextureRegion(
++                    (&raw const out_to).cast(),
++                    0,
++                    0,
++                    0,
++                    (&raw const out_from).cast(),
++                    None,
++                );
++            }
++            back.close();
++            host.execute(&[&back]);
++            let mut mapped = std::ptr::null_mut();
++            // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
++            let read = unsafe {
++                readback
++                    .Map(
++                        0,
++                        Some(&D3D12_RANGE {
++                            Begin: 0,
++                            End: 1024,
++                        }),
++                        Some(&mut mapped),
++                    )
++                    .unwrap();
++                std::slice::from_raw_parts(mapped.cast::<u8>(), 1024)
++            };
++            for row in 0..4 {
++                let src_row = &bytes[512 + row * 256..][..8];
++                let dst_row = &read[row * 256..];
++                if host_fmt == RGBA8_UNORM {
++                    let mut expected = [0u8; 16];
++                    expand_packed16(fmt, src_row, &mut expected);
++                    assert_eq!(&dst_row[..16], &expected, "format {fmt} row {row}");
++                } else {
++                    assert_eq!(&dst_row[..8], src_row, "format {fmt} row {row}");
++                }
++            }
++
++            // Mixed transfers (native <-> widened) must be skipped cleanly and
++            // target->target resolves must succeed with the effective host format.
++            assert_eq!(slot::<Reset>(list, 0x50)(list, allocator, null), S_OK);
++            let tex_to = Location {
++                resource: rt2,
++                kind: 0,
++                footprint: PlacedFootprint {
++                    offset: 0,
++                    ..src_fp
++                },
++            };
++            let tex_from = Location {
++                resource: sampled,
++                kind: 0,
++                footprint: PlacedFootprint {
++                    offset: 0,
++                    ..src_fp
++                },
++            };
++            slot::<CopyRegion>(list, 0x80)(list, &tex_to, 0, 0, 0, &tex_from, null.cast());
++            slot::<CopyRes>(list, 0x88)(list, sampled, rt2);
++            slot::<Resolve>(list, 0x98)(list, rt2, 0, msaa_rt, 0, fmt);
++            slot::<Resolve>(list, 0x98)(list, sampled, 0, msaa_rt, 0, fmt);
++            assert_eq!(slot::<Close>(list, 0x48)(list), S_OK);
++            slot::<Execute>(queue, 0x50)(queue, 1, &list);
++            assert_eq!(slot::<Reset>(list, 0x50)(list, allocator, null), S_OK);
++            // SAFETY: a plain query.
++            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
++
++            for r in [rt, rt2, msaa_rt, sampled, source] {
++                assert_eq!(slot::<Release>(r, 0x10)(r), 0);
++            }
++        }
++        for o in [list, allocator, queue] {
++            assert_eq!(slot::<Release>(o, 0x10)(o), 0);
++        }
++    }
+ }
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 30193d5ef..df78543fc 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -44,6 +44,10 @@ struct Staging {
+     /// Mips per array slice.
+     mips: u32,
+     memory: *const u8,
++    /// Original packed 16-bit format (86 or 115) when the host texture was
++    /// widened to R8G8B8A8_UNORM, so detiled 2-byte texels expand into the
++    /// 4-byte staging buffer.
++    widened_from: Option<u32>,
+     last: Mutex<Last>,
+ }
+ 
+@@ -235,19 +239,34 @@ impl Staging {
+                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
+             );
+         }
++        let mut packed = Vec::new();
+         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+             let (mip, slice) = (i as u32 % self.mips, i as u32 / self.mips);
+             let f = footprint.Footprint;
+             let pitch = f.RowPitch as usize;
+-            let len = pitch * rows as usize * f.Depth as usize;
++            let lines = rows as usize * f.Depth as usize;
++            let len = if self.widened_from.is_some() && lines > 0 {
++                // The last subresource allocation stops at the last row's used bytes.
++                pitch * (lines - 1) + f.Width as usize * 4
++            } else {
++                pitch * lines
++            };
+             // SAFETY: the subresource's part of the mapped staging buffer.
+             let linear = unsafe {
+                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+             };
+-            if let Err(e) =
+-                self.layout
+-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+-            {
++            if let Err(e) = detile_subresource(
++                &self.layout,
++                tiled,
++                mip,
++                slice,
++                linear,
++                pitch,
++                rows as usize,
++                f.Depth as usize,
++                self.widened_from,
++                &mut packed,
++            ) {
+                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                 return;
+             }
+@@ -255,6 +274,42 @@ impl Staging {
+     }
+ }
+ 
++#[allow(clippy::too_many_arguments)]
++fn detile_subresource(
++    layout: &victory_formats::texture::Layout,
++    tiled: &[u8],
++    mip: u32,
++    slice: u32,
++    linear: &mut [u8],
++    row_pitch: usize,
++    rows: usize,
++    depth: usize,
++    widened_from: Option<u32>,
++    packed: &mut Vec<u8>,
++) -> Result<(), victory_formats::texture::Error> {
++    let Some(packed_format) = widened_from else {
++        return layout.detile(tiled, mip, slice, linear, row_pitch, row_pitch * rows);
++    };
++    let width = layout
++        .mips
++        .get(mip as usize)
++        .map_or(0, |m| m.width as usize);
++    let packed_pitch = width * 2;
++    let packed_plane = packed_pitch * rows;
++    packed.resize(packed_plane * depth, 0);
++    layout.detile(tiled, mip, slice, packed, packed_pitch, packed_plane)?;
++    crate::resource::expand_packed16_rows(
++        packed_format,
++        width,
++        rows * depth,
++        packed,
++        packed_pitch,
++        linear,
++        row_pitch,
++    );
++    Ok(())
++}
++
+ /// Whether `[at, at + len)` is committed memory (streamed textures may be
+ /// unmapped until their pages arrive).
+ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
+@@ -297,6 +352,10 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
+     let host = host()?;
+     // SAFETY: a live resource.
+     let d = unsafe { texture.GetDesc() };
++    let title_format = crate::resource::pc_format(desc.format);
++    let widened_from = (d.Format.0 as u32 == crate::resource::RGBA8_UNORM
++        && crate::resource::PACKED_16.contains(&title_format))
++    .then_some(title_format);
+     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+         u32::from(d.MipLevels)
+     } else {
+@@ -336,8 +395,89 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
+         layout,
+         mips: u32::from(d.MipLevels),
+         memory,
++        widened_from,
+         last: Mutex::default(),
+     });
+     map.insert(resource as usize, s.clone());
+     Some(s)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
++
++    #[test]
++    fn detile_widened_packed16_expands_into_rgba8_staging() {
++        for format in crate::resource::PACKED_16 {
++            let desc = TextureDesc {
++                dimension: Dimension::Tex2d,
++                width: 17,
++                height: 9,
++                depth_or_array: 1,
++                mips: 2,
++                format,
++                samples: 1,
++                swizzle: Swizzle::SW_4KB_S,
++            };
++            let tex = Texture::new(&desc).unwrap();
++            let layout = &tex.planes[0].layout;
++            let mut tiled = vec![0u8; layout.size as usize];
++            let mut expected_mips = Vec::new();
++
++            for mip in 0..2u32 {
++                let m = layout.mips[mip as usize];
++                let row_bytes = m.width as usize * 2;
++                let mut src_mip = vec![0u8; row_bytes * m.height as usize];
++                for y in 0..m.height as usize {
++                    for x in 0..m.width as usize {
++                        let px = ((mip as u16 + 1) * 0x1111)
++                            .wrapping_add((y as u16) * 0x0103 + x as u16);
++                        let at = y * row_bytes + x * 2;
++                        src_mip[at..at + 2].copy_from_slice(&px.to_le_bytes());
++                    }
++                }
++                layout
++                    .tile(&mut tiled, mip, 0, &src_mip, row_bytes, src_mip.len())
++                    .unwrap();
++                expected_mips.push(src_mip);
++            }
++
++            let mut packed = Vec::new();
++            for (mip, src_mip) in expected_mips.iter().enumerate() {
++                let m = layout.mips[mip];
++                let width = m.width as usize;
++                let rows = m.height as usize;
++                let row_pitch = (width * 4).next_multiple_of(256);
++                let exact_len = row_pitch * (rows - 1) + width * 4;
++                let mut staging = vec![0x5au8; exact_len];
++                detile_subresource(
++                    layout,
++                    &tiled,
++                    mip as u32,
++                    0,
++                    &mut staging,
++                    row_pitch,
++                    rows,
++                    1,
++                    Some(format),
++                    &mut packed,
++                )
++                .unwrap();
++                for y in 0..rows {
++                    let mut expected = vec![0u8; width * 4];
++                    crate::resource::expand_packed16(
++                        format,
++                        &src_mip[y * width * 2..][..width * 2],
++                        &mut expected,
++                    );
++                    assert_eq!(
++                        &staging[y * row_pitch..][..width * 4],
++                        &expected[..],
++                        "format {format} mip {mip} row {y}"
++                    );
++                }
++            }
++        }
++    }
++}

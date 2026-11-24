@@ -44,3 +44,23 @@ The fork retains allocation tracing, bounded snapshot/shader memory, texture
 scratch reuse and pipeline worker prioritisation. The launcher and MACCA
 policy add isolated storage and single-runtime startup. Original licences
 and source notices are retained; see ../NOTICE.md.
+
+## Rendering follow-up, November 24
+
+Original patch headers and commit IDs are preserved in docs/patches.
+The following are adapted on top of the existing fork:
+
+| PR | Authors from original headers | Scope | Patch SHA-256 |
+|---|---|---|---|
+| [#89](https://github.com/Marvisak/VIctory/pull/89) | Henrique Bueno | packed targets, all transfer paths | 281f1e386bab086d0f55020c8054d5019af156a7dfa9bfaadbb9de48caaef96c |
+| [#136](https://github.com/Marvisak/VIctory/pull/136) | Dom | image-lowering hunks only | e17d91d1f31afa0119bc7a2518e43943214275a97ab1ed096b531bfa8baa93c2 |
+| [#180](https://github.com/Marvisak/VIctory/pull/180) | permadiego | twin descriptor loads and compute gradients; retain metadata fallback | 33fdc4fc83ea91dd33eed5218319b289d122fa5a371045a06612ebf6a9094859 |
+| [#294](https://github.com/Marvisak/VIctory/pull/294) | wrothgaril | full root SRV refresh only; root UAV support is not included | 014d7d6ae44aefb41d0c2cfea23d61627fe408db500229030b807b2024c3daa3 |
+| [#431](https://github.com/Marvisak/VIctory/pull/431) | AntoninMichelq, Claude | lazy textures and submission retirement; add Send and lock checks | 9f5d04b668dac7a447df15476369099186edf62f9a189da9b8f6e235949ebb0c |
+| [#439](https://github.com/Marvisak/VIctory/pull/439) | r4., Peter Bonanni, ifBars, swarm, Noname0202 | wave stack including #223, #233 and #320; retain structured resource tracking | d2a2386e94303a9ea494d28028070721aa027254cbaaea8569bf323ce5704f3e |
+| [#539](https://github.com/Marvisak/VIctory/pull/539) | Saitken91 | 64-bit image atomics and handle/flag corrections | 29217a8106247dd67fdb6063115803f7fa06d3962a8ba5acbd9c39d0a724672a |
+| [#585](https://github.com/Marvisak/VIctory/pull/585) | FibbS6 | mask operands and metadata-backed descriptor dimensions; adapt select retry | 6aa20fec4bdf5da0694e544e957ce3672c29807ad30e3004f846d380f089b36e |
+| [#650](https://github.com/Marvisak/VIctory/pull/650) | wrothgaril | bounded root buffer accesses; retain full SRV extent | 08205bc350af0bb84f2e65a91faba47cfce59ae81fa98bb67ffe0a2924eee09b |
+| [#704](https://github.com/Marvisak/VIctory/pull/704) | Nikita Romanovich, r4., Swarm | runtime strides and raw aliases including #193; retain per-lane handles and capped heap layout | 257f8cdd3c462fdaa0065780db1970182518ac80fbc0354903367cdafcf231b5 |
+
+See [RENDERING-FIXES.md](RENDERING-FIXES.md) for local adaptations, tests and limitations.
