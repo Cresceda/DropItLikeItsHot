@@ -29,6 +29,10 @@ mod crash;
 /// (Ported from Kryogenik 7g, after Marvisak/VIctory PR #3817 / ToLIManl/VIctory-Hydra 85e7e07) The title's
 /// engine settings (LOD scale, small-object cull, vehicle LOD bias, shadows, volumetrics), each off unless asked.
 pub mod engine;
+#[cfg(windows)]
+pub mod descriptor_sites;
+#[cfg(windows)]
+pub mod heap_sites;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;

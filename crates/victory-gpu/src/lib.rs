@@ -57,6 +57,8 @@ mod memline; // (#163) the -Diag memory line, in every build
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
+pub mod heap_hooks;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
