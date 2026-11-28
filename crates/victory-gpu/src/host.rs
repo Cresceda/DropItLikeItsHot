@@ -10024,6 +10024,41 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// (#75) [`outside_now`] at the last frame-rate line.
+    outside: (u32, [u64; 7]),
+}
+
+/// (#75) The frame log totals of the frame-rate line's "outside the
+/// submission path", after the presenting thread's processor time.
+const OUTSIDE: [crate::framelog::T; 6] = {
+    use crate::framelog::T;
+    [T::PresentUs, T::ExecuteUs, T::PaceUs, T::PipelineWaitUs, T::FenceWaitUs, T::FenceWaits]
+};
+
+/// The presenting thread and its processor time (user + kernel), then the
+/// [`OUTSIDE`] totals, all microseconds but the last (a count).
+fn outside_now() -> (u32, [u64; 7]) {
+    // SAFETY: a plain query.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let (user, kernel) = crate::framelog::thread_times();
+    let mut now = [user + kernel; 7];
+    for (n, t) in now[1..].iter_mut().zip(OUTSIDE) {
+        *n = crate::framelog::total(t);
+    }
+    (thread, now)
+}
+
+/// [`outside_now`] per frame since `seen` (which becomes `now`), in ms but
+/// the last; the presenting thread's time is NaN if another thread
+/// presented at `seen` (its time is not these frames').
+fn outside_per_frame(seen: &mut (u32, [u64; 7]), now: (u32, [u64; 7]), frames: f64) -> [f64; 7] {
+    let mut out: [f64; 7] =
+        std::array::from_fn(|i| now.1[i].wrapping_sub(seen.1[i]) as f64 / frames / if i == 6 { 1.0 } else { 1e3 });
+    if now.0 != seen.0 {
+        out[0] = f64::NAN;
+    }
+    *seen = now;
+    out
 }
 
 /// (C3, from another-victory-fork f36a0fc) `VICTORY_METER_THREAD=1`, default
@@ -10074,6 +10109,7 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            outside: outside_now(),
         }
     }
 
@@ -10115,6 +10151,8 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        let [present_cpu, in_present, in_submit, paced, pipeline_wait, fence_ms, fence_n] =
+            outside_per_frame(&mut self.outside, outside_now(), frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -10364,7 +10402,11 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
-                 GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
+                 GPU; {back_ms:.1} copying back {back_mb:.1} MB; outside the submission path: the \
+                 presenting thread on the CPU {present_cpu:.1} ms, in the title's present calls {in_present:.1}, \
+                 in its submit calls {in_submit:.1}, frame waits slept {paced:.1}, waits for host pipelines \
+                 {pipeline_wait:.1}, title fence waits {fence_n:.1} taking {fence_ms:.1} ms from asking to reached, all \
+                 threads), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
@@ -11362,6 +11404,23 @@ mod trail {
         assert!(text.contains("pipeline library: no call running"));
         assert!(text.contains(&format!("thing {} done", super::TRAIL_MOST + 4)));
         assert!(!text.contains("thing 4 done"), "the oldest entries are dropped");
+    }
+}
+
+#[cfg(test)]
+mod outside {
+    /// Per frame since the last line, in ms but the count; the presenting
+    /// thread's time is not given when another thread presented before.
+    #[test]
+    fn outside_the_submission_path_is_per_frame_since_the_last_line() {
+        let mut seen = (7, [1_000, 0, 0, 0, 0, 0, 3]);
+        let out = super::outside_per_frame(&mut seen, (7, [41_000, 2_000, 4_000, 0, 20_000, 30_000, 5]), 2.0);
+        assert_eq!(out, [20.0, 1.0, 2.0, 0.0, 10.0, 15.0, 1.0]);
+        assert_eq!(seen.1[6], 5);
+        let out = super::outside_per_frame(&mut seen, (8, [99_000, 2_000, 4_000, 0, 20_000, 30_000, 5]), 1.0);
+        assert!(out[0].is_nan());
+        assert_eq!(out[1..], [0.0; 6]);
+        assert_eq!(seen.0, 8);
     }
 }
 

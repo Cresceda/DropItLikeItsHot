@@ -35,8 +35,29 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers),
+    /// and when they were asked for.
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+}
+
+/// (#75) A title wait asked at `asked` on a fence is over, for the frame log.
+fn waited(asked: std::time::Instant) {
+    #[cfg(windows)]
+    {
+        crate::framelog::add(crate::framelog::T::FenceWaits, 1);
+        crate::framelog::add(crate::framelog::T::FenceWaitUs, asked.elapsed().as_micros() as u64);
+    }
+    #[cfg(not(windows))]
+    let _ = asked;
+}
+
+/// [`waited`] when dropped (a blocking wait, whichever way it ends).
+struct Waiting(std::time::Instant);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        waited(self.0);
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -109,6 +130,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         #[cfg(windows)]
         if crate::host::late() {
+            let _waiting = Waiting(std::time::Instant::now());
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
@@ -148,7 +170,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -158,10 +180,11 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, asked)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
+            waited(asked);
         }
         !reached
     });
@@ -226,7 +249,14 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK);
         // SAFETY: a valid event.
         assert_ne!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        let waits = crate::framelog::total(crate::framelog::T::FenceWaits);
+        let waited_us = crate::framelog::total(crate::framelog::T::FenceWaitUs);
+        std::thread::sleep(std::time::Duration::from_millis(2));
         assert_eq!(signal(f, 5), S_OK);
+        // The wait is counted with the time from asking to reaching (other
+        // tests may count waits meanwhile, so at least).
+        assert!(crate::framelog::total(crate::framelog::T::FenceWaits) > waits);
+        assert!(crate::framelog::total(crate::framelog::T::FenceWaitUs) >= waited_us + 2_000);
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
