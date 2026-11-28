@@ -1,0 +1,185 @@
+//! (#127 DXR-2, second part) The host build of one bottom-level structure
+//! from a title's triangle list (`victory_shader::bvh::triangle_list`).
+//! Nothing calls it from the game path yet.
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+/// A built bottom level: what the top level names and the VRAM it holds.
+pub(crate) struct Blas {
+    pub(crate) result: ID3D12Resource,
+    /// The result's GPU address, for the instance descriptions.
+    pub(crate) address: u64,
+    /// The result's size, for the VRAM count.
+    pub(crate) bytes: u64,
+    pub(crate) triangles: u32,
+}
+
+/// What the list reads while it runs (scratch, vertex upload): drop it after the list's fence.
+pub(crate) type Pending = [ID3D12Resource; 2];
+
+fn buffer(device: &ID3D12Device5, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        // Upload heaps take no UAV flag; the build writes result and scratch as UAVs.
+        Flags: if heap == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_FLAG_NONE } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS },
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; committed buffers are 64 KiB aligned (the structures need 256).
+    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }?;
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+/// Records the build of `vertices` (non-indexed, opaque) on `list`, then a UAV
+/// barrier on the result. No triangles: `Ok(None)` (D3D12 takes no empty geometry).
+pub(crate) fn build_blas(
+    device: &ID3D12Device5,
+    list: &ID3D12GraphicsCommandList4,
+    vertices: &[[[f32; 3]; 3]],
+) -> windows::core::Result<Option<(Blas, Pending)>> {
+    if vertices.is_empty() {
+        return Ok(None);
+    }
+    let too_many = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+    let triangles = u32::try_from(vertices.len()).map_err(|_| too_many())?;
+    let vertex_count = triangles.checked_mul(3).ok_or_else(too_many)?;
+    let vertex_bytes = size_of_val(vertices) as u64;
+    let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, vertex_bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    // SAFETY: a mapped upload buffer of `vertex_bytes`; written once, before the list runs.
+    unsafe {
+        let mut at = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut at))?;
+        std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), at.cast::<u8>(), vertex_bytes as usize);
+        upload.Unmap(0, None);
+    }
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: vertex_count,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    // SAFETY: a live buffer.
+                    StartAddress: unsafe { upload.GetGPUVirtualAddress() },
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const geometry },
+    };
+    let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: `inputs` points at `geometry`, alive for the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes) };
+    let align = |n: u64| n.next_multiple_of(u64::from(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT));
+    let bytes = align(sizes.ResultDataMaxSizeInBytes);
+    if bytes == 0 {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+    }
+    let result = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+    let scratch = buffer(device, D3D12_HEAP_TYPE_DEFAULT, align(sizes.ScratchDataSizeInBytes.max(1)), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    // SAFETY: live buffers.
+    let (address, scratch_address) = unsafe { (result.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress()) };
+    let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: address,
+        Inputs: inputs,
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch_address,
+    };
+    // SAFETY: an open list; the buffers outlive its run via `Blas` and `Pending`;
+    // the barrier borrows `result` (transmute_copy: no reference taken, none dropped).
+    unsafe {
+        list.BuildRaytracingAccelerationStructure(&build, None);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::transmute_copy(&result),
+                }),
+            },
+        }]);
+    }
+    Ok(Some((Blas { result, address, bytes, triangles }, [scratch, upload])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn empty_list_builds_nothing() {
+        let Some(host) = crate::host::host() else { return };
+        let Ok(device) = host.device.cast::<ID3D12Device5>() else { return };
+        // SAFETY: a list of the test's own, never executed.
+        let list: ID3D12GraphicsCommandList4 = unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap()
+        };
+        assert!(build_blas(&device, &list, &[]).unwrap().is_none());
+    }
+
+    /// Two triangles build on the card (skipped where it has no ray tracing).
+    #[test]
+    fn two_triangles_build_a_bottom_level() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("dxr_build: skipped, no host device");
+            return;
+        };
+        let Ok(device) = host.device.cast::<ID3D12Device5>() else {
+            eprintln!("dxr_build: skipped, no ID3D12Device5");
+            return;
+        };
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query.
+        let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32) };
+        if ok.is_err() || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_0.0 {
+            eprintln!("dxr_build: skipped, the card has no ray tracing tier 1.0");
+            return;
+        }
+        let triangles = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]];
+        // SAFETY: a list, a queue and a fence of the test's own; waited on before anything is dropped.
+        let (blas, pending) = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let built = build_blas(&device, &list, &triangles).unwrap().unwrap();
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            // No event: returns when the fence is there.
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            built
+        };
+        // SAFETY: a live buffer.
+        let scratch = unsafe { pending[0].GetDesc() }.Width;
+        eprintln!("dxr_build: built, {} bytes, scratch {scratch} bytes", blas.bytes);
+        assert_ne!(blas.address, 0);
+        assert_eq!(blas.triangles, 2);
+        assert!(blas.bytes > 0 && blas.bytes % 256 == 0 && blas.bytes < 1 << 20);
+        assert!(scratch > 0 && scratch < 1 << 20);
+    }
+}

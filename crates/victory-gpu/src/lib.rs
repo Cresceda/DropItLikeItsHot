@@ -87,6 +87,9 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod dxr;
 #[cfg(windows)]
+#[allow(dead_code)] // (#127) nothing calls the build from the game path yet
+mod dxr_build;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;
