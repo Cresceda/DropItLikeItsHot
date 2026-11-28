@@ -10228,7 +10228,9 @@ impl Meter {
             let [unbound, unclear, refused] = [0, 1, 2].map(|i| crate::resource::SHADOW_PATHS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if unbound + unclear + refused > 0.0 {
                 tracing::info!(
-                    "shadows per frame: depth targets named but not bound (no depth view there or no host copy: the draws                      after it test and write no depth) {unbound:.2}; depth clears skipped for the same {unclear:.2}; shader views                      of textures the host refuses, left null (they read 0) {refused:.2}"
+                    "shadows per frame: depth targets named but not bound (no depth view there or no host copy: the draws \
+                     after it test and write no depth) {unbound:.2}; depth clears skipped for the same {unclear:.2}; shader views \
+                     of textures the host refuses, left null (they read 0) {refused:.2}"
                 );
             }
         }
