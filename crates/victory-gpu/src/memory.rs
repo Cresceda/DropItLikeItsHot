@@ -179,6 +179,8 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
+    /// (#127) `VICTORY_DXR=1`: the instances of top-level builds.
+    dxr: Option<crate::dxr::Mirror>,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -254,6 +256,7 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
+            dxr: crate::switch::on("VICTORY_DXR").then(Default::default),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -713,6 +716,9 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+        if let Some(dxr) = self.dxr.as_mut() {
+            dxr.note(&words[(address as usize & !15).saturating_sub(from) / 8..], self.frame);
+        }
         let mut seen = std::collections::HashSet::new();
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
@@ -795,6 +801,9 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if let Some(dxr) = self.dxr.as_mut() {
+            dxr.report(frames, self.frame);
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
