@@ -19,6 +19,8 @@ param(
     [switch]$ColourFirst,
     # (#86) A texture slot whose memory stays unmapped leaves the per-pass queue until it is mapped.
     [switch]$ParkUnmapped,
+    # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
+    [switch]$NarrowWrites,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -157,6 +159,9 @@ if ($ColourFirst) {
 }
 if ($ParkUnmapped) {
     $set.VICTORY_PARK_UNMAPPED = '1'
+}
+if ($NarrowWrites) {
+    $set.VICTORY_NARROW_WRITES = '1'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')

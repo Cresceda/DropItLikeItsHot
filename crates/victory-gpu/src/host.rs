@@ -8068,7 +8068,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
+                    if batch.texture_due(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
                             batch.refresh_textures();
@@ -8315,8 +8315,8 @@ struct Batch {
     /// comparisons a frame.
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize>,
+    /// or due to be, and the title memory each reads (from, to).
+    textures: std::collections::HashMap<usize, (usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8418,10 +8418,11 @@ fn union_of(mut runs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 ///
 /// A write of ours into title memory (a title copy step, a copy at its place) flushed every
 /// pending refresh of the submission and dropped every copy brought up to date ahead
-/// ([`Batch::title_written_at`]), though only those over the written bytes, or over another
-/// address that shows the same pages (`inplace::shown_elsewhere`), read anything it changes.
-/// With `1` only those are flushed and dropped; the others stay pending (done at the next
-/// flush, reading bytes this write did not change) and ahead. `verify`: done as before, and
+/// ([`Batch::title_written_at`]) and made every texture due again, though only those over the
+/// written bytes, or over another address that shows the same pages (`inplace::shown_elsewhere`),
+/// read anything it changes. With `1` only those are flushed, dropped and due again; the others
+/// stay pending (done at the next flush, reading bytes this write did not change), ahead and
+/// checked. `verify`: done as before, and
 /// for up to 16 of the refreshes that would have stayed pending (64 KiB or less) the title's
 /// bytes are kept before the write and compared after it: bytes that differ are counted (must
 /// be 0; the title's own threads writing meanwhile would count too).
@@ -8435,8 +8436,8 @@ fn narrow_writes() -> u8 {
 }
 
 /// [`narrow_writes`]'s counters since the start: writes looked at, refreshes left pending,
-/// copies kept ahead, refreshes compared, bytes that differed.
-static NARROW: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// copies kept ahead, refreshes compared, bytes that differed, textures kept checked.
+static NARROW: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// The title addresses `[at, at + len)` changes: itself and every other view of its pages.
 fn written_views(at: usize, len: usize) -> Vec<(usize, usize)> {
@@ -8929,10 +8930,10 @@ impl Batch {
         copied
     }
 
-    /// Whether `staging` is still to be refreshed in this submission (and
-    /// notes it refreshed).
-    fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    /// Whether `staging`, reading `(at, len)` of title memory, is still to be
+    /// refreshed in this submission (and notes it refreshed).
+    fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>, (at, len): (usize, usize)) -> bool {
+        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize, (at, at + len)).is_none()
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -8962,6 +8963,7 @@ impl Batch {
                 // Fox's skip goes whole, as before.
                 self.ahead.clear();
                 self.ahead_runs.clear();
+                self.textures.clear();
             }
         }
         if refresh_once() != Once::Off {
@@ -8980,7 +8982,6 @@ impl Batch {
                 entry.0 < entry.1
             });
         }
-        self.textures.clear();
         crate::chunks::wrote(at, len);
     }
 
@@ -9003,12 +9004,16 @@ impl Batch {
         self.ahead_runs.clear();
         NARROW[2].fetch_add(self.ahead.len() as u64, Relaxed);
         let _ = before;
+        // Textures already checked whose memory the write does not touch stay checked.
+        self.textures.retain(|_, &mut (from, to)| !meets(from, to));
+        NARROW[5].fetch_add(self.textures.len() as u64, Relaxed);
         if NARROW[0].load(Relaxed) % 4096 == 1 {
             tracing::info!(
-                "narrow writes (VICTORY_NARROW_WRITES=1), since the start: {} writes, {} refreshes left pending, {} copies kept ahead",
+                "narrow writes (VICTORY_NARROW_WRITES=1), since the start: {} writes, {} refreshes left pending, {} copies kept ahead, {} textures kept checked",
                 NARROW[0].load(Relaxed),
                 NARROW[1].load(Relaxed),
-                NARROW[2].load(Relaxed)
+                NARROW[2].load(Relaxed),
+                NARROW[5].load(Relaxed)
             );
         }
     }
@@ -9098,7 +9103,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                        if self.texture_due(staging, staging.memory()) {
                             due.push(staging.clone());
                         }
                     }
@@ -12135,28 +12140,43 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let mut batch = Batch::default();
         let (a, b) = (Arc::new([0u8; 16]), Arc::new([0u8; 16]));
         // The first list sampling each texture checks it ...
-        assert!(batch.texture_due(&a));
-        assert!(batch.texture_due(&b));
+        assert!(batch.texture_due(&a, (0, 0)));
+        assert!(batch.texture_due(&b, (0, 0)));
         // ... later lists of the same submission do not.
-        assert!(!batch.texture_due(&a));
-        assert!(!batch.texture_due(&a.clone()));
-        assert!(!batch.texture_due(&b));
+        assert!(!batch.texture_due(&a, (0, 0)));
+        assert!(!batch.texture_due(&a.clone(), (0, 0)));
+        assert!(!batch.texture_due(&b, (0, 0)));
     }
 
     #[test]
     fn title_writes_make_textures_due_again() {
         let mut batch = Batch::default();
         let a = Arc::new(1u32);
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
+        assert!(batch.texture_due(&a, (0, 0)));
+        assert!(!batch.texture_due(&a, (0, 0)));
         // A copy into title memory or work that may write it may have
         // changed the texture's memory.
         batch.title_written();
-        assert!(batch.texture_due(&a));
-        assert!(!batch.texture_due(&a));
+        assert!(batch.texture_due(&a, (0, 0)));
+        assert!(!batch.texture_due(&a, (0, 0)));
         // A fresh submission starts over.
         let mut next = Batch::default();
-        assert!(next.texture_due(&a));
+        assert!(next.texture_due(&a, (0, 0)));
+    }
+
+    #[test]
+    fn a_narrow_write_makes_due_again_only_the_textures_it_touches() {
+        let mut batch = Batch::default();
+        let (a, b) = (Arc::new(1u32), Arc::new(2u32));
+        assert!(batch.texture_due(&a, (0x1000, 0x100)));
+        assert!(batch.texture_due(&b, (0x2000, 0x100)));
+        // (`VICTORY_NARROW_WRITES=1`) A write over the end of `a` only.
+        batch.written_narrow(0x10f0, 0x20);
+        assert!(batch.texture_due(&a, (0x1000, 0x100)));
+        assert!(!batch.texture_due(&b, (0x2000, 0x100)));
+        // Touching is not overlapping.
+        batch.written_narrow(0x2100, 0x10);
+        assert!(!batch.texture_due(&b, (0x2000, 0x100)));
     }
 
     /// The hashing a submission does for textures in physical-page memory,
@@ -12178,7 +12198,7 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             let started = std::time::Instant::now();
             for _ in 0..LISTS {
                 for t in &textures {
-                    if !dedupe || batch.texture_due(t) {
+                    if !dedupe || batch.texture_due(t, (0, 0)) {
                         std::hint::black_box(blake3::hash(t));
                         hashed += 1;
                     }
