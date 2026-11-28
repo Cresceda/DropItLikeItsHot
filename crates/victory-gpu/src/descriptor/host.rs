@@ -5906,7 +5906,12 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // The copy is the 4 MiB window around it: 8 bytes past `start` must be
+        // off a 456-byte element of the window too (1 page in 57 is on one).
+        if (start % (4 << 20) + 8).is_multiple_of(456) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
