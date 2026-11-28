@@ -38,6 +38,9 @@ param(
     [ValidateRange(0, 3600)][int]$ListIdle = 0,
     # (#140) Threads translating list calls (VICTORY_THIN); 0 keeps this launcher's 4.
     [ValidateRange(0, 16)][int]$ThinThreads = 0,
+    # (#136) Presents that may still be waiting to be sent when a present returns (VICTORY_SUBMIT_FRAMES;
+    # 0: keep the default 1). 2: one more frame of latency, the title runs on while the frame before is sent.
+    [ValidateRange(0, 4)][int]$SubmitFrames = 0,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -205,6 +208,9 @@ if ($ListIdle -gt 0) {
 }
 if ($ThinThreads -gt 0) {
     $set.VICTORY_THIN_THREADS = "$ThinThreads"
+}
+if ($SubmitFrames -gt 0) {
+    $set.VICTORY_SUBMIT_FRAMES = "$SubmitFrames"
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
