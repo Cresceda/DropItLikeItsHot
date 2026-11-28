@@ -201,11 +201,18 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    // (#75) For the frame-rate line in every build.
+    #[cfg(windows)]
+    crate::framelog::add(crate::framelog::T::PaceUs, wait.min(limit).as_micros() as u64);
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        // (#75) The frame log's frame ends here, as its doc says (it was
+        // never called: `VICTORY_FRAME_LOG=1` printed nothing).
+        #[cfg(windows)]
+        crate::framelog::frame();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

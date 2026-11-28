@@ -225,6 +225,11 @@ pub enum T {
     CpuRelayUs,
     CpuStorageUs,
     CpuOursUs,
+    /// (#75) The title's events asked on fences not yet reached (and its
+    /// blocking fence waits), and the time from asking to the value being
+    /// reached, on every thread: the title waiting for our submissions.
+    FenceWaits,
+    FenceWaitUs,
     Count,
 }
 
