@@ -43,7 +43,8 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders;
-    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]).
+    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]); with
+    /// `VICTORY_COLOUR_FIRST=1`, a colour draw over a depth pass ([`colour_first`]).
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
@@ -180,7 +181,8 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input
-            || (compute_first() && is_compute(&shaders));
+            || (compute_first() && is_compute(&shaders))
+            || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         Pending {
@@ -337,6 +339,19 @@ fn compute_first() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_COMPUTE_FIRST").is_some_and(|v| v == "1");
         tracing::info!(on, "compute pipelines queued and waited for as passes over the screen (VICTORY_COMPUTE_FIRST)");
+        on
+    })
+}
+
+/// (#86) `VICTORY_COLOUR_FIRST=1`: colour draws over a depth pass ([`GraphicsState::over_depth`],
+/// a G-buffer pass after its depth prepass) are queued and waited for as passes over the
+/// screen are. One dropped while its pipeline is made leaves its object drawn in depth and
+/// black (signs, buildings, an ATM). Off by default: a first use can hold the frame.
+fn colour_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COLOUR_FIRST").is_some_and(|v| v == "1");
+        tracing::info!(on, "colour draws over a depth pass queued and waited for as passes over the screen (VICTORY_COLOUR_FIRST)");
         on
     })
 }

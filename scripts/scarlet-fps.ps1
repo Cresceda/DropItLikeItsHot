@@ -15,6 +15,8 @@ param(
     [switch]$RayTracing,
     # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
     [switch]$ComputeFirst,
+    # (#86) Colour draws over a depth pass (G-buffer after its prepass) waited for, not dropped to black.
+    [switch]$ColourFirst,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -147,6 +149,9 @@ if ($Tiled -and -not $NoTiled) {
 }
 if ($ComputeFirst) {
     $set.VICTORY_COMPUTE_FIRST = '1'
+}
+if ($ColourFirst) {
+    $set.VICTORY_COLOUR_FIRST = '1'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
