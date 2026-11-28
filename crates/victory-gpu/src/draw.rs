@@ -1835,7 +1835,65 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             "buffer views of the heap made ready for shaders that pick them by index"
         );
     }
+    // Once a second (#86: frame time grows over a session): what the pass
+    // asks to refresh, to tell in a run whether that grows. Watched copies
+    // copy only what was written of it at submission (`Shadow::update`),
+    // unwatched ones all of it; `covered_mb` is what the views themselves
+    // cover of the spans (the rest lies between them).
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let last = SECOND.load(Ordering::Relaxed);
+    if now >= last + 1000 && SECOND.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let asked: u64 = found.iter().map(|r| r.2 - r.1).sum();
+        let whole: u64 = found.iter().filter(|r| r.0.unwatched()).map(|r| r.2 - r.1).sum();
+        let kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
+        let mut views: Vec<_> = kept.ranges.ranges().map(|(s, a, e)| (std::sync::Arc::as_ptr(s) as usize, *a, *e)).collect();
+        drop(kept);
+        tracing::info!(
+            frame,
+            slots = slots.len(),
+            views = views.len(),
+            copies = spans.len(),
+            mb = bytes >> 20,
+            covered_mb = covered(&mut views) >> 20,
+            refreshes = found.len(),
+            refreshed_mb = asked >> 20,
+            unwatched_mb = whole >> 20,
+            ms = started.elapsed().as_millis(),
+            "buffer views of the heap this second: what the frame's pass asks to refresh"
+        );
+    }
     found
+}
+
+/// The bytes that `(copy, from, to)` ranges cover, each byte once.
+fn covered(ranges: &mut [(usize, u64, u64)]) -> u64 {
+    ranges.sort_unstable();
+    let mut sum = 0;
+    let mut at: Option<(usize, u64, u64)> = None;
+    for &(copy, from, to) in ranges.iter() {
+        match &mut at {
+            Some((c, _, end)) if *c == copy && from <= *end => *end = (*end).max(to),
+            _ => {
+                if let Some((_, a, e)) = at {
+                    sum += e - a;
+                }
+                at = Some((copy, from, to));
+            }
+        }
+    }
+    sum + at.map_or(0, |(_, a, e)| e - a)
+}
+
+#[cfg(test)]
+mod covered_tests {
+    /// Overlaps count once, gaps not at all, and copies apart.
+    #[test]
+    fn overlaps_once_gaps_not() {
+        let mut ranges = [(2, 0, 10), (1, 50, 60), (1, 0, 10), (1, 5, 20), (1, 20, 30), (2, 5, 8)];
+        assert_eq!(super::covered(&mut ranges), 30 + 10 + 10);
+        assert_eq!(super::covered(&mut []), 0);
+    }
 }
 
 impl State {
