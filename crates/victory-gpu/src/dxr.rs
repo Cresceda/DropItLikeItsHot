@@ -17,6 +17,9 @@
 //! (Part 3) In the same list, a top level from the last instances read whose
 //! bottom level is built, pointed at the host's bottom levels. Nothing
 //! traces it yet.
+//!
+//! (DXR-3, first part) The builder compiles the shadow ray query kernel
+//! ([`crate::dxr_trace::Shadows`]); the line says whether it could.
 
 use std::collections::HashMap;
 
@@ -167,7 +170,7 @@ impl Mirror {
         self.build();
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB; top level {} (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB; top level {}; ray query {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -188,6 +191,11 @@ impl Mirror {
             match self.builder.iter().flatten().find_map(|b| b.top.as_ref()) {
                 Some(t) => format!("{} instances, {} KiB", t.instances, t.bytes >> 10),
                 None => "none".into(),
+            },
+            match self.builder.iter().flatten().next().map(|b| &b.query) {
+                Some(Ok(_)) => "ready".into(),
+                Some(Err(e)) => format!("none ({e})"),
+                None => "none (no host builds)".into(),
             }
         );
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
