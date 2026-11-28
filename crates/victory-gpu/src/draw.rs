@@ -1568,7 +1568,20 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// the ones whose first page was not there (asked by the first page alone,
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// (#75) Passes over the textures picked by index since the last line that stopped at their
+/// budget of bytes or time with slots still due, and that found no room on the card.
+pub(crate) static HEAP_PASS_SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// (#75) Of [`DROPPED`]: those whose host pipeline was still being made, since the last line.
+pub(crate) static DROPPED_MAKING: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a draw or dispatch of `pipeline` not run on the host.
+fn note_dropped(pipeline: usize) {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+    if crate::pipeline::being_made(pipeline as This) {
+        DROPPED_MAKING.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -3778,6 +3791,7 @@ impl State {
         let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
+            HEAP_PASS_SHORT[1].fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
@@ -3885,6 +3899,7 @@ impl State {
         let mut served = true;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                HEAP_PASS_SHORT[0].fetch_add(1, Ordering::Relaxed);
                 served = false;
                 break;
             }
@@ -4356,7 +4371,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4420,10 +4435,15 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            let ran = self.ambient(list, p, role);
+            if role == crate::ambient::Role::Resolve {
+                crate::ambient::RESOLVES[usize::from(ran)].fetch_add(1, Ordering::Relaxed);
+            }
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
     }
 
@@ -4973,7 +4993,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5880,7 +5900,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5989,7 +6009,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

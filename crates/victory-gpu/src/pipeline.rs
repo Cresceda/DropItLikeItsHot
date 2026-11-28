@@ -487,6 +487,12 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
     make::ready(p)
 }
 
+/// (#75) Whether the host pipeline of `this` (or a variant of it) is still being made.
+#[cfg(windows)]
+pub(crate) fn being_made(this: This) -> bool {
+    !this.is_null() && make::being_made(&pipeline(this).host)
+}
+
 /// Pipelines made again for the formats bound at their draw, since the start.
 #[cfg(windows)]
 pub(crate) fn variants_made() -> u64 {
