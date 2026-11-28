@@ -6642,7 +6642,8 @@ fn not_watched_why(from: usize, to: usize) -> u8 {
 pub(crate) fn unwatched_line(frames: f64) {
     let counts = UNWATCHED.each_ref().map(|why| why.each_ref().map(|c| c.swap(0, Ordering::Relaxed)));
     if let Some(line) = unwatched_text(&counts, frames) {
-        tracing::info!("{line}");
+        // under the frame line's target, which the tester harness always keeps (this module's other lines are per buffer)
+        tracing::info!(target: "victory_gpu::host", "{line}");
     }
 }
 
