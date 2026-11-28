@@ -928,6 +928,15 @@ fn hang_state() -> String {
     )
 }
 
+/// A ray tracing tier as the log says it: "1.0", "1.1", or `None` for none (or one this build does not know).
+fn dxr_tier(tier: D3D12_RAYTRACING_TIER) -> Option<&'static str> {
+    match tier {
+        D3D12_RAYTRACING_TIER_1_0 => Some("1.0"),
+        D3D12_RAYTRACING_TIER_1_1 => Some("1.1"),
+        _ => None,
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1026,6 +1035,18 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // (#127 DXR-0) `VICTORY_DXR=1`: what ray tracing the card has, said once; nothing uses it yet.
+        if crate::switch::on("VICTORY_DXR") {
+            let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let tier = device.cast::<ID3D12Device5>().and_then(|d5| {
+                d5.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            });
+            match tier.map(|()| dxr_tier(o5.RaytracingTier)) {
+                Ok(Some(tier)) => tracing::info!("dxr tier {tier} (VICTORY_DXR=1)"),
+                Ok(None) => tracing::info!("dxr: not supported (tier {})", o5.RaytracingTier.0),
+                Err(e) => tracing::info!("dxr: not supported ({e})"),
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1107,6 +1128,15 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// (#127) The ray tracing tiers the log names.
+    #[test]
+    fn dxr_tiers_are_named() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_1_0), Some("1.0"));
+        assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_1_1), Some("1.1"));
+        assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_NOT_SUPPORTED), None);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
