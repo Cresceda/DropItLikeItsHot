@@ -54,6 +54,14 @@ static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// less `XMemFreePhysicalPages`): its own memory, as a console counts it.
 static TITLE_PAGES: AtomicUsize = AtomicUsize::new(0);
 
+/// (#139) `VICTORY_WATCH_TITLE_AT=1`, default off: write-watch reservations at
+/// an address the title chose, not only those at an address of ours.
+fn watch_title_at() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("VICTORY_WATCH_TITLE_AT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 fn title_used_is_process() -> bool {
     static PROCESS: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("VICTORY_TITLE_USED").is_ok_and(|v| v.trim() == "process"));
@@ -150,6 +158,10 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    } else if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 && watch_title_at() {
+        // (#139) A new reservation at an address the title chose: watched too, so its
+        // copies refresh only the written pages (a commit inside one keeps the reservation's).
+        kind |= MEM_WRITE_WATCH;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
