@@ -1972,7 +1972,9 @@ pub(crate) fn look_at_holes() {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
             let mut g = guards();
-            if g.held.remove(block) {
+            // (Looked at again under the lock: unmapped and known as a hole
+            // again since the look above, it is no filled one, #100.)
+            if uncommitted_end(block) <= block && g.held.remove(block) {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
