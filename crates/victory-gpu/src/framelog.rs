@@ -497,6 +497,7 @@ fn median(values: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// A frame's make-up as text (`f` may be a mean of frames).
+#[allow(clippy::format_in_format_args)] // the inner format! is its own item of the line
 fn text(f: &Frame, fia_max: f64) -> String {
     let t = |x: T| f.t[x as usize];
     let ms = |x: T| f.t[x as usize] / 1e3;

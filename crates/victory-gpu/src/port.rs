@@ -268,6 +268,7 @@ fn touches(at: usize, len: usize) -> bool {
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
+#[allow(dead_code)] // ported with VICTORY_PORT_CONSTANTS (59a643b9), no caller wired yet
 pub(crate) fn filled(src: usize, len: usize) {
     if touches(src, len) {
         STATS[9].fetch_add(1, Ordering::Relaxed);
@@ -276,6 +277,7 @@ pub(crate) fn filled(src: usize, len: usize) {
 }
 
 /// A title buffer copy was done on the CPU.
+#[allow(dead_code)] // ported with VICTORY_PORT_CONSTANTS (59a643b9), no caller wired yet
 pub(crate) fn copied(dst: usize, src: usize, len: usize) {
     if touches(dst, len) || touches(src, len) {
         STATS[11].fetch_add(1, Ordering::Relaxed);
@@ -326,7 +328,7 @@ mod tests {
         let low = |at: u64, len: u64| at.checked_add(len).is_some_and(|end| end <= LOW && len > 0);
         assert!(low(0x34e1_0000, 0xae0_0000));
         assert!(!low(0xffff_0000, 0x2_0000));
-        assert!(!low(0xe1c80_0000, 0x1000));
+        assert!(!low(0xe_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
     }
 

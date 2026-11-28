@@ -444,9 +444,8 @@ type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
     Wait(usize, u64),
-    /// A part of a submission to the queue (its address) waits for a memory
-    /// value.
-    Value(usize, crate::list::ValueWait),
+    /// A part of a submission to a queue waits for a memory value.
+    Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
     Run(usize, Vec<crate::list::Detached>, Vec<usize>),
@@ -483,7 +482,7 @@ impl Work for Job {
     fn ask(&self) -> Option<Ask> {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
-            Job::Value(_, wait) => Some(Ask::Value(*wait)),
+            Job::Value(wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
@@ -529,7 +528,7 @@ impl Work for Job {
             return true;
         }
         match self {
-            Job::Value(_, wait) => wait.met(),
+            Job::Value(wait) => wait.met(),
             _ => true,
         }
     }
@@ -560,14 +559,14 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (queue, count, lists, signals) = match self {
-            Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
-            Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
+        let (count, lists, signals) = match self {
+            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
+            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
-            Job::Value(_, wait) => {
+            Job::Value(wait) => {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
@@ -887,7 +886,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
-            jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
+            jobs.extend(waits.into_iter().map(Job::Value));
             jobs.push(Job::Run(queue, taken, order));
         }
     }

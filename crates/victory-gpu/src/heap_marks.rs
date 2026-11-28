@@ -65,6 +65,7 @@ static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// A step of the submission being prepared wrote, or may have written, title
 /// memory of a heap of descriptors: every submission prepared after it waits
 /// for a round begun after now.
+#[allow(dead_code)] // ported with VICTORY_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
 pub(crate) fn prep_wrote() {
     PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
@@ -100,12 +101,14 @@ const NO_MARK: usize = 5;
 pub(crate) const LATE_ROUNDS: usize = 6;
 
 /// The submitting thread waited `ns` for the heaps' records.
+#[allow(dead_code)] // ported with VICTORY_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
 pub(crate) fn heaps_waited(ns: u64) {
     STATS[HEAPS_NS].fetch_add(ns, Relaxed);
     STATS[HEAPS].fetch_add(1, Relaxed);
 }
 
 /// The frame line's, per frame.
+#[allow(dead_code)] // ported with VICTORY_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
 pub(crate) fn line(frames: f64) {
     let s: [f64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64);
     if !on() {

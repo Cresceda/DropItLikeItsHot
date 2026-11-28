@@ -245,11 +245,10 @@ fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
 }
 
 fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
-    let j = match JOURNAL.try_write() {
+    match JOURNAL.try_write() {
         Ok(j) => j,
         Err(_) => waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner())),
-    };
-    j
+    }
 }
 
 /// (Coder W, `VICTORY_CLEAN_STAMP`) Per 64 KiB block, the number of the last change of what
@@ -732,7 +731,7 @@ fn ask_early(every: std::time::Duration) {
                 idle = 0;
             }
             round += 1;
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 hot.retain(|_, n| {
                     *n /= 2;
                     *n > 0
@@ -989,6 +988,7 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
 
 /// From Neptune/our fps fork: the frame line of [`quiet_frames`] and [`view_known`], when
 /// either is on.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn ported_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     if quiet_frames() > 0 {
@@ -3848,6 +3848,7 @@ pub(crate) mod fine {
     }
 
     /// The line every five seconds (with diagnostics, either way).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn line() {
         static LINE_MS: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();

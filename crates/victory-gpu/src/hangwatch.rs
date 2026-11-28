@@ -158,6 +158,7 @@ pub fn seconds() -> u64 {
 
 /// Starts the watch (diagnostics builds, once; from the first frame:
 /// `crate::frame` calls it when the title begins a frame).
+#[allow(dead_code)] // `crate::frame` does not call it yet
 pub(crate) fn start() {
     #[cfg(all(windows, feature = "diagnostics"))]
     {
@@ -179,7 +180,7 @@ pub(crate) fn start() {
 
 /// Progress: frames begun, draws run on the host (the fox base counts no
 /// presents of its own outside the host).
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn progress() -> (u64, u64) {
     (crate::frame::current(), crate::draw::drawn())
 }

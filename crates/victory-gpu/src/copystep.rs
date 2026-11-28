@@ -236,8 +236,10 @@ pub(crate) fn flushed(kind: usize, at: std::time::Instant) {
 // why and, for "title memory read" by a refresh of another copy (a copy done on the card not
 // landed yet), by which copy wrote and which reads.
 
+#[cfg(feature = "diagnostics")]
 static WAITS: Mutex<Option<HashMap<(usize, String), (u64, u64)>>> = Mutex::new(None);
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn waited_for(why: usize, blame: Option<String>, at: std::time::Instant) {
     let ns = at.elapsed().as_nanos() as u64;
     let frames = {
@@ -278,14 +280,21 @@ pub(crate) fn waited_for(why: usize, blame: Option<String>, at: std::time::Insta
 // threads held up most (thread ids as on copystat's "thread N submitted" and "list calls by
 // thread" lines).
 
+#[cfg(feature = "diagnostics")]
 pub(crate) const T_FAULTS: usize = 0;
+#[cfg(feature = "diagnostics")]
 pub(crate) const T_GUARDS: usize = 1;
+#[cfg(feature = "diagnostics")]
 pub(crate) const T_OTHER_LOCKS: usize = 2;
+#[cfg(feature = "diagnostics")]
 const T_KINDS: usize = 3;
 
+#[cfg(feature = "diagnostics")]
 type ThreadNs = std::sync::Arc<[std::sync::atomic::AtomicU64; T_KINDS + 1]>;
+#[cfg(feature = "diagnostics")]
 static THREADS: Mutex<Vec<(u32, ThreadNs)>> = Mutex::new(Vec::new());
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     static MINE: ThreadNs = {
         let mine: ThreadNs = std::sync::Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)));
@@ -296,6 +305,7 @@ thread_local! {
     };
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn thread_ns(kind: usize, ns: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     // (In the fault handler too: a thread-local made once, then atomics.)
@@ -340,19 +350,24 @@ pub(crate) fn thread_ns(kind: usize, ns: u64) {
 // (Coder W, diagnostics) Who holds the guards' lock (`watch::guards`), by the code that took
 // it: count and ms held per frame. Printed with the per-thread line.
 
+#[cfg(feature = "diagnostics")]
 const HELD_SLOTS: usize = 128;
+#[cfg(feature = "diagnostics")]
 static HELD_AT: [std::sync::atomic::AtomicPtr<std::panic::Location<'static>>; HELD_SLOTS] =
     [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; HELD_SLOTS];
+#[cfg(feature = "diagnostics")]
 static HELD: [[std::sync::atomic::AtomicU64; 2]; HELD_SLOTS + 1] =
     [const { [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)] }; HELD_SLOTS + 1];
 
 /// (Coder W) `VICTORY_LOCK_HELD=1` (diagnostics, default off): the guards' lock is timed from
 /// take to release by the code that took it. Off: no clock read at each take.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn held_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOCK_HELD").is_some_and(|v| v == "1"))
 }
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn guards_held(at: &'static std::panic::Location<'static>, ns: u64) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
     let p = std::ptr::from_ref(at).cast_mut();
@@ -370,6 +385,7 @@ pub(crate) fn guards_held(at: &'static std::panic::Location<'static>, ns: u64) {
     HELD[slot][1].fetch_add(ns, Relaxed);
 }
 
+#[cfg(feature = "diagnostics")]
 fn held_line(frames: f64) {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let mut rows: Vec<(String, u64, u64)> = (0..=HELD_SLOTS)
@@ -395,14 +411,17 @@ fn held_line(frames: f64) {
 // (Coder W, diagnostics) The title's list calls by the call (`list::with_state`'s caller): count
 // and ms per frame, all recording threads. Line every 5 s.
 
+#[cfg(feature = "diagnostics")]
 static CALL_AT: [std::sync::atomic::AtomicPtr<std::panic::Location<'static>>; HELD_SLOTS] =
     [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; HELD_SLOTS];
+#[cfg(feature = "diagnostics")]
 static CALLS: [[std::sync::atomic::AtomicU64; 2]; HELD_SLOTS + 1] =
     [const { [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)] }; HELD_SLOTS + 1];
 
 /// (Coder W) `VICTORY_LIST_CALLS=1` (diagnostics, default off): list calls are timed (by
 /// call, by thread, copystat's recording lines) and `State::execute_indirect` / `State::bind`
 /// split in parts. Off: none of it reads a clock or a shared counter.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn list_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_CALLS").is_some_and(|v| v == "1"))
@@ -412,7 +431,7 @@ pub(crate) fn list_meter() -> bool {
 fn line_due(next: &std::sync::atomic::AtomicU64) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if TICK.fetch_add(1, Relaxed) % 4096 != 0 {
+    if !TICK.fetch_add(1, Relaxed).is_multiple_of(4096) {
         return false;
     }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -421,8 +440,10 @@ fn line_due(next: &std::sync::atomic::AtomicU64) -> bool {
     ms >= due && next.compare_exchange(due, ms + 5000, Relaxed, Relaxed).is_ok()
 }
 
+#[cfg(feature = "diagnostics")]
 static CALLS_DUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn list_call(at: &'static std::panic::Location<'static>, ns: u64) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
     let p = std::ptr::from_ref(at).cast_mut();
@@ -486,11 +507,15 @@ pub(crate) fn list_call(at: &'static std::panic::Location<'static>, ns: u64) {
 // arguments, tables), 5 ExecuteIndirect, 6 after (drew / written). Calls that return early are
 // counted in the parts they reached.
 
+#[cfg(feature = "diagnostics")]
 const EI_PARTS: usize = 7;
+#[cfg(feature = "diagnostics")]
 static EI: [std::sync::atomic::AtomicU64; EI_PARTS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; EI_PARTS + 1];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) struct EiSplit(Option<std::time::Instant>);
 
+#[cfg(feature = "diagnostics")]
 impl EiSplit {
     pub(crate) fn begin() -> Self {
         if !list_meter() {
@@ -507,6 +532,7 @@ impl EiSplit {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn ei_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let v: [u64; EI_PARTS + 1] = std::array::from_fn(|i| EI[i].swap(0, Relaxed));
@@ -521,12 +547,16 @@ fn ei_line(frames: f64) {
 // 0 refresh-once notes, 1 final chunks, 2 known clean (few), 3 the ask ahead, 4 refreshes on the
 // workers (waited for), 5 refreshes one by one here, 6 the asking's end. Line every 5 s.
 
+#[cfg(feature = "diagnostics")]
 const FL_PARTS: usize = 7;
 /// Per part ns; then flushes, refreshes in, refreshes left for 4/5, flushes that went wide.
+#[cfg(feature = "diagnostics")]
 static FL: [std::sync::atomic::AtomicU64; FL_PARTS + 4] = [const { std::sync::atomic::AtomicU64::new(0) }; FL_PARTS + 4];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) struct FlushSplit(std::time::Instant);
 
+#[cfg(feature = "diagnostics")]
 impl FlushSplit {
     pub(crate) fn begin(refreshes: usize) -> Self {
         use std::sync::atomic::Ordering::Relaxed;
@@ -577,11 +607,15 @@ impl FlushSplit {
 // 1 heaps, depth, root signature, 2 pipeline and the stages' root arguments, tables and views.
 // (Fox T) Part 2 split further: 2 pipeline, half places, picks; 3 tables; 4 memory by
 // address and user data; 5 root views; 6 twins written. The count is the last.
+#[cfg(feature = "diagnostics")]
 const BIND_PARTS: usize = 7;
+#[cfg(feature = "diagnostics")]
 static BIND: [std::sync::atomic::AtomicU64; BIND_PARTS + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; BIND_PARTS + 1];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) struct BindSplit(Option<std::time::Instant>);
 
+#[cfg(feature = "diagnostics")]
 impl BindSplit {
     pub(crate) fn begin() -> Self {
         if !list_meter() {
@@ -598,6 +632,7 @@ impl BindSplit {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 fn bind_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let v: [u64; BIND_PARTS + 1] = std::array::from_fn(|i| BIND[i].swap(0, Relaxed));
@@ -682,8 +717,10 @@ pub(crate) fn rsplit(kind: usize, at: std::time::Instant, bytes: usize) {
 
 // (Coder W, diagnostics, `VICTORY_REFRESH_STALE=1`) Refreshes the stale path answered: pages
 // in their ranges, stale pages looked at, pages taken. On the walks line.
+#[cfg(feature = "diagnostics")]
 static STALE_WALKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn stale_walked(range_pages: usize, looked: usize, taken: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     STALE_WALKED[0].fetch_add(1, Relaxed);
@@ -696,8 +733,10 @@ pub(crate) fn stale_walked(range_pages: usize, looked: usize, taken: usize) {
 // (Coder W, diagnostics) `Shadow::copy_stale` (REFRESH_STALE step 1): 64 KiB pages walked per
 // refresh, journal entries visited (written pages in the range), pages taken. Line every 5 s.
 
+#[cfg(feature = "diagnostics")]
 static WALKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(feature = "diagnostics")]
 pub(crate) fn walked(pages: usize, taken: usize, entries: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     WALKED[0].fetch_add(1, Relaxed);

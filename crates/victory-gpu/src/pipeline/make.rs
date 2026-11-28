@@ -50,12 +50,16 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// (Fox P) Which of the programs left out by name ([`FAMILIES`]) it is
     /// one of, made or not: for the per-frame counters.
+    #[cfg(feature = "diagnostics")]
     pub(crate) family: Option<usize>,
     /// (Fox P, diagnostics) When it was first queued, its draws and
     /// dispatches dropped since the last report, and whether the report
     /// already follows it ([`note_dropped`]).
+    #[cfg(feature = "diagnostics")]
     queued_at: OnceLock<Instant>,
+    #[cfg(feature = "diagnostics")]
     drops: AtomicU64,
+    #[cfg(feature = "diagnostics")]
     followed: AtomicBool,
     /// (fxceless a35c557) The formats its state declares for what a draw draws into
     /// (zeros without a graphics state), and the same shaders and state for other formats
@@ -178,9 +182,13 @@ impl Pending {
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         Pending {
+            #[cfg(feature = "diagnostics")]
             family,
+            #[cfg(feature = "diagnostics")]
             queued_at: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
             drops: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
             followed: AtomicBool::new(false),
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),

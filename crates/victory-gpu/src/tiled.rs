@@ -1425,9 +1425,7 @@ impl State {
         // lists that may still use them are done.
         if total > 0 && self.before.as_ref().is_none_or(|b| b.1 < total) {
             let size = total.next_power_of_two().max(16 << 20);
-            let Some(buf) = self.device_buffer(size) else {
-                return None;
-            };
+            let buf = self.device_buffer(size)?;
             crate::host::name(&buf, || "tiled image compare: bytes before".into());
             if let Some((old, _)) = self.before.replace((buf, size)) {
                 self.graveyard.push((self.done_value + 1, old));

@@ -102,6 +102,7 @@ pub(crate) enum Why {
 }
 
 const WHY: usize = 12;
+#[cfg(any(test, feature = "diagnostics"))]
 const WHY_NAMES: [&str; WHY] = [
     "not 2D",
     "array or cube",
