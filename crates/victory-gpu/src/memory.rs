@@ -717,7 +717,15 @@ impl Memory {
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         if let Some(dxr) = self.dxr.as_mut() {
-            dxr.note(&words[(address as usize & !15).saturating_sub(from) / 8..], self.frame);
+            // What the CPU sees there: the card's unpacking and builds are not in it.
+            let read = |at: u64| {
+                let mut w = [0u32; 28];
+                crate::texture::committed(at as *const u8, 112).then(|| {
+                    crate::host::copy_mapped(w.as_mut_ptr().cast(), at as *const u8, 112, false);
+                    w
+                })
+            };
+            dxr.note(&words[(address as usize & !15).saturating_sub(from) / 8..], self.frame, read);
         }
         let mut seen = std::collections::HashSet::new();
         for &word in words {
