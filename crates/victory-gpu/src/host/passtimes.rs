@@ -413,7 +413,7 @@ pub(crate) fn line(frames: f64) {
     let us = |(n, t): (u64, u64)| if n == 0 { 0.0 } else { t as f64 / per_ms * 1000.0 / n as f64 };
     let gap_all: u64 = sums.gaps.iter().map(|g| g.1).sum();
     tracing::info!(
-        "pass times, between the timed commands per frame: {:.1} ms in {:.0} gaps (under 5 us: {:.1} ms in {:.0}; 5-20 us: {:.1} ms in {:.0};          20-100 us: {:.1} ms in {:.0}; 100 us and more: {:.1} ms in {:.0}); after the last one up to the close {:.1} ms;          a stamp's own cost (back to back, nothing between): pair {:.2} us, gap {:.2} us, so about {:.1} ms of the gaps are the meter's",
+        "pass times, between the timed commands per frame: {:.1} ms in {:.0} gaps (under 5 us: {:.1} ms in {:.0}; 5-20 us: {:.1} ms in {:.0}; 20-100 us: {:.1} ms in {:.0}; 100 us and more: {:.1} ms in {:.0}); after the last one up to the close {:.1} ms; a stamp's own cost (back to back, nothing between): pair {:.2} us, gap {:.2} us, so about {:.1} ms of the gaps are the meter's",
         ms(gap_all),
         sums.gaps.iter().map(|g| g.0).sum::<u64>() as f64 / frames,
         ms(sums.gaps[0].1),

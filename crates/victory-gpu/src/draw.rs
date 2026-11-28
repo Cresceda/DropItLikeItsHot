@@ -1062,7 +1062,7 @@ pub(crate) fn cross_frame_line(frames: f64) {
         let v: [u64; 6] = std::array::from_fn(|i| NAMED[i].swap(0, Ordering::Relaxed));
         let f = frames.max(1.0);
         tracing::info!(
-            "new tables' slots built vs named by the program per frame (VICTORY_LIST_CALLS): without picked slots {:.0} tables, {:.0} slots built, {:.0} named ({:.1} %);              with slots picked by a root constant {:.0} tables, {:.0} built, {:.0} named",
+            "new tables' slots built vs named by the program per frame (VICTORY_LIST_CALLS): without picked slots {:.0} tables, {:.0} slots built, {:.0} named ({:.1} %); with slots picked by a root constant {:.0} tables, {:.0} built, {:.0} named",
             v[0] as f64 / f,
             v[1] as f64 / f,
             v[2] as f64 / f,
@@ -1079,7 +1079,7 @@ pub(crate) fn cross_frame_line(frames: f64) {
     let f = frames.max(1.0);
     let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
     tracing::info!(
-        "new tables against the frame before (VICTORY_LIST_CALLS) per frame: {:.0} tables, {:.0} slots; the same records as a table of the frame before          {:.0} ({:.1} %, slots {:.1} %); the same views (whatever their records) {:.0} ({:.1} %, slots {:.1} %); at the same address with as many slots {:.0} ({:.1} %)",
+        "new tables against the frame before (VICTORY_LIST_CALLS) per frame: {:.0} tables, {:.0} slots; the same records as a table of the frame before {:.0} ({:.1} %, slots {:.1} %); the same views (whatever their records) {:.0} ({:.1} %, slots {:.1} %); at the same address with as many slots {:.0} ({:.1} %)",
         v[0] as f64 / f,
         v[1] as f64 / f,
         v[2] as f64 / f,
@@ -6633,7 +6633,7 @@ fn note_half_views(pipeline: &str, shader: &str, places: &[(u8, u32)]) {
         pipeline,
         shader,
         places = ?places,
-        "a shader moves 16-bit halves as unsigned integers through these table places (root parameter, dword):          16-bit float views there are shown as their unsigned twin (VICTORY_HALF_VIEWS=0: off, needs a re-warmed shader cache)"
+        "a shader moves 16-bit halves as unsigned integers through these table places (root parameter, dword): 16-bit float views there are shown as their unsigned twin (VICTORY_HALF_VIEWS=0: off, needs a re-warmed shader cache)"
     );
 }
 

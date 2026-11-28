@@ -183,7 +183,7 @@ pub(super) fn line(frames: f64) {
         let t: [u64; 9] = std::array::from_fn(|i| TOP[i].swap(0, Ordering::Relaxed));
         let f = frames.max(1.0);
         tracing::info!(
-            "list steps by 64 KiB page per frame (VICTORY_PREPARE_SHAPE): {:.0} steps, the pieces' largest page chains hold {:.0} ({:.1} %);              the most refreshed copy of each submission (last: {:#x}+{:#x}): {:.0} refresh steps over {:.0} distinct pages and {:.0} distinct ranges,              {:.0} repeating a range refreshed earlier in the submission with no title write between, {:.1} MB asked",
+            "list steps by 64 KiB page per frame (VICTORY_PREPARE_SHAPE): {:.0} steps, the pieces' largest page chains hold {:.0} ({:.1} %); the most refreshed copy of each submission (last: {:#x}+{:#x}): {:.0} refresh steps over {:.0} distinct pages and {:.0} distinct ranges, {:.0} repeating a range refreshed earlier in the submission with no title write between, {:.1} MB asked",
             t[5] as f64 / f,
             t[6] as f64 / f,
             100.0 * t[6] as f64 / t[5].max(1) as f64,

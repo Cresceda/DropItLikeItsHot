@@ -363,7 +363,7 @@ pub(super) fn reads(runs: &[&HostList]) {
     all.sort_by_key(|(_, e)| std::cmp::Reverse(e.0));
     for (((r, rn), (w, wn)), (n, a, b)) in all.into_iter().take(12) {
         tracing::warn!(
-            "up-copy check: {n} refreshes of {r:#x}+{rn:#x} read title memory that flights in the air may write through              {w:#x}+{wn:#x} (the last at {a:#x}..{b:#x})"
+            "up-copy check: {n} refreshes of {r:#x}+{rn:#x} read title memory that flights in the air may write through {w:#x}+{wn:#x} (the last at {a:#x}..{b:#x})"
         );
     }
 }
