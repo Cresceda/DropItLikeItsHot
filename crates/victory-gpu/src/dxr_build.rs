@@ -18,7 +18,7 @@ pub(crate) struct Blas {
 /// What the list reads while it runs (scratch, vertex upload): drop it after the list's fence.
 pub(crate) type Pending = [ID3D12Resource; 2];
 
-fn buffer(device: &ID3D12Device5, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn buffer(device: &ID3D12Device5, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
     let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -28,8 +28,8 @@ fn buffer(device: &ID3D12Device5, heap: D3D12_HEAP_TYPE, bytes: u64, state: D3D1
         MipLevels: 1,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        // Upload heaps take no UAV flag; the build writes result and scratch as UAVs.
-        Flags: if heap == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_FLAG_NONE } else { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS },
+        // Upload and readback heaps take no UAV flag; the build writes result and scratch as UAVs.
+        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
@@ -116,7 +116,7 @@ pub(crate) fn build_tlas(
 }
 
 /// An upload buffer holding `data`, written once before the list runs.
-fn upload<T: Copy>(device: &ID3D12Device5, data: &[T]) -> windows::core::Result<ID3D12Resource> {
+pub(crate) fn upload<T: Copy>(device: &ID3D12Device5, data: &[T]) -> windows::core::Result<ID3D12Resource> {
     let size = size_of_val(data);
     let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, size as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
     // SAFETY: a mapped upload buffer of `size` bytes.
@@ -187,6 +187,8 @@ pub(crate) struct Builder {
     pub(crate) built: std::collections::HashMap<u64, Blas>,
     /// The last top level built, kept until the next replaces it.
     pub(crate) top: Option<Tlas>,
+    /// The shadow ray query kernel (DXR-3), or why there is none; nothing dispatches it yet.
+    pub(crate) query: Result<crate::dxr_trace::Shadows, String>,
 }
 
 impl Builder {
@@ -202,7 +204,8 @@ impl Builder {
                 let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None })
+                let query = crate::dxr_trace::Shadows::new(&device);
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None, query })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
