@@ -13,6 +13,8 @@ param(
     [switch]$Hooks,
     [switch]$ProbeRays,
     [switch]$RayTracing,
+    # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
+    [switch]$ComputeFirst,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -142,6 +144,9 @@ if ($Tiled -and -not $NoTiled) {
     $set.VICTORY_TILED = '1'
     $set.VICTORY_TILED_MB = '4096'
     $set.VICTORY_TILED_MIN_KB = '1024'
+}
+if ($ComputeFirst) {
+    $set.VICTORY_COMPUTE_FIRST = '1'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
