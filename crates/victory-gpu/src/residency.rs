@@ -83,11 +83,22 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
 /// (reusing existing free ranges in already-committed pool blocks stays open
 /// whenever `admit_texture_pass` is true).
 pub(crate) fn allow_staging_growth(bake: bool) -> bool {
+    #[cfg(test)]
+    if GROWTH_IN_TEST.get() {
+        return true;
+    }
     let now = crate::host::coarse_ms();
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Growth allowed on this thread, whatever commit the PC has free: a test
+    /// of what is done with it is no test of the PC (#98).
+    pub(crate) static GROWTH_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn limited_host_ram() -> bool {
