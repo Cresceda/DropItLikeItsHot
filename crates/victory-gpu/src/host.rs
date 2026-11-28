@@ -10213,6 +10213,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22); {cut:.2} indirect draws a frame had their last instances cut (2^26 vertex instances at most: far trees and crowds)"
         );
         crate::shadow::exact_line(frames);
+        crate::shadow::unwatched_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
