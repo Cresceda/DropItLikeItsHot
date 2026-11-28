@@ -41,6 +41,9 @@ param(
     # (#136) Presents that may still be waiting to be sent when a present returns (VICTORY_SUBMIT_FRAMES;
     # 0: keep the default 1). 2: one more frame of latency, the title runs on while the frame before is sent.
     [ValidateRange(0, 4)][int]$SubmitFrames = 0,
+    # (#139) Write-watch title memory reserved at an address the title chose (VICTORY_WATCH_TITLE_AT), so its
+    # copies refresh only the written pages instead of whole each frame.
+    [switch]$WatchTitleAt,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -211,6 +214,9 @@ if ($ThinThreads -gt 0) {
 }
 if ($SubmitFrames -gt 0) {
     $set.VICTORY_SUBMIT_FRAMES = "$SubmitFrames"
+}
+if ($WatchTitleAt) {
+    $set.VICTORY_WATCH_TITLE_AT = '1'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
