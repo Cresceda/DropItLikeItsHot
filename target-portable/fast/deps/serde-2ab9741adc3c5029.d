@@ -1,0 +1,14 @@
+C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\deps\serde-2ab9741adc3c5029.d: C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\lib.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\integer128.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\mod.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\de.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\ser.rs C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\build\serde-f8bcb2f77bbcc447\out/private.rs
+
+C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\deps\libserde-2ab9741adc3c5029.rlib: C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\lib.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\integer128.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\mod.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\de.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\ser.rs C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\build\serde-f8bcb2f77bbcc447\out/private.rs
+
+C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\deps\libserde-2ab9741adc3c5029.rmeta: C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\lib.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\integer128.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\mod.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\de.rs C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\ser.rs C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\build\serde-f8bcb2f77bbcc447\out/private.rs
+
+C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\lib.rs:
+C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\integer128.rs:
+C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\mod.rs:
+C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\de.rs:
+C:\Users\xmask\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde-1.0.229\src\private\ser.rs:
+C:\Users\xmask\.gemini\antigravity\scratch\scarlet-fps\target-portable\fast\build\serde-f8bcb2f77bbcc447\out/private.rs:
+
+# env-dep:OUT_DIR=C:\\Users\\xmask\\.gemini\\antigravity\\scratch\\scarlet-fps\\target-portable\\fast\\build\\serde-f8bcb2f77bbcc447\\out
