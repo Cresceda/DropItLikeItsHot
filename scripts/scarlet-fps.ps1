@@ -21,6 +21,10 @@ param(
     [switch]$ParkUnmapped,
     # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
     [switch]$NarrowWrites,
+    # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
+    [switch]$BackAll,
+    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
+    [switch]$NoPort,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -162,6 +166,13 @@ if ($ParkUnmapped) {
 }
 if ($NarrowWrites) {
     $set.VICTORY_NARROW_WRITES = '1'
+}
+if ($BackAll) {
+    $set.Remove('VICTORY_GPU_BACK_MAX_KB')
+    $set.VICTORY_WC_NO_BACK = '0'
+}
+if ($NoPort) {
+    $set.VICTORY_PORT_CONSTANTS = '0'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
