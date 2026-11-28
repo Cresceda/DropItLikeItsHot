@@ -286,6 +286,75 @@ pub fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The triangles under a structure's root, for a host acceleration
+/// structure built from them: what [`triangle_list`] found.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TriangleList {
+    /// Each triangle's vertices as [`triangle_vertices`] gives them: the one
+    /// neither barycentric weighs, I's, J's (the input triangle's order).
+    pub vertices: Vec<[[f32; 3]; 3]>,
+    /// For each triangle, the pointer that names it (its node, the kind its
+    /// index in the node), which is what a program's walk knows a hit by,
+    /// and its id byte from the node's dword at byte 60.
+    pub ids: Vec<(u32, u8)>,
+    /// Pointers not followed: instances, procedural primitives, and nodes
+    /// `read` did not give.
+    pub skipped: usize,
+    /// The walk stopped after `limit` nodes: the list is only a part.
+    pub truncated: bool,
+}
+
+/// Every triangle a ray could reach from `root`, a node pointer counted
+/// from the structure at byte address `structure` (as a program using the
+/// 64-bit form adds `structure >> 3` to it): box nodes lead to the
+/// children their box test can return (not a missing one or a box switched
+/// off), a triangle node gives the one triangle the pointer names. `read`
+/// gives the first 28 dwords at a byte address, `None` where it has none.
+/// Each pointer is taken once, so a cycle or a shared subtree ends there;
+/// at most `limit` nodes are read.
+pub fn triangle_list(
+    structure: u64,
+    root: u32,
+    limit: usize,
+    mut read: impl FnMut(u64) -> Option<[u32; 28]>,
+) -> TriangleList {
+    let mut out = TriangleList::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(pointer) = stack.pop() {
+        if !seen.insert(pointer) {
+            continue;
+        }
+        if seen.len() > limit {
+            out.truncated = true;
+            break;
+        }
+        let k = kind(pointer.into());
+        let address = structure.wrapping_add(node_address(0, 0, pointer.into()));
+        let Some(words) = (k <= 5).then(|| read(address)).flatten() else {
+            out.skipped += 1;
+            continue;
+        };
+        if k >= 4 {
+            let bounds = if k == 4 {
+                boxes16(&words)
+            } else {
+                boxes32(&words)
+            };
+            // Last child first onto the stack, so the walk goes in child order.
+            for (child, b) in children(&words).into_iter().zip(bounds).rev() {
+                if child != NONE && !b[0].is_nan() {
+                    stack.push(child);
+                }
+            }
+        } else {
+            out.vertices.push(triangle_vertices(&words, k));
+            out.ids.push((pointer, (words[15] >> (8 * k)) as u8));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -706,5 +775,208 @@ pub(crate) mod tests {
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");
             }
         }
+    }
+
+    /// Title memory for [`triangle_list`]: `words` from byte `structure`.
+    fn reader(structure: u64, words: &[u32]) -> impl Fn(u64) -> Option<[u32; 28]> + '_ {
+        move |address| {
+            let at = usize::try_from(address.checked_sub(structure)? / 4).ok()?;
+            (at < words.len())
+                .then(|| std::array::from_fn(|k| words.get(at + k).copied().unwrap_or(0)))
+        }
+    }
+
+    /// Puts `node` at 64-byte slot `slot` (a 32-bit box node takes two).
+    fn place(words: &mut Vec<u32>, slot: u32, node: [u32; 28]) {
+        let at = 16 * slot as usize;
+        if words.len() < at + 28 {
+            words.resize(at + 28, 0);
+        }
+        words[at..at + 28].copy_from_slice(&node);
+    }
+
+    /// The pointer of slot `slot` with `kind`.
+    fn at(slot: u32, kind: u32) -> u32 {
+        slot << 3 | kind
+    }
+
+    /// A box around `points`, a little wider.
+    fn around(points: &[[f32; 3]]) -> [f32; 6] {
+        let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+        for p in points {
+            for a in 0..3 {
+                b[a] = b[a].min(p[a] - 0.25);
+                b[3 + a] = b[3 + a].max(p[a] + 0.25);
+            }
+        }
+        b
+    }
+
+    /// The closest hit as a program's walk finds it with [`intersect`]: a
+    /// stack, children nearest first, the hit distance `numerator /
+    /// denominator`. Its distance and the pointer of its triangle.
+    fn walked(
+        read: &impl Fn(u64) -> Option<[u32; 28]>,
+        structure: u64,
+        root: u32,
+        ray: &Ray,
+    ) -> Option<(f32, u32)> {
+        let mut best: Option<(f32, u32)> = None;
+        let mut stack = vec![root];
+        while let Some(pointer) = stack.pop() {
+            let k = kind(pointer.into());
+            let words = read(structure + node_address(0, 0, pointer.into())).expect("a node");
+            let r = intersect(&words, k, ray, true);
+            if k == 4 || k == 5 {
+                stack.extend(r.into_iter().rev().filter(|&c| c != NONE));
+            } else {
+                let [t, det, ..] = r.map(f32::from_bits);
+                if t != f32::INFINITY && best.is_none_or(|(d, _)| t / det < d) {
+                    best = Some((t / det, pointer));
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn every_triangle_of_the_list_tested_finds_the_walks_closest_hit() {
+        let structure = 0x12_3456_7800u64;
+        let quad = [
+            [-4.0, -2.0, 5.0],
+            [-4.0, 2.0, 5.0],
+            [-1.0, -2.0, 5.0],
+            [-1.0, 2.0, 5.0],
+        ];
+        let single = [[-5.0, -3.0, 8.0], [-5.0, 3.0, 8.0], [0.0, 0.0, 8.0]];
+        let hidden = [[-5.0, -3.0, 1.0], [-5.0, 3.0, 1.0], [6.0, 0.0, 1.0]];
+        let five = [
+            [-3.0, -1.0, 6.0],
+            [-1.0, 2.0, 6.5],
+            [1.0, -1.0, 6.0],
+            [3.0, 2.0, 6.5],
+            [5.0, -1.0, 7.0],
+        ];
+        let full = triangles(&five, 9 | 2 << 8 | 4 << 16 | 9 << 24);
+        let tri = |k: u32| around(&triangle_vertices(&full, k));
+        // Slots: 0-1 the root, 2 a 16-bit box, 3 a pair as the title's
+        // builder stores it, 4 one triangle, 5 one under a box switched
+        // off, 6 a full node, 7-8 its box, 9 a procedural primitive.
+        let mut w = Vec::new();
+        place(
+            &mut w,
+            0,
+            box32(
+                [at(2, 4), at(7, 5), at(9, 7), NONE],
+                [
+                    around(&[&quad[..], &single].concat()),
+                    around(&five),
+                    around(&hidden),
+                    [f32::NAN; 6],
+                ],
+            ),
+        );
+        place(
+            &mut w,
+            2,
+            box16(
+                [at(3, 0), at(3, 1), at(4, 0), at(5, 0)],
+                [
+                    around(&quad[..3]),
+                    around(&quad[1..]),
+                    around(&single),
+                    [f32::NAN, 0.0, 0.0, 9.0, 9.0, 9.0],
+                ],
+            ),
+        );
+        place(&mut w, 3, triangles(&quad, 9 | 0x80 | (1 | 2 << 2) << 8));
+        place(&mut w, 4, triangles(&single, 9));
+        place(&mut w, 5, triangles(&hidden, 9));
+        place(&mut w, 6, full);
+        place(
+            &mut w,
+            7,
+            box32(
+                [at(6, 0), at(6, 1), at(6, 2), at(6, 3)],
+                [tri(0), tri(1), tri(2), tri(3)],
+            ),
+        );
+        place(&mut w, 9, triangles(&hidden, 9));
+        let read = reader(structure, &w);
+        let list = triangle_list(structure, at(0, 5), 100, &read);
+        assert_eq!(
+            (list.vertices.len(), list.skipped, list.truncated),
+            (7, 1, false)
+        );
+        assert_eq!(
+            list.ids[..3],
+            [(at(3, 0), 0x89), (at(3, 1), 9), (at(4, 0), 9)]
+        );
+        assert_eq!(
+            list.ids[3..].iter().map(|i| i.1).collect::<Vec<_>>(),
+            [9, 2, 4, 9]
+        );
+        assert!(!list.vertices.contains(&[hidden[0], hidden[1], hidden[2]]));
+
+        let mut rays = Vec::new();
+        for i in 0..17 {
+            for j in 0..9 {
+                let (x, y) = (-5.9 + 0.7 * i as f32, -2.9 + 0.7 * j as f32);
+                rays.push(Ray::new([x, y, 0.0], [0.0, 0.0, 1.0], 1000.0));
+                rays.push(Ray::new([x, y, 20.0], [0.03, -0.02, -1.0], 1000.0));
+            }
+        }
+        // Away from everything.
+        rays.push(Ray::new([0.0; 3], [0.0, 0.0, -1.0], 1000.0));
+        let mut hits = 0;
+        for ray in &rays {
+            let want = walked(&read, structure, at(0, 5), ray);
+            // Every triangle's hit; the closest, and the walk's among those
+            // at its distance (a ray through a shared edge hits both).
+            let found: Vec<(f32, u32)> = list
+                .vertices
+                .iter()
+                .zip(&list.ids)
+                .filter_map(|(v, id)| {
+                    let [t, det, ..] = triangle(v, ray);
+                    (t != f32::INFINITY).then_some((t / det, id.0))
+                })
+                .collect();
+            let best = found.iter().map(|h| h.0).min_by(f32::total_cmp);
+            assert_eq!(
+                best.map(f32::to_bits),
+                want.map(|h| h.0.to_bits()),
+                "{ray:?}"
+            );
+            if let Some(hit) = want {
+                hits += 1;
+                assert!(found.contains(&hit), "{ray:?}: {hit:?} of {found:?}");
+            }
+        }
+        assert!(hits > 100 && hits < rays.len(), "{hits} of {}", rays.len());
+    }
+
+    #[test]
+    fn a_cycle_an_instance_and_a_node_past_memory_end_the_walk_there() {
+        let structure = 0x40_0000u64;
+        let big = [-9.0, -9.0, -9.0, 9.0, 9.0, 9.0];
+        let mut w = Vec::new();
+        // The root names itself, a triangle, an instance, a node past memory.
+        place(
+            &mut w,
+            0,
+            box32([at(0, 5), at(2, 0), at(3, 6), at(100, 0)], [big; 4]),
+        );
+        place(
+            &mut w,
+            2,
+            triangles(&[[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]], 9),
+        );
+        place(&mut w, 3, triangles(&[[0.0; 3]; 3], 9));
+        let list = triangle_list(structure, at(0, 5), 100, reader(structure, &w));
+        assert_eq!(list.ids, [(at(2, 0), 9)]);
+        assert_eq!((list.skipped, list.truncated), (2, false));
+        let cut = triangle_list(structure, at(0, 5), 1, reader(structure, &w));
+        assert_eq!((cut.vertices.len(), cut.truncated), (0, true));
     }
 }
