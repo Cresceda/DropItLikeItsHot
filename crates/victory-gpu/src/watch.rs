@@ -6276,10 +6276,16 @@ mod many_askers_tests {
                             unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
-                            super::title_memory_unmapping(to, PAGE);
-                            unsafe {
+                            {
+                                // As the runtime unmaps: in a change. An asking that looked
+                                // while the view was going would find no placeholder there
+                                // yet, and note the block a hole it must look at ever after
+                                // (#100).
+                                let _changing = super::title_memory_remapping();
+                                super::title_memory_unmapping(to, PAGE);
                                 let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: to as *mut _ };
-                                assert_ne!(UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER), 0);
+                                // SAFETY: the view mapped above.
+                                assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) }, 0);
                             }
                             let _ = again;
                         }
@@ -6305,8 +6311,33 @@ mod many_askers_tests {
         assert!(by_bits.into_inner() > 0, "the bits answered none");
         // All unmapped: known whole, and nothing but holes.
         writes(at, end, true).expect("a view");
-        assert!(super::published(at, end));
+        assert!(super::published(at, end), "not published: {}", why_not_published(at, BLOCKS));
         super::title_memory_unmapping(at, BLOCKS * PAGE);
+    }
+
+    /// What is known of each block of `[at, at + blocks)` that its bit does
+    /// not answer for, for the last check above (#100).
+    fn why_not_published(at: usize, blocks: usize) -> String {
+        let g = super::guards();
+        let first = at / PAGE;
+        (first..first + blocks)
+            .filter(|&b| !super::PUBLISHED.all(b, b + 1) || super::BESIDE.any(b, b + 1))
+            .map(|b| {
+                format!(
+                    "[block {} beside {} clean {} absent {} held {} protected {} foreign {} uncommitted {} placeholder {}]",
+                    b - first,
+                    super::BESIDE.any(b, b + 1),
+                    g.clean.contains(b),
+                    g.absent.contains(b),
+                    g.held.contains(b),
+                    g.protected.contains(b),
+                    g.foreign.contains(&b),
+                    super::uncommitted_end(b) > b,
+                    super::placeholder(b),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// A block's bit goes with everything that makes it the title's to write,
