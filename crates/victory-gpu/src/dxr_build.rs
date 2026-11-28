@@ -51,15 +51,7 @@ pub(crate) fn build_blas(
     let too_many = || windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
     let triangles = u32::try_from(vertices.len()).map_err(|_| too_many())?;
     let vertex_count = triangles.checked_mul(3).ok_or_else(too_many)?;
-    let vertex_bytes = size_of_val(vertices) as u64;
-    let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, vertex_bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
-    // SAFETY: a mapped upload buffer of `vertex_bytes`; written once, before the list runs.
-    unsafe {
-        let mut at = std::ptr::null_mut();
-        upload.Map(0, None, Some(&mut at))?;
-        std::ptr::copy_nonoverlapping(vertices.as_ptr().cast::<u8>(), at.cast::<u8>(), vertex_bytes as usize);
-        upload.Unmap(0, None);
-    }
+    let upload = upload(device, vertices)?;
     let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
@@ -86,9 +78,67 @@ pub(crate) fn build_blas(
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const geometry },
     };
+    let (result, address, bytes, scratch) = record(device, list, &inputs)?;
+    Ok(Some((Blas { result, address, bytes, triangles }, [scratch, upload])))
+}
+
+/// A built top level: `instances` over the host's bottom levels.
+pub(crate) struct Tlas {
+    pub(crate) result: ID3D12Resource,
+    pub(crate) address: u64,
+    pub(crate) bytes: u64,
+    pub(crate) instances: u32,
+}
+
+/// Records the build of a top level from instance descriptions (64 bytes
+/// each, bottom levels already the host's addresses), then a UAV barrier.
+/// None: `Ok(None)`.
+pub(crate) fn build_tlas(
+    device: &ID3D12Device5,
+    list: &ID3D12GraphicsCommandList4,
+    descs: &[[u64; 8]],
+) -> windows::core::Result<Option<(Tlas, Pending)>> {
+    if descs.is_empty() {
+        return Ok(None);
+    }
+    let instances = u32::try_from(descs.len()).map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
+    let upload = upload(device, descs)?;
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: instances,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        // SAFETY: a live buffer (committed: 16-byte aligned as the descriptions need).
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: unsafe { upload.GetGPUVirtualAddress() } },
+    };
+    let (result, address, bytes, scratch) = record(device, list, &inputs)?;
+    Ok(Some((Tlas { result, address, bytes, instances }, [scratch, upload])))
+}
+
+/// An upload buffer holding `data`, written once before the list runs.
+fn upload<T: Copy>(device: &ID3D12Device5, data: &[T]) -> windows::core::Result<ID3D12Resource> {
+    let size = size_of_val(data);
+    let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, size as u64, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+    // SAFETY: a mapped upload buffer of `size` bytes.
+    unsafe {
+        let mut at = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut at))?;
+        std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), at.cast::<u8>(), size);
+        upload.Unmap(0, None);
+    }
+    Ok(upload)
+}
+
+/// Sizes, makes the result and scratch, and records the build of `inputs`
+/// and a UAV barrier on the result: (result, its address, its size, scratch).
+fn record(
+    device: &ID3D12Device5,
+    list: &ID3D12GraphicsCommandList4,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+) -> windows::core::Result<(ID3D12Resource, u64, u64, ID3D12Resource)> {
     let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: `inputs` points at `geometry`, alive for the call.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut sizes) };
+    // SAFETY: `inputs` and what it points at are alive for the call.
+    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut sizes) };
     let align = |n: u64| n.next_multiple_of(u64::from(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT));
     let bytes = align(sizes.ResultDataMaxSizeInBytes);
     if bytes == 0 {
@@ -100,12 +150,13 @@ pub(crate) fn build_blas(
     let (address, scratch_address) = unsafe { (result.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress()) };
     let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
         DestAccelerationStructureData: address,
-        Inputs: inputs,
+        Inputs: *inputs,
         SourceAccelerationStructureData: 0,
         ScratchAccelerationStructureData: scratch_address,
     };
-    // SAFETY: an open list; the buffers outlive its run via `Blas` and `Pending`;
-    // the barrier borrows `result` (transmute_copy: no reference taken, none dropped).
+    // SAFETY: an open list; the buffers outlive its run via the caller's
+    // structure and `Pending`; the barrier borrows `result` (transmute_copy:
+    // no reference taken, none dropped).
     unsafe {
         list.BuildRaytracingAccelerationStructure(&build, None);
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -118,11 +169,11 @@ pub(crate) fn build_blas(
             },
         }]);
     }
-    Ok(Some((Blas { result, address, bytes, triangles }, [scratch, upload])))
+    Ok((result, address, bytes, scratch))
 }
 
-/// Bottom levels built on a direct queue of their own: nothing of the title's
-/// waits on them yet (no top level, nothing traced).
+/// Bottom levels, and a top level over them, built on a direct queue of
+/// their own: nothing of the title's waits on them yet (nothing traced).
 pub(crate) struct Builder {
     device: ID3D12Device5,
     queue: ID3D12CommandQueue,
@@ -134,6 +185,8 @@ pub(crate) struct Builder {
     pending: Vec<Pending>,
     /// The built ones by the title's address.
     pub(crate) built: std::collections::HashMap<u64, Blas>,
+    /// The last top level built, kept until the next replaces it.
+    pub(crate) top: Option<Tlas>,
 }
 
 impl Builder {
@@ -149,15 +202,21 @@ impl Builder {
                 let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default() })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
     }
 
-    /// Builds each `(address, triangles)` in one list. `None` while the last
-    /// run is still on the card (try again later); else `(built, failed)`.
-    pub(crate) fn build<'a>(&mut self, lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>) -> Option<(u64, u64)> {
+    /// Builds each `(address, triangles)` in one list, then (with
+    /// `instances`) a top level of those whose bottom level is built, named
+    /// by the host's address. `None` while the last run is still on the card
+    /// (try again later); else `(built, failed)`.
+    pub(crate) fn build<'a>(
+        &mut self,
+        lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>,
+        instances: &[crate::dxr::Instance],
+    ) -> Option<(u64, u64)> {
         // SAFETY: a live fence.
         if unsafe { self.fence.GetCompletedValue() } < self.signalled {
             return None;
@@ -180,6 +239,17 @@ impl Builder {
                 Err(_) => failed += 1,
             }
         }
+        // After the bottom levels' barriers, so it reads them built.
+        let descs: Vec<[u64; 8]> = instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect();
+        let mut top_ok = true;
+        match build_tlas(&self.device, &self.list, &descs) {
+            Ok(Some((top, pending))) => {
+                self.top = Some(top);
+                self.pending.push(pending);
+            }
+            Ok(None) => {}
+            Err(_) => top_ok = false,
+        }
         // SAFETY: an open list; `pending` keeps what it reads until the fence passes.
         let run = unsafe {
             self.list.Close().map(|()| {
@@ -192,6 +262,10 @@ impl Builder {
         if !matches!(run, Ok(Ok(()))) {
             failed += built;
             built = 0;
+            top_ok = false;
+        }
+        if !top_ok {
+            self.top = None;
         }
         Some((built, failed))
     }
@@ -276,11 +350,18 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])]), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[]), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
-        assert_eq!(b.build([(0x1_0000_0200, one)]), Some((1, 0)));
+        assert!(b.top.is_none());
+        // A top level of two instances over built ones (one new in the same list), one over none.
+        let i = |bottom| crate::dxr::Instance { transform: [0.0; 12], id: 0, mask: 0xFF, contribution: 0, flags: 0, bottom };
+        let named = [i(0x1_0000_0000), i(0x1_0000_0200), i(0x1_0000_0100)];
+        assert_eq!(b.build([(0x1_0000_0200, one)], &named), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        let top = b.top.as_ref().unwrap();
+        assert_eq!(top.instances, 2);
+        assert!(top.address != 0 && top.bytes > 0 && top.bytes % 256 == 0);
         // SAFETY: a live device.
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.built.len(), 2);

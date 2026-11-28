@@ -13,6 +13,10 @@
 //!
 //! (Part 2c) With each line, those listed since are built on the card
 //! ([`crate::dxr_build::Builder`]) and their vertices dropped.
+//!
+//! (Part 3) In the same list, a top level from the last instances read whose
+//! bottom level is built, pointed at the host's bottom levels. Nothing
+//! traces it yet.
 
 use std::collections::HashMap;
 
@@ -33,6 +37,21 @@ pub(crate) struct Instance {
     pub(crate) contribution: u32,
     pub(crate) flags: u8,
     pub(crate) bottom: u64,
+}
+
+impl Instance {
+    /// The description as `instances` reads it, naming `bottom` instead.
+    pub(crate) fn desc(&self, bottom: u64) -> [u64; 8] {
+        let mut w = [0u64; 8];
+        for (i, t) in self.transform.iter().enumerate() {
+            w[i / 2] |= u64::from(t.to_bits()) << (32 * (i % 2));
+        }
+        let a = self.id & 0xFF_FFFF | u32::from(self.mask) << 24;
+        let b = self.contribution & 0xFF_FFFF | u32::from(self.flags) << 24;
+        w[6] = u64::from(a) | u64::from(b) << 32;
+        w[7] = bottom;
+        w
+    }
 }
 
 /// What `memory.rs` takes for a structure's address: 256-byte aligned, in
@@ -89,6 +108,10 @@ pub(crate) struct Mirror {
     builder: Option<Option<crate::dxr_build::Builder>>,
     built: u64,
     failed: u64,
+    /// The instances of the last read, for the next top level; gone once built.
+    // shortcut: one read's instances (a title may write several top levels a
+    // frame); keep them by top level when tracing needs the right one.
+    last: Vec<Instance>,
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -113,6 +136,7 @@ impl Mirror {
     pub(crate) fn note(&mut self, words: &[u64], frame: u64, mut read: impl FnMut(u64) -> Option<[u32; 28]>) {
         let found = instances(words);
         self.tops += 1;
+        self.last.clone_from(&found);
         self.instances += found.len() as u64;
         let mut named = std::collections::HashSet::new();
         for i in &found {
@@ -143,7 +167,7 @@ impl Mirror {
         self.build();
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB; top level {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -160,22 +184,28 @@ impl Mirror {
             self.built,
             self.failed,
             self.builder.iter().flatten().map(|b| b.built.len()).sum::<usize>(),
-            self.builder.iter().flatten().map(|b| b.bytes()).sum::<u64>() >> 10
+            self.builder.iter().flatten().map(|b| b.bytes()).sum::<u64>() >> 10,
+            match self.builder.iter().flatten().find_map(|b| b.top.as_ref()) {
+                Some(t) => format!("{} instances, {} KiB", t.instances, t.bytes >> 10),
+                None => "none".into(),
+            }
         );
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
         (self.built, self.failed) = (0, 0);
     }
 
-    /// Builds the lists that still have vertices, unless the last run is on the card.
+    /// Builds the lists that still have vertices and a top level of the last
+    /// instances, unless the last run is on the card.
     fn build(&mut self) {
-        if self.lists.values().all(|l| l.vertices.is_empty()) {
+        if self.last.is_empty() && self.lists.values().all(|l| l.vertices.is_empty()) {
             return;
         }
         let builder = self.builder.get_or_insert_with(|| crate::host::host().and_then(|h| crate::dxr_build::Builder::new(&h.device)));
         let Some(builder) = builder.as_mut() else { return };
         let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
-        if let Some((built, failed)) = builder.build(ready) {
+        if let Some((built, failed)) = builder.build(ready, &self.last) {
+            self.last.clear();
             self.built += built;
             self.failed += failed;
             // Failed ones are not tried again; their count says so.
@@ -206,6 +236,15 @@ mod tests {
         assert_eq!(i.transform, [1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         assert_eq!((i.id, i.mask, i.contribution, i.flags, i.bottom), (0x12_3456, 0xAB, 7, 4, 0x1_2345_6700));
         assert_eq!(found[1].bottom, 0x2_0000_0000);
+    }
+
+    #[test]
+    fn a_description_reads_back_as_written() {
+        let words = record(0x12_3456, 0xAB, 4, 0x1_2345_6700);
+        let i = instances(&words)[0];
+        assert_eq!(i.desc(i.bottom), words);
+        assert_eq!(i.desc(0xDEAD_0000)[..7], words[..7]);
+        assert_eq!(i.desc(0xDEAD_0000)[7], 0xDEAD_0000);
     }
 
     #[test]
@@ -280,6 +319,9 @@ mod tests {
         if m.builder.as_ref().is_some_and(Option::is_some) && m.failed == 0 {
             assert_eq!(m.built, 1);
             assert!(m.lists[&0x1_0000_0000].vertices.is_empty());
+            // The top level names the one built of the two instances.
+            assert_eq!(m.builder.as_ref().unwrap().as_ref().unwrap().top.as_ref().map(|t| t.instances), Some(1));
+            assert!(m.last.is_empty());
             m.build();
             assert_eq!(m.built, 1);
         }
