@@ -389,6 +389,13 @@ pub(crate) fn stands_in(this: This) -> bool {
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// (#75) Ways to a black shadow, since the last line: depth targets the title
+/// named that were not bound (no depth view recorded there, or no host copy),
+/// depth clears skipped for the same, shader views of textures the host
+/// refuses (left null: they read 0).
+pub(crate) static SHADOW_PATHS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Whether the title asked for both depth and unordered access for `this`.
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {

@@ -4497,6 +4497,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if !allowed || DEPTH_FORMATS.iter().any(|&(typed, _)| typed == own) {
         if unordered {
             crate::resource::DEPTH_UNORDERED[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            crate::resource::SHADOW_PATHS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         once!(
             unordered,
