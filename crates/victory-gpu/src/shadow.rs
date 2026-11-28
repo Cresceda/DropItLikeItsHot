@@ -50,6 +50,8 @@ pub(crate) struct Shadow {
     ranged: Mutex<[(usize, usize, u64); 2]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// (#139) Why not, once it is not ([`not_watched_why`]).
+    unwatched_why: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -3576,6 +3578,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
+            unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
             clean: Mutex::new((0, 0, 0)),
             stale: Mutex::new(None),
@@ -4521,7 +4524,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.not_watched(from, to);
         } else if filter {
             crate::knownwrites::count(crate::knownwrites::F_OFFERED, 1);
             crate::knownwrites::not_filtered(crate::knownwrites::NOT_WATCHED);
@@ -4531,10 +4534,28 @@ impl Shadow {
         crate::lockmeter::whole(from, to);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        self.copy_whole(from, to);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
+    }
+
+    /// The memory turned out not to be write-watched: noted, and why.
+    fn not_watched(&self, from: usize, to: usize) {
+        if self.watched.swap(NOT_WATCHED, Ordering::Relaxed) != NOT_WATCHED {
+            self.unwatched_why.store(not_watched_why(from, to), Ordering::Relaxed);
+        }
+    }
+
+    /// [`Shadow::copy`] of a copy not write-watched, counted for [`unwatched_line`].
+    fn copy_whole(&self, from: usize, to: usize) -> usize {
+        let started = std::time::Instant::now();
+        let bytes = self.copy(from, to);
+        let counts = &UNWATCHED[usize::from(self.unwatched_why.load(Ordering::Relaxed)).min(3)];
+        counts[0].fetch_add(1, Ordering::Relaxed);
+        counts[1].fetch_add(bytes as u64, Ordering::Relaxed);
+        counts[2].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        bytes
     }
 
     /// (Coder J, `VICTORY_KNOWN_WRITES=1`) [`Shadow::update_free`] of a
@@ -4646,9 +4667,9 @@ impl Shadow {
                 }
                 None => {
                     // Not watched (any more): this run whole, the next refresh the usual way.
-                    self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                    self.not_watched(a, b);
                     crate::lockmeter::whole(a, b);
-                    bytes += self.copy(a, b);
+                    bytes += self.copy_whole(a, b);
                 }
             }
         }
@@ -6589,6 +6610,88 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
+}
+
+/// (#139) Since the last frame-rate line, whole copies of copies not
+/// write-watched, by [`not_watched_why`]: how many, bytes, nanoseconds.
+static UNWATCHED: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+
+/// Why title memory at `[from, to)` is not write-watched, as Windows tells it
+/// now (`crate::watch::writes` found the kernel refused and the range no view):
+/// 0 the title's image (code, static data), 1 private memory allocated without
+/// the watch (at an address the title chose, or not by the title), 2 a range
+/// across allocations (the kernel answers for one), 3 else (the query failed).
+fn not_watched_why(from: usize, to: usize) -> u8 {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let query = |at: usize| {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        (unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } != 0).then_some(info)
+    };
+    match (query(from), query(to.max(from + 1) - 1)) {
+        (Some(first), Some(last)) if first.AllocationBase != last.AllocationBase => 2,
+        (Some(first), Some(_)) if first.Type == MEM_IMAGE => 0,
+        (Some(first), Some(_)) if first.Type == MEM_PRIVATE => 1,
+        _ => 3,
+    }
+}
+
+/// With the frame line (#139): whole copies of copies not write-watched, per
+/// frame over `frames`, by why. Nothing while there are none.
+pub(crate) fn unwatched_line(frames: f64) {
+    let counts = UNWATCHED.each_ref().map(|why| why.each_ref().map(|c| c.swap(0, Ordering::Relaxed)));
+    if let Some(line) = unwatched_text(&counts, frames) {
+        tracing::info!("{line}");
+    }
+}
+
+/// [`unwatched_line`]'s text; `None` with no copy.
+fn unwatched_text(counts: &[[u64; 3]; 4], frames: f64) -> Option<String> {
+    let per = |c: [u64; 3]| (c[0] as f64 / frames, c[1] as f64 / (1 << 20) as f64 / frames, c[2] as f64 / 1e6 / frames);
+    let all = counts.iter().fold([0; 3], |sum, c| std::array::from_fn(|i| sum[i] + c[i]));
+    if all[0] == 0 {
+        return None;
+    }
+    let (n, mb, ms) = per(all);
+    let why: Vec<String> = ["title image", "private memory allocated without the watch", "across allocations", "else"]
+        .iter()
+        .zip(counts)
+        .map(|(name, &c)| {
+            let (n, mb, ms) = per(c);
+            format!("{name} {n:.1} ({mb:.2} MB, {ms:.2} ms)")
+        })
+        .collect();
+    Some(format!(
+        "unwatched copies per frame: {n:.1} refreshed whole, {mb:.2} MB, {ms:.2} ms (VICTORY_UNWATCHED_FRAMES refreshes them every so many frames); by why not watched: {}",
+        why.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod unwatched_tests {
+    /// Per frame, summed over the reasons; nothing without a copy.
+    #[test]
+    fn per_frame_by_why() {
+        assert_eq!(super::unwatched_text(&[[0; 3]; 4], 2.0), None);
+        let counts = [[2, 2 << 20, 4_000_000], [0; 3], [0; 3], [4, 6 << 20, 2_000_000]];
+        assert_eq!(
+            super::unwatched_text(&counts, 2.0).unwrap(),
+            "unwatched copies per frame: 3.0 refreshed whole, 4.00 MB, 3.00 ms (VICTORY_UNWATCHED_FRAMES refreshes them every so many frames); \
+             by why not watched: title image 1.0 (1.00 MB, 2.00 ms), private memory allocated without the watch 0.0 (0.00 MB, 0.00 ms), \
+             across allocations 0.0 (0.00 MB, 0.00 ms), else 2.0 (3.00 MB, 1.00 ms)"
+        );
+    }
+
+    /// Our own heap is private memory; a function of ours is in the image.
+    #[test]
+    fn why_by_memory() {
+        let heap = vec![0u8; 1 << 20];
+        let at = heap.as_ptr() as usize;
+        assert_eq!(super::not_watched_why(at, at + heap.len()), 1);
+        let code = per_frame_by_why as fn() as usize;
+        assert_eq!(super::not_watched_why(code, code + 16), 0);
+    }
 }
 
 /// Copies of single views' bytes made since the start.
