@@ -1394,7 +1394,7 @@ fn card_split_line(frames: f64) {
     let f = frames.max(1.0);
     let ms = |i: usize| v[i] as f64 / 1e6 / f;
     tracing::info!(
-        "copies in the card's memory per frame, the submitting thread: {:.0} calls, {:.0} copies with changes, {:.0} ranges;          gathered {:.2} ms, twins made {:.2}, bytes taken {:.2}, sends and hash passes recorded {:.2}, compare planned and recorded {:.2}",
+        "copies in the card's memory per frame, the submitting thread: {:.0} calls, {:.0} copies with changes, {:.0} ranges; gathered {:.2} ms, twins made {:.2}, bytes taken {:.2}, sends and hash passes recorded {:.2}, compare planned and recorded {:.2}",
         v[6] as f64 / f,
         v[7] as f64 / f,
         v[8] as f64 / f,
@@ -4041,7 +4041,7 @@ fn late_line(frames: f64) {
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
+                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when fetched again",
                 t[0],
                 t[1],
                 t[2],
@@ -4052,7 +4052,7 @@ fn late_line(frames: f64) {
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out              of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
+            "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out of what shaders wrote; {:.2} copies into textures out of what shaders wrote",
             t[0],
             t[1] / 1024.0,
             t[2],
@@ -10367,13 +10367,13 @@ impl Meter {
                     u8::from(std::env::var_os("VICTORY_MAPPED_CHECK").is_some_and(|v| v == "1"))
                 );
                 tracing::info!(
-                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view                      from title memory (fxceless 19a45d1; skipped before); {} pipelines made again for the render target formats bound                      at their draw (VICTORY_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's                      minimum level (ResourceMinLODClamp)",
+                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view from title memory (fxceless 19a45d1; skipped before); {} pipelines made again for the render target formats bound at their draw (VICTORY_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's minimum level (ResourceMinLODClamp)",
                     crate::texture::ALIAS_AFTER_UPLOAD.load(Ordering::Relaxed),
                     crate::pipeline::variants_made(),
                     crate::tiles::KEPT_MIN_LOD.load(Ordering::Relaxed)
                 );
                 tracing::info!(
-                    "since the start: {} table slots made with the unsigned twin of a 16-bit float buffer view, for shaders that move halves                      as integers (the face programs; VICTORY_HALF_VIEWS=0: off)",
+                    "since the start: {} table slots made with the unsigned twin of a 16-bit float buffer view, for shaders that move halves as integers (the face programs; VICTORY_HALF_VIEWS=0: off)",
                     crate::draw::HALF_VIEWS_SHOWN.load(Ordering::Relaxed)
                 );
             }
@@ -10403,7 +10403,7 @@ impl Meter {
                 let [kept, dropped, slots, uploaded] =
                     [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
                 tracing::info!(
-                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
+                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped); {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({}) (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
                     bytes >> 20,
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
