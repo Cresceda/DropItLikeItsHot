@@ -417,6 +417,20 @@ fn page_faults() -> u64 {
     u64::from(c.PageFaultCount)
 }
 
+/// Hard page faults so far: disk reads to resolve page faults, of the
+/// whole PC (Windows counts no hard faults per process).
+fn hard_faults() -> u64 {
+    use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemPerformanceInformation};
+    // SYSTEM_PERFORMANCE_INFORMATION is undocumented: four 8-byte counts,
+    // then u32s; PageReadIoCount ("Memory\Page Reads/sec") is the 22nd u32.
+    // The buffer is larger than any Windows' structure.
+    let mut info = [0u32; 256];
+    let mut len = 0u32;
+    // SAFETY: a buffer of the size given and a valid out pointer.
+    let status = unsafe { NtQuerySystemInformation(SystemPerformanceInformation, info.as_mut_ptr().cast(), size_of_val(&info) as u32, &mut len) };
+    if status < 0 { 0 } else { u64::from(info[21]) }
+}
+
 /// The PC's free physical memory, in MiB.
 fn free_mb() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -442,8 +456,7 @@ const S_STAGING_REUSED: usize = 8;
 const S_STAGING_MADE: usize = 9;
 /// Not a total: the free memory then.
 const S_FREE_MB: usize = 10;
-/// (`crate::faults`) Hard faults, as last read (up to 250 ms old).
-#[allow(dead_code)]
+/// Hard faults of the whole PC ([`hard_faults`]).
 const S_HARD_FAULTS: usize = 11;
 
 fn sample() -> [u64; S] {
@@ -457,13 +470,13 @@ fn sample() -> [u64; S] {
         page_faults(),
         crate::draw::drawn(),
         // (Not fed in the fox base yet: pipelines made / loaded, staging
-        // reused / made, hard faults.)
+        // reused / made.)
         0,
         0,
         0,
         0,
         free_mb(),
-        0,
+        hard_faults(),
     ]
 }
 
@@ -520,7 +533,7 @@ fn text(f: &Frame, fia_max: f64) -> String {
          still), {:.0} uploads, staging {:.0} made {:.0} reused | remapping: {:.0} calls {:.1} ms ({:.1} waiting for \
          readers, {:.1} in our notes of it); cpu view {:.0} calls {:.0} pages {:.1} ms | frame thread streaming: mapping {:.1} ms in {:.0} calls ({:.0} on \
          other threads), {:.0} not-complete polls {:.1} ms, enqueue blocked {:.1} ms, batches outstanding {:.0} | pipelines: {:.0} made, {:.0} loaded, {:.1} ms waited | disk: {:.0} reads {:.1} MB {:.1} worker ms | \
-         faults: {:.0} page, {:.0} guard{} | process: {:.0} user {:.0} kernel ms | pacing, all threads {:.1} ms | {:.0} \
+         faults: {:.0} page, {:.0} hard (whole PC), {:.0} guard{} | process: {:.0} user {:.0} kernel ms | pacing, all threads {:.1} ms | {:.0} \
          draws | {:.0} MB free | found on a slow core: the render thread {:.0} of {:.0} looks, the submit thread {:.0} of {:.0}, recording threads {:.0} of {:.0} | {}",
         f.us / 1e3,
         (s(S_THREAD_USER) + s(S_THREAD_KERNEL)) / 1e3,
@@ -579,6 +592,7 @@ fn text(f: &Frame, fia_max: f64) -> String {
         t(T::DiskBytes) / 1e6,
         ms(T::DiskUs),
         s(S_PAGE_FAULTS),
+        s(S_HARD_FAULTS),
         t(T::GuardFaults),
         String::new(),
         s(S_PROCESS_USER) / 1e3,
@@ -684,6 +698,7 @@ fn per_second() {
         frames: u64,
         fia_max: u64,
         fia_last: u64,
+        hard: u64,
     }
     static SECOND: Mutex<Option<Second>> = Mutex::new(None);
     let totals: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
@@ -695,6 +710,7 @@ fn per_second() {
             frames: 0,
             fia_max: 0,
             fia_last: totals[T::FramesInAir as usize],
+            hard: hard_faults(),
         });
         return;
     };
@@ -707,8 +723,15 @@ fn per_second() {
     }
     let frames = s.frames.max(1) as f64;
     let per: [f64; N] = std::array::from_fn(|i| totals[i].wrapping_sub(s.totals[i]) as i64 as f64 / frames);
-    tracing::info!("per frame over the last {:.1} s ({} frames): {}", s.since.elapsed().as_secs_f64(), s.frames, inside_text(&|x| per[x as usize], s.fia_max as f64));
-    *s = Second { since: std::time::Instant::now(), totals, frames: 0, fia_max: 0, fia_last: fia };
+    let hard = hard_faults();
+    tracing::info!(
+        "per frame over the last {:.1} s ({} frames): {} | hard faults {:.1} (whole PC)",
+        s.since.elapsed().as_secs_f64(),
+        s.frames,
+        inside_text(&|x| per[x as usize], s.fia_max as f64),
+        hard.wrapping_sub(s.hard) as f64 / frames
+    );
+    *s = Second { since: std::time::Instant::now(), totals, frames: 0, fia_max: 0, fia_last: fia, hard };
 }
 
 /// A frame ends. In the fox base this is called from `crate::frame` when
@@ -798,6 +821,11 @@ mod tests {
         assert!(out[2].starts_with("long frame 3 at 3.0 s: 400 ms |"), "{}", out[2]);
         assert!(out[2].contains("in the present call 40.0 "), "{}", out[2]);
         assert!(out[2].contains(" 400 uploads"), "{}", out[2]);
+    }
+
+    #[test]
+    fn the_pc_has_had_hard_faults_since_it_started() {
+        assert!(hard_faults() > 0);
     }
 
     #[test]
