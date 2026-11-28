@@ -17,6 +17,8 @@ param(
     [switch]$ComputeFirst,
     # (#86) Colour draws over a depth pass (G-buffer after its prepass) waited for, not dropped to black.
     [switch]$ColourFirst,
+    # (#86) A texture slot whose memory stays unmapped leaves the per-pass queue until it is mapped.
+    [switch]$ParkUnmapped,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -152,6 +154,9 @@ if ($ComputeFirst) {
 }
 if ($ColourFirst) {
     $set.VICTORY_COLOUR_FIRST = '1'
+}
+if ($ParkUnmapped) {
+    $set.VICTORY_PARK_UNMAPPED = '1'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')

@@ -1160,6 +1160,29 @@ pub(crate) fn queue_marks_line(frames: f64) {
     );
 }
 
+/// `VICTORY_PARK_UNMAPPED=1` (default off): a slot whose texture's memory
+/// was found unmapped [`PARK_LOOKS`] looks in a row leaves the texture
+/// queue until that memory is mapped ([`TextureQueue::away`]). Each pass
+/// walks the whole queue, and such slots (views of textures streamed out,
+/// or never streamed in) were kept and looked at every few seconds for the
+/// rest of the run, so the walk grew over a session (issue #86). Off by
+/// default: memory mapped with nothing to tell of it
+/// ([`remapped`]), or told while no pass took the ranges for long, would
+/// leave such a texture missing until its slot is written again.
+fn park_unmapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARK_UNMAPPED").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_PARK_UNMAPPED`) Looks in a row that found a slot's memory
+/// unmapped before it leaves the queue: by then it waits the longest
+/// between looks (`most`, 16-256 frames), some seconds.
+const PARK_LOOKS: u8 = 8;
+
+/// (`VICTORY_PARK_UNMAPPED`) Slots that left the texture queue so, since
+/// the start.
+pub(crate) static PARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1332,6 +1355,25 @@ impl TextureQueue {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
         }
+    }
+
+    /// Slot `index`'s memory is not mapped: as [`TextureQueue::later`],
+    /// but with `park` one found so [`PARK_LOOKS`] times in a row leaves
+    /// the queue, and is put back by the mapping of its memory
+    /// ([`HostHeap::texture_slots_remapped`]) or a write of the slot.
+    /// Returns whether it left. (With nothing of it uploaded in part, only
+    /// this adds to `looks`, after a write's 0 or a recheck's 1.)
+    fn away(&mut self, index: u32, write: u64, frame: u64, most: u64, park: bool) -> bool {
+        let parked = park
+            && self
+                .same(index, write)
+                .is_some_and(|w| w.mapped == 0 && w.looks >= PARK_LOOKS + u8::from(w.checked.2 != 0));
+        if parked {
+            self.take_out(index);
+        } else {
+            self.later(index, write, frame, most);
+        }
+        parked
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -2224,6 +2266,30 @@ impl HostHeap {
     pub(crate) fn texture_slot_later(&self, index: u32, write: u64, frame: u64, most: u64) {
         let mut textures = self.queue();
         textures.later(index, write, frame, most);
+    }
+
+    /// Title slot `index`'s memory is not mapped: see
+    /// [`TextureQueue::away`]. Only a slot in the spans leaves, as the
+    /// mapping finds only those: `spanned` says only "may" (a view a draw
+    /// made that clashes with others is left out of `placed`), so `placed`
+    /// itself is asked.
+    pub(crate) fn texture_slot_away(&self, index: u32, write: u64, frame: u64, most: u64) {
+        let in_spans = || {
+            self.spanned.0.get(index as usize / 64).is_some_and(|w| {
+                w.load(std::sync::atomic::Ordering::Acquire) & (1u64 << (index % 64)) != 0
+            }) && self.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.contains_key(&index)
+        };
+        let park = park_unmapped() && in_spans();
+        if self.queue().away(index, write, frame, most, park) {
+            let n = PARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    parked_so_far = n,
+                    slot = index,
+                    "a texture slot whose memory stays unmapped leaves the queue until it is mapped (VICTORY_PARK_UNMAPPED=1)"
+                );
+            }
+        }
     }
 
     /// See [`TextureQueue::hold`].
@@ -6013,6 +6079,38 @@ mod tests {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// (`VICTORY_PARK_UNMAPPED`) A slot whose memory stays unmapped leaves
+    /// the queue after [`PARK_LOOKS`] looks, and only then, and only with
+    /// parking on; a mapping of its memory puts it back.
+    #[test]
+    fn slots_whose_memory_stays_unmapped_leave_the_queue_when_parked() {
+        let mut q = TextureQueue::default();
+        q.written(3, 1, 0, false);
+        q.written(4, 1, 0, false);
+        let write = |q: &TextureQueue, index: u32| q.slots[&index].write;
+        let (w3, w4) = (write(&q, 3), write(&q, 4));
+        for _ in 0..PARK_LOOKS {
+            assert!(!q.away(3, w3, 1, 4, true));
+            assert!(!q.away(4, w4, 1, 4, false));
+        }
+        // Without parking: kept, as `later` keeps it.
+        assert!(!q.away(4, w4, 1, 4, false) && q.slots.contains_key(&4));
+        // A stale write number does nothing.
+        assert!(!q.away(3, w3 + 100, 1, 4, true) && q.slots.contains_key(&3));
+        assert!(q.away(3, w3, 1, 4, true) && !q.slots.contains_key(&3));
+        // Its memory mapped: due again from the next frame.
+        q.changed(3, 50, 51);
+        assert!(!q.due(50, 100).iter().any(|d| d.0 == 3));
+        assert!(q.due(51, 100).iter().any(|d| d.0 == 3));
+        // One rechecked (looks 1) needs as many unmapped looks.
+        let w3 = write(&q, 3);
+        q.recheck(3, w3, 60, (0x1000, 0x1000), 7, 0, 55);
+        for _ in 0..PARK_LOOKS {
+            assert!(!q.away(3, w3, 60, 4, true));
+        }
+        assert!(q.away(3, w3, 60, 4, true));
     }
 
     /// Slots held back for lack of room on the card are not handed out
