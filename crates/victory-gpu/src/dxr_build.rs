@@ -1,6 +1,6 @@
 //! (#127 DXR-2, second part) The host build of one bottom-level structure
 //! from a title's triangle list (`victory_shader::bvh::triangle_list`).
-//! Nothing calls it from the game path yet.
+//! [`Builder`]: the game path's (`VICTORY_DXR=1`) builds, on a queue of their own.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -121,6 +121,87 @@ pub(crate) fn build_blas(
     Ok(Some((Blas { result, address, bytes, triangles }, [scratch, upload])))
 }
 
+/// Bottom levels built on a direct queue of their own: nothing of the title's
+/// waits on them yet (no top level, nothing traced).
+pub(crate) struct Builder {
+    device: ID3D12Device5,
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList4,
+    fence: ID3D12Fence,
+    /// The last value signalled, and what that run still reads.
+    signalled: u64,
+    pending: Vec<Pending>,
+    /// The built ones by the title's address.
+    pub(crate) built: std::collections::HashMap<u64, Blas>,
+}
+
+impl Builder {
+    /// `None` where the device has no `ID3D12Device5`.
+    pub(crate) fn new(device: &ID3D12Device) -> Option<Self> {
+        let make = || -> windows::core::Result<Self> {
+            use windows::core::Interface;
+            let device: ID3D12Device5 = device.cast()?;
+            // SAFETY: plain creation; the list starts closed so `build` can reset it.
+            unsafe {
+                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default() })
+            }
+        };
+        make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
+    }
+
+    /// Builds each `(address, triangles)` in one list. `None` while the last
+    /// run is still on the card (try again later); else `(built, failed)`.
+    pub(crate) fn build<'a>(&mut self, lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>) -> Option<(u64, u64)> {
+        // SAFETY: a live fence.
+        if unsafe { self.fence.GetCompletedValue() } < self.signalled {
+            return None;
+        }
+        self.pending.clear();
+        let (mut built, mut failed) = (0, 0);
+        // SAFETY: the last run is done (fence above), so its allocator and list are free.
+        let ok = unsafe { self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)) };
+        if ok.is_err() {
+            return Some((0, 0));
+        }
+        for (address, vertices) in lists {
+            match build_blas(&self.device, &self.list, vertices) {
+                Ok(Some((blas, pending))) => {
+                    self.built.insert(address, blas);
+                    self.pending.push(pending);
+                    built += 1;
+                }
+                Ok(None) => {}
+                Err(_) => failed += 1,
+            }
+        }
+        // SAFETY: an open list; `pending` keeps what it reads until the fence passes.
+        let run = unsafe {
+            self.list.Close().map(|()| {
+                use windows::core::Interface;
+                self.queue.ExecuteCommandLists(&[Some(self.list.cast().unwrap())]);
+                self.signalled += 1;
+                self.queue.Signal(&self.fence, self.signalled)
+            })
+        };
+        if !matches!(run, Ok(Ok(()))) {
+            failed += built;
+            built = 0;
+        }
+        Some((built, failed))
+    }
+
+    /// The VRAM the built ones hold.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.built.values().map(|b| b.bytes).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +262,28 @@ mod tests {
         assert_eq!(blas.triangles, 2);
         assert!(blas.bytes > 0 && blas.bytes % 256 == 0 && blas.bytes < 1 << 20);
         assert!(scratch > 0 && scratch < 1 << 20);
+    }
+
+    /// The builder runs two lists on its queue, one after the other.
+    #[test]
+    fn the_builder_builds_and_waits_for_its_last_run() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(mut b) = Builder::new(&host.device) else { return };
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        // SAFETY: a plain query.
+        let ok = unsafe { b.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32) };
+        if ok.is_err() || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_0.0 {
+            return;
+        }
+        let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
+        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])]), Some((1, 0)));
+        // SAFETY: a live fence; no event: returns when the value is there.
+        unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        assert_eq!(b.build([(0x1_0000_0200, one)]), Some((1, 0)));
+        unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        // SAFETY: a live device.
+        unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
+        assert_eq!(b.built.len(), 2);
+        assert!(b.bytes() > 0);
     }
 }
