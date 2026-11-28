@@ -113,6 +113,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         uint count = want.x;
         uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        // Diagnostics (#75): draws whose last instances this cuts.
+        if (instances < want.y) {
+            uint told;
+            budget.InterlockedAdd(20, 1, told);
+        }
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
@@ -2412,7 +2417,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers have sufficient capacity.
         unsafe {
             std::ptr::copy_nonoverlapping(initial_src.as_ptr(), src_ptr, total_bytes);
-            (budget_ptr as *mut u32).write_volatile(0);
+            std::ptr::write_bytes(budget_ptr, 0, 24);
             std::ptr::write_bytes(readback_ptr, 0, total_bytes);
         }
 
@@ -2441,17 +2446,19 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         warp.submit_and_wait();
 
         // SAFETY: GPU work completed.
-        let (spent, after_src, out_words) = unsafe {
+        let (spent, cut, after_src, out_words) = unsafe {
             let spent = (budget_ptr as *const u32).read_volatile();
+            let cut = (budget_ptr as *const u32).add(5).read_volatile();
             let after_src = std::slice::from_raw_parts(src_ptr.cast_const(), total_bytes).to_vec();
             let out_words = std::slice::from_raw_parts(
                 readback_ptr.cast::<u32>().cast_const(),
                 total_bytes / 4,
             )
             .to_vec();
-            (spent, after_src, out_words)
+            (spent, cut, after_src, out_words)
         };
 
+        assert_eq!(cut, RECORDS - 1, "every draw but the empty one has its instances cut");
         assert_eq!(
             spent, BUDGET_CAP,
             "budget must saturate at BUDGET without wrapping"
