@@ -2526,7 +2526,7 @@ mod map_runs {
     pub(super) fn apply() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         #[cfg(test)]
-        if APPLY.load(Relaxed) {
+        if APPLY.with(std::cell::Cell::get) {
             return !BROKEN.load(Relaxed);
         }
         *ON.get_or_init(|| {
@@ -2539,7 +2539,10 @@ mod map_runs {
     }
 
     #[cfg(test)]
-    pub(super) static APPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    thread_local! {
+        /// (Tests) Runs mapped on this thread alone: the other tests' copies map as before.
+        pub(super) static APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
     static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// (`=1`) Since the last line: runs mapped as one view, their pages;
     /// placeholders joined for them; checks made, pages checked, failed.
@@ -2839,7 +2842,7 @@ mod map_runs {
             use super::super::{XMemAllocatePhysicalPages, XMemFreePhysicalPages, XMemMapPhysicalPages, XMemVirtualAlloc};
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             FORCED.store(true, Relaxed);
-            APPLY.store(true, Relaxed);
+            APPLY.with(|a| a.set(true));
             const N: usize = 24;
             let (mut pages, mut given) = (vec![0usize; N], N);
             assert_eq!(XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()), 1);
@@ -2897,7 +2900,7 @@ mod map_runs {
             assert!(super::super::physical().views.range(b..b + N * PAGE).next().is_none());
             assert_eq!(XMemMapPhysicalPages(a as *mut _, N, std::ptr::null()) as usize, a);
             assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
-            APPLY.store(false, Relaxed);
+            APPLY.with(|a| a.set(false));
             FORCED.store(false, Relaxed);
         }
 
@@ -4575,8 +4578,12 @@ mod tests {
 
     #[test]
     fn transfers_shrink_the_title_budget() {
+        // A page held: "used" is the title's pages, none if no other test holds one.
+        let (mut page, mut n) = ([0usize; 1], 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, page.as_mut_ptr()), 1);
         let mut before = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
+        assert_eq!(XMemFreePhysicalPages(1, page.as_ptr()), 1);
         assert!(before.title_used > 0);
         assert_eq!(XMemTransferMemory(0, 128 * MIB - 1), 1);
         assert_eq!(XMemTransferMemory(2, MIB), 0, "no tools memory");
