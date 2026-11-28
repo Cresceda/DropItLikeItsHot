@@ -218,7 +218,9 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    // One record per routine: the tests run in parallel and each clears its own.
     static SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
+    static TAKEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
     static RETURNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     static STUB: AtomicUsize = AtomicUsize::new(0);
 
@@ -239,7 +241,7 @@ mod tests {
     unsafe extern "C" fn take_return(regs: *mut Regs) {
         // SAFETY: the thunk's saved registers.
         let r = unsafe { &mut *regs };
-        SEEN.lock().unwrap().push(*r);
+        TAKEN.lock().unwrap().push(*r);
         RETURNS.with(|s| s.borrow_mut().push(r.ret));
         r.ret = STUB.load(Ordering::Relaxed) as u64;
     }
@@ -320,11 +322,11 @@ mod tests {
         // SAFETY: our page, not running.
         unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
         let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
-        SEEN.lock().unwrap().clear();
+        TAKEN.lock().unwrap().clear();
         RETURNED.lock().unwrap().clear();
         assert_eq!(f(40, 2), 42);
         assert_eq!(f(7, 8), 15);
-        let seen = SEEN.lock().unwrap().clone();
+        let seen = TAKEN.lock().unwrap().clone();
         assert_eq!((seen[0].rcx, seen[0].rdx), (40, 2));
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
