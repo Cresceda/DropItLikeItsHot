@@ -10,6 +10,9 @@
 //! builder's results stay on the card (`memory.rs`), so a static structure
 //! is still packed there and a built one is the title's old bytes; those are
 //! counted as unreadable.
+//!
+//! (Part 2c) With each line, those listed since are built on the card
+//! ([`crate::dxr_build::Builder`]) and their vertices dropped.
 
 use std::collections::HashMap;
 
@@ -74,9 +77,7 @@ pub(crate) struct Mirror {
     instances: u64,
     named: u64,
     new: u64,
-    /// The bottom levels that could be listed.
-    // shortcut: kept for the run (about 40 bytes a triangle); drop each once
-    // the host build has taken it.
+    /// The bottom levels that could be listed; the vertices go once built.
     pub(crate) lists: HashMap<u64, TriangleList>,
     listed: u64,
     triangles: u64,
@@ -84,6 +85,10 @@ pub(crate) struct Mirror {
     truncated: u64,
     unreadable: u64,
     micros: u64,
+    /// Made with the first line; `Some(None)`: the device cannot.
+    builder: Option<Option<crate::dxr_build::Builder>>,
+    built: u64,
+    failed: u64,
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -135,9 +140,10 @@ impl Mirror {
 
     /// The line, with what came since the last one over `frames` frames.
     pub(crate) fn report(&mut self, frames: f64, frame: u64) {
+        self.build();
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -150,10 +156,31 @@ impl Mirror {
             self.truncated,
             NODES,
             self.unreadable,
-            self.micros as f64 / 1000.0
+            self.micros as f64 / 1000.0,
+            self.built,
+            self.failed,
+            self.builder.iter().flatten().map(|b| b.built.len()).sum::<usize>(),
+            self.builder.iter().flatten().map(|b| b.bytes()).sum::<u64>() >> 10
         );
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
+        (self.built, self.failed) = (0, 0);
+    }
+
+    /// Builds the lists that still have vertices, unless the last run is on the card.
+    fn build(&mut self) {
+        if self.lists.values().all(|l| l.vertices.is_empty()) {
+            return;
+        }
+        let builder = self.builder.get_or_insert_with(|| crate::host::host().and_then(|h| crate::dxr_build::Builder::new(&h.device)));
+        let Some(builder) = builder.as_mut() else { return };
+        let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
+        if let Some((built, failed)) = builder.build(ready) {
+            self.built += built;
+            self.failed += failed;
+            // Failed ones are not tried again; their count says so.
+            self.lists.values_mut().for_each(|l| l.vertices = Vec::new());
+        }
     }
 }
 
@@ -248,5 +275,13 @@ mod tests {
         let mut packed = Mirror::default();
         packed.note(&words[..8], 1, |a| tree(a, true));
         assert_eq!((packed.listed, packed.unreadable), (0, 1));
+        // With a card that builds: built once, its vertices gone, not built again.
+        m.build();
+        if m.builder.as_ref().is_some_and(Option::is_some) && m.failed == 0 {
+            assert_eq!(m.built, 1);
+            assert!(m.lists[&0x1_0000_0000].vertices.is_empty());
+            m.build();
+            assert_eq!(m.built, 1);
+        }
     }
 }
