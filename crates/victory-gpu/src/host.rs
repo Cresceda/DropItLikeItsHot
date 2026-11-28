@@ -10239,7 +10239,7 @@ impl Meter {
                      on their pipeline's compile ({compiling_dispatches:.1} of them compute dispatches, as the skinning passes are: \
                      characters left unposed) (VICTORY_PIPELINE_WAIT_MS waits for them); resolves of the indirect light left as the \
                      title wrote them {left:.2}, raised by the stand-in {raised:.2}; passes over the textures picked by index \
-                     cut by their budget {cut:.2}, without room on the card {full:.2}; dropped and not being made:                      {by_name:.1} left out by name (or the ray-tracing builder, off), {failed:.1} whose pipeline's                      creation failed, {unset:.1} with a host pipeline made that the draw could not be set up with,                      {no_pipeline:.1} with no pipeline set"
+                     cut by their budget {cut:.2}, without room on the card {full:.2}; dropped and not being made: {by_name:.1} left out by name (or the ray-tracing builder, off), {failed:.1} whose pipeline's creation failed, {unset:.1} with a host pipeline made that the draw could not be set up with, {no_pipeline:.1} with no pipeline set"
                 );
             }
         }
