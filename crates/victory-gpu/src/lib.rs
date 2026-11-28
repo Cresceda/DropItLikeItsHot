@@ -170,7 +170,9 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use shadow::title_memory_write_combined;
+pub use shadow::{
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

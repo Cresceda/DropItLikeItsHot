@@ -3227,7 +3227,6 @@ impl State {
             }
             Some(s)
         };
-        #[cfg(feature = "diagnostics")]
         let pipeline = self.pipeline;
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
             let len = s.left(a).min(limit);
@@ -3235,9 +3234,7 @@ impl State {
             crate::host::refresh_kind(3);
             s.refresh(list, a, len);
             if writes {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(a, len, pipeline);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len, pipeline);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -7116,9 +7113,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() || !write_skip() {
-                #[cfg(feature = "diagnostics")]
-                crate::host::wide_write(address, len, 0);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len, 0);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

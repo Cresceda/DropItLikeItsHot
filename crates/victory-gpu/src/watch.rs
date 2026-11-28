@@ -4336,6 +4336,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     if view_known() {
         view_forgotten(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at).max(BLOCK) });
     }
+    crate::shadow::gpu_readonly_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
