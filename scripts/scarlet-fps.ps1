@@ -15,26 +15,31 @@ param(
     [switch]$RayTracing,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
-    [int]$AutoA = 0
+    [int]$AutoA = 0,
+    # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
+    # and exit without starting anything: the test harness starts runs the same way as this script.
+    [switch]$PrintEnv
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $root 'target\fast\victory.exe'
-if (-not (Test-Path -LiteralPath $exe)) {
-    $exe = Join-Path $root 'target\release\victory.exe'
-}
-if (-not (Test-Path -LiteralPath $exe)) {
-    $exe = Join-Path $root 'victory.exe'
-}
-if (-not (Test-Path -LiteralPath $exe)) {
-    throw "Release binary not found next to script or in target\release\victory.exe"
-}
 if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
 }
-if (Get-Process victory -ErrorAction SilentlyContinue) {
-    Write-Host "victory.exe is already running." -ForegroundColor Yellow
-    exit 1
+if (-not $PrintEnv) {
+    $exe = Join-Path $root 'target\fast\victory.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        $exe = Join-Path $root 'target\release\victory.exe'
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        $exe = Join-Path $root 'victory.exe'
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        throw "Release binary not found next to script or in target\release\victory.exe"
+    }
+    if (Get-Process victory -ErrorAction SilentlyContinue) {
+        Write-Host "victory.exe is already running." -ForegroundColor Yellow
+        exit 1
+    }
 }
 
 # Clear inherited VICTORY_* except path overrides (keeps default save & cache)
@@ -159,6 +164,12 @@ if ($ProbeRays -and -not $RayTracing) {
 }
 if ($RayTracing) { $set.VICTORY_BVH_BUILDER = '1' }
 if ($AutoA -gt 0) { $set.VICTORY_AUTO_A = "$AutoA" }
+
+if ($PrintEnv) {
+    foreach ($k in $set.Keys) { Write-Output "$k=$($set[$k])" }
+    Write-Output "CONSOLE=$Console"
+    exit 0
+}
 
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
