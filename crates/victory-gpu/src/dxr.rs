@@ -3,8 +3,20 @@
 //! the host's top level would take them, and the bottom levels they name
 //! (what a host structure per bottom level would be kept for). Counted and
 //! said every ten seconds with the title-memory line; nothing is built yet.
+//!
+//! (Part 2b) Each bottom level seen the first time is listed as triangles
+//! ([`victory_shader::bvh::triangle_list`]) from what the CPU sees of title
+//! memory, for the host build. That view is not current for most: the
+//! builder's results stay on the card (`memory.rs`), so a static structure
+//! is still packed there and a built one is the title's old bytes; those are
+//! counted as unreadable.
 
 use std::collections::HashMap;
+
+use victory_shader::bvh::{TriangleList, node_address, triangle_list};
+
+/// Nodes a bottom level's walk reads at most.
+const NODES: usize = 1 << 14;
 
 /// One instance description, laid out as a `D3D12_RAYTRACING_INSTANCE_DESC`
 /// (64 bytes; the title's have the bottom level's address in the last 8).
@@ -62,11 +74,38 @@ pub(crate) struct Mirror {
     instances: u64,
     named: u64,
     new: u64,
+    /// The bottom levels that could be listed.
+    // shortcut: kept for the run (about 40 bytes a triangle); drop each once
+    // the host build has taken it.
+    pub(crate) lists: HashMap<u64, TriangleList>,
+    listed: u64,
+    triangles: u64,
+    skipped: u64,
+    truncated: u64,
+    unreadable: u64,
+    micros: u64,
+}
+
+/// The triangles of the bottom level at `address`, if `read` (the first 28
+/// dwords at a byte address) gives its header, unpacked, and its root node.
+/// Header: dword 0 version 6 with marks (0x8000 bottom level, 0x100 still
+/// packed), dword 12 the root's node pointer, counted from the header.
+fn list(address: u64, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> Option<TriangleList> {
+    let header = read(address)?;
+    if header[0] & 0xFFFF != 6 || (header[0] >> 16) & 0x8100 != 0x8000 {
+        return None;
+    }
+    let root = header[12];
+    // A node of zeros is memory nothing wrote (or the card wrote, unseen here).
+    read(address.wrapping_add(node_address(0, 0, root.into()))).filter(|w| w.iter().any(|&x| x != 0))?;
+    Some(triangle_list(address, root, NODES, read))
 }
 
 impl Mirror {
     /// The instances in upload memory a dispatch named, in `frame`.
-    pub(crate) fn note(&mut self, words: &[u64], frame: u64) {
+    /// `read`: the first 28 dwords at a byte address of title memory, `None`
+    /// where it is not mapped.
+    pub(crate) fn note(&mut self, words: &[u64], frame: u64, mut read: impl FnMut(u64) -> Option<[u32; 28]>) {
         let found = instances(words);
         self.tops += 1;
         self.instances += found.len() as u64;
@@ -74,6 +113,21 @@ impl Mirror {
         for i in &found {
             if named.insert(i.bottom) && self.bottoms.insert(i.bottom, frame).is_none() {
                 self.new += 1;
+                // shortcut: listed on the submitting thread, once per address
+                // and at most NODES nodes; move to a worker if the line's
+                // milliseconds say so.
+                let started = std::time::Instant::now();
+                match list(i.bottom, &mut read) {
+                    Some(l) => {
+                        self.listed += 1;
+                        self.triangles += l.vertices.len() as u64;
+                        self.skipped += u64::from(l.skipped > 0);
+                        self.truncated += u64::from(l.truncated);
+                        self.lists.insert(i.bottom, l);
+                    }
+                    None => self.unreadable += 1,
+                }
+                self.micros += started.elapsed().as_micros() as u64;
             }
         }
         self.named += named.len() as u64;
@@ -83,15 +137,23 @@ impl Mirror {
     pub(crate) fn report(&mut self, frames: f64, frame: u64) {
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
             self.new,
             self.bottoms.len(),
-            recent
+            recent,
+            self.listed,
+            self.triangles,
+            self.skipped,
+            self.truncated,
+            NODES,
+            self.unreadable,
+            self.micros as f64 / 1000.0
         );
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
+        (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -134,10 +196,57 @@ mod tests {
         let mut words = record(0, 1, 0, 0x1_0000_0000).to_vec();
         words.extend(record(1, 1, 0, 0x1_0000_0000));
         words.extend(record(2, 1, 0, 0x1_0000_0100));
-        m.note(&words, 10);
-        m.note(&words[..8], 11);
+        m.note(&words, 10, |_| None);
+        m.note(&words[..8], 11, |_| None);
         assert_eq!((m.tops, m.instances, m.named, m.new, m.bottoms.len()), (2, 4, 3, 2, 2));
         m.report(2.0, 11);
         assert_eq!((m.tops, m.new, m.bottoms.len()), (0, 0, 2));
+    }
+
+    /// A bottom level at 0x1_0000_0000: header, a 32-bit box node at byte
+    /// 128 with one triangle node at byte 256 under it; `packed`: the header
+    /// still has the mark.
+    fn tree(address: u64, packed: bool) -> Option<[u32; 28]> {
+        let mut w = [0u32; 28];
+        match address.checked_sub(0x1_0000_0000)? {
+            0 => {
+                w[0] = 6 | (0x8000 | if packed { 0x100 } else { 0 }) << 16;
+                w[12] = 128 >> 3 | 5;
+            }
+            128 => {
+                w[..4].copy_from_slice(&[256 >> 3, u32::MAX, u32::MAX, u32::MAX]);
+                w[4..10].copy_from_slice(&[-1f32, -1.0, -1.0, 1.0, 1.0, 1.0].map(f32::to_bits));
+            }
+            256 => {
+                w[3] = 1f32.to_bits();
+                w[7] = 1f32.to_bits();
+                w[15] = 3;
+            }
+            _ => return None,
+        }
+        Some(w)
+    }
+
+    #[test]
+    fn a_new_bottom_level_is_listed_once_and_one_not_readable_is_counted() {
+        let mut m = Mirror::default();
+        let mut words = record(0, 1, 0, 0x1_0000_0000).to_vec();
+        words.extend(record(1, 1, 0, 0x1_0000_0100)); // nothing written there
+        let mut reads = 0;
+        m.note(&words, 1, |a| {
+            reads += 1;
+            tree(a, false)
+        });
+        let first = reads;
+        m.note(&words, 2, |a| {
+            reads += 1;
+            tree(a, false)
+        });
+        assert_eq!(reads, first, "listed once");
+        assert_eq!((m.listed, m.triangles, m.skipped, m.truncated, m.unreadable), (1, 1, 0, 0, 1));
+        assert_eq!(m.lists[&0x1_0000_0000].ids, vec![(256 >> 3, 3)]);
+        let mut packed = Mirror::default();
+        packed.note(&words[..8], 1, |a| tree(a, true));
+        assert_eq!((packed.listed, packed.unreadable), (0, 1));
     }
 }
