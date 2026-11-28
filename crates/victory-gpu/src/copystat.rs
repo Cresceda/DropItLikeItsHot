@@ -902,7 +902,7 @@ fn log_memory() {
             .collect::<Vec<u64>>();
         tracing::info!(
             "memory, windows made: {} in the last 5 s {:.0} MB, {} let go in the last 5 s; {} made since the start \
-             {:.0} MB (VICTORY_WINDOW_KB={} VICTORY_WINDOW_TAILS={}); {} let go while inside another window since the start              (VICTORY_WINDOW_COVERED={})",
+             {:.0} MB (VICTORY_WINDOW_KB={} VICTORY_WINDOW_TAILS={}); {} let go while inside another window since the start (VICTORY_WINDOW_COVERED={})",
             d[0],
             mb(d[1]),
             d[2],

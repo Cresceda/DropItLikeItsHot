@@ -687,7 +687,7 @@ pub(crate) fn table_memo_line(frames: f64) {
     tracing::info!(
         "table memo (VICTORY_TABLE_MEMO={}) per frame: table entries {:.0}, of them done earlier in the list with nothing changed since {:.0} ({:.1} %); \
          root views {:.0}, hits {:.0} ({:.1} %); verify, hits the whole path changed something on: entries epoch {:.1}, steps {:.1}, tested depth {:.1}; \
-         root views epoch or steps {:.1}, address {:.1} (all must be 0); entry misses: first in the list {:.0}, epoch changed {:.0},          host copy changed {:.0}, not to be remembered {:.0}",
+         root views epoch or steps {:.1}, address {:.1} (all must be 0); entry misses: first in the list {:.0}, epoch changed {:.0}, host copy changed {:.0}, not to be remembered {:.0}",
         if table_memo() == 2 { "verify" } else { "1" },
         v[0] as f64 / f,
         v[1] as f64 / f,
