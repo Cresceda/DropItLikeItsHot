@@ -42,7 +42,8 @@ pub(crate) struct Pending {
     key: String,
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
-    /// opening-scene / bake producer that must never sit behind cold RT shaders.
+    /// opening-scene / bake producer that must never sit behind cold RT shaders;
+    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]).
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
@@ -178,7 +179,8 @@ impl Pending {
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input;
+            || scene_input
+            || (compute_first() && is_compute(&shaders));
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         Pending {
@@ -325,6 +327,23 @@ fn screen_budget() -> Duration {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
         Duration::from_millis(millis)
     })
+}
+
+/// (#75) `VICTORY_COMPUTE_FIRST=1`: compute pipelines are queued and waited for as passes
+/// over the screen are. The skinning passes are compute: one dropped while its pipeline is
+/// made leaves its characters T-posed. Off by default: a first use can hold the frame.
+fn compute_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COMPUTE_FIRST").is_some_and(|v| v == "1");
+        tracing::info!(on, "compute pipelines queued and waited for as passes over the screen (VICTORY_COMPUTE_FIRST)");
+        on
+    })
+}
+
+/// Whether `shaders` are those of a compute pipeline.
+fn is_compute(shaders: &[Arc<Shader>]) -> bool {
+    matches!(shaders, [s] if s.stage == "compute")
 }
 
 /// Whether passes over the screen go before the others.
@@ -1030,6 +1049,16 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// (#75) Only a compute pipeline is one for `VICTORY_COMPUTE_FIRST`.
+    #[test]
+    fn a_compute_pipeline_is_one_compute_shader() {
+        let cs = super::super::shader("compute", b"is_compute cs");
+        let ps = super::super::shader("pixel", b"is_compute ps");
+        assert!(is_compute(std::slice::from_ref(&cs)));
+        assert!(!is_compute(&[ps]));
+        assert!(!is_compute(&[]));
     }
 
     /// Passes over the screen go before all others, and workers of their own
