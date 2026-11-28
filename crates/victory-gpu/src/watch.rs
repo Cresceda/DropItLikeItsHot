@@ -4334,12 +4334,17 @@ pub(crate) fn install() {
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // (Coder W, diagnostics) The handler's time, by thread.
-        #[cfg(feature = "diagnostics")]
         let began = std::time::Instant::now();
         // SAFETY: the caller's.
         let r = unsafe { on_write_timed(info) };
+        let ns = began.elapsed().as_nanos() as u64;
         #[cfg(feature = "diagnostics")]
-        crate::copystep::thread_ns(crate::copystep::T_FAULTS, began.elapsed().as_nanos() as u64);
+        crate::copystep::thread_ns(crate::copystep::T_FAULTS, ns);
+        // (#86) Always on, for the frame-rate line: the faults taken, not the ones passed on.
+        if r == EXCEPTION_CONTINUE_EXECUTION {
+            crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+            crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
+        }
         r
     }
 
