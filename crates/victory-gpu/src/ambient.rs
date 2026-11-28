@@ -598,6 +598,10 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+/// (#75) Dispatches of the title's resolve of the diffuse light since the last line, with the
+/// stand-in on: left as the title wrote them (no rays: black indoors and in shade), raised.
+pub(crate) static RESOLVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

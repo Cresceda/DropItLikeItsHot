@@ -282,6 +282,19 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
 }
 
+/// (#75) Whether `p`, or a variant of it for other formats, is queued and not made yet: a draw
+/// dropped for it waits on compilation, not on a refusal or a name left out.
+pub(crate) fn being_made(p: &Pending) -> bool {
+    let mut at = Some(p);
+    std::iter::from_fn(|| {
+        let q = at?;
+        at = q.variant.get().map(|v| &**v);
+        Some(q)
+    })
+    .take(65)
+    .any(|q| q.left_out.is_none() && q.made.get().is_none() && q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED)
+}
+
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
@@ -940,6 +953,26 @@ mod tests {
             Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
         );
         assert_eq!(program_name(b"nothing here"), None);
+    }
+
+    /// (#75) Queued and not made is "being made", for a variant too; never queued, left out
+    /// or made (refused included) is not.
+    #[test]
+    fn being_made_is_queued_and_not_made() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(!being_made(&p));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(being_made(&p));
+        let _ = p.made.set(None);
+        assert!(!being_made(&p));
+        let v = Pending::new(Vec::new(), None);
+        v.queue_state.store(REQUESTED, Ordering::Relaxed);
+        let _ = p.variant.set(Arc::new(v));
+        assert!(being_made(&p));
+        let mut q = Pending::new(Vec::new(), None);
+        q.left_out = Some("test");
+        q.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!being_made(&q));
     }
 
     #[test]
