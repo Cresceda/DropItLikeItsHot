@@ -2005,6 +2005,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        if depth != 0 && dsv.is_none() {
+            crate::resource::SHADOW_PATHS[0].fetch_add(1, Ordering::Relaxed);
+        }
         self.target_formats = formats;
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

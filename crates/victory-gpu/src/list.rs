@@ -1514,14 +1514,18 @@ extern "system" fn clear_dsv(
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
-        let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
-        else {
+        let Some(list) = host_list(this) else {
             return;
         };
-        let (Some(texture), Some(host)) = (
-            crate::resource::host_resource(record.resource),
-            crate::host::host(),
-        ) else {
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            crate::resource::SHADOW_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        let Some(texture) = crate::resource::host_resource(record.resource) else {
+            crate::resource::SHADOW_PATHS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
+        let Some(host) = crate::host::host() else {
             return;
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
