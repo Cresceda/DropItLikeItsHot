@@ -2943,6 +2943,7 @@ struct Flight {
 }
 
 /// One thing in the line of what waits for the card, in order.
+#[allow(clippy::large_enum_variant)] // boxing the large variant would touch every use
 enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
@@ -4075,6 +4076,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -8681,6 +8683,7 @@ enum Touch {
     /// The copy is given to shaders.
     Write(usize),
     /// Title memory is written.
+    #[cfg_attr(not(test), allow(dead_code))] // only the tests build it: the callers stop at a title write
     Title,
     Nothing,
     /// Another part of the submission begins.
@@ -9043,7 +9046,7 @@ impl Batch {
             }
         }
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if N.fetch_add(1, Relaxed) % 2048 == 0 {
+        if N.fetch_add(1, Relaxed).is_multiple_of(2048) {
             tracing::info!(
                 "narrow writes (VICTORY_NARROW_WRITES), since the start: {} writes, {} refreshes left pending, {} copies kept ahead, {} compared; MUST BE 0: bytes that differ {}",
                 NARROW[0].load(Relaxed),
@@ -9343,7 +9346,6 @@ impl Batch {
 
     /// (`VICTORY_REFRESH_PAGES`) [`Batch::flush_all`] over the steps' ranges.
     fn flush_all_pages(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
         let spans = std::mem::take(&mut self.refreshes);
         let runs = std::mem::take(&mut self.runs);
         let work: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, (usize, usize))> =

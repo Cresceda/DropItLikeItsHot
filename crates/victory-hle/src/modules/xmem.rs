@@ -2739,6 +2739,46 @@ mod map_runs {
         }
     }
 
+    /// For the meter's line.
+    pub(super) fn line() -> String {
+        if !on() {
+            return String::new();
+        }
+        let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
+        let standing = RUNS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let a: Vec<u64> = APPLIED.iter().map(|x| x.swap(0, Relaxed)).collect();
+        let applied = if apply() || BROKEN.load(Relaxed) {
+            format!(
+                " | runs mapped as one view (VICTORY_MAP_RUNS=1{}): {} runs of {} pages, {} placeholders joined for them; checks {} of {} pages, {} failed",
+                if BROKEN.load(Relaxed) { ", OFF after a failed check" } else { "" },
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5]
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "; runs (VICTORY_MAP_RUNS): page mapping copies {} of {} pages would be {} runs ({} pages in runs of two or more); \
+             system calls {} page by page, about {} with runs ({:.1} and {:.1} a call); later changes of a run's pages: {} whole, {} cutting it; \
+             runs standing {}",
+            s[CALLS],
+            s[PAGES],
+            s[RUNS_MAPPED],
+            s[IN_RUNS],
+            s[SYS_NOW],
+            s[SYS_RUNS],
+            s[SYS_NOW] as f64 / s[CALLS].max(1) as f64,
+            s[SYS_RUNS] as f64 / s[CALLS].max(1) as f64,
+            s[WHOLE],
+            s[CUT],
+            standing,
+        ) + &applied
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2872,46 +2912,6 @@ mod map_runs {
             let runs = RUNS.lock().unwrap().clone();
             assert_eq!(runs.into_iter().collect::<Vec<_>>(), vec![(0x10_0000, 3 * PAGE), (0x10_0000 + 4 * PAGE, 4 * PAGE)]);
         }
-    }
-
-    /// For the meter's line.
-    pub(super) fn line() -> String {
-        if !on() {
-            return String::new();
-        }
-        let s: Vec<u64> = STATS.iter().map(|a| a.swap(0, Relaxed)).collect();
-        let standing = RUNS.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let a: Vec<u64> = APPLIED.iter().map(|x| x.swap(0, Relaxed)).collect();
-        let applied = if apply() || BROKEN.load(Relaxed) {
-            format!(
-                " | runs mapped as one view (VICTORY_MAP_RUNS=1{}): {} runs of {} pages, {} placeholders joined for them; checks {} of {} pages, {} failed",
-                if BROKEN.load(Relaxed) { ", OFF after a failed check" } else { "" },
-                a[0],
-                a[1],
-                a[2],
-                a[3],
-                a[4],
-                a[5]
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            "; runs (VICTORY_MAP_RUNS): page mapping copies {} of {} pages would be {} runs ({} pages in runs of two or more); \
-             system calls {} page by page, about {} with runs ({:.1} and {:.1} a call); later changes of a run's pages: {} whole, {} cutting it; \
-             runs standing {}",
-            s[CALLS],
-            s[PAGES],
-            s[RUNS_MAPPED],
-            s[IN_RUNS],
-            s[SYS_NOW],
-            s[SYS_RUNS],
-            s[SYS_NOW] as f64 / s[CALLS].max(1) as f64,
-            s[SYS_RUNS] as f64 / s[CALLS].max(1) as f64,
-            s[WHOLE],
-            s[CUT],
-            standing,
-        ) + &applied
     }
 }
 
@@ -4702,7 +4702,7 @@ mod tests {
         soft::test_mode(soft::COPIES);
         let mut pages = [0usize; 2];
         let mut n = 2;
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_ptr().cast_mut()), 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = |pages: usize| XMemVirtualAlloc(std::ptr::null_mut(), pages * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (pool, gpu) = (reserve(2), reserve(3));
         assert!(!pool.is_null() && !gpu.is_null());
@@ -4779,7 +4779,7 @@ mod tests {
         soft::test_mode(soft::VERIFY);
         let mut pages = [0usize; 1];
         let mut n = 1;
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_ptr().cast_mut()), 1);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
         let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         let (pool, gpu) = (reserve(), reserve());
         assert_eq!(XMemMapPhysicalPages(pool, 1, pages.as_ptr()), pool);

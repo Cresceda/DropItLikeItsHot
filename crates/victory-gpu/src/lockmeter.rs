@@ -832,7 +832,7 @@ pub fn line(frames: f64) {
         VIEWS[3].load(Relaxed),
     );
     if !writers.is_empty() {
-        writers.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        writers.sort_unstable_by_key(|w| std::cmp::Reverse(w.1));
         let unknown = writers.iter().find(|w| w.0 == 0).map_or(0, |w| w.1);
         let all: u64 = writers.iter().map(|w| w.1).sum();
         let list: Vec<String> =
@@ -870,7 +870,7 @@ pub fn line(frames: f64) {
         COMPARE_LEFT.store(16 << 20, Relaxed);
     }
     if !top.is_empty() {
-        top.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes));
+        top.sort_unstable_by_key(|u| std::cmp::Reverse(u.bytes));
         let describe = |u: &Unannounced| {
             let views: Vec<String> = u.views.iter().map(|&v| format!("{v:#x} ({})", place_name(place(v as u64)))).collect();
             format!(
@@ -1252,7 +1252,7 @@ pub fn probe_round() {
                 None => writers.push((w, 1)),
             }
         }
-        writers.sort_by(|a, b| b.1.cmp(&a.1));
+        writers.sort_by_key(|w| std::cmp::Reverse(w.1));
         let ws: Vec<String> = writers.iter().take(3).map(|(w, n)| format!("{n} pages by {w}")).collect();
         lines.push(format!(
             "{} run {from:#x}..{to:#x} of copy #{copy} ({}): armed {armed_here} of {} pages, faulted {}{}",

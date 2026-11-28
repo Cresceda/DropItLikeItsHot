@@ -180,6 +180,7 @@ pub(crate) fn on() -> bool {
 }
 
 #[cfg(test)]
+#[allow(dead_code)] // test hook: no test turns deferral on yet
 pub(crate) fn test_on(on: bool) {
     TEST_ON.with(|t| t.set(on));
 }
@@ -383,6 +384,7 @@ impl Deferrer {
     }
 
     /// Applies every operation up to `seq` (in order, helping the worker).
+    #[allow(clippy::missing_spin_loop)] // apply_next does the work: not a spin wait
     fn ensure(&self, seq: u64, why: u8) {
         if self.applied.load(Acquire) >= seq {
             return;

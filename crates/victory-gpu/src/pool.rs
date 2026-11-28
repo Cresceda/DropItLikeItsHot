@@ -906,6 +906,7 @@ struct Reclaim {
 ///   copies it may take (its own idle times, unchanged) sparsest block first,
 ///   least recently used within a 1/32 occupancy step (copies of no block with
 ///   the sparsest): their blocks empty and go (2 kept above 85 % of the card).
+///
 /// Nothing live is moved.
 pub(crate) fn heap_pack() -> (bool, bool) {
     static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -930,6 +931,7 @@ pub(crate) fn heap_pack() -> (bool, bool) {
 ///   made since) with it stays under `VICTORY_POOL_RAW_PCT` (default 95) % of
 ///   the budget; past that the best fit in a block of any class, and with
 ///   none a new block after all (counted: nothing is left without memory).
+///
 /// Nothing live is moved; what is let go is unchanged (the eviction form of a
 /// raw cap, `VICTORY_VRAM_RAW_PCT`, was rejected in run-107). `VICTORY_HEAP_PACK`
 /// still orders what the room rule lets go; its placement is this one's.

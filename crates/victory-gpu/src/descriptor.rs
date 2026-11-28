@@ -339,6 +339,7 @@ pub(crate) fn round_mark() -> u64 {
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
+#[allow(dead_code)] // ported with VICTORY_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     let (from, to) = (at as u64, at as u64 + len as u64);
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
