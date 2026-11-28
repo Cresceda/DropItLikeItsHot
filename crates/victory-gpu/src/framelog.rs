@@ -91,8 +91,10 @@ pub enum T {
     Uploads,
     /// Waiting for host pipelines being made.
     PipelineWaitUs,
-    /// Writes taken by the guards on view memory.
+    /// Writes taken by the guards on view memory, and the handler's time in
+    /// them (nanoseconds, every thread's, the title's mostly).
     GuardFaults,
+    GuardFaultNs,
     /// The title's frame waits: time slept, on every thread.
     PaceUs,
     /// DirectStorage requests finished, their destination bytes, and the
