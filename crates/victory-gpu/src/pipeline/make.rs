@@ -299,6 +299,24 @@ pub(crate) fn being_made(p: &Pending) -> bool {
     .any(|q| q.left_out.is_none() && q.made.get().is_none() && q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED)
 }
 
+/// (#109) Why a draw or dispatch of `p` was dropped while not [`being_made`]: 0 left out by
+/// name, 1 its creation (or a variant's) ended without a host pipeline, 2 a host pipeline is
+/// there and the draw itself could not be set up.
+pub(crate) fn drop_kind(p: &Pending) -> usize {
+    if p.left_out.is_some() {
+        return 0;
+    }
+    let mut at = Some(p);
+    let failed = std::iter::from_fn(|| {
+        let q = at?;
+        at = q.variant.get().map(|v| &**v);
+        Some(q)
+    })
+    .take(65)
+    .any(|q| matches!(q.made.get(), Some(None)));
+    if failed { 1 } else { 2 }
+}
+
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
@@ -1007,6 +1025,20 @@ mod tests {
         q.left_out = Some("test");
         q.queue_state.store(MAKING, Ordering::Relaxed);
         assert!(!being_made(&q));
+    }
+
+    /// (#109) Left out, failed (a variant too) and made-but-not-run are told apart.
+    #[test]
+    fn drop_kinds() {
+        let mut q = Pending::new(Vec::new(), None);
+        q.left_out = Some("test");
+        assert_eq!(drop_kind(&q), 0);
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(drop_kind(&p), 2);
+        let v = Pending::new(Vec::new(), None);
+        let _ = v.made.set(None);
+        let _ = p.variant.set(Arc::new(v));
+        assert_eq!(drop_kind(&p), 1);
     }
 
     #[test]

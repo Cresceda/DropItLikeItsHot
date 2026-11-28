@@ -1577,6 +1577,8 @@ pub(crate) static DROPPED_MAKING: AtomicU64 = AtomicU64::new(0);
 /// (#75) Of [`DROPPED_MAKING`]: the compute dispatches (the skinning passes are compute: one
 /// dropped leaves its characters unposed).
 pub(crate) static DROPPED_MAKING_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+/// (#109) Of [`DROPPED`], not being made, by `pipeline::drop_kind`, since the last line.
+pub(crate) static DROPPED_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts a draw or dispatch of `pipeline` not run on the host.
 fn note_dropped(pipeline: usize, dispatch: bool) {
@@ -1586,6 +1588,8 @@ fn note_dropped(pipeline: usize, dispatch: bool) {
         if dispatch {
             DROPPED_MAKING_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         }
+    } else {
+        DROPPED_BY[crate::pipeline::drop_kind(pipeline as This)].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -4426,6 +4430,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            DROPPED_BY[0].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -4454,7 +4459,7 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            note_dropped(self.pipeline, true);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {

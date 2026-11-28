@@ -493,6 +493,12 @@ pub(crate) fn being_made(this: This) -> bool {
     !this.is_null() && make::being_made(&pipeline(this).host)
 }
 
+/// (#109) As [`make::drop_kind`]; 3 for no pipeline set.
+#[cfg(windows)]
+pub(crate) fn drop_kind(this: This) -> usize {
+    if this.is_null() { 3 } else { make::drop_kind(&pipeline(this).host) }
+}
+
 /// Pipelines made again for the formats bound at their draw, since the start.
 #[cfg(windows)]
 pub(crate) fn variants_made() -> u64 {
