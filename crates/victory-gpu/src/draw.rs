@@ -1574,12 +1574,18 @@ pub(crate) static HEAP_PASS_SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// (#75) Of [`DROPPED`]: those whose host pipeline was still being made, since the last line.
 pub(crate) static DROPPED_MAKING: AtomicU64 = AtomicU64::new(0);
+/// (#75) Of [`DROPPED_MAKING`]: the compute dispatches (the skinning passes are compute: one
+/// dropped leaves its characters unposed).
+pub(crate) static DROPPED_MAKING_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a draw or dispatch of `pipeline` not run on the host.
-fn note_dropped(pipeline: usize) {
+fn note_dropped(pipeline: usize, dispatch: bool) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
     if crate::pipeline::being_made(pipeline as This) {
         DROPPED_MAKING.fetch_add(1, Ordering::Relaxed);
+        if dispatch {
+            DROPPED_MAKING_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -4371,7 +4377,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "a dispatch without a host pipeline dropped"
             );
-            note_dropped(self.pipeline);
+            note_dropped(self.pipeline, true);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4993,7 +4999,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
-            note_dropped(self.pipeline);
+            note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5900,7 +5906,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            note_dropped(self.pipeline);
+            note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -6009,7 +6015,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
-            note_dropped(self.pipeline);
+            note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

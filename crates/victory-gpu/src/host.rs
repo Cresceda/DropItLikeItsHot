@@ -10207,12 +10207,14 @@ impl Meter {
             // (#75) Black flicker of walls, characters and shade: which of the ways to it ran.
             // Counts dropped draws; the frame-rate line's `({making} being made)` counts pipelines queued.
             let compiling = crate::draw::DROPPED_MAKING.swap(0, Ordering::Relaxed) as f64 / frames;
+            let compiling_dispatches = crate::draw::DROPPED_MAKING_DISPATCHES.swap(0, Ordering::Relaxed) as f64 / frames;
             let [left, raised] = [0, 1].map(|i| crate::ambient::RESOLVES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let [cut, full] = [0, 1].map(|i| crate::draw::HEAP_PASS_SHORT[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if compiling + left + cut + full > 0.0 {
                 tracing::info!(
                     "black flicker per frame: {compiling:.1} of the {dropped:.1} draws and dispatches dropped were waiting \
-                     on their pipeline's compile (VICTORY_PIPELINE_WAIT_MS waits for them); resolves of the indirect light left as the \
+                     on their pipeline's compile ({compiling_dispatches:.1} of them compute dispatches, as the skinning passes are: \
+                     characters left unposed) (VICTORY_PIPELINE_WAIT_MS waits for them); resolves of the indirect light left as the \
                      title wrote them {left:.2}, raised by the stand-in {raised:.2}; passes over the textures picked by index \
                      cut by their budget {cut:.2}, without room on the card {full:.2}"
                 );
