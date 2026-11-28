@@ -10441,12 +10441,16 @@ impl Meter {
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB; outside the submission path: the \
                  presenting thread on the CPU {present_cpu:.1} ms, in the title's present calls {in_present:.1}, \
                  in its submit calls {in_submit:.1}, frame waits slept {paced:.1}, waits for host pipelines \
-                 {pipeline_wait:.1}, title fence waits {fence_n:.1} taking {fence_ms:.1} ms from asking to reached, write \n                 faults taken {faults_n:.1} taking {faults_ms:.2} ms, all \
+                 {pipeline_wait:.1}, title fence waits {fence_n:.1} taking {fence_ms:.1} ms from asking to reached, write \
+                 faults taken {faults_n:.1} taking {faults_ms:.2} ms, all \
                  threads), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms; \
+                 texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with \
+                 unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x, \
+                 unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
