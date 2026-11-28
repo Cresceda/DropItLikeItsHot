@@ -132,7 +132,7 @@ fn classify_gpu_protection(asked: u32) -> GpuProtection {
 }
 
 fn note_gpu_protection(at: usize, size: usize, asked: u32) {
-    if at == 0 || size == 0 {
+    let Some((at, size)) = page_aligned_range(at, size) else {
         return;
     };
     match classify_gpu_protection(asked) {
@@ -299,10 +299,12 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
     if !at.is_null() {
-        // Fresh reservation: clear any stale GPU-read-only records in case a
-        // previously split reservation was released with len == 0.
-        if constrained {
-            victory_gpu::title_memory_gpu_writable(at as usize, size);
+        // Fresh reservation (null-base or fixed-address): clear any stale
+        // GPU-read-only records before applying this reservation's protection.
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = page_aligned_range(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
         }
         note_gpu_protection(at as usize, size, asked);
     }
@@ -4574,7 +4576,14 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::lazy::released(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let ok = unsafe { VirtualFree(address, size, kind) };
+    if ok != 0
+        && kind & MEM_COALESCE_PLACEHOLDERS != 0
+        && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
+    {
+        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
