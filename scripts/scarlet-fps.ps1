@@ -27,6 +27,17 @@ param(
     [switch]$BackAll,
     # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
     [switch]$NoPort,
+    # (#135) Frame-time diagnostics into the log: the per-frame log (VICTORY_FRAME_LOG) and the per-second lines
+    # of the submit thread, THIN translation, draw (heap pass) and dstorage.
+    [switch]$Diag,
+    # (#137) Guard settings this launcher turns off: skip kernel checks on known guarded views; join protection
+    # changes over clean gaps of up to N pages (0: off).
+    [switch]$ViewKnown,
+    [ValidateRange(0, 4096)][int]$ArmSpan = 0,
+    # (#138) Seconds an idle host list and its allocator are kept before they go (0: kept for good).
+    [ValidateRange(0, 3600)][int]$ListIdle = 0,
+    # (#140) Threads translating list calls (VICTORY_THIN); 0 keeps this launcher's 4.
+    [ValidateRange(0, 16)][int]$ThinThreads = 0,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -178,6 +189,22 @@ if ($BackAll) {
 }
 if ($NoPort) {
     $set.VICTORY_PORT_CONSTANTS = '0'
+}
+if ($Diag) {
+    $set.VICTORY_FRAME_LOG = '1'
+    $set.VICTORY_LOG = 'error,victory_gpu::framelog=info,victory_gpu::queue::behind=info,victory_gpu::list::thin=info,victory_gpu::draw=info,victory_hle::modules::dstorage=info'
+}
+if ($ViewKnown) {
+    $set.VICTORY_VIEW_KNOWN = '1'
+}
+if ($ArmSpan -gt 0) {
+    $set.VICTORY_ARM_SPAN = "$ArmSpan"
+}
+if ($ListIdle -gt 0) {
+    $set.VICTORY_LIST_POOL_IDLE_S = "$ListIdle"
+}
+if ($ThinThreads -gt 0) {
+    $set.VICTORY_THIN_THREADS = "$ThinThreads"
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
