@@ -323,8 +323,12 @@ pub(crate) fn card_room_kept() -> u64 {
 }
 
 /// The copies in the card's memory, with the title range each holds
-/// (`[start, start + len)`): [`send_copied`] looks at the ranges first.
+/// (`[start, start + len)`), in order of `start`: [`send_copied`] looks at the ranges first.
 static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// The longest range ever in [`CARDED`]: how far before a title copy one there may start and
+/// still reach into it.
+static CARDED_LONGEST: AtomicU64 = AtomicU64::new(0);
 
 /// The copies in the card's memory whose `touched` was set since
 /// [`card_dirty`] last took them (a copy may be on it twice). Before, each
@@ -342,7 +346,9 @@ fn carded(shadow: &Arc<Shadow>) {
     };
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    carded.push((shadow.start, shadow.start + shadow.len, Arc::downgrade(shadow)));
+    let at = carded.partition_point(|&(start, _, _)| start <= shadow.start);
+    carded.insert(at, (shadow.start, shadow.start + shadow.len, Arc::downgrade(shadow)));
+    CARDED_LONGEST.fetch_max(shadow.len, Ordering::Relaxed);
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
         carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
@@ -770,7 +776,8 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    let over = carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), dst, dst + len);
+    let longest = CARDED_LONGEST.load(Ordering::Relaxed);
+    let over = carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), longest, dst, dst + len);
     for shadow in over {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
         let (from, to) = (dst.max(start), (dst + len).min(end));
@@ -787,13 +794,17 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), 0, usize::MAX)
+    carded_over(&CARDED.lock().unwrap_or_else(|e| e.into_inner()), u64::MAX, 0, usize::MAX)
 }
 
-/// Of `carded` ([`CARDED`]), those alive whose range overlaps `[from, to)`, in order. Every title copy
-/// asked this (#86): upgrading all ~3,900 copies' weak references for the few that hold the bytes.
-fn carded_over<T>(carded: &[(u64, u64, std::sync::Weak<T>)], from: usize, to: usize) -> Vec<Arc<T>> {
-    carded
+/// Of `carded` ([`CARDED`], in order of start, none longer than `longest`), those alive whose range
+/// overlaps `[from, to)`, in order. Every title copy asked this (#86), and comparing all ~3,900
+/// copies' ranges each time was most of the work: only those starting within `longest` before
+/// `from` and before `to` are looked at.
+fn carded_over<T>(carded: &[(u64, u64, std::sync::Weak<T>)], longest: u64, from: usize, to: usize) -> Vec<Arc<T>> {
+    let lo = carded.partition_point(|&(start, _, _)| start < (from as u64).saturating_sub(longest));
+    let hi = carded.partition_point(|&(start, _, _)| (start as usize) < to);
+    carded[lo..hi.max(lo)]
         .iter()
         .filter(|&&(start, end, _)| (start as usize) < to && from < end as usize)
         .filter_map(|(_, _, weak)| weak.upgrade())
@@ -887,17 +898,20 @@ mod card_tests {
         let (a, b, c) = (Arc::new(1), Arc::new(2), Arc::new(3));
         let gone = Arc::downgrade(&Arc::new(4));
         let carded = vec![
+            (0x0, 0x10000, Arc::downgrade(&c)),
             (0x1000, 0x2000, Arc::downgrade(&a)),
             (0x1800, 0x1900, gone),
             (0x2000, 0x3000, Arc::downgrade(&b)),
-            (0x0, 0x10000, Arc::downgrade(&c)),
         ];
-        let got = |from, to| carded_over(&carded, from, to).iter().map(|n| **n).collect::<Vec<_>>();
-        assert_eq!(got(0x1800, 0x1900), [1, 3]);
-        assert_eq!(got(0x1fff, 0x2001), [1, 2, 3]);
-        assert_eq!(got(0x1fff, 0x2000), [1, 3]);
+        let got = |from, to| carded_over(&carded, 0x10000, from, to).iter().map(|n| **n).collect::<Vec<_>>();
+        assert_eq!(got(0x1800, 0x1900), [3, 1]);
+        assert_eq!(got(0x1fff, 0x2001), [3, 1, 2]);
+        assert_eq!(got(0x1fff, 0x2000), [3, 1]);
+        assert_eq!(got(0xffff, 0x10001), [3]);
         assert_eq!(got(0x10000, 0x20000), Vec::<i32>::new());
-        assert_eq!(got(0, usize::MAX), [1, 2, 3]);
+        assert_eq!(got(0, usize::MAX), [3, 1, 2]);
+        // A bound too short for the long copy leaves it out: the bound is what keeps the walk short.
+        assert_eq!(carded_over(&carded, 0x1000, 0x2800, 0x2900).iter().map(|n| **n).collect::<Vec<_>>(), [2]);
     }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
