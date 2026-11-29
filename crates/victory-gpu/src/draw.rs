@@ -4427,6 +4427,7 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        crate::pipeline::note_trace(self.pipeline as This);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6181,6 +6182,7 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        crate::pipeline::note_trace(self.pipeline as This);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }

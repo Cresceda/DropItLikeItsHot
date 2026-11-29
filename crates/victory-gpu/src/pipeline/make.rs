@@ -811,8 +811,7 @@ pub(crate) fn note_dropped(p: &Arc<Pending>) {
 }
 
 /// A program's name as its container carries it (`..._Wrapped`), if any.
-#[cfg(feature = "diagnostics")]
-fn program_name(container: &[u8]) -> Option<String> {
+pub(super) fn program_name(container: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
     let start = container[..at]

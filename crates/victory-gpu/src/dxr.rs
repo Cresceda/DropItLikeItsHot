@@ -20,8 +20,13 @@
 //!
 //! (DXR-3, first part) The builder compiles the shadow ray query kernel
 //! ([`crate::dxr_trace::Shadows`]); the line says whether it could.
+//!
+//! (DXR-3, second part) The title's trace programs (`image_bvh*`), said
+//! with their bindings when made (`pipeline.rs`), and their dispatches per
+//! frame in a second line: what replacing them with the kernel needs.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use victory_shader::bvh::{TriangleList, node_address, triangle_list};
 
@@ -55,6 +60,35 @@ impl Instance {
         w[7] = bottom;
         w
     }
+}
+
+/// Whether GFX10 `code` tests rays against tree nodes (`image_bvh*`).
+pub(crate) fn traces(code: &[u8]) -> bool {
+    victory_shader::gfx10::decode(code)
+        .is_ok_and(|insts| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+}
+
+/// Dispatches of trace programs since the last line, by program.
+static DISPATCHES: Mutex<Option<HashMap<Arc<str>, u64>>> = Mutex::new(None);
+
+/// A dispatch of the trace program `name` (direct or indirect).
+pub(crate) fn dispatched(name: &Arc<str>) {
+    let mut d = DISPATCHES.lock().unwrap_or_else(|e| e.into_inner());
+    *d.get_or_insert_with(HashMap::new).entry(name.clone()).or_default() += 1;
+}
+
+/// The trace dispatches since the last call, per frame, most first.
+fn dispatches(frames: f64) -> String {
+    said(DISPATCHES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default(), frames)
+}
+
+fn said(d: HashMap<Arc<str>, u64>, frames: f64) -> String {
+    let mut d: Vec<_> = d.into_iter().collect();
+    d.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if d.is_empty() {
+        return "none".into();
+    }
+    d.iter().map(|(n, c)| format!("{n} {:.1}", *c as f64 / frames)).collect::<Vec<_>>().join(", ")
 }
 
 /// What `memory.rs` takes for a structure's address: 256-byte aligned, in
@@ -198,6 +232,7 @@ impl Mirror {
                 None => "none (no host builds)".into(),
             }
         );
+        tracing::info!("dxr: trace dispatches per frame: {} (VICTORY_DXR=1)", dispatches(frames));
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
         (self.built, self.failed) = (0, 0);
@@ -225,6 +260,28 @@ impl Mirror {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn programs_that_test_nodes_trace() {
+        let end = 0xBF81_0000; // s_endpgm
+        // image_bvh_intersect_ray v[13:16], [v1, v3 .. v12], s[12:15]
+        let bvh = [0xF198_9F07, 0x0003_0D01, 0x0605_0403, 0x0A09_0807, 0x0000_0C0B];
+        let mut words = bvh.to_vec();
+        words.push(end);
+        assert!(traces(&code(&words)));
+        assert!(!traces(&code(&[0xBE94_037E, end]))); // s_mov_b32 s20, exec_lo
+    }
+
+    #[test]
+    fn trace_dispatches_are_said_per_frame_most_first() {
+        let d = HashMap::from([(Arc::from("shadow:CS_Trace_1 aa"), 1), (Arc::from("probe:CS_Trace_2 bb"), 3)]);
+        assert_eq!(said(d, 2.0), "probe:CS_Trace_2 bb 1.5, shadow:CS_Trace_1 aa 0.5");
+        assert_eq!(said(HashMap::new(), 2.0), "none");
+    }
 
     fn record(id: u32, mask: u8, flags: u8, bottom: u64) -> [u64; 8] {
         let one = 1f32.to_bits() as u64;
