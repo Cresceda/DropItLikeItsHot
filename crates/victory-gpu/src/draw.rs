@@ -1584,6 +1584,13 @@ pub(crate) static DROPPED_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// can't write (each lookup)], since the last line.
 pub(crate) static ROOT_UAV_NULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// (#93, `VICTORY_ROOT_UAV_RETRY=1`, off by default) A root UAV bound null is not kept for the rest
+/// of the list: the next bind of that address looks for its host copy again and binds it once made.
+fn root_uav_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ROOT_UAV_RETRY").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Counts a draw or dispatch of `pipeline` not run on the host.
 fn note_dropped(pipeline: usize, dispatch: bool) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3215,8 +3222,12 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                // shortcut: under the retry each null bind takes its own slot, fine for an A/B;
+                // reuse the slot if the switch becomes the default.
+                if shadow.is_some() || address.is_none() || !root_uav_retry() {
+                    self.root_uav_slots
+                        .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                }
                 (index, shadow)
             }
         };
