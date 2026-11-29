@@ -228,6 +228,60 @@ impl Sizes {
     }
 }
 
+/// Bytes of title structures copied from the card's copies of title memory
+/// in a run, read once it is done.
+struct Fetch {
+    back: ID3D12Resource,
+    /// The copies read from, kept until the run is done.
+    _from: Vec<ID3D12Resource>,
+    /// (title address, bytes) per structure, in order.
+    of: Vec<(u64, u64)>,
+}
+
+/// A part of a structure: the copy holding it, the offset there, the bytes.
+pub(crate) type Piece = (ID3D12Resource, u64, u64);
+
+impl Fetch {
+    /// Records the copy of each structure's pieces, one after the other, into
+    /// a readback buffer. The copies are buffers in the common state that
+    /// the host's lists use too: this queue's copy promotes them to a copy
+    /// source on its own, and buffers may be read on one queue while another
+    /// writes them (no transition here that the other queue would see).
+    fn record(device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, of: Vec<(u64, Vec<Piece>)>) -> windows::core::Result<Self> {
+        let bytes: u64 = of.iter().flat_map(|(_, p)| p).map(|p| p.2).sum();
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, bytes.max(1), D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let (mut at, mut from, mut sizes) = (0, Vec::new(), Vec::new());
+        for (address, pieces) in of {
+            sizes.push((address, pieces.iter().map(|p| p.2).sum()));
+            for (copy, offset, len) in pieces {
+                // SAFETY: an open list; `_from` and `back` live until the run is done.
+                unsafe { list.CopyBufferRegion(&back, at, &copy, offset, len) };
+                at += len;
+                from.push(copy);
+            }
+        }
+        Ok(Self { back, _from: from, of: sizes })
+    }
+
+    /// (title address, its bytes) of a run that is done.
+    fn read(&self) -> windows::core::Result<Vec<(u64, Vec<u8>)>> {
+        let total: u64 = self.of.iter().map(|o| o.1).sum();
+        // SAFETY: a readback buffer of `total` bytes, written by the run.
+        let all = unsafe {
+            let mut at = std::ptr::null_mut();
+            self.back.Map(0, None, Some(&mut at))?;
+            let all = std::slice::from_raw_parts(at.cast::<u8>(), total as usize).to_vec();
+            self.back.Unmap(0, None);
+            all
+        };
+        let mut at = 0;
+        Ok(self.of.iter().map(|&(address, n)| {
+            at += n as usize;
+            (address, all[at - n as usize..at].to_vec())
+        }).collect())
+    }
+}
+
 fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(u64::from(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT))
 }
@@ -280,6 +334,10 @@ pub(crate) struct Builder {
     check: Option<crate::dxr_trace::Check>,
     /// The last self-check read: (hit, rays).
     pub(crate) checked: Option<(u32, u32)>,
+    /// The structures the last run copied from the card, read once it is done.
+    fetch: Option<Fetch>,
+    /// Structures whose copy from the card failed (recorded, run or read), not yet counted.
+    pub(crate) lost: u64,
 }
 
 impl Builder {
@@ -296,7 +354,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -306,13 +364,15 @@ impl Builder {
     /// `instances`) a top level of those whose bottom level is built, named
     /// by the host's address, and `rays` (each for a bottom level) traced
     /// through it, those whose bottom level is built (a self-check, read at
-    /// the next call). `None` while the last run is still on the card (try
-    /// again later); else `(built, failed)`.
+    /// the next call), and the `fetch` pieces of structures copied from the
+    /// card ([`Builder::fetched`] once done). `None` while the last run is
+    /// still on the card (try again later); else `(built, failed)`.
     pub(crate) fn build<'a>(
         &mut self,
         lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>,
         instances: &[crate::dxr::Instance],
         rays: &[(u64, crate::dxr_trace::Ray)],
+        fetch: Vec<(u64, Vec<Piece>)>,
     ) -> Option<(u64, u64)> {
         // SAFETY: a live fence.
         if unsafe { self.fence.GetCompletedValue() } < self.signalled {
@@ -328,6 +388,7 @@ impl Builder {
         // SAFETY: the last run is done (fence above), so its allocator and list are free.
         let ok = unsafe { self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)) };
         if ok.is_err() {
+            self.lost += fetch.len() as u64;
             return Some((0, 0));
         }
         // Those the last run built go into buffers of their compacted size (unless rebuilt since).
@@ -375,6 +436,10 @@ impl Builder {
             Ok(None) => top_ok = self.retired.is_empty(),
             Err(_) => top_ok = false,
         }
+        if !fetch.is_empty() {
+            let n = fetch.len() as u64;
+            self.fetch = Fetch::record(&self.device, &self.list, fetch).inspect_err(|_| self.lost += n).ok();
+        }
         // SAFETY: an open list; `pending` keeps what it reads until the fence passes.
         let run = unsafe {
             self.list.Close().map(|()| {
@@ -389,12 +454,29 @@ impl Builder {
             built = 0;
             top_ok = false;
             self.sizes = None;
+            self.lost += self.fetch.take().map_or(0, |f| f.of.len() as u64);
         }
         if !top_ok {
             self.top = None;
             self.check = None;
         }
         Some((built, failed))
+    }
+
+    /// The structures the last run copied from the card, with their bytes
+    /// (each once); `None` while it is still on the card.
+    pub(crate) fn fetched(&mut self) -> Option<Vec<(u64, Vec<u8>)>> {
+        // SAFETY: a live fence.
+        if unsafe { self.fence.GetCompletedValue() } < self.signalled {
+            return None;
+        }
+        let Some(f) = self.fetch.take() else { return Some(Vec::new()) };
+        Some(f.read().inspect_err(|_| self.lost += f.of.len() as u64).unwrap_or_default())
+    }
+
+    /// Whether a run copies structures from the card that are not read yet.
+    pub(crate) fn fetching(&self) -> bool {
+        self.fetch.is_some()
     }
 
     /// The VRAM the built ones hold.
@@ -477,7 +559,7 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[], &[]), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[], &[], Vec::new()), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         assert!(b.top.is_none());
@@ -488,7 +570,7 @@ mod tests {
         // Self-check rays: one down onto the triangle, one beside it, one for a bottom level not built (left out).
         let ray = |x: f32, bottom| (bottom, crate::dxr_trace::Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 2.0 });
         let rays = [ray(0.25, 0x1_0000_0000), ray(5.0, 0x1_0000_0200), ray(0.25, 0x1_0000_0100)];
-        assert_eq!(b.build([(0x1_0000_0200, one)], &named, &rays), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0200, one)], &named, &rays, Vec::new()), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         let top = b.top.as_ref().unwrap();
         assert_eq!(top.instances, 2);
@@ -501,7 +583,7 @@ mod tests {
         let whole = b.bytes() + b.compacted.1;
         // The next call reads the self-check (where the kernel compiled).
         assert_eq!(b.checked, None);
-        assert_eq!(b.build([], &[], &[]), Some((0, 0)));
+        assert_eq!(b.build([], &[], &[], Vec::new()), Some((0, 0)));
         if b.query.is_ok() {
             assert_eq!(b.checked, Some((1, 2)));
         }
@@ -511,9 +593,27 @@ mod tests {
         assert_eq!(b.bytes() + b.compacted.1, whole);
         assert_eq!(b.top.is_none(), b.compacted.0 > 0);
         // A top level over the compacted ones.
-        assert_eq!(b.build([], &named, &[]), Some((0, 0)));
+        assert_eq!(b.build([], &named, &[], Vec::new()), Some((0, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.top.as_ref().map(|t| t.instances), Some(2));
+    }
+
+    /// Pieces of two buffers come back as one structure's bytes, in order.
+    #[test]
+    fn the_builder_copies_structures_from_the_card() {
+        let Some(host) = crate::host::host() else { return };
+        let Some(mut b) = Builder::new(&host.device) else { return };
+        let bytes: Vec<u8> = (0..64).collect();
+        let (one, two) = (upload(&b.device, &bytes).unwrap(), upload(&b.device, &bytes).unwrap());
+        assert_eq!(b.fetched(), Some(Vec::new()));
+        let fetch = vec![(0x1_0000_0000, vec![(one, 4, 8), (two, 60, 4)])];
+        assert_eq!(b.build([], &[], &[], fetch), Some((0, 0)));
+        assert!(b.fetching());
+        // SAFETY: a live fence; no event: returns when the value is there.
+        unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        let want: Vec<u8> = (4..12).chain(60..64).collect();
+        assert_eq!(b.fetched(), Some(vec![(0x1_0000_0000, want)]));
+        assert!(!b.fetching());
     }
 }
