@@ -73,7 +73,9 @@ pub(crate) fn build_blas(
     };
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        // Compacted at the builder's next run ([`Sizes`]).
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+            | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
         NumDescs: 1,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const geometry },
@@ -139,13 +141,12 @@ fn record(
     let mut sizes = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: `inputs` and what it points at are alive for the call.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut sizes) };
-    let align = |n: u64| n.next_multiple_of(u64::from(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT));
-    let bytes = align(sizes.ResultDataMaxSizeInBytes);
+    let bytes = aligned(sizes.ResultDataMaxSizeInBytes);
     if bytes == 0 {
         return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
     }
     let result = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
-    let scratch = buffer(device, D3D12_HEAP_TYPE_DEFAULT, align(sizes.ScratchDataSizeInBytes.max(1)), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let scratch = buffer(device, D3D12_HEAP_TYPE_DEFAULT, aligned(sizes.ScratchDataSizeInBytes.max(1)), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
     // SAFETY: live buffers.
     let (address, scratch_address) = unsafe { (result.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress()) };
     let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -172,6 +173,86 @@ fn record(
     Ok((result, address, bytes, scratch))
 }
 
+/// The compacted sizes of the bottom levels a run built, read once it is done.
+struct Sizes {
+    _written: ID3D12Resource,
+    back: ID3D12Resource,
+    /// (title address, the result's GPU address) per size, in order.
+    of: Vec<(u64, u64)>,
+}
+
+impl Sizes {
+    /// Records the sizes of the results at `of` (built, behind their UAV
+    /// barriers) and their copy to a readback buffer.
+    fn record(device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, of: Vec<(u64, u64)>) -> windows::core::Result<Self> {
+        let bytes = 8 * of.len() as u64;
+        let written = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let sources: Vec<u64> = of.iter().map(|&(_, at)| at).collect();
+        // SAFETY: an open list; `Sizes` keeps both buffers until the run is done.
+        unsafe {
+            list.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: written.GetGPUVirtualAddress(),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+                &sources,
+            );
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&written),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            }]);
+            list.CopyResource(&back, &written);
+        }
+        Ok(Self { _written: written, back, of })
+    }
+
+    /// (title address, result address, compacted bytes) of a run that is done.
+    fn read(&self) -> windows::core::Result<Vec<(u64, u64, u64)>> {
+        // SAFETY: a readback buffer of one u64 per entry, written by the run.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            self.back.Map(0, None, Some(&mut at))?;
+            let sizes = std::slice::from_raw_parts(at.cast::<u64>(), self.of.len()).to_vec();
+            self.back.Unmap(0, None);
+            Ok(self.of.iter().zip(sizes).map(|(&(title, at), n)| (title, at, n)).collect())
+        }
+    }
+}
+
+fn aligned(bytes: u64) -> u64 {
+    bytes.next_multiple_of(u64::from(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT))
+}
+
+/// Records the compacting copy of `blas` into a buffer of `size` bytes and a
+/// UAV barrier on it. The caller keeps the old result until the run is done.
+fn compact(device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, blas: &Blas, size: u64) -> windows::core::Result<Blas> {
+    let bytes = aligned(size);
+    let result = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+    // SAFETY: an open list; both results live until the run is done.
+    let address = unsafe {
+        let address = result.GetGPUVirtualAddress();
+        list.CopyRaytracingAccelerationStructure(address, blas.address, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(&result) }),
+            },
+        }]);
+        address
+    };
+    Ok(Blas { result, address, bytes, triangles: blas.triangles })
+}
+
 /// Bottom levels, and a top level over them, built on a direct queue of
 /// their own: nothing of the title's waits on them yet (nothing traced).
 pub(crate) struct Builder {
@@ -183,6 +264,12 @@ pub(crate) struct Builder {
     /// The last value signalled, and what that run still reads.
     signalled: u64,
     pending: Vec<Pending>,
+    /// Results replaced in the last run (compacted or rebuilt), kept until it is done.
+    retired: Vec<ID3D12Resource>,
+    /// The compacted sizes of the last run's new bottom levels.
+    sizes: Option<Sizes>,
+    /// Bottom levels compacted, and the bytes that saved, in all.
+    pub(crate) compacted: (u64, u64),
     /// The built ones by the title's address.
     pub(crate) built: std::collections::HashMap<u64, Blas>,
     /// The last top level built, kept until the next replaces it.
@@ -209,7 +296,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None, query, check: None, checked: None })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -234,23 +321,43 @@ impl Builder {
         if let Some(c) = self.check.take() {
             self.checked = c.read().ok().map(|w| (w.iter().filter(|&&h| h == 1).count() as u32, c.count));
         }
+        let sizes = self.sizes.take().and_then(|s| s.read().ok()).unwrap_or_default();
         self.pending.clear();
+        self.retired.clear();
         let (mut built, mut failed) = (0, 0);
         // SAFETY: the last run is done (fence above), so its allocator and list are free.
         let ok = unsafe { self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)) };
         if ok.is_err() {
             return Some((0, 0));
         }
+        // Those the last run built go into buffers of their compacted size (unless rebuilt since).
+        for (title, at, size) in sizes {
+            let smaller = |b: &&Blas| b.address == at && size > 0 && aligned(size) < b.bytes;
+            let Some(old) = self.built.get(&title).filter(smaller) else { continue };
+            if let Ok(new) = compact(&self.device, &self.list, old, size) {
+                self.compacted = (self.compacted.0 + 1, self.compacted.1 + old.bytes - new.bytes);
+                if let Some(old) = self.built.insert(title, new) {
+                    self.retired.push(old.result);
+                }
+            }
+        }
+        let mut new = Vec::new();
         for (address, vertices) in lists {
             match build_blas(&self.device, &self.list, vertices) {
                 Ok(Some((blas, pending))) => {
-                    self.built.insert(address, blas);
+                    new.push((address, blas.address));
+                    if let Some(old) = self.built.insert(address, blas) {
+                        self.retired.push(old.result);
+                    }
                     self.pending.push(pending);
                     built += 1;
                 }
                 Ok(None) => {}
                 Err(_) => failed += 1,
             }
+        }
+        if !new.is_empty() {
+            self.sizes = Sizes::record(&self.device, &self.list, new).ok();
         }
         // After the bottom levels' barriers, so it reads them built.
         let descs: Vec<[u64; 8]> = instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect();
@@ -264,7 +371,8 @@ impl Builder {
                 self.top = Some(top);
                 self.pending.push(pending);
             }
-            Ok(None) => {}
+            // The last top level may name results retired in this run.
+            Ok(None) => top_ok = self.retired.is_empty(),
             Err(_) => top_ok = false,
         }
         // SAFETY: an open list; `pending` keeps what it reads until the fence passes.
@@ -280,6 +388,7 @@ impl Builder {
             failed += built;
             built = 0;
             top_ok = false;
+            self.sizes = None;
         }
         if !top_ok {
             self.top = None;
@@ -388,11 +497,23 @@ mod tests {
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.built.len(), 2);
         assert!(b.bytes() > 0);
+        // The second run traced through the first one's compacted copy, if it was smaller.
+        let whole = b.bytes() + b.compacted.1;
         // The next call reads the self-check (where the kernel compiled).
         assert_eq!(b.checked, None);
         assert_eq!(b.build([], &[], &[]), Some((0, 0)));
         if b.query.is_ok() {
             assert_eq!(b.checked, Some((1, 2)));
         }
+        // It compacted the second run's one: no top level names what it let go of.
+        unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        eprintln!("dxr_build: {} compacted, {} bytes saved", b.compacted.0, b.compacted.1);
+        assert_eq!(b.bytes() + b.compacted.1, whole);
+        assert_eq!(b.top.is_none(), b.compacted.0 > 0);
+        // A top level over the compacted ones.
+        assert_eq!(b.build([], &named, &[]), Some((0, 0)));
+        unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
+        assert_eq!(b.top.as_ref().map(|t| t.instances), Some(2));
     }
 }
