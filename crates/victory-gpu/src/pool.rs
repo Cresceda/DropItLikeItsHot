@@ -831,7 +831,6 @@ pub(crate) fn texture_room() -> u64 {
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
@@ -1393,7 +1392,6 @@ pub(crate) fn texture_blocks() -> [u64; 8] {
 /// pieces taken and not yet given back (live), bytes of pieces given back and
 /// resting; empty staging blocks let go since the start; the rest (ms) and
 /// whether pieces are packed.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn staging_blocks() -> [u64; 7] {
     let pool = lock(&STAGING);
     let mut out = [0u64; 7];

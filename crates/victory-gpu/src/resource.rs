@@ -3391,9 +3391,21 @@ impl Drop for HostTexture {
 
 /// How many textures placed in title memory have a resource of ours
 /// (never released), for the memory line.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
+/// (#169) For the memory line: entries of [`PLACED_TEXTURES`] and of
+/// [`PLACED_RAW`], each with an estimate of its bytes (keys, values and the
+/// resource object each placed texture keeps; the trees' own nodes and the
+/// host textures, let go when idle, left out).
+#[cfg(windows)]
+pub(crate) fn placed_memory() -> [u64; 4] {
+    let key = size_of::<(u64, [u32; 14])>() as u64;
+    let textures = placed_textures();
+    let raw = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+    [textures, textures * (key + (size_of::<usize>() + size_of::<Resource>()) as u64), raw, raw * key]
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host

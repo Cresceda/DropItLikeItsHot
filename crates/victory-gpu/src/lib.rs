@@ -45,8 +45,10 @@ pub mod hlehooks; // (fox port A) runtime notes with no fox GPU function yet (ti
 #[cfg(windows)] pub mod shell; // (fox port A) caption text and the game's logo icons
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod holders; // (fox F) VICTORY_HOLDERS: which buffer of ours lies where in the PC's memory
+#[cfg(windows)]
+mod memline; // (#163) the -Diag memory line, in every build
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]

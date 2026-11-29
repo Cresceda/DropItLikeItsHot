@@ -2047,7 +2047,6 @@ fn timing() -> bool {
 /// the frame recorder (`VICTORY_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     // (Fox F) The name of a buffer the holders' meter maps ([`crate::holders`]).
-    #[cfg(feature = "diagnostics")]
     if crate::holders::noted(object.as_raw() as usize) {
         let text = text();
         crate::holders::named(object.as_raw() as usize, &text);
@@ -4114,7 +4113,6 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
 pub(crate) use send::meter as send_meter;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -10009,10 +10007,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
+            #[cfg(feature = "diagnostics")]
             crate::book::made(b, || "an upload buffer".into());
             crate::holders::mapped(b, data.cast(), size, "an upload buffer");
         }
@@ -11120,10 +11118,10 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {
+            #[cfg(feature = "diagnostics")]
             crate::book::made(b, || "a shared buffer".into());
             crate::holders::mapped(b, data.cast(), size, "a shared buffer");
         }
@@ -11210,7 +11208,6 @@ impl Host {
                     b.Map(0, None, Some(&mut data))
                 })
         };
-        #[cfg(feature = "diagnostics")]
         if made.is_ok()
             && let Some(b) = &buffer
         {

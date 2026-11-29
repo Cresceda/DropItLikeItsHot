@@ -34,7 +34,8 @@ param(
     # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
     [switch]$UavRetry,
     # (#135) Frame-time diagnostics into the log: the per-frame log (VICTORY_FRAME_LOG) and the per-second lines
-    # of the submit thread, THIN translation, draw (heap pass) and dstorage.
+    # of the submit thread, THIN translation, draw (heap pass) and dstorage; (#163) the memory line every 5 s, the memory map
+    # every 30 s with our buffers named in it (VICTORY_HOLDERS).
     [switch]$Diag,
     # (#137) Guard settings this launcher turns off: skip kernel checks on known guarded views; join protection
     # changes over clean gaps of up to N pages (0: off).
@@ -207,6 +208,7 @@ if ($UavRetry) {
 }
 if ($Diag) {
     $set.VICTORY_FRAME_LOG = '1'
+    $set.VICTORY_HOLDERS = '1'
     $set.VICTORY_LOG = 'error,victory_gpu::framelog=info,victory_gpu::queue::behind=info,victory_gpu::list::thin=info,victory_gpu::draw=info,victory_hle::modules::dstorage=info'
 }
 if ($ViewKnown) {
