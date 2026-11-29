@@ -3,7 +3,8 @@
 //! yes/no out. Compiled at run time by `dxcompiler.dll` (the newest Windows
 //! SDK's, else the DLL search path's), loaded only when asked for, so the
 //! game needs neither the DLL nor a blob unless `VICTORY_DXR=1`. Nothing
-//! dispatches it from the title's shadow programs yet.
+//! dispatches it from the title's shadow programs yet; [`Check`] traces rays
+//! of our own through it, read back later.
 
 use windows::Win32::Graphics::Direct3D::Dxc::{CLSID_DxcCompiler, DxcBuffer, IDxcCompiler3, IDxcResult};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -26,7 +27,8 @@ void main(uint i : SV_DispatchThreadID) {
     d.Origin = r.origin; d.TMin = r.tmin; d.Direction = r.direction; d.TMax = r.tmax;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
     q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, d);
-    q.Proceed();
+    // A non-opaque instance's triangles come as candidates: they block too.
+    while (q.Proceed()) q.CommitNonOpaqueTriangleHit();
     hits[i] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1 : 0;
 }
 "#;
@@ -137,10 +139,64 @@ impl Shadows {
     }
 }
 
+/// Rays of our own traced through the kernel (a self-check), with the
+/// buffers their run reads and writes until it is done.
+pub(crate) struct Check {
+    _rays: ID3D12Resource,
+    _hits: ID3D12Resource,
+    back: ID3D12Resource,
+    pub(crate) count: u32,
+}
+
+impl Check {
+    /// The words of a run that is done (fence passed): 1 hit, 0 miss.
+    pub(crate) fn read(&self) -> windows::core::Result<Vec<u32>> {
+        // SAFETY: a readback buffer of `count` words the run has written.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            self.back.Map(0, None, Some(&mut at))?;
+            let words = std::slice::from_raw_parts(at.cast::<u32>(), self.count as usize).to_vec();
+            self.back.Unmap(0, None);
+            Ok(words)
+        }
+    }
+}
+
+impl Shadows {
+    /// Records the trace of `rays` against the top level at `top` and the
+    /// copy of the words to a readback buffer ([`Check::read`] once run).
+    pub(crate) fn check(&self, device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, top: u64, rays: &[Ray]) -> windows::core::Result<Check> {
+        use crate::dxr_build::{buffer, upload};
+        let count = u32::try_from(rays.len()).map_err(|_| windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG))?;
+        let up = upload(device, rays)?;
+        let bytes = 4 * u64::from(count.max(1));
+        let hits = buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let back = buffer(device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        // SAFETY: an open list; `Check` keeps the buffers until the caller's fence passes.
+        unsafe {
+            self.record(list, top, up.GetGPUVirtualAddress(), hits.GetGPUVirtualAddress(), count);
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&hits),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            }]);
+            list.CopyResource(&back, &hits);
+        }
+        Ok(Check { _rays: up, _hits: hits, back, count })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dxr_build::{buffer, build_blas, build_tlas, upload};
+    use crate::dxr_build::{build_blas, build_tlas};
 
     /// Rays against a unit square at z = 0 (two triangles), instanced once
     /// moved 2 in x: only the ones that reach it hit (skipped without tier 1.1 or dxcompiler.dll).
@@ -166,7 +222,7 @@ mod tests {
             ray([2.9, 0.9, -1.0], [0.0, 0.0, 1.0], 10.0), // from below (opaque, no culling)
         ];
         // SAFETY: a list, a queue and buffers of the test's own; waited on before anything is dropped or read.
-        let words = unsafe {
+        let words: Vec<u32> = unsafe {
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .unwrap();
@@ -183,24 +239,7 @@ mod tests {
             }
             .desc(blas.address);
             let (top, _t) = build_tlas(&device, &list, &[desc]).unwrap().unwrap();
-            let up = upload(&device, &rays).unwrap();
-            let bytes = 4 * rays.len() as u64;
-            let hits = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).unwrap();
-            let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
-            shadows.record(&list, top.address, up.GetGPUVirtualAddress(), hits.GetGPUVirtualAddress(), rays.len() as u32);
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        pResource: std::mem::transmute_copy(&hits),
-                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    }),
-                },
-            }]);
-            list.CopyResource(&back, &hits);
+            let check = shadows.check(&device, &list, top.address, &rays).unwrap();
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -208,11 +247,7 @@ mod tests {
             // No event: returns when the fence is there.
             fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
             device.GetDeviceRemovedReason().unwrap();
-            let mut at = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut at)).unwrap();
-            let words = std::slice::from_raw_parts(at.cast::<u32>(), rays.len()).to_vec();
-            back.Unmap(0, None);
-            words
+            check.read().unwrap()
         };
         assert_eq!(words, [1, 0, 0, 0, 1]);
     }
