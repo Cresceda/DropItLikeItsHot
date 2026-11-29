@@ -61,6 +61,22 @@ Add these to the start command.
 | `-Prewarm` | Translates all shaders before the first start instead of while playing. |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 
+The start command runs the newest of `target\fast\victory.exe` (`cargo build --profile fast -p victory`: slower
+to build, fat LTO) and `target\release\victory.exe`.
+
+Options for measuring and A/B tests (all off unless given; they change speed or the log, not the picture):
+
+| Option | What it does |
+|---|---|
+| `-Diag` | Frame-time lines in the log: per frame, and per second for the submitting thread, list translation, draws and dstorage. |
+| `-ViewKnown` | Skips the kernel check on views already known to be guarded (`VICTORY_VIEW_KNOWN`). |
+| `-ArmSpan N` | Joins guard changes over clean gaps of up to N pages (`VICTORY_ARM_SPAN`). |
+| `-ListIdle N` | Frees host command lists idle for N seconds (`VICTORY_LIST_POOL_IDLE_S`). |
+| `-ThinThreads N` | Threads translating command lists (`VICTORY_THIN_THREADS`; the start command's default is 4). |
+| `-SubmitFrames 2` | Lets one more frame queue to be sent (`VICTORY_SUBMIT_FRAMES`): one frame more latency. |
+| `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`VICTORY_WATCH_TITLE_AT`). |
+| `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`VICTORY_DXR`). Costs some card time. |
+
 ## What is different from the 3070 fork
 
 Code:

@@ -21,7 +21,8 @@ param(
     [switch]$ParkUnmapped,
     # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
     [switch]$NarrowWrites,
-    # (#127) Log the host device's ray tracing (DXR) tier; nothing else changes.
+    # (#127) Ray tracing (DXR) on the host: logs the tier, mirrors the title's structures and checks them with a
+    # few test rays (a ten-second `dxr:` line). Costs some card time; the picture does not change yet.
     [switch]$Dxr,
     # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
     [switch]$BackAll,
@@ -57,15 +58,12 @@ if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
 }
 if (-not $PrintEnv) {
-    $exe = Join-Path $root 'target\fast\victory.exe'
-    if (-not (Test-Path -LiteralPath $exe)) {
-        $exe = Join-Path $root 'target\release\victory.exe'
-    }
-    if (-not (Test-Path -LiteralPath $exe)) {
-        $exe = Join-Path $root 'victory.exe'
-    }
-    if (-not (Test-Path -LiteralPath $exe)) {
-        throw "Release binary not found next to script or in target\release\victory.exe"
+    # (#140) The newest of the fast and release builds, so a stale fast build never runs in place of fresh code.
+    $builds = 'target\fast\victory.exe', 'target\release\victory.exe', 'victory.exe' | ForEach-Object { Join-Path $root $_ }
+    $exe = $builds | Where-Object { Test-Path -LiteralPath $_ } | Get-Item |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $exe) {
+        throw "victory.exe not found in target\fast, target\release or next to the script"
     }
     if (Get-Process victory -ErrorAction SilentlyContinue) {
         Write-Host "victory.exe is already running." -ForegroundColor Yellow
