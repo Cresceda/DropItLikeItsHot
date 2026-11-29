@@ -1940,7 +1940,6 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
-        #[cfg(feature = "diagnostics")]
         crate::holders::region(cpu, u64::from(size) * u64::from(step), if sampler { "sampler heap, CPU side" } else { "view heap, CPU side" });
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };

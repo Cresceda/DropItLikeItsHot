@@ -794,6 +794,7 @@ pub fn frame() {
     for line in lines(&frames, usual, elapsed.as_secs_f64()) {
         tracing::info!("{line}");
     }
+    crate::memline::line();
 }
 
 #[cfg(test)]
