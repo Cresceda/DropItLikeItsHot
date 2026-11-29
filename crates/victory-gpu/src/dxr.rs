@@ -29,6 +29,13 @@
 //! above a triangle of a bottom level (moved by its instance) straight at it,
 //! through the kernel; the next line says how many hit. Every one should:
 //! fewer means the mirror (lists, transforms, flags, top level) is wrong.
+//!
+//! (DXR-2, card lists) One the CPU's view cannot list is tried once more from
+//! the card: once every host submission begun by the line after it was named
+//! has finished ([`crate::host::submissions`]), up to [`SPAN`] bytes from its
+//! address are copied, page by page, out of the copies the card's shaders
+//! read title memory from (arena pages, title buffers' copies: `memory.rs`)
+//! in the builder's next run, and walked the same way once that is done.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +44,15 @@ use victory_shader::bvh::{TriangleList, node_address, triangle_list};
 
 /// Nodes a bottom level's walk reads at most.
 const NODES: usize = 1 << 14;
+
+/// Bytes from a bottom level's address copied from the card for its walk.
+// shortcut: what NODES nodes of 128 bytes take, though a node pointer may go
+// further; read the structure's size from its header if lists come out cut.
+const SPAN: u64 = NODES as u64 * 128;
+
+/// Bytes copied from the card per builder run at most.
+// shortcut: a run's worth at a line; copy more often if lists come late.
+const FETCH: u64 = 64 << 20;
 
 /// Self-check rays per top level at most.
 const AIMED: usize = 64;
@@ -144,6 +160,28 @@ fn said(d: HashMap<Arc<str>, u64>, frames: f64) -> String {
     d.iter().map(|(n, c)| format!("{n} {:.1}", *c as f64 / frames)).collect::<Vec<_>>().join(", ")
 }
 
+/// The pieces of `[address, address + len)` as `locate` gives them (a byte
+/// address's copy, offset there, bytes to its page's end), up to the first
+/// byte that has none: (copy, offset, bytes).
+fn pieces<T>(address: u64, len: u64, locate: impl Fn(u64) -> Option<(T, u64, u64)>) -> Vec<(T, u64, u64)> {
+    let (mut out, mut at, end) = (Vec::new(), address, address.saturating_add(len));
+    while at < end
+        && let Some((copy, offset, n)) = locate(at).filter(|p| p.2 > 0)
+    {
+        let n = n.min(end - at);
+        out.push((copy, offset, n));
+        at += n;
+    }
+    out
+}
+
+/// The first 28 dwords at byte `at` of `bytes`, if all are there.
+fn words(bytes: &[u8], at: u64) -> Option<[u32; 28]> {
+    let at = usize::try_from(at).ok()?;
+    let b = bytes.get(at..at.checked_add(112)?)?;
+    Some(std::array::from_fn(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])))
+}
+
 /// What `memory.rs` takes for a structure's address: 256-byte aligned, in
 /// title memory.
 fn is_structure(address: u64) -> bool {
@@ -196,6 +234,13 @@ pub(crate) struct Mirror {
     truncated: u64,
     unreadable: u64,
     micros: u64,
+    /// Those unreadable from the CPU's view, to be copied from the card once
+    /// the host's submissions begun by a line (the mark) are done.
+    card: Vec<(u64, Option<u64>)>,
+    /// Since the last line, from the card: listed, their triangles, still unreadable.
+    card_listed: u64,
+    card_triangles: u64,
+    card_unreadable: u64,
     /// Made with the first line; `Some(None)`: the device cannot.
     builder: Option<Option<crate::dxr_build::Builder>>,
     built: u64,
@@ -249,7 +294,10 @@ impl Mirror {
                         }
                         self.lists.insert(i.bottom, l);
                     }
-                    None => self.unreadable += 1,
+                    None => {
+                        self.unreadable += 1;
+                        self.card.push((i.bottom, None));
+                    }
                 }
                 self.micros += started.elapsed().as_micros() as u64;
             }
@@ -258,11 +306,13 @@ impl Mirror {
     }
 
     /// The line, with what came since the last one over `frames` frames.
-    pub(crate) fn report(&mut self, frames: f64, frame: u64) {
-        self.build();
+    /// `locate`: a byte address's place in the copy the card's shaders read
+    /// it from (copy, offset, bytes to its page's end), if it has one.
+    pub(crate) fn report(&mut self, frames: f64, frame: u64, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
+        self.build(locate);
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {} (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; from the card {} more listed with {} triangles and {} still unreadable; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -276,6 +326,9 @@ impl Mirror {
             NODES,
             self.unreadable,
             self.micros as f64 / 1000.0,
+            self.card_listed,
+            self.card_triangles,
+            self.card_unreadable,
             self.built,
             self.failed,
             self.builder.iter().flatten().map(|b| b.built.len()).sum::<usize>(),
@@ -297,19 +350,60 @@ impl Mirror {
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
         (self.built, self.failed) = (0, 0);
+        (self.card_listed, self.card_triangles, self.card_unreadable) = (0, 0, 0);
     }
 
     /// Builds the lists that still have vertices and a top level of the last
-    /// instances, unless the last run is on the card.
-    fn build(&mut self) {
-        if self.last.is_empty() && self.lists.values().all(|l| l.vertices.is_empty()) {
+    /// instances, unless the last run is on the card; first lists those it
+    /// copied from the card, and copies the next ones (`locate`: see
+    /// [`Mirror::report`]).
+    fn build(&mut self, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
+        let fetching = self.builder.iter().flatten().any(|b| b.fetching() || b.lost > 0);
+        if self.last.is_empty() && self.card.is_empty() && !fetching && self.lists.values().all(|l| l.vertices.is_empty()) {
             return;
         }
         let builder = self.builder.get_or_insert_with(|| crate::host::host().and_then(|h| crate::dxr_build::Builder::new(&h.device)));
         let Some(builder) = builder.as_mut() else { return };
+        let Some(fetched) = builder.fetched() else { return };
+        // Those whose copy failed are not tried again.
+        self.card_unreadable += std::mem::take(&mut builder.lost);
+        for (address, bytes) in fetched {
+            match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
+                Some(l) => {
+                    self.card_listed += 1;
+                    self.card_triangles += l.vertices.len() as u64;
+                    if let Some(t) = sample(&l.vertices) {
+                        self.samples.insert(address, t);
+                    }
+                    self.lists.insert(address, l);
+                }
+                None => self.card_unreadable += 1,
+            }
+        }
+        // The card's copy of what the title's builder wrote is only whole once
+        // the host's lists that ran it are done: those named before this line
+        // were recorded in earlier frames, so in submissions begun by now (the
+        // title's not yet begun counted in); copied once all those finished.
+        let (begun, finished) = crate::host::submissions();
+        let mark = begun + crate::queue::queued();
+        let (mut fetch, mut bytes) = (Vec::new(), 0);
+        // Each once: taken out whether its bytes are on the card or not.
+        self.card.retain_mut(|(address, due)| {
+            if *due.get_or_insert(mark) > finished || bytes >= FETCH {
+                return true;
+            }
+            let p = pieces(*address, SPAN, &locate);
+            if p.is_empty() {
+                self.card_unreadable += 1;
+            } else {
+                bytes += p.iter().map(|p| p.2).sum::<u64>();
+                fetch.push((*address, p));
+            }
+            false
+        });
         let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
         let rays = aim(&self.last, &self.samples, AIMED);
-        if let Some((built, failed)) = builder.build(ready, &self.last, &rays) {
+        if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch) {
             self.last.clear();
             self.built += built;
             self.failed += failed;
@@ -417,7 +511,7 @@ mod tests {
         m.note(&words, 10, |_| None);
         m.note(&words[..8], 11, |_| None);
         assert_eq!((m.tops, m.instances, m.named, m.new, m.bottoms.len()), (2, 4, 3, 2, 2));
-        m.report(2.0, 11);
+        m.report(2.0, 11, |_| None);
         assert_eq!((m.tops, m.new, m.bottoms.len()), (0, 0, 2));
     }
 
@@ -467,15 +561,54 @@ mod tests {
         packed.note(&words[..8], 1, |a| tree(a, true));
         assert_eq!((packed.listed, packed.unreadable), (0, 1));
         // With a card that builds: built once, its vertices gone, not built again.
-        m.build();
+        m.build(|_| None);
         if m.builder.as_ref().is_some_and(Option::is_some) && m.failed == 0 {
             assert_eq!(m.built, 1);
             assert!(m.lists[&0x1_0000_0000].vertices.is_empty());
             // The top level names the one built of the two instances.
             assert_eq!(m.builder.as_ref().unwrap().as_ref().unwrap().top.as_ref().map(|t| t.instances), Some(1));
             assert!(m.last.is_empty());
-            m.build();
+            m.build(|_| None);
             assert_eq!(m.built, 1);
         }
+    }
+
+    /// The bytes [`tree`] gives from 0x1_0000_0000 on, `len` of them.
+    fn tree_bytes(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; 384];
+        for at in [0, 128, 256] {
+            let w = tree(0x1_0000_0000 + at as u64, false).unwrap();
+            bytes[at..at + 112].copy_from_slice(&w.map(u32::to_le_bytes).concat());
+        }
+        bytes.truncate(len);
+        bytes
+    }
+
+    #[test]
+    fn a_bottom_level_copied_from_the_card_lists_as_from_the_cpus_view() {
+        let from_cpu = list(0x1_0000_0000, &mut |a| tree(a, false)).unwrap();
+        let bytes = tree_bytes(384);
+        let from_card = list(0x1_0000_0000, &mut |a| words(&bytes, a.wrapping_sub(0x1_0000_0000))).unwrap();
+        assert_eq!((from_card.vertices, from_card.ids), (from_cpu.vertices, from_cpu.ids));
+        // Cut inside the triangle node's 28 dwords: that pointer is skipped.
+        let short = tree_bytes(300);
+        let cut = list(0x1_0000_0000, &mut |a| words(&short, a.wrapping_sub(0x1_0000_0000))).unwrap();
+        assert_eq!((cut.vertices.len(), cut.skipped), (0, 1));
+        // Before the copy's start (the offset wraps): nothing.
+        assert_eq!(words(&bytes, 0u64.wrapping_sub(4)), None);
+    }
+
+    #[test]
+    fn a_span_is_cut_at_pages_up_to_the_first_not_on_the_card() {
+        // Pages of 0x100 bytes from 0x1000: the first two in copies 7 and 9, the third in none.
+        let locate = |at: u64| {
+            let (page, within) = (at >> 8, at & 0xFF);
+            let copy = [Some(7), Some(9), None].get(page.checked_sub(0x10)? as usize).copied().flatten()?;
+            Some((copy, 0x1000 * page + within, 0x100 - within))
+        };
+        assert_eq!(pieces(0x1080, 0x40, locate), vec![(7, 0x10080, 0x40)]);
+        assert_eq!(pieces(0x1080, 0x100, locate), vec![(7, 0x10080, 0x80), (9, 0x11000, 0x80)]);
+        assert_eq!(pieces(0x1080, 0x1000, locate), vec![(7, 0x10080, 0x80), (9, 0x11000, 0x100)]);
+        assert!(pieces(0x1200, 0x10, locate).is_empty());
     }
 }

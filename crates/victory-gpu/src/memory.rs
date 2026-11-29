@@ -810,7 +810,23 @@ impl Memory {
             self.faulted
         );
         if let Some(dxr) = self.dxr.as_mut() {
-            dxr.report(frames, self.frame);
+            let (directory, copies) = (self.directory.0, &self.copies);
+            // Where the card's shaders read a byte address (the directory's
+            // entry of its page): the copy, the offset there, bytes to the page's end.
+            let locate = |at: u64| {
+                let page = at / PAGE;
+                if page >= u64::from(MEMORY_PAGES) {
+                    return None;
+                }
+                // SAFETY: an entry of the directory, under the mutex.
+                let (n, offset) = unsafe {
+                    let entry = directory.add(page as usize * 2);
+                    (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
+                };
+                let copy = copies.get((n as usize).checked_sub(1)?)?;
+                Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
+            };
+            dxr.report(frames, self.frame, locate);
         }
         self.stats.from = Some((now, self.frame));
     }
