@@ -293,6 +293,39 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// (#127 DXR-3, `VICTORY_DXR=1`) If `shaders` are a compute pipeline whose
+/// program tests rays against tree nodes (`image_bvh*`), the name its
+/// dispatches are counted under: program name and hash. Said once with its
+/// bindings, which a host ray query replacement has to read the same way.
+#[cfg(windows)]
+fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
+    use victory_shader::{Container, FourCC};
+    let [shader] = shaders else { return None };
+    if shader.stage != "compute" || !crate::switch::on("VICTORY_DXR") {
+        return None;
+    }
+    let c = Container::parse(&shader.container).ok()?;
+    let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    let p = programs.iter().find(|p| crate::dxr::traces(&p.code))?;
+    let name = make::program_name(&shader.container).unwrap_or_else(|| "compute".into());
+    let name: Arc<str> = Arc::from(format!("{name} {}", shader.hash));
+    tracing::info!(
+        "dxr: trace program {name} made: {} lanes, layout {:?}; reads {:?} (VICTORY_DXR=1)",
+        if p.wave64 { 64 } else { 32 },
+        p.layout,
+        p.used
+    );
+    Some(name)
+}
+
+/// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
+#[cfg(windows)]
+pub(crate) fn note_trace(this: This) {
+    if let Some(name) = (!this.is_null()).then(|| pipeline(this).tracer.as_ref()).flatten() {
+        crate::dxr::dispatched(name);
+    }
+}
+
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -432,6 +465,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// (#127, `VICTORY_DXR=1`) Its program traces rays: the name its
+    /// dispatches are counted under ([`tracer`]).
+    #[cfg(windows)]
+    tracer: Option<Arc<str>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -653,6 +690,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let tracer = tracer(&shaders);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -660,6 +699,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        tracer,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
