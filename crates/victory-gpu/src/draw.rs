@@ -1579,6 +1579,10 @@ pub(crate) static DROPPED_MAKING: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DROPPED_MAKING_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 /// (#109) Of [`DROPPED`], not being made, by `pipeline::drop_kind`, since the last line.
 pub(crate) static DROPPED_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (#93) Root UAVs at an address bound as a null view, so the shader's writes go nowhere and the
+/// dispatch still runs (not in [`DROPPED`]): [no host copy there (each bind), host copy shaders
+/// can't write (each lookup)], since the last line.
+pub(crate) static ROOT_UAV_NULL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Counts a draw or dispatch of `pipeline` not run on the host.
 fn note_dropped(pipeline: usize, dispatch: bool) {
@@ -3138,6 +3142,7 @@ impl State {
             let flags = unsafe { s.buffer.GetDesc() }.Flags;
             if flags.0 & UNORDERED == 0 {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
+                ROOT_UAV_NULL[1].fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             Some(s)
@@ -3215,6 +3220,9 @@ impl State {
                 (index, shadow)
             }
         };
+        if address.is_some() && shadow.is_none() {
+            ROOT_UAV_NULL[0].fetch_add(1, Ordering::Relaxed);
+        }
         if let Some((a, s)) = &shadow
             && !self.root_ready_memo(list, (*a, 3 + u8::from(writes)), |_| ready(*a, s))
         {

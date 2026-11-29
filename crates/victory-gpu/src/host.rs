@@ -10272,13 +10272,17 @@ impl Meter {
             // (#109) The rest of the dropped ones, not being made, by why.
             let [by_name, failed, unset, no_pipeline] =
                 [0, 1, 2, 3].map(|i| crate::draw::DROPPED_BY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-            if dropped + compiling + left + cut + full > 0.0 {
+            // (#93) Not dropped but writing nowhere: a skinning pass bound so leaves its characters unposed too.
+            let [null_uav, unwritable] = [0, 1].map(|i| crate::draw::ROOT_UAV_NULL[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if dropped + compiling + left + cut + full + null_uav > 0.0 {
                 tracing::info!(
                     "black flicker per frame: {compiling:.1} of the {dropped:.1} draws and dispatches dropped were waiting \
                      on their pipeline's compile ({compiling_dispatches:.1} of them compute dispatches, as the skinning passes are: \
                      characters left unposed) (VICTORY_PIPELINE_WAIT_MS waits for them); resolves of the indirect light left as the \
                      title wrote them {left:.2}, raised by the stand-in {raised:.2}; passes over the textures picked by index \
-                     cut by their budget {cut:.2}, without room on the card {full:.2}; dropped and not being made: {by_name:.1} left out by name (or the ray-tracing builder, off), {failed:.1} whose pipeline's creation failed, {unset:.1} with a host pipeline made that the draw could not be set up with, {no_pipeline:.1} with no pipeline set"
+                     cut by their budget {cut:.2}, without room on the card {full:.2}; dropped and not being made: {by_name:.1} left out by name (or the ray-tracing builder, off), {failed:.1} whose pipeline's creation failed, {unset:.1} with a host pipeline made that the draw could not be set up with, {no_pipeline:.1} with no pipeline set; \
+                     root UAVs bound null (no host copy there: the writes go nowhere, the dispatch still runs) {null_uav:.1}, \
+                     lookups that found a copy shaders cannot write {unwritable:.1}"
                 );
             }
         }
