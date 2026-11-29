@@ -24,6 +24,11 @@
 //! (DXR-3, second part) The title's trace programs (`image_bvh*`), said
 //! with their bindings when made (`pipeline.rs`), and their dispatches per
 //! frame in a second line: what replacing them with the kernel needs.
+//!
+//! (DXR-3, self-check) With each top level, up to [`AIMED`] rays from just
+//! above a triangle of a bottom level (moved by its instance) straight at it,
+//! through the kernel; the next line says how many hit. Every one should:
+//! fewer means the mirror (lists, transforms, flags, top level) is wrong.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,6 +37,54 @@ use victory_shader::bvh::{TriangleList, node_address, triangle_list};
 
 /// Nodes a bottom level's walk reads at most.
 const NODES: usize = 1 << 14;
+
+/// Self-check rays per top level at most.
+const AIMED: usize = 64;
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn length(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+/// The list's largest triangle (the self-check aims at it), if any has an area.
+fn sample(vertices: &[[[f32; 3]; 3]]) -> Option<[[f32; 3]; 3]> {
+    let area = |t: &[[f32; 3]; 3]| length(cross(sub(t[1], t[0]), sub(t[2], t[0])));
+    vertices.iter().filter(|t| area(t).is_finite()).max_by(|a, b| area(a).total_cmp(&area(b))).copied().filter(|t| area(t) > 0.0)
+}
+
+/// Up to `most` rays (with the bottom level each is for), spread over the
+/// instances a ray can see (mask set) whose bottom level has a sample: from
+/// just above the middle of the sample, moved by the instance, straight at it.
+fn aim(instances: &[Instance], samples: &HashMap<u64, [[f32; 3]; 3]>, most: usize) -> Vec<(u64, crate::dxr_trace::Ray)> {
+    let seen: Vec<_> = instances.iter().filter(|i| i.mask != 0).filter_map(|i| Some((i, samples.get(&i.bottom)?))).collect();
+    let step = seen.len().div_ceil(most.max(1)).max(1);
+    seen.into_iter()
+        .step_by(step)
+        .filter_map(|(i, t)| {
+            let m = &i.transform;
+            let at = |v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|r| m[4 * r] * v[0] + m[4 * r + 1] * v[1] + m[4 * r + 2] * v[2] + m[4 * r + 3]) };
+            let w = t.map(at);
+            let n = cross(sub(w[1], w[0]), sub(w[2], w[0]));
+            let (len, edge) = (length(n), length(sub(w[1], w[0])).max(length(sub(w[2], w[0]))));
+            if !(len > 0.0 && len.is_finite()) {
+                return None;
+            }
+            let d = (0.1 * edge).max(1e-3);
+            let middle: [f32; 3] = std::array::from_fn(|k| (w[0][k] + w[1][k] + w[2][k]) / 3.0);
+            let up = n.map(|x| x / len);
+            let origin = std::array::from_fn(|k| middle[k] + up[k] * d);
+            Some((i.bottom, crate::dxr_trace::Ray { origin, tmin: 0.0, direction: up.map(|x| -x), tmax: 2.0 * d }))
+        })
+        .take(most)
+        .collect()
+}
 
 /// One instance description, laid out as a `D3D12_RAYTRACING_INSTANCE_DESC`
 /// (64 bytes; the title's have the bottom level's address in the last 8).
@@ -135,6 +188,8 @@ pub(crate) struct Mirror {
     new: u64,
     /// The bottom levels that could be listed; the vertices go once built.
     pub(crate) lists: HashMap<u64, TriangleList>,
+    /// Each listed one's [`sample`], kept after its vertices go.
+    samples: HashMap<u64, [[f32; 3]; 3]>,
     listed: u64,
     triangles: u64,
     skipped: u64,
@@ -189,6 +244,9 @@ impl Mirror {
                         self.triangles += l.vertices.len() as u64;
                         self.skipped += u64::from(l.skipped > 0);
                         self.truncated += u64::from(l.truncated);
+                        if let Some(t) = sample(&l.vertices) {
+                            self.samples.insert(i.bottom, t);
+                        }
                         self.lists.insert(i.bottom, l);
                     }
                     None => self.unreadable += 1,
@@ -226,9 +284,10 @@ impl Mirror {
                 Some(t) => format!("{} instances, {} KiB", t.instances, t.bytes >> 10),
                 None => "none".into(),
             },
-            match self.builder.iter().flatten().next().map(|b| &b.query) {
-                Some(Ok(_)) => "ready".into(),
-                Some(Err(e)) => format!("none ({e})"),
+            match self.builder.iter_mut().flatten().next().map(|b| (&b.query, b.checked.take())) {
+                Some((Ok(_), Some((hit, of)))) => format!("ready, self-check {hit} of {of} rays at listed triangles hit"),
+                Some((Ok(_), None)) => "ready, no self-check since".into(),
+                Some((Err(e), _)) => format!("none ({e})"),
                 None => "none (no host builds)".into(),
             }
         );
@@ -247,7 +306,8 @@ impl Mirror {
         let builder = self.builder.get_or_insert_with(|| crate::host::host().and_then(|h| crate::dxr_build::Builder::new(&h.device)));
         let Some(builder) = builder.as_mut() else { return };
         let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
-        if let Some((built, failed)) = builder.build(ready, &self.last) {
+        let rays = aim(&self.last, &self.samples, AIMED);
+        if let Some((built, failed)) = builder.build(ready, &self.last, &rays) {
             self.last.clear();
             self.built += built;
             self.failed += failed;
@@ -288,6 +348,31 @@ mod tests {
         let two = 2f32.to_bits() as u64;
         // Rows of a 3x4: identity with a translation of 2 in x.
         [one, two << 32, one << 32, 0, 0, one, u64::from(id | u32::from(mask) << 24) | u64::from(7 | u32::from(flags) << 24) << 32, bottom]
+    }
+
+    #[test]
+    fn self_check_rays_come_down_onto_each_sample_where_its_instance_put_it() {
+        let words: Vec<u64> = [record(0, 1, 0, 0x1_0000_0000), record(1, 0, 0, 0x1_0000_0000), record(2, 1, 0, 0x1_0000_0200), record(3, 1, 0, 0x1_0000_0000)].concat();
+        let found = instances(&words);
+        let small = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let big = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0]];
+        assert_eq!(sample(&[small, [[0.0; 3]; 3], big]), Some(big));
+        assert_eq!(sample(&[[[1.0; 3]; 3]]), None, "no area");
+        let samples = HashMap::from([(0x1_0000_0000, small)]);
+        // Mask 0 and no sample (0x1_0000_0200) are passed over: two instances left.
+        let rays = aim(&found, &samples, 64);
+        assert_eq!(rays.len(), 2);
+        let (bottom, r) = rays[0];
+        assert_eq!(bottom, 0x1_0000_0000);
+        // Moved 2 in x; 0.1 of the longest edge above the middle, facing down, reaching twice that.
+        let d = 0.1f32;
+        for (got, want) in r.origin.iter().zip([2.0 + 1.0 / 3.0, 1.0 / 3.0, d]) {
+            assert!((got - want).abs() < 1e-6, "{:?}", r.origin);
+        }
+        assert_eq!((r.direction, r.tmin), ([0.0, 0.0, -1.0], 0.0));
+        assert!((r.tmax - 2.0 * d).abs() < 1e-6);
+        assert_eq!(aim(&found, &samples, 1).len(), 1, "at most `most`");
+        assert!(aim(&found, &HashMap::new(), 64).is_empty());
     }
 
     #[test]

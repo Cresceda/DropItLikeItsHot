@@ -189,6 +189,10 @@ pub(crate) struct Builder {
     pub(crate) top: Option<Tlas>,
     /// The shadow ray query kernel (DXR-3), or why there is none; nothing dispatches it yet.
     pub(crate) query: Result<crate::dxr_trace::Shadows, String>,
+    /// The self-check rays of the last run, read once it is done.
+    check: Option<crate::dxr_trace::Check>,
+    /// The last self-check read: (hit, rays).
+    pub(crate) checked: Option<(u32, u32)>,
 }
 
 impl Builder {
@@ -205,7 +209,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None, query })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), built: Default::default(), top: None, query, check: None, checked: None })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -213,16 +217,22 @@ impl Builder {
 
     /// Builds each `(address, triangles)` in one list, then (with
     /// `instances`) a top level of those whose bottom level is built, named
-    /// by the host's address. `None` while the last run is still on the card
-    /// (try again later); else `(built, failed)`.
+    /// by the host's address, and `rays` (each for a bottom level) traced
+    /// through it, those whose bottom level is built (a self-check, read at
+    /// the next call). `None` while the last run is still on the card (try
+    /// again later); else `(built, failed)`.
     pub(crate) fn build<'a>(
         &mut self,
         lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>,
         instances: &[crate::dxr::Instance],
+        rays: &[(u64, crate::dxr_trace::Ray)],
     ) -> Option<(u64, u64)> {
         // SAFETY: a live fence.
         if unsafe { self.fence.GetCompletedValue() } < self.signalled {
             return None;
+        }
+        if let Some(c) = self.check.take() {
+            self.checked = c.read().ok().map(|w| (w.iter().filter(|&&h| h == 1).count() as u32, c.count));
         }
         self.pending.clear();
         let (mut built, mut failed) = (0, 0);
@@ -247,6 +257,10 @@ impl Builder {
         let mut top_ok = true;
         match build_tlas(&self.device, &self.list, &descs) {
             Ok(Some((top, pending))) => {
+                let aimed: Vec<_> = rays.iter().filter(|(b, _)| self.built.contains_key(b)).map(|&(_, r)| r).collect();
+                if let (Ok(q), false) = (&self.query, aimed.is_empty()) {
+                    self.check = q.check(&self.device, &self.list, top.address, &aimed).ok();
+                }
                 self.top = Some(top);
                 self.pending.push(pending);
             }
@@ -269,6 +283,7 @@ impl Builder {
         }
         if !top_ok {
             self.top = None;
+            self.check = None;
         }
         Some((built, failed))
     }
@@ -353,14 +368,18 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[]), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[], &[]), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         assert!(b.top.is_none());
         // A top level of two instances over built ones (one new in the same list), one over none.
-        let i = |bottom| crate::dxr::Instance { transform: [0.0; 12], id: 0, mask: 0xFF, contribution: 0, flags: 0, bottom };
+        let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let i = |bottom| crate::dxr::Instance { transform: identity, id: 0, mask: 0xFF, contribution: 0, flags: 0, bottom };
         let named = [i(0x1_0000_0000), i(0x1_0000_0200), i(0x1_0000_0100)];
-        assert_eq!(b.build([(0x1_0000_0200, one)], &named), Some((1, 0)));
+        // Self-check rays: one down onto the triangle, one beside it, one for a bottom level not built (left out).
+        let ray = |x: f32, bottom| (bottom, crate::dxr_trace::Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 2.0 });
+        let rays = [ray(0.25, 0x1_0000_0000), ray(5.0, 0x1_0000_0200), ray(0.25, 0x1_0000_0100)];
+        assert_eq!(b.build([(0x1_0000_0200, one)], &named, &rays), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         let top = b.top.as_ref().unwrap();
         assert_eq!(top.instances, 2);
@@ -369,5 +388,11 @@ mod tests {
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.built.len(), 2);
         assert!(b.bytes() > 0);
+        // The next call reads the self-check (where the kernel compiled).
+        assert_eq!(b.checked, None);
+        assert_eq!(b.build([], &[], &[]), Some((0, 0)));
+        if b.query.is_ok() {
+            assert_eq!(b.checked, Some((1, 2)));
+        }
     }
 }
