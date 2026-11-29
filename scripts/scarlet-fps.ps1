@@ -51,6 +51,10 @@ param(
     # (#139) Write-watch title memory reserved at an address the title chose (VICTORY_WATCH_TITLE_AT), so its
     # copies refresh only the written pages instead of whole each frame.
     [switch]$WatchTitleAt,
+    # (#167, #168, #164) Low-risk RAM settings together: smaller spare send buffers, snapshot pool and list
+    # scratch, pool pages discarded from 8 GB free RAM on, no windows on the card (unless -CardWindowsMB is
+    # given) and texture blocks packed. Not -ListIdle (#138).
+    [switch]$LowRam,
     [switch]$Prewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
@@ -228,6 +232,17 @@ if ($SubmitFrames -gt 0) {
 }
 if ($WatchTitleAt) {
     $set.VICTORY_WATCH_TITLE_AT = '1'
+}
+if ($LowRam) {
+    $low = [ordered]@{
+        VICTORY_SEND_SPARE_MB         = '128'
+        VICTORY_SNAPSHOT_POOL         = '1'
+        VICTORY_LIST_SCRATCH_MB       = '32'
+        VICTORY_POOL_DISCARD_BELOW_MB = '8192'
+        VICTORY_HEAP_PACK             = '1'
+    }
+    foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
