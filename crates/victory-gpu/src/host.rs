@@ -2159,6 +2159,20 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+/// (#167) `VICTORY_LIST_SCRATCH_MB=<n>`: at most n MiB of scratch chunks kept
+/// while no list holds them, in place of [`SPARE_MOST`] or [`SPARE_KEPT`]
+/// (unset: those, as before).
+fn spare_scratch_most() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_LIST_SCRATCH_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        if let Some(mb) = mb {
+            tracing::info!(mb, "list scratch: at most {mb} MiB kept spare (VICTORY_LIST_SCRATCH_MB)");
+        }
+        mb.map(|mb| mb << 20)
+    })
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -2238,11 +2252,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                let limit = spare_scratch_most().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
                     SPARE_MOST
-                };
+                });
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
