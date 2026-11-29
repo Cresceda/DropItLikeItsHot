@@ -24,6 +24,10 @@
 //! (DXR-3, second part) The title's trace programs (`image_bvh*`), said
 //! with their bindings when made (`pipeline.rs`), and their dispatches per
 //! frame in a second line: what replacing them with the kernel needs.
+//! `VICTORY_DXR_REPLACE=<hash>[,<hash>..]` names the programs to replace;
+//! their dispatches are only counted on that line for now (which buffers
+//! carry a title program's rays and results is not known until a report
+//! names them, #131), and still run as the title's.
 //!
 //! (DXR-3, self-check) With each top level, up to [`AIMED`] rays from just
 //! above a triangle of a bottom level (moved by its instance) straight at it,
@@ -146,9 +150,30 @@ pub(crate) fn dispatched(name: &Arc<str>) {
     *d.get_or_insert_with(HashMap::new).entry(name.clone()).or_default() += 1;
 }
 
-/// The trace dispatches since the last call, per frame, most first.
+/// The trace dispatches since the last call, per frame, most first, and
+/// those of the programs `VICTORY_DXR_REPLACE` names.
 fn dispatches(frames: f64) -> String {
-    said(DISPATCHES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default(), frames)
+    static LISTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let listed = LISTED.get_or_init(|| listed(&std::env::var("VICTORY_DXR_REPLACE").unwrap_or_default()));
+    let d = DISPATCHES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let replace = replaced(&d, listed);
+    format!("{}{replace}", said(d, frames))
+}
+
+/// The program hashes in `VICTORY_DXR_REPLACE`'s value (comma-separated).
+fn listed(text: &str) -> Vec<String> {
+    text.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect()
+}
+
+/// What of `d` (by `name hash`) is of the programs `listed` names: nothing
+/// if none are named.
+fn replaced(d: &HashMap<Arc<str>, u64>, listed: &[String]) -> String {
+    if listed.is_empty() {
+        return String::new();
+    }
+    let of = |n: &str| n.rsplit(' ').next().is_some_and(|h| listed.iter().any(|l| l == h));
+    let (n, m) = d.iter().filter(|(name, _)| of(name)).fold((0, 0), |(n, m), (_, c)| (n + c, m + 1));
+    format!("; replace: {n} dispatches of {m} of the {} listed programs matched (not swapped yet)", listed.len())
 }
 
 fn said(d: HashMap<Arc<str>, u64>, frames: f64) -> String {
@@ -437,6 +462,26 @@ mod tests {
         let d = HashMap::from([(Arc::from("shadow:CS_Trace_1 aa"), 1), (Arc::from("probe:CS_Trace_2 bb"), 3)]);
         assert_eq!(said(d, 2.0), "probe:CS_Trace_2 bb 1.5, shadow:CS_Trace_1 aa 0.5");
         assert_eq!(said(HashMap::new(), 2.0), "none");
+    }
+
+    #[test]
+    fn replaced_programs_are_listed_by_hash_and_counted() {
+        assert_eq!(listed(""), Vec::<String>::new());
+        assert_eq!(listed(" AA, ,bb,"), ["aa", "bb"]);
+        let d = HashMap::from([
+            (Arc::from("shadow:CS_Trace_1 aa"), 4),
+            (Arc::from("probe:CS_Trace_2 bb"), 3),
+            (Arc::from("probe:CS_aa cc"), 5), // the hash, not the name, is matched
+        ]);
+        assert_eq!(replaced(&d, &[]), "");
+        assert_eq!(
+            replaced(&d, &listed("aa,dd")),
+            "; replace: 4 dispatches of 1 of the 2 listed programs matched (not swapped yet)"
+        );
+        assert_eq!(
+            replaced(&d, &listed("aa,bb")),
+            "; replace: 7 dispatches of 2 of the 2 listed programs matched (not swapped yet)"
+        );
     }
 
     fn record(id: u32, mask: u8, flags: u8, bottom: u64) -> [u64; 8] {
