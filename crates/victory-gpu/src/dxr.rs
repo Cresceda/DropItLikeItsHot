@@ -262,7 +262,7 @@ impl Mirror {
         self.build();
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB; top level {}; ray query {} (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -280,6 +280,8 @@ impl Mirror {
             self.failed,
             self.builder.iter().flatten().map(|b| b.built.len()).sum::<usize>(),
             self.builder.iter().flatten().map(|b| b.bytes()).sum::<u64>() >> 10,
+            self.builder.iter().flatten().map(|b| b.compacted.0).sum::<u64>(),
+            self.builder.iter().flatten().map(|b| b.compacted.1).sum::<u64>() >> 10,
             match self.builder.iter().flatten().find_map(|b| b.top.as_ref()) {
                 Some(t) => format!("{} instances, {} KiB", t.instances, t.bytes >> 10),
                 None => "none".into(),
