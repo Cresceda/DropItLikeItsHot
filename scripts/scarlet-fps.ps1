@@ -31,6 +31,8 @@ param(
     [switch]$BackAll,
     # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
     [switch]$NoPort,
+    # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
+    [switch]$UavRetry,
     # (#135) Frame-time diagnostics into the log: the per-frame log (VICTORY_FRAME_LOG) and the per-second lines
     # of the submit thread, THIN translation, draw (heap pass) and dstorage.
     [switch]$Diag,
@@ -199,6 +201,9 @@ if ($BackAll) {
 }
 if ($NoPort) {
     $set.VICTORY_PORT_CONSTANTS = '0'
+}
+if ($UavRetry) {
+    $set.VICTORY_ROOT_UAV_RETRY = '1'
 }
 if ($Diag) {
     $set.VICTORY_FRAME_LOG = '1'
