@@ -2745,6 +2745,25 @@ fn wc_no_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
+/// With `VICTORY_UNIFIED_BACK`: whether the write-combined size rule takes
+/// the write-combined pieces of any copy it applies to, not only copies all
+/// of whose memory is write-combined (`VICTORY_WC_PIECES=1`). The title's
+/// main pool is one buffer over shader code, write-combined and non-coherent
+/// regions (`sub_141E86440`): its copies were never left on the card.
+fn wc_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_PIECES").is_some_and(|v| v == "1"))
+}
+
+/// Whether [`wc_no_back`]'s size rule also takes copies in the PC's memory
+/// (`VICTORY_WC_NO_BACK_PC=1`; off: only copies in the card's memory, as
+/// before). What shaders write there stays in the copy as it does on the
+/// card; the title's CPU does not see it.
+fn wc_no_back_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK_PC").is_some_and(|v| v == "1"))
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
@@ -2755,6 +2774,12 @@ fn wc_no_back_min() -> u64 {
     *MIN.get_or_init(|| {
         std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
     })
+}
+
+/// The active cutoff for leaving a WC copy's shader writes on the card
+/// (SandBar's, which the unified-memory patches build on).
+fn wc_no_back_cutoff() -> Option<u64> {
+    wc_no_back().then(wc_no_back_min)
 }
 
 /// Bytes shaders were declared to write in write-combined copies and that
@@ -4177,7 +4202,10 @@ impl Shadow {
         // `VICTORY_UNIFIED_BACK`: the memory class of each piece decides.
         if unified_back().is_some() {
             self.written.store(true, Ordering::Relaxed);
-            for (a, b) in unified_pieces(address, len.min(self.left(address)), false) {
+            let wc_left = (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+                || self.mapped && !self.window)
+                && (wc_pieces() || self.write_combined());
+            for (a, b) in unified_pieces(address, len.min(self.left(address)), false, wc_left) {
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
@@ -4186,7 +4214,9 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
@@ -4217,14 +4247,18 @@ impl Shadow {
                 return;
             }
             self.written.store(true, Ordering::Relaxed);
-            for (a, b) in unified_pieces(address, len, false) {
+            let wc_left = (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+                && (wc_pieces() || self.write_combined());
+            for (a, b) in unified_pieces(address, len, false, wc_left) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, b - a, pipeline);
                 list.defer_gpu_write(self, a as usize, (b - a) as usize);
             }
             return;
         }
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
+            || wc_no_back_pc() && self.card.is_none() && !self.mapped && wc_no_back() && self.len >= wc_no_back_min()
+            || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
