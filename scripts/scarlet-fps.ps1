@@ -24,6 +24,9 @@ param(
     # (#127) Ray tracing (DXR) on the host: logs the tier, mirrors the title's structures and checks them with a
     # few test rays (a ten-second `dxr:` line). Costs some card time; the picture does not change yet.
     [switch]$Dxr,
+    # (#127) With -Dxr: trace program hashes (from the `dxr: trace program` lines, comma-separated) whose
+    # dispatches the ten-second `dxr:` line counts (VICTORY_DXR_REPLACE). Not swapped yet.
+    [string]$DxrReplace = '',
     # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
     [switch]$BackAll,
     # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
@@ -186,6 +189,9 @@ if ($NarrowWrites) {
 }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
+}
+if ($DxrReplace) {
+    $set.VICTORY_DXR_REPLACE = $DxrReplace
 }
 if ($BackAll) {
     $set.Remove('VICTORY_GPU_BACK_MAX_KB')

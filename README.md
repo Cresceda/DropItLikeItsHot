@@ -76,6 +76,7 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`VICTORY_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`VICTORY_WATCH_TITLE_AT`). |
 | `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`VICTORY_DXR`). Costs some card time. |
+| `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`VICTORY_DXR_REPLACE`). Not swapped yet. |
 
 ## What is different from the 3070 fork
 
