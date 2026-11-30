@@ -137,7 +137,10 @@ $set = [ordered]@{
     VICTORY_SHOW_AFTER           = '1'
     VICTORY_JOIN_PARTS           = '8'
     VICTORY_UPLOAD_AHEAD         = '1'
-    VICTORY_CARD_BUFFERS_MIN_KB  = '64'
+    # Title buffers from 4 KiB get a copy in the card's memory (64 was the script's minimum): below it the card read
+    # thousands of small constant buffers over the bus every frame. RTX 5080, Series S, prison cell: 11 -> 23 fps
+    # (card 61 -> 13 ms a frame); the smallest ones (VICTORY_CARD_ALL=1) gained nothing more and turned skin green.
+    VICTORY_CARD_BUFFERS_MIN_KB  = '4'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'

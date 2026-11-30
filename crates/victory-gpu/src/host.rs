@@ -321,8 +321,41 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The residency priority `VICTORY_RESIDENCY_PRIORITY` asks for: `1` high,
+/// `2` the highest; none for anything else (unset: the system's normal).
+fn residency_priority_of(value: Option<&str>) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    match value.map(str::trim) {
+        Some("1") => Some(D3D12_RESIDENCY_PRIORITY_HIGH),
+        Some("2") => Some(D3D12_RESIDENCY_PRIORITY_MAXIMUM),
+        _ => None,
+    }
+}
+
+/// Our card memory at a raised residency priority (`VICTORY_RESIDENCY_PRIORITY=1`
+/// high, `=2` highest; off by default): the system then keeps it in the card's
+/// memory before others' and moves it back first when room comes. Runs with
+/// every setting the same came out at 23 or at 11 fps (RTX 5080, Series S):
+/// the slow ones had the card busy all frame with its memory controller at 2 %
+/// and 2-3 GB/s read over the bus, as when something the card draws with
+/// sits in the PC's memory.
+fn raise_residency(device: &ID3D12Device, object: &ID3D12Pageable) {
+    static PRIORITY: OnceLock<Option<D3D12_RESIDENCY_PRIORITY>> = OnceLock::new();
+    let Some(priority) =
+        *PRIORITY.get_or_init(|| residency_priority_of(std::env::var("VICTORY_RESIDENCY_PRIORITY").ok().as_deref()))
+    else {
+        return;
+    };
+    if let Ok(device) = device.cast::<ID3D12Device1>() {
+        // SAFETY: a live heap or resource of the device's; one priority for one object.
+        let _ = unsafe { device.SetResidencyPriority(1, &Some(object.clone()), &priority) };
+    }
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    if let Ok(pageable) = object.cast::<ID3D12Pageable>() {
+        raise_residency(device, &pageable);
+    }
     if !wait_resident() {
         return Ok(());
     }
@@ -1243,6 +1276,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn residency_priority_is_high_or_highest_only_when_asked() {
+        assert_eq!(residency_priority_of(None), None);
+        assert_eq!(residency_priority_of(Some("0")), None);
+        assert_eq!(residency_priority_of(Some("yes")), None);
+        assert_eq!(residency_priority_of(Some("1")), Some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(residency_priority_of(Some(" 2 ")), Some(D3D12_RESIDENCY_PRIORITY_MAXIMUM));
+    }
 
     #[test]
     fn warp_adapter_accepts_only_software() {
