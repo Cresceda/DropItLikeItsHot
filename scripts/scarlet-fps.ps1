@@ -225,6 +225,10 @@ if ($NarrowWrites) {
 }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
+    # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
+    # logged at info by these modules; VICTORY_LOG=error left them all out of the report.
+    $dxrLog = 'victory_gpu::dxr=info,victory_gpu::dxr_build=info,victory_gpu::pipeline=info,victory_gpu::host=info'
+    $set.VICTORY_LOG = if ($set.Contains('VICTORY_LOG') -and $set.VICTORY_LOG) { "$($set.VICTORY_LOG),$dxrLog" } else { $dxrLog }
 }
 if ($DxrReplace) {
     $set.VICTORY_DXR_REPLACE = $DxrReplace
