@@ -963,9 +963,14 @@ fn hang_state() -> String {
 
 /// A ray tracing tier as the log says it: "1.0", "1.1", or `None` for none (or one this build does not know).
 fn dxr_tier(tier: D3D12_RAYTRACING_TIER) -> Option<&'static str> {
-    match tier {
-        D3D12_RAYTRACING_TIER_1_0 => Some("1.0"),
-        D3D12_RAYTRACING_TIER_1_1 => Some("1.1"),
+    // Tiers are 10 * major + minor; a newer one than we name (1.2 is 12, which
+    // current NVIDIA drivers report) still has ray tracing: an RTX 4080 was
+    // said to have none (#131).
+    match tier.0 {
+        10 => Some("1.0"),
+        11 => Some("1.1"),
+        12 => Some("1.2"),
+        t if t > 12 => Some("1.2 or later"),
         _ => None,
     }
 }
@@ -1175,6 +1180,8 @@ mod tests {
         assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_1_0), Some("1.0"));
         assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_1_1), Some("1.1"));
         assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER_NOT_SUPPORTED), None);
+        assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER(12)), Some("1.2"));
+        assert_eq!(super::dxr_tier(D3D12_RAYTRACING_TIER(13)), Some("1.2 or later"));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
