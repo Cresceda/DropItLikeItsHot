@@ -301,6 +301,48 @@ fn mouse_delta(
     (current, delta)
 }
 
+/// Mouse look (`VICTORY_MOUSE_LOOK`): the mouse's motion turns the stand-in
+/// pad's right stick, its buttons the triggers. The title (an Xbox build)
+/// reads pads, not the mouse device: without this the camera only turned with
+/// I/J/K/L. Unset: on, at [`LOOK_SENSITIVITY`]; `0`: off; a number: the
+/// sensitivity (stick travel per pixel a poll).
+fn look_sensitivity() -> f32 {
+    static SET: LazyLock<f32> = LazyLock::new(|| look_setting(std::env::var("VICTORY_MOUSE_LOOK").ok().as_deref()));
+    *SET
+}
+
+/// Stick travel per pixel moved in one poll (8 ms): 1,000 pixels a second
+/// is about half of it, a fast flick all of it.
+const LOOK_SENSITIVITY: f32 = 0.06;
+
+/// The least travel a moving mouse gives the stick: titles leave out about
+/// a fifth of the stick's travel around the middle, and slow motion would
+/// otherwise not turn the camera at all.
+const LOOK_DEAD: f32 = 0.2;
+
+fn look_setting(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") | Some("1") | Some("on") => LOOK_SENSITIVITY,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0).unwrap_or(0.0),
+    }
+}
+
+/// The right stick for mouse motion `(dx, dy)` in pixels since the last
+/// poll (y down), smoothed with the poll before (`smooth`, kept by the
+/// caller): `(x, y)` with y up, as a stick's.
+fn look_stick(delta: (i64, i64), sensitivity: f32, smooth: &mut (f32, f32)) -> (f32, f32) {
+    let raw = (delta.0 as f32 * sensitivity, -(delta.1 as f32) * sensitivity);
+    *smooth = ((smooth.0 + raw.0) * 0.5, (smooth.1 + raw.1) * 0.5);
+    let (x, y) = *smooth;
+    let m = (x * x + y * y).sqrt();
+    if m < 0.01 {
+        *smooth = (0.0, 0.0);
+        return (0.0, 0.0);
+    }
+    let to = LOOK_DEAD + (1.0 - LOOK_DEAD) * m.min(1.0);
+    (x / m * to, y / m * to)
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -309,6 +351,10 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     fn mouse(&mut self) -> Option<MouseState> {
         None
+    }
+    /// Mouse look's share of the stand-in pad ([`look_sensitivity`]).
+    fn look(&mut self) -> PadState {
+        PadState::default()
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
@@ -1054,14 +1100,15 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, look) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let (keys, mouse) = (source.keys(), source.mouse());
+            (pads, keys, mouse, source.look())
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
         self.deliver(events);
     }
 
@@ -1108,12 +1155,13 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        look: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), look), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -1122,7 +1170,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), look)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1778,8 +1826,9 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 
     use super::*;
 
@@ -1825,6 +1874,11 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         previous_cursor: Option<(i32, i32)>,
         mouse: MouseState,
+        /// Mouse look: the smoothed stick, and whether the cursor was held
+        /// in the middle at the last poll (the first poll after focus came
+        /// back only puts it there).
+        look_smooth: (f32, f32),
+        looking: bool,
     }
 
     impl Source for Host {
@@ -1941,6 +1995,49 @@ mod host {
                 }
             }
             Some(self.mouse)
+        }
+
+        fn look(&mut self) -> PadState {
+            let sensitivity = super::look_sensitivity();
+            let window = focused_window().filter(|_| sensitivity > 0.0);
+            let Some(window) = window else {
+                self.looking = false;
+                self.look_smooth = (0.0, 0.0);
+                return PadState::default();
+            };
+            let (mut point, mut rect) = (POINT::default(), RECT::default());
+            // SAFETY: local outputs, one window's coordinates.
+            let ok = unsafe { GetClientRect(window, &mut rect) != 0 && GetCursorPos(&mut point) != 0 };
+            if !ok || rect.right <= 0 || rect.bottom <= 0 {
+                return PadState::default();
+            }
+            let mut middle = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+            let client_middle = (middle.x, middle.y);
+            // SAFETY: as above.
+            if unsafe { ClientToScreen(window, &mut middle) } == 0 {
+                return PadState::default();
+            }
+            let delta = if self.looking {
+                (i64::from(point.x - middle.x), i64::from(point.y - middle.y))
+            } else {
+                (0, 0)
+            };
+            // SAFETY: screen coordinates of our own focused window's middle.
+            unsafe { SetCursorPos(middle.x, middle.y) };
+            self.looking = true;
+            // The mouse device's next motion counts from the middle.
+            self.previous_cursor = Some(client_middle);
+            let (right_x, right_y) = super::look_stick(delta, sensitivity, &mut self.look_smooth);
+            // SAFETY: virtual-key state queries.
+            let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            PadState {
+                buttons: if held(VK_MBUTTON) { RIGHT_STICK } else { 0 },
+                left_trigger: if held(VK_RBUTTON) { 1.0 } else { 0.0 },
+                right_trigger: if held(VK_LBUTTON) { 1.0 } else { 0.0 },
+                right_x,
+                right_y,
+                ..Default::default()
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -2190,6 +2287,35 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn mouse_look_turns_the_right_stick_past_the_dead_zone() {
+        let mut smooth = (0.0, 0.0);
+        // Still: the stick rests.
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+        // Slow motion to the right still clears the title's dead zone.
+        let (x, y) = look_stick((2, 0), LOOK_SENSITIVITY, &mut smooth);
+        assert!(x >= LOOK_DEAD && y == 0.0, "{x} {y}");
+        // Up on the screen (y down) is up on the stick; a flick is full travel.
+        let mut smooth = (0.0, 0.0);
+        let (_, y) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
+        let (_, y2) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
+        assert!(y > 0.0 && (y2 - 1.0).abs() < 1e-6, "{y} {y2}");
+        // Stopping comes to rest within a few polls.
+        for _ in 0..12 {
+            look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth);
+        }
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_look_setting() {
+        assert_eq!(look_setting(None), LOOK_SENSITIVITY);
+        assert_eq!(look_setting(Some("on")), LOOK_SENSITIVITY);
+        assert_eq!(look_setting(Some("0")), 0.0);
+        assert_eq!(look_setting(Some("off")), 0.0);
+        assert_eq!(look_setting(Some("0.1")), 0.1);
     }
 
     #[test]
