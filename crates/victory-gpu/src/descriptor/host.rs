@@ -16,6 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// lane46 (from the RDNA4 fork): a fresh table's slots made with less work (`VICTORY_SLOT_FAST`).
+pub(crate) mod slot_fast;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
