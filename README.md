@@ -58,7 +58,8 @@ Add these to the start command.
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
 | `-MipDrop 0` | Full texture detail. The default (`1`) drops the top level of large textures to fit 8 GB cards; use `0` with 12 GB or more. |
 | `-RayTracing` | The title's own ray tracing. Best light, much slower. |
-| `-Prewarm` | Translates all shaders before the first start instead of while playing. |
+| `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
+| `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 
 The start command runs the newest of `target\fast\victory.exe` (`cargo build --profile fast -p victory`: slower
@@ -77,6 +78,37 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`VICTORY_WATCH_TITLE_AT`). |
 | `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`VICTORY_DXR`). Costs some card time. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`VICTORY_DXR_REPLACE`). Not swapped yet. |
+
+## Launcher
+
+A settings window that starts the game, ported from readmet3xt-lab/foxhound's launcher:
+
+```powershell
+cargo build --release -p victory
+powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> targetelease\DILIH-Launcher.exe
+```
+
+It starts the title with this repository's launcher settings (`scripts\scarlet-fps.ps1 -PrintEnv`) plus its own
+choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
+profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
+in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`.
+
+## DLSS and frame generation (off by default)
+
+Ported from readmet3xt-lab/foxhound. Nothing changes unless one of these is set:
+
+| Switch | What it does |
+|---|---|
+| `VICTORY_DLSS=1` | NVIDIA DLSS Super Resolution in place of the title's FidelityFX upscaling (the title is patched onto its FidelityFX path; DLSS records the upscale at the same place in its command list). |
+| `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. |
+| `VICTORY_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `VICTORY_ASYNC_SUBMIT=1` (the start command sets it) or `VICTORY_THIN=1`. |
+| `VICTORY_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `victory.exe`. |
+| `VICTORY_NATIVE_1440P=1` | Series X with a native 2560x1440 output instead of 4K. |
+| `VICTORY_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |
+
+Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
+plain present in place, with a warning in the log. Do not combine with outside tools that hook DLSS or the
+swap chain (OptiScaler, a Streamline DLL in the game folder).
 
 ## What is different from the 3070 fork
 

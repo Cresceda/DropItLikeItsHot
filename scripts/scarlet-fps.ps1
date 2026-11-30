@@ -55,7 +55,11 @@ param(
     # scratch, pool pages discarded from 8 GB free RAM on, no windows on the card (unless -CardWindowsMB is
     # given) and texture blocks packed. Not -ListIdle (#138).
     [switch]$LowRam,
+    # Shaders are translated before the start whenever this build, the game folder or the switches changed since
+    # the last translation (a stamp in %LOCALAPPDATA%\dilih), and the pipelines earlier runs asked for are
+    # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
     [switch]$Prewarm,
+    [switch]$NoPrewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
     # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
@@ -274,9 +278,29 @@ if ($PrintEnv) {
 
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
-if ($Prewarm) {
-    Write-Host "Prewarming shaders and pipelines..." -ForegroundColor Cyan
-    & $exe shaders $gameDir
+if (-not $NoPrewarm) {
+    # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
+    $notOfShaders = 'VICTORY_GAME_DIR', 'VICTORY_LOG', 'VICTORY_FRAME_INTERVAL_MS', 'VICTORY_AUTO_A', 'VICTORY_DLSS',
+        'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_FRAMES', 'VICTORY_FSR_FRAMEGEN',
+        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
+        'VICTORY_AMBIENT_SPECULAR', 'VICTORY_LEVELS_ON_DEMAND', 'VICTORY_DATA_DIR'
+    $layer = Get-Item -LiteralPath $exe
+    $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
+    $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
+    $stampDir = Join-Path $env:LOCALAPPDATA 'dilih'
+    $stampFile = Join-Path $stampDir 'prepared-script.txt'
+    $before = if (Test-Path -LiteralPath $stampFile) { Get-Content -LiteralPath $stampFile -Raw } else { '' }
+    if ($Prewarm -or $before.Trim() -ne $stamp) {
+        Write-Host "Translating the title's shaders (this build or its switches changed: a few minutes, once)..." -ForegroundColor Cyan
+        & $exe shaders $gameDir
+        if ($LASTEXITCODE -eq 0) {
+            New-Item -ItemType Directory -Force -Path $stampDir | Out-Null
+            Set-Content -LiteralPath $stampFile -Value $stamp -Encoding utf8
+        } else {
+            Write-Host "Shader translation exited with $LASTEXITCODE; the game translates the rest while it plays." -ForegroundColor Yellow
+        }
+    }
+    Write-Host "Compiling the pipelines earlier runs asked for (seconds; longer after a driver or build update)..." -ForegroundColor Cyan
     & $exe warm
 }
 
