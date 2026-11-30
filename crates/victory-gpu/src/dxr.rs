@@ -276,6 +276,11 @@ pub(crate) struct Mirror {
     last: Vec<Instance>,
     /// Since the last line: structures unreadable from the card's copy, by [`WHY`].
     card_why: [u64; 6],
+    /// Since the last line: the header versions of those that were not version 6.
+    versions: std::collections::BTreeMap<u32, u64>,
+    /// Since the last line: the first words of up to two not-version-6 ones and
+    /// one that listed, to compare their layouts.
+    dumps: Vec<String>,
     /// The last top level built from: its instances, and those with a built bottom level.
     top_from: (u64, u64),
 }
@@ -324,7 +329,12 @@ impl Mirror {
     pub(crate) fn note(&mut self, words: &[u64], frame: u64, mut read: impl FnMut(u64) -> Option<[u32; 28]>) {
         let found = instances(words);
         self.tops += 1;
-        self.last.clone_from(&found);
+        // The title writes several top levels a frame (the #131 run: ~65 reads,
+        // ~90 instances a frame, the last read 1-4 of them): the largest read
+        // since the last build is the scene's.
+        if found.len() >= self.last.len() {
+            self.last.clone_from(&found);
+        }
         self.instances += found.len() as u64;
         let mut named = std::collections::HashSet::new();
         for i in &found {
@@ -363,7 +373,7 @@ impl Mirror {
         self.build(locate);
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; from the card {} more listed with {} triangles and {} still unreadable; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {}; the last top level's instances {} of {} with a built bottom level; unreadable from the card's copy: {} (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; from the card {} more listed with {} triangles and {} still unreadable; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {}; the last top level's instances {} of {} with a built bottom level; unreadable from the card's copy: {}; their first header words: {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -399,6 +409,11 @@ impl Mirror {
             self.top_from.1,
             self.top_from.0,
             WHY.iter().zip(self.card_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "),
+            if self.versions.is_empty() {
+                "none".to_string()
+            } else {
+                self.versions.iter().map(|(v, n)| format!("{v:#010x} x{n}")).collect::<Vec<_>>().join(", ")
+            },
         );
         tracing::info!("dxr: trace dispatches per frame: {} (VICTORY_DXR=1)", dispatches(frames));
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
@@ -406,6 +421,10 @@ impl Mirror {
         (self.built, self.failed) = (0, 0);
         (self.card_listed, self.card_triangles, self.card_unreadable) = (0, 0, 0);
         self.card_why = [0; 6];
+        self.versions.clear();
+        for d in self.dumps.drain(..) {
+            tracing::info!("dxr: first words of a {d} (VICTORY_DXR=1)");
+        }
     }
 
     /// Builds the lists that still have vertices and a top level of the last
@@ -427,6 +446,9 @@ impl Mirror {
                 Some(l) => {
                     self.card_listed += 1;
                     self.card_triangles += l.vertices.len() as u64;
+                    if self.dumps.iter().all(|d| !d.starts_with("listed")) && let Some(h) = words(&bytes, 0) {
+                        self.dumps.push(format!("listed {address:#x}: {}", h.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
+                    }
                     if let Some(t) = sample(&l.vertices) {
                         self.samples.insert(address, t);
                     }
@@ -434,7 +456,16 @@ impl Mirror {
                 }
                 None => {
                     self.card_unreadable += 1;
-                    self.card_why[unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)))] += 1;
+                    let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
+                    self.card_why[why] += 1;
+                    if why == 1
+                        && let Some(h) = words(&bytes, 0)
+                    {
+                        *self.versions.entry(h[0]).or_default() += 1;
+                        if self.dumps.iter().filter(|d| d.starts_with("other")).count() < 2 {
+                            self.dumps.push(format!("other {address:#x}: {}", h.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
+                        }
+                    }
                 }
             }
         }
