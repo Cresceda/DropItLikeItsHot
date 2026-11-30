@@ -278,7 +278,8 @@ if ($LowRam) {
         VICTORY_HEAP_PACK             = '1'
     }
     foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
-    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
+    # (Windows on the card stay when the card's memory sized them: 12 GB or more, see above.)
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB') -and $cardMB -lt 12000) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
