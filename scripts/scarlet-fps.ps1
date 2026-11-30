@@ -223,6 +223,11 @@ if ($ParkUnmapped) {
 if ($NarrowWrites) {
     $set.VICTORY_NARROW_WRITES = '1'
 }
+# Windows of title memory in the card's memory the CPU maps (Resizable BAR) have no CPU's side in the PC's
+# memory: with 12 GB or more of card memory, up to 4096 MB of them (1024 for smaller cards). RTX 5080, Series X,
+# native 1440p: 36.6-37.9 fps as before, 2.3 GB more RAM free while playing (5.8 against 3.4 GB), peak commit
+# 27.2 against 29.6 GB.
+if ($cardMB -ge 12000) { $set.VICTORY_WINDOWS_BAR_MB = '4096' }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
     # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
