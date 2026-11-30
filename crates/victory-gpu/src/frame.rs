@@ -209,6 +209,9 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        // Frame generation's latency markers: the simulation begins.
+        #[cfg(windows)]
+        crate::streamline::title_frame_begins(crate::queue::presents_so_far());
         // (#75) The frame log's frame ends here, as its doc says (it was
         // never called: `VICTORY_FRAME_LOG=1` printed nothing).
         #[cfg(windows)]
