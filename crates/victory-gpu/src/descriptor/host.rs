@@ -5474,10 +5474,88 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     if resource[0] == BUFFER {
         return None;
     }
+    #[cfg(test)]
+    RESOLVED.with(|n| n.set(n.get() + 1));
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-    let texture = crate::resource::texture_at(address, resource)?;
+    let texture = placed_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`placed_texture`]s of a placed texture's view on this thread, and of
+    /// them those [`placed_at`] looked up in the placed textures.
+    static RESOLVED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LOOKED_UP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`crate::resource::texture_at`] of the texture placed at `address` with
+/// the description `resource`, remembered for the last one this thread
+/// asked for. A slot's view was resolved up to four times in a row (twice
+/// in its mirror, then by the texture pass and by `readable` in
+/// `crate::draw`), each time under the global lock of the placed textures;
+/// its levels are still asked for each time. The resource made for a placed
+/// texture is kept for the run, and a lookup of the same address and
+/// description finds it again, so what is remembered stays right (code
+/// audit L05). (lane46, `VICTORY_SLOT_FAST` part `placed`: past the last
+/// one, the thread's map of those found before, [`slot_fast::placed_found`];
+/// the same reason keeps it right.)
+fn placed_at(address: u64, resource: &[u32; 14]) -> Option<crate::object::This> {
+    if let Some((at, of, texture)) = PLACED_LAST.get()
+        && at == address
+        && of == *resource
+    {
+        return Some(texture as crate::object::This);
+    }
+    // (Each ask past the last answer, the map's answers too: the tests
+    // count what goes past the last one.)
+    #[cfg(test)]
+    LOOKED_UP.with(|n| n.set(n.get() + 1));
+    let fast = slot_fast::on(slot_fast::PLACED);
+    if fast && let Some(texture) = slot_fast::placed_found(address, resource) {
+        PLACED_LAST.set(Some((address, *resource, texture as usize)));
+        return Some(texture);
+    }
+    // (1 in 64 timed, with the switch off too: the map's saving.)
+    let began = slot_fast::sampled(slot_fast::T_LOOK).then(std::time::Instant::now);
+    let texture = crate::resource::texture_at(address, resource)?;
+    if let Some(began) = began {
+        slot_fast::timed(slot_fast::T_LOOK, began);
+    }
+    PLACED_LAST.set(Some((address, *resource, texture as usize)));
+    if fast {
+        slot_fast::placed_keep(address, resource, texture);
+    }
+    Some(texture)
+}
+
+thread_local! {
+    /// [`placed_at`]'s last answer on this thread: address, description,
+    /// the resource.
+    static PLACED_LAST: std::cell::Cell<Option<(u64, [u32; 14], usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The resource [`placed_at`] answered before on this thread for a shader
+/// view of a placed texture, without asking the table of placed textures
+/// (nothing is made, no level is asked for): its last answer, or (with the
+/// switch's part `placed`) one in the thread's map. `None`: not known so.
+pub(crate) fn placed_known(view: &View) -> Option<crate::object::This> {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if let Some((at, of, texture)) = PLACED_LAST.get()
+        && at == address
+        && of == *resource
+    {
+        return Some(texture as crate::object::This);
+    }
+    if slot_fast::on(slot_fast::PLACED) { slot_fast::placed_peek(address, resource) } else { None }
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
