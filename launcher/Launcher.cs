@@ -657,7 +657,12 @@ namespace Dilih
                 string level;
                 if (!env.TryGetValue("VICTORY_LOG", out level)) level = "";
                 if (level.IndexOf("victory_gpu::host", StringComparison.Ordinal) < 0)
-                    env["VICTORY_LOG"] = (level.Length > 0 ? level + "," : "") + "victory_gpu::host=info";
+                    level = (level.Length > 0 ? level + "," : "") + "victory_gpu::host=info";
+                // DLSS / frame generation write their per-second line (evaluations, sizes, what failed) from
+                // victory_gpu::streamline: without it a report cannot say whether DLSS ran.
+                if (env.ContainsKey("VICTORY_DLSS") || env.ContainsKey("VICTORY_FRAMEGEN") || env.ContainsKey("VICTORY_FSR_FRAMEGEN"))
+                    level += ",victory_gpu::streamline=info";
+                env["VICTORY_LOG"] = level;
             }
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             foreach (string raw in s.Get("extra", "").Split('\n'))
