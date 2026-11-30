@@ -26,6 +26,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Globalization;
 using System.Reflection;
@@ -933,6 +934,18 @@ namespace Dilih
     {
         bool fitted;
 
+        public ScaledForm()
+        {
+            Icon mark = Theme.AppIcon();
+            if (mark != null) Icon = mark;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Theme.DarkFrame(Handle);
+        }
+
         protected override void OnLoad(EventArgs e)
         {
             if (!fitted) { fitted = true; Scaling.Fit(this); }
@@ -940,28 +953,187 @@ namespace Dilih
         }
     }
 
+    enum ButtonKind { Primary, Secondary, Ghost }
+
+    // The look of every window: one dark palette with one accent colour, the fonts, and the drawing
+    // helpers the custom-drawn controls below share. Sizes given to S() are pixels of a 96-DPI screen.
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(24, 26, 31);
-        public static readonly Color Panel = Color.FromArgb(34, 37, 44);
-        public static readonly Color Text = Color.FromArgb(232, 234, 238);
-        public static readonly Color Dim = Color.FromArgb(160, 166, 178);
-        public static readonly Color Accent = Color.FromArgb(232, 142, 48);
-        public static readonly Color Good = Color.FromArgb(120, 200, 130);
+        public static readonly Color Back = Color.FromArgb(16, 17, 21);        // the windows
+        public static readonly Color Surface = Color.FromArgb(25, 27, 33);     // the cards on them
+        public static readonly Color Panel = Color.FromArgb(35, 38, 46);       // fields and lists
+        public static readonly Color Raised = Color.FromArgb(47, 51, 62);      // secondary buttons
+        public static readonly Color Border = Color.FromArgb(52, 56, 68);
+        public static readonly Color BorderHot = Color.FromArgb(98, 104, 120);
+        public static readonly Color Text = Color.FromArgb(236, 238, 242);
+        public static readonly Color Dim = Color.FromArgb(162, 168, 182);
+        public static readonly Color Faint = Color.FromArgb(112, 118, 134);
+        public static readonly Color Accent = Color.FromArgb(244, 138, 46);
+        public static readonly Color OnAccent = Color.FromArgb(28, 17, 6);     // text on the accent
+
+        static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
         public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
-        public static readonly Font Head = Scaling.Font("Segoe UI Semibold", 17f);
+        public static readonly Font Help = Scaling.Font("Segoe UI", 9f);
+        public static readonly Font Strong = Scaling.Font(Semibold, 10.5f);
+        public static readonly Font Caption = Scaling.Font(Semibold, 8f);
+        public static readonly Font Head = Scaling.Font(Face("Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI"), 17f);
+        public static readonly Font Mono = Scaling.Font(Face("Cascadia Mono", "Consolas"), 9f);
+
+        [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string app, string ids);
+
+        // The first of the font families that is installed.
+        static string Face(params string[] names)
+        {
+            foreach (string name in names)
+            {
+                try
+                {
+                    using (Font f = new Font(name, 9f))
+                        if (string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)) return name;
+                }
+                catch (Exception) { }
+            }
+            return "Segoe UI";
+        }
+
+        // Pixels of a 96-DPI layout at the display's scaling (for what is drawn, not placed).
+        public static int S(int pixels) { return (int)Math.Round(pixels * Scaling.Dpi / 96f); }
+
+        public static Color Mix(Color a, Color b, double share)
+        {
+            return Color.FromArgb(
+                (int)Math.Round(a.R + (b.R - a.R) * share),
+                (int)Math.Round(a.G + (b.G - a.G) * share),
+                (int)Math.Round(a.B + (b.B - a.B) * share));
+        }
+
+        // The colour behind a control: its nearest parent's that is not see-through.
+        public static Color Behind(Control c)
+        {
+            while (c != null)
+            {
+                if (c.BackColor.A == 255) return c.BackColor;
+                c = c.Parent;
+            }
+            return Back;
+        }
+
+        public static GraphicsPath Round(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            int d = Math.Max(2, Math.Min(2 * radius, Math.Min(r.Width, r.Height)));
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // A rounded box; Color.Empty leaves the fill or the edge out.
+        public static void FillRound(Graphics g, Rectangle r, int radius, Color fill, Color edge)
+        {
+            if (r.Width < 2 || r.Height < 2) return;
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath p = Round(r, radius))
+            {
+                if (!fill.IsEmpty) using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, p);
+                if (!edge.IsEmpty) using (Pen pen = new Pen(edge)) g.DrawPath(pen, p);
+            }
+            g.SmoothingMode = was;
+        }
+
+        static PointF At(Rectangle r, double u, double v)
+        {
+            return new PointF(r.X + (float)(r.Width * u), r.Y + (float)(r.Height * v));
+        }
+
+        // The mark: a flame on a tile of the accent colour.
+        public static void Logo(Graphics g, Rectangle r)
+        {
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle tile = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
+            using (GraphicsPath p = Round(tile, Math.Max(2, r.Width * 10 / 40)))
+            using (LinearGradientBrush b = new LinearGradientBrush(r, Mix(Accent, Color.White, 0.22), Mix(Accent, Color.FromArgb(214, 72, 24), 0.55), 55f))
+                g.FillPath(b, p);
+            using (GraphicsPath flame = new GraphicsPath())
+            using (SolidBrush ink = new SolidBrush(OnAccent))
+            {
+                flame.AddBezier(At(r, 0.54, 0.15), At(r, 0.60, 0.33), At(r, 0.78, 0.43), At(r, 0.76, 0.62));
+                flame.AddBezier(At(r, 0.76, 0.62), At(r, 0.74, 0.78), At(r, 0.63, 0.86), At(r, 0.50, 0.86));
+                flame.AddBezier(At(r, 0.50, 0.86), At(r, 0.36, 0.86), At(r, 0.24, 0.77), At(r, 0.24, 0.62));
+                flame.AddBezier(At(r, 0.24, 0.62), At(r, 0.24, 0.50), At(r, 0.31, 0.44), At(r, 0.35, 0.35));
+                flame.AddBezier(At(r, 0.35, 0.35), At(r, 0.38, 0.43), At(r, 0.42, 0.47), At(r, 0.46, 0.46));
+                flame.AddBezier(At(r, 0.46, 0.46), At(r, 0.44, 0.35), At(r, 0.47, 0.23), At(r, 0.54, 0.15));
+                flame.CloseFigure();
+                g.FillPath(ink, flame);
+            }
+            using (GraphicsPath core = new GraphicsPath())
+            using (SolidBrush glow = new SolidBrush(Mix(Accent, Color.White, 0.12)))
+            {
+                core.AddBezier(At(r, 0.51, 0.55), At(r, 0.56, 0.62), At(r, 0.62, 0.66), At(r, 0.61, 0.72));
+                core.AddBezier(At(r, 0.61, 0.72), At(r, 0.60, 0.78), At(r, 0.55, 0.80), At(r, 0.50, 0.80));
+                core.AddBezier(At(r, 0.50, 0.80), At(r, 0.44, 0.80), At(r, 0.39, 0.77), At(r, 0.39, 0.71));
+                core.AddBezier(At(r, 0.39, 0.71), At(r, 0.39, 0.64), At(r, 0.47, 0.62), At(r, 0.51, 0.55));
+                core.CloseFigure();
+                g.FillPath(glow, core);
+            }
+            g.SmoothingMode = was;
+        }
+
+        static Icon appIcon;
+
+        // The mark as the windows' icon (null if it cannot be made).
+        public static Icon AppIcon()
+        {
+            if (appIcon != null) return appIcon;
+            try
+            {
+                using (Bitmap b = new Bitmap(32, 32))
+                {
+                    using (Graphics g = Graphics.FromImage(b)) Logo(g, new Rectangle(0, 0, 32, 32));
+                    appIcon = Icon.FromHandle(b.GetHicon());
+                }
+            }
+            catch (Exception) { }
+            return appIcon;
+        }
+
+        // A dark title bar in the window's own colour, where Windows has one (10 from 1809, 11).
+        public static void DarkFrame(IntPtr window)
+        {
+            try
+            {
+                int on = 1;
+                if (DwmSetWindowAttribute(window, 20, ref on, 4) != 0) DwmSetWindowAttribute(window, 19, ref on, 4);
+                int colour = Back.R | Back.G << 8 | Back.B << 16;
+                DwmSetWindowAttribute(window, 35, ref colour, 4);   // the caption (Windows 11)
+            }
+            catch (Exception) { }
+        }
+
+        // Dark scroll bars for a control of this program, where Windows has them.
+        public static void DarkScroll(Control c)
+        {
+            try { SetWindowTheme(c.Handle, "DarkMode_Explorer", null); }
+            catch (Exception) { }
+        }
 
         public static Button Button(string text, bool accent)
         {
-            Button b = new Button();
+            return Button(text, accent ? ButtonKind.Primary : ButtonKind.Secondary);
+        }
+
+        public static Button Button(string text, ButtonKind kind)
+        {
+            FlatButton b = new FlatButton(kind);
             b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = accent ? Accent : Color.FromArgb(70, 75, 88);
-            b.BackColor = accent ? Accent : Panel;
-            b.ForeColor = accent ? Color.Black : Text;
-            b.Font = accent ? Scaling.Font("Segoe UI Semibold", 10.5f) : Body;
-            b.Height = 34;
+            b.Font = kind == ButtonKind.Primary ? Strong : Body;
+            b.Height = kind == ButtonKind.Primary ? 34 : 32;
             return b;
         }
 
@@ -969,7 +1141,365 @@ namespace Dilih
         {
             Label l = new Label();
             l.Text = text; l.Font = font; l.ForeColor = color; l.BackColor = Color.Transparent; l.AutoSize = true;
+            l.UseMnemonic = false;
             return l;
+        }
+
+        // The head of a window: the mark, a title and (if any) a line under it. `y` is the mark's top.
+        public static void Header(Control host, int x, int y, string title, string under)
+        {
+            LogoBox logo = new LogoBox();
+            logo.SetBounds(x, y, 40, 40);
+            Label head = Label(title, Head, Text);
+            head.Location = new Point(x + 50, under.Length > 0 ? y - 7 : y + 3);
+            host.Controls.Add(logo);
+            host.Controls.Add(head);
+            if (under.Length == 0) return;
+            Label sub = Label(under, Small, Dim);
+            sub.Location = new Point(x + 53, y + 25);
+            host.Controls.Add(sub);
+        }
+    }
+
+    // A flat button with rounded corners: the primary one filled with the accent, a secondary one grey,
+    // a ghost one text only until the mouse is over it.
+    class FlatButton : Button
+    {
+        readonly ButtonKind kind;
+        bool hover, down;
+        public bool PlayMark;   // a play triangle before the text
+
+        public FlatButton(ButtonKind kind)
+        {
+            this.kind = kind;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { if (e.Button == MouseButtons.Left) down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color behind = Theme.Behind(Parent);
+            g.Clear(behind);
+            Color fill, edge, ink;
+            if (kind == ButtonKind.Primary)
+            {
+                fill = down ? Theme.Mix(Theme.Accent, Color.Black, 0.14) : hover ? Theme.Mix(Theme.Accent, Color.White, 0.16) : Theme.Accent;
+                edge = fill; ink = Theme.OnAccent;
+            }
+            else if (kind == ButtonKind.Secondary)
+            {
+                fill = down ? Theme.Panel : hover ? Theme.Mix(Theme.Raised, Color.White, 0.08) : Theme.Raised;
+                edge = hover ? Theme.BorderHot : Theme.Mix(Theme.Raised, Color.White, 0.10); ink = Theme.Text;
+            }
+            else
+            {
+                fill = down ? Theme.Panel : hover ? Theme.Raised : behind;
+                edge = fill; ink = hover ? Theme.Text : Theme.Dim;
+            }
+            if (!Enabled)
+            {
+                fill = kind == ButtonKind.Ghost ? behind : Theme.Mix(behind, Theme.Raised, 0.5);
+                edge = fill; ink = Theme.Faint;
+            }
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            Theme.FillRound(g, box, Theme.S(6), fill, edge);
+            if (Focused && ShowFocusCues)
+                Theme.FillRound(g, Rectangle.Inflate(box, -Theme.S(3), -Theme.S(3)), Theme.S(4), Color.Empty, kind == ButtonKind.Primary ? Theme.OnAccent : Theme.Accent);
+            TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            Size text = TextRenderer.MeasureText(g, Text, Font, new Size(int.MaxValue, int.MaxValue), flags);
+            int mark = PlayMark ? Theme.S(11) : 0, gap = PlayMark ? Theme.S(9) : 0;
+            int left = Math.Max(Theme.S(6), (Width - mark - gap - text.Width) / 2);
+            if (PlayMark)
+            {
+                int half = Theme.S(6), mid = Height / 2;
+                SmoothingMode was = g.SmoothingMode;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush b = new SolidBrush(ink))
+                    g.FillPolygon(b, new PointF[] { new PointF(left, mid - half), new PointF(left + mark, mid), new PointF(left, mid + half) });
+                g.SmoothingMode = was;
+            }
+            TextRenderer.DrawText(g, Text, Font, new Rectangle(left + mark + gap, 0, Width - left - mark - gap - Theme.S(4), Height), ink, flags | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    // A drop-down list drawn in the theme's colours (the field and the list's rows).
+    class ThemedCombo : ComboBox
+    {
+        bool hover;
+
+        public ThemedCombo()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            DropDownStyle = ComboBoxStyle.DropDownList;
+            DrawMode = DrawMode.OwnerDrawVariable;
+            FlatStyle = FlatStyle.Flat;
+            BackColor = Theme.Panel; ForeColor = Theme.Text; Font = Theme.Body;
+            // (An owner-drawn list's height is its row's and 6 pixels: the scaling of the form leaves it alone.)
+            ItemHeight = Theme.S(28) - 6;
+        }
+
+        protected override void OnMeasureItem(MeasureItemEventArgs e) { e.ItemHeight = Theme.S(26); }
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+        protected override void OnDropDownClosed(EventArgs e) { Invalidate(); base.OnDropDownClosed(e); }
+
+        // The list is as wide as its longest row.
+        protected override void OnDropDown(EventArgs e)
+        {
+            int widest = Width;
+            foreach (object item in Items)
+                widest = Math.Max(widest, TextRenderer.MeasureText(Convert.ToString(item), Font).Width + Theme.S(18));
+            DropDownWidth = widest;
+            Invalidate();
+            base.OnDropDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color behind = Theme.Behind(Parent);
+            g.Clear(behind);
+            Color fill = Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45);
+            Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Theme.Border;
+            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), fill, edge);
+            int arrow = Theme.S(26);
+            if (SelectedIndex >= 0)
+                TextRenderer.DrawText(g, Convert.ToString(Items[SelectedIndex]), Font, new Rectangle(Theme.S(9), 0, Width - Theme.S(9) - arrow, Height),
+                    Enabled ? Theme.Text : Theme.Faint, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            float cx = Width - arrow / 2f - Theme.S(2), cy = Height / 2f, a = Theme.S(4);
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(Enabled ? Theme.Dim : Theme.Faint, Math.Max(1.4f, Theme.S(3) / 2f)))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
+            }
+            g.SmoothingMode = was;
+        }
+
+        protected override void OnDrawItem(DrawItemEventArgs e)
+        {
+            if (e.Index < 0) return;
+            bool chosen = (e.State & DrawItemState.Selected) != 0;
+            using (SolidBrush b = new SolidBrush(chosen ? Theme.Mix(Theme.Panel, Theme.Accent, 0.30) : Theme.Panel)) e.Graphics.FillRectangle(b, e.Bounds);
+            Rectangle text = new Rectangle(e.Bounds.X + Theme.S(9), e.Bounds.Y, e.Bounds.Width - Theme.S(12), e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, Convert.ToString(Items[e.Index]), Font, text, Theme.Text,
+                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        }
+    }
+
+    // A text box in a rounded field (the box itself has no border of its own).
+    class FieldBox : Panel
+    {
+        public readonly TextBox Box = new TextBox();
+
+        public FieldBox(bool lines)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Panel;
+            Box.BorderStyle = BorderStyle.None;
+            Box.BackColor = Theme.Panel; Box.ForeColor = Theme.Text; Box.Font = Theme.Body;
+            Box.Multiline = lines;
+            Box.Enter += delegate { Invalidate(); };
+            Box.Leave += delegate { Invalidate(); };
+            Box.HandleCreated += delegate { Theme.DarkScroll(Box); };
+            Controls.Add(Box);
+        }
+
+        // (Placed here, not by the form's scaling: a one-line box is as high as its font.)
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            int side = Theme.S(9);
+            if (Box.Multiline) Box.SetBounds(side, Theme.S(5), Width - side - Theme.S(3), Height - 2 * Theme.S(5));
+            else Box.SetBounds(side, (Height - Box.Height) / 2, Width - 2 * side, Box.Height);
+        }
+
+        protected override void OnClick(EventArgs e) { Box.Focus(); base.OnClick(e); }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Behind(Parent));
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Theme.Panel, Box.Focused && !Box.ReadOnly ? Theme.Accent : Theme.Border);
+        }
+    }
+
+    // A card: a rounded surface that groups rows, with a small title.
+    class Section : Panel
+    {
+        public Section(string title)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Surface;
+            if (title.Length == 0) return;
+            Label l = Theme.Label(title.ToUpperInvariant(), Theme.Caption, Theme.Faint);
+            l.Location = new Point(18, 13);
+            Controls.Add(l);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Behind(Parent));
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(8), Theme.Surface, Theme.Border);
+        }
+    }
+
+    // The card that explains the setting in hand: its name and its text, which scrolls when it is long.
+    class HelpPane : Section
+    {
+        readonly Label heading, body;
+        readonly Panel scroll = new Panel();
+
+        public HelpPane() : base("Help")
+        {
+            heading = Theme.Label("", Theme.Strong, Theme.Text);
+            heading.AutoSize = false; heading.AutoEllipsis = true;
+            body = Theme.Label("", Theme.Help, Theme.Dim);
+            body.Location = new Point(0, 0);
+            scroll.BackColor = Theme.Surface;
+            scroll.AutoScroll = true;
+            scroll.Controls.Add(body);
+            scroll.HandleCreated += delegate { Theme.DarkScroll(scroll); };
+            scroll.Layout += delegate { Wrap(); };
+            Controls.Add(heading);
+            Controls.Add(scroll);
+        }
+
+        // In pixels of the 96-DPI layout, before the form is scaled.
+        public void Place(int x, int y, int width, int height)
+        {
+            SetBounds(x, y, width, height);
+            heading.SetBounds(18, 36, width - 36, 24);
+            scroll.SetBounds(18, 66, width - 18 - 5, height - 66 - 12);
+        }
+
+        // The text's lines end before the place of the scroll bar.
+        void Wrap()
+        {
+            int width = Math.Max(60, scroll.Width - SystemInformation.VerticalScrollBarWidth - Theme.S(6));
+            if (body.MaximumSize.Width != width || body.MaximumSize.Height != 0) body.MaximumSize = new Size(width, 0);
+        }
+
+        public void Set(string title, string text)
+        {
+            heading.Text = title;
+            body.Text = text;
+            scroll.AutoScrollPosition = new Point(0, 0);
+        }
+    }
+
+    // The mark, as a control.
+    class LogoBox : Control
+    {
+        public LogoBox()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Behind(Parent));
+            int side = Math.Min(Width, Height);
+            Theme.Logo(e.Graphics, new Rectangle(0, 0, side, side));
+        }
+    }
+
+    // A few words in a rounded tag.
+    class Pill : Control
+    {
+        readonly Color ink;
+
+        public Pill(string text, Color ink)
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            this.ink = ink;
+            Text = text; Font = Theme.Small; TabStop = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Color behind = Theme.Behind(Parent);
+            e.Graphics.Clear(behind);
+            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Height / 2, Theme.Mix(behind, ink, 0.16), Color.Empty);
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        }
+    }
+
+    // The loading screen's bar: it glides to the share that is done, or runs to and fro while no end is known.
+    class ProgressLine : Control
+    {
+        readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer();
+        double target = -1, shown, phase;   // target < 0: no known end
+
+        public ProgressLine()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            TabStop = false;
+            tick.Interval = 16;
+            tick.Tick += delegate { Step(); };
+        }
+
+        // The share done, 0 to 1; under 0: no known end.
+        public void Set(double share)
+        {
+            if (share < 0) { target = -1; shown = 0; }
+            else
+            {
+                target = Math.Min(1, share);
+                if (target < shown) shown = target;   // a new stage starts from its own share
+            }
+            Invalidate();
+        }
+
+        void Step()
+        {
+            if (target < 0) { phase += 0.011; if (phase >= 1) phase -= 1; Invalidate(); }
+            else if (Math.Abs(target - shown) > 0.0004) { shown += (target - shown) * 0.16; Invalidate(); }
+            else if (shown != target) { shown = target; Invalidate(); }
+        }
+
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); tick.Start(); }
+        protected override void OnHandleDestroyed(EventArgs e) { tick.Stop(); base.OnHandleDestroyed(e); }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) tick.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Behind(Parent));
+            Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
+            Theme.FillRound(g, track, Height, Theme.Panel, Color.Empty);
+            using (GraphicsPath inside = Theme.Round(track, Height))
+            {
+                g.SetClip(inside);
+                Rectangle part;
+                if (target < 0)
+                {
+                    int length = Width * 3 / 10;
+                    part = new Rectangle((int)Math.Round(phase * (Width + length)) - length, 0, length, Height - 1);
+                }
+                else part = new Rectangle(0, 0, shown <= 0 ? 0 : Math.Max(Height, (int)Math.Round(shown * (Width - 1))), Height - 1);
+                Theme.FillRound(g, part, Height, Theme.Accent, Color.Empty);
+                g.ResetClip();
+            }
         }
     }
 
@@ -982,27 +1512,26 @@ namespace Dilih
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
         bool filling;
-        public Label Hint;
+        // The card with the text of the setting in hand: placed by the window, beside the rows.
+        public readonly HelpPane Help = new HelpPane();
+        public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
         public OptionsPanel(Store store, Card card, bool menu, int width)
         {
             this.store = store; this.card = card;
             options = Settings.Options(card);
-            BackColor = Theme.Back;
+            BackColor = Theme.Surface;
             Width = width;
-            int y = 0, labelWidth = 130, tagWidth = menu ? 96 : 0;
+            int y = 0, tagWidth = menu ? 96 : 0;
             foreach (Opt o in options)
             {
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
                 l.Location = new Point(0, y + 5);
                 Controls.Add(l);
-                ComboBox c = new ComboBox();
-                c.DropDownStyle = ComboBoxStyle.DropDownList;
-                c.FlatStyle = FlatStyle.Flat;
-                c.BackColor = Theme.Panel; c.ForeColor = Theme.Text; c.Font = Theme.Body;
-                c.Location = new Point(labelWidth, y);
-                c.Width = width - labelWidth - tagWidth - (menu ? 10 : 0);
+                ComboBox c = new ThemedCombo();
+                c.Location = new Point(LabelWidth, y);
+                c.Width = width - LabelWidth - tagWidth;
                 c.Items.AddRange(o.Names);
                 c.Tag = o;
                 c.SelectedIndexChanged += OnPick;
@@ -1011,18 +1540,14 @@ namespace Dilih
                 boxes[o.Key] = c;
                 if (menu)
                 {
-                    Label tag = Theme.Label(o.Live ? "at once" : "after restart", Theme.Small, o.Live ? Theme.Good : Theme.Accent);
-                    tag.Location = new Point(width - tagWidth, y + 6);
+                    Pill tag = new Pill(o.Live ? "at once" : "after restart", o.Live ? Theme.Dim : Theme.Accent);
+                    tag.SetBounds(width - tagWidth + 10, y + 4, tagWidth - 10, 20);
                     Controls.Add(tag);
                 }
-                y += 32;
+                y += RowPitch;
             }
-            Hint = new Label();
-            Hint.Font = Theme.Small; Hint.ForeColor = Theme.Dim; Hint.BackColor = Theme.Back;
-            Hint.Location = new Point(0, y + 4);
-            Hint.Size = new Size(width, 64);
-            Controls.Add(Hint);
-            Height = y + 72;
+            Height = y - (RowPitch - 28);
+            Help.Set("Settings", "Select a setting to read what it does.");
             Fill();
             foreach (Opt o in options) atStart[o.Key] = store.Get(o.Key, o.Otherwise);
         }
@@ -1060,7 +1585,7 @@ namespace Dilih
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
-            Hint.Text = o.Hint + more;
+            Help.Set(o.Label, o.Hint + more);
         }
 
         void OnPick(object sender, EventArgs e)
@@ -1082,8 +1607,8 @@ namespace Dilih
 
     class LoadingForm : ScaledForm
     {
-        readonly Label stage, detail;
-        readonly ProgressBar bar;
+        readonly Label stage, detail, percent;
+        readonly ProgressLine bar;
         readonly Button skip;
         public event Action Cancelled, Skipped;
 
@@ -1095,25 +1620,28 @@ namespace Dilih
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(560, 236);
-            Label head = Theme.Label("Getting ready", Theme.Head, Theme.Text);
-            head.Location = new Point(24, 18);
-            stage = Theme.Label("", Theme.Body, Theme.Text);
-            stage.Location = new Point(26, 66);
-            bar = new ProgressBar();
-            bar.Location = new Point(26, 94); bar.Size = new Size(508, 14);
-            bar.Style = ProgressBarStyle.Marquee; bar.MarqueeAnimationSpeed = 25;
+            const int x = 28, w = 544;
+            ClientSize = new Size(w + 2 * x, 262);
+            Theme.Header(this, x, 22, "Getting ready", "");
+            stage = Theme.Label("", Theme.Strong, Theme.Text);
+            stage.Location = new Point(x - 2, 84);
+            percent = new Label();
+            percent.Font = Theme.Strong; percent.ForeColor = Theme.Accent; percent.BackColor = Theme.Back;
+            percent.TextAlign = ContentAlignment.TopRight;
+            percent.SetBounds(x + w - 70, 84, 70, 24);
+            bar = new ProgressLine();
+            bar.SetBounds(x, 114, w, 8);
             detail = new Label();
-            detail.Font = Theme.Small; detail.ForeColor = Theme.Dim;
-            detail.Location = new Point(26, 114); detail.Size = new Size(508, 66);
+            detail.Font = Theme.Small; detail.ForeColor = Theme.Dim; detail.UseMnemonic = false;
+            detail.SetBounds(x - 2, 134, w + 2, 68);
             Button cancel = Theme.Button("Cancel", false);
-            cancel.Location = new Point(444, 186); cancel.Width = 90;
+            cancel.SetBounds(x + w - 96, 210, 96, 32);
             cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
             skip = Theme.Button("Skip: compile while playing", false);
-            skip.Location = new Point(236, 186); skip.Width = 198;
+            skip.SetBounds(x + w - 96 - 8 - 214, 210, 214, 32);
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
-            Controls.AddRange(new Control[] { head, stage, bar, detail, skip, cancel });
+            Controls.AddRange(new Control[] { stage, percent, bar, detail, skip, cancel });
         }
 
         // done < 0 or total <= 0: no known end (the bar runs to and fro).
@@ -1126,10 +1654,15 @@ namespace Dilih
             detail.Text = detailText;
             if (total > 0 && done >= 0)
             {
-                bar.Style = ProgressBarStyle.Continuous;
-                bar.Maximum = total; bar.Value = Math.Min(done, total);
+                double share = Math.Min(done, total) / (double)total;
+                bar.Set(share);
+                percent.Text = ((int)Math.Floor(share * 100)).ToString() + "%";
             }
-            else bar.Style = ProgressBarStyle.Marquee;
+            else
+            {
+                bar.Set(-1);
+                percent.Text = "";
+            }
         }
     }
 
@@ -1306,6 +1839,7 @@ namespace Dilih
             sensitivity = new NumericUpDown();
             sensitivity.DecimalPlaces = 1; sensitivity.Increment = 0.1m; sensitivity.Minimum = 0.1m; sensitivity.Maximum = 5m;
             sensitivity.Width = 70; sensitivity.Location = new Point(110, my + 31);
+            sensitivity.BackColor = Theme.Panel; sensitivity.ForeColor = Theme.Text; sensitivity.BorderStyle = BorderStyle.FixedSingle;
             sensitivity.ValueChanged += delegate { if (filling) return; set.Sensitivity = (double)sensitivity.Value; set.Save(); };
             invert = new CheckBox(); invert.Text = "Invert vertical"; invert.AutoSize = true; invert.ForeColor = Theme.Text;
             invert.Location = new Point(210, my + 33);
@@ -1395,37 +1929,40 @@ namespace Dilih
             StartPosition = FormStartPosition.Manual;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(680, 520);
+            const int m = 26, pad = 18, leftW = 560, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 80;
+            ClientSize = new Size(full + 2 * m, 520);
             Padding = new Padding(1);
-            Label head = Theme.Label("Settings", Theme.Head, Theme.Text);
-            head.Location = new Point(28, 20);
-            Label note = Theme.Label("F1 or Esc: back to the game. The game keeps running behind this menu.", Theme.Small, Theme.Dim);
-            note.Location = new Point(30, 58);
-            panel = new OptionsPanel(store, card, true, 624);
-            panel.Location = new Point(28, 88);
+            Theme.Header(this, m, 22, "Settings", "F1 or Esc: back to the game. The game keeps running behind this menu.");
+            Section rows = new Section("Settings");
+            panel = new OptionsPanel(store, card, true, leftW - 2 * pad);
+            panel.Location = new Point(pad, 38);
             panel.Changed += delegate(Opt o) { Count(); if (Changed != null) Changed(o); };
+            rows.Controls.Add(panel);
+            rows.SetBounds(m, top, leftW, 38 + panel.Height + 18);
+            panel.Help.Place(m + leftW + gap, top, helpW, rows.Height);
+            int y = top + rows.Height + 12;
             waiting = Theme.Label("", Theme.Small, Theme.Accent);
-            waiting.Location = new Point(30, 88 + panel.Height + 2);
+            waiting.Location = new Point(m + 1, y);
             Label other = Theme.Label("Game folder, Streamline folder and further switches: in the launcher window, after quitting.", Theme.Small, Theme.Dim);
-            other.Location = new Point(30, 88 + panel.Height + 22);
-            int by = 88 + panel.Height + 52;
+            other.Location = new Point(m + 1, y + 20);
+            int by = y + 50;
             Button back = Theme.Button("Back to the game", true);
-            back.Location = new Point(28, by); back.Width = 160;
+            back.SetBounds(m, by, 176, 40);
             back.Click += delegate { if (Back != null) Back(); };
             Button restart = Theme.Button("Restart the game", false);
-            restart.Location = new Point(338, by); restart.Width = 150;
+            restart.SetBounds(m + full - 144 - 8 - 150, by + 4, 150, 32);
             restart.Click += delegate
             {
                 if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the title's last save is lost.") && Restart != null) Restart();
             };
             Button quit = Theme.Button("Quit the game", false);
-            quit.Location = new Point(498, by); quit.Width = 154;
+            quit.SetBounds(m + full - 144, by + 4, 144, 32);
             quit.Click += delegate
             {
                 if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
             };
-            Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, restart, quit });
-            ClientSize = new Size(680, by + 34 + 26);
+            Controls.AddRange(new Control[] { rows, panel.Help, waiting, other, back, restart, quit });
+            ClientSize = new Size(full + 2 * m, by + 40 + 24);
             KeyDown += delegate(object sender, KeyEventArgs e) { if ((e.KeyCode == Keys.Escape || e.KeyCode == Keys.F1) && Back != null) Back(); };
             Paint += delegate(object sender, PaintEventArgs e)
             {
@@ -1496,61 +2033,67 @@ namespace Dilih
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            const int w = 600, x = 28;
-            Label head = Theme.Label("DILIH", Theme.Head, Theme.Text);
-            head.Location = new Point(x, 18);
-            Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
-            sub.Location = new Point(x + 2, 56);
-            int y = 88;
-            gameBox = PathRow("Game folder", x, y, w, PickGame);
-            y += 34;
-            streamlineBox = PathRow("Streamline folder", x, y, w, PickStreamline);
-            y += 34;
-            cacheBox = PathRow("Cache folder", x, y, w, PickCache);
-            y += 42;
-            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
-            if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
-            panel = new OptionsPanel(store, card, false, w);
-            panel.Location = new Point(x, y);
-            y += panel.Height + 4;
-            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
-            extraLabel.Location = new Point(x, y + 4);
-            extraBox = new TextBox();
-            extraBox.Multiline = true; extraBox.ScrollBars = ScrollBars.Vertical;
-            extraBox.BackColor = Theme.Panel; extraBox.ForeColor = Theme.Text; extraBox.BorderStyle = BorderStyle.FixedSingle;
-            extraBox.Font = Scaling.Font("Consolas", 9f);
-            extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
-            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
-            extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            y += 60;
-            status = new Label();
-            status.Font = Theme.Small; status.ForeColor = Theme.Accent;
-            status.Location = new Point(x, y); status.Size = new Size(w, 34);
-            y += 38;
-            Button play = Theme.Button("Play", true);
-            play.Location = new Point(x, y); play.Size = new Size(200, 40);
-            play.Click += delegate { Play(); };
-            Button shortcut = Theme.Button("Desktop shortcut", false);
-            shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
-            shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
-            Button logs = Theme.Button("Logs", false);
-            logs.Location = new Point(x + 460, y + 3); logs.Width = 64;
-            logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
-            Button quit = Theme.Button("Close", false);
-            quit.Location = new Point(x + 532, y + 3); quit.Width = 68;
-            quit.Click += delegate { Close(); };
+            // The layout, in pixels of a 96-DPI screen: a head, two cards of rows on the left (folders, settings)
+            // with the help card beside them, and a foot with the status line and Play.
+            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
+            Theme.Header(this, m, 20, "DILIH", "Runs your own copy of the title. No game files are included.");
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
             Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(x + w - 176, 22); recommend.Size = new Size(176, 30);
-            recommend.Enter += delegate { panel.Hint.Text = "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."; };
+            recommend.SetBounds(m + full - 180, 24, 180, 32);
+            Button logs = Theme.Button("Logs", ButtonKind.Ghost);
+            logs.SetBounds(recommend.Left - 6 - 56, 24, 56, 32);
+            logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
+            Button shortcut = Theme.Button("Desktop shortcut", ButtonKind.Ghost);
+            shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
+            Section folders = new Section("Folders");
+            gameBox = PathRow(folders, "Game folder", pad, 38, w, PickGame);
+            streamlineBox = PathRow(folders, "Streamline folder", pad, 38 + 34, w, PickStreamline);
+            cacheBox = PathRow(folders, "Cache folder", pad, 38 + 68, w, PickCache);
+            folders.SetBounds(m, top, leftW, 38 + 68 + 28 + 18);
+            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
+            if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
+            Section rows = new Section("Settings");
+            panel = new OptionsPanel(store, card, false, w);
+            panel.Location = new Point(pad, 38);
+            int y = 38 + panel.Height + (OptionsPanel.RowPitch - 28);
+            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
+            extraLabel.Location = new Point(pad, y + 5);
+            FieldBox extraField = new FieldBox(true);
+            extraBox = extraField.Box;
+            extraBox.ScrollBars = ScrollBars.Vertical;
+            extraBox.Font = Theme.Mono;
+            extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
+            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
+            extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
+            extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
+            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
+            rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
+            panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
+            y = rows.Bottom + 14;
+            Button play = Theme.Button("Play", true);
+            ((FlatButton)play).PlayMark = true;
+            play.SetBounds(m + full - 180, y, 180, 44);
+            play.Click += delegate { Play(); };
+            Button quit = Theme.Button("Close", ButtonKind.Ghost);
+            quit.SetBounds(play.Left - 8 - 72, y + 6, 72, 32);
+            quit.Click += delegate { Close(); };
+            status = new Label();
+            status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
+            status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
+            status.SetBounds(m + 1, y, quit.Left - 12 - m, 44);
+            // (A long status is cut with dots; the mouse over it shows all of it.)
+            ToolTip whole = new ToolTip();
+            status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
+            shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
+            recommend.Enter += delegate { panel.Help.Set("Recommended settings", "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."); };
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, shortcut, logs, quit });
-            ClientSize = new Size(w + 2 * x, y + 62);
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, logs, recommend });
+            ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
+            ActiveControl = play;
             watch.Interval = 40;
             watch.Tick += delegate { Watch(); };
             Shown += delegate { FirstStart(); };
@@ -1564,19 +2107,18 @@ namespace Dilih
             panel.Fill();
         }
 
-        TextBox PathRow(string label, int x, int y, int w, Action pick)
+        TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
             l.Location = new Point(x, y + 5);
-            TextBox t = new TextBox();
-            t.ReadOnly = true; t.BackColor = Theme.Panel; t.ForeColor = Theme.Text; t.BorderStyle = BorderStyle.FixedSingle;
-            t.Font = Theme.Body;
-            t.Location = new Point(x + 130, y + 1); t.Width = w - 130 - 96;
+            FieldBox field = new FieldBox(false);
+            field.Box.ReadOnly = true;
+            field.SetBounds(x + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth - 92, 28);
             Button b = Theme.Button("Change...", false);
-            b.Location = new Point(x + w - 88, y - 1); b.Size = new Size(88, 28);
+            b.SetBounds(x + w - 84, y, 84, 28);
             b.Click += delegate { pick(); };
-            Controls.AddRange(new Control[] { l, t, b });
-            return t;
+            host.Controls.AddRange(new Control[] { l, field, b });
+            return field.Box;
         }
 
         void ShowPaths()
