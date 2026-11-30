@@ -121,6 +121,21 @@ pub fn display_name() -> Option<&'static str> {
     NAME.get_or_init(|| display_name_in(manifest()?)).as_deref()
 }
 
+/// Draws per frame of the last caption interval (whole draws), for the
+/// input side: menus and loading screens draw a few hundred at most, the
+/// world thousands (mouse look lets the cursor go in menus).
+static RECENT_DRAWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Notes the draws per frame the caption shows.
+pub fn note_draws(draws: f64) {
+    RECENT_DRAWS.store(draws.clamp(0.0, u32::MAX as f64) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`note_draws`]' last value (0 before the first caption).
+pub fn recent_draws() -> u32 {
+    RECENT_DRAWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The window's caption: product, game, frame rate and time per frame
 /// over the last interval (`fps` 0: no frame was presented in it), draws
 /// per frame. The game's field is left out when there is no name.

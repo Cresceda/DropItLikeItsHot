@@ -10669,6 +10669,7 @@ impl Meter {
         // (Fox port A) Our scripts' caption: "DILIH |<game> | F FPS | M ms
         // | D draws" (fields split at '|'; run-auto/input-check/run-compare).
         let _ = ms;
+        crate::shell::note_draws(draws);
         let mut text = crate::shell::caption_for(caption, fps, draws);
         // Local: while host pipelines are still being made the caption says so, with how many
         // are queued: frame times and the picture are not to be judged until it is gone.

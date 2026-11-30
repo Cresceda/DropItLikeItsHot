@@ -343,6 +343,62 @@ fn look_stick(delta: (i64, i64), sensitivity: f32, smooth: &mut (f32, f32)) -> (
     (x / m * to, y / m * to)
 }
 
+/// Whether mouse look holds the cursor now: the title's window procedure
+/// then hides it (`lifecycle`, `WM_SETCURSOR`).
+static CURSOR_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether mouse look holds (and hides) the cursor.
+pub(crate) fn cursor_held() -> bool {
+    CURSOR_HELD.load(Ordering::Relaxed)
+}
+
+/// Draws per frame from which the title is taken to show the world
+/// (`VICTORY_MOUSE_LOOK_DRAWS`, 1,500 unless given): below it (menus, the
+/// pause menu at ~330, loading screens) mouse look lets the cursor go and
+/// shows it. The world drew 3,000-11,000.
+fn look_draws() -> u32 {
+    static SET: LazyLock<u32> =
+        LazyLock::new(|| std::env::var("VICTORY_MOUSE_LOOK_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500));
+    *SET
+}
+
+/// When mouse look holds the cursor, from what is seen each poll.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Hold {
+    /// Let go by Esc / the pad's Menu (the pause menu opened), until a click,
+    /// another press, or the world coming back after a menu.
+    let_go: bool,
+    /// A menu (few draws) was seen since `let_go` was set.
+    menu_seen: bool,
+    escape_was: bool,
+    click_was: bool,
+}
+
+impl Hold {
+    /// One poll: `world` (the title draws the world), Esc or Menu held,
+    /// the left button held. Whether the cursor is held now.
+    fn step(&mut self, world: bool, escape: bool, click: bool) -> bool {
+        if escape && !self.escape_was {
+            self.let_go = !self.let_go;
+            self.menu_seen = false;
+        }
+        if !world {
+            self.menu_seen = true;
+        } else if self.let_go && self.menu_seen {
+            // The menu Esc opened is closed again.
+            self.let_go = false;
+            self.menu_seen = false;
+        }
+        let held = world && !self.let_go;
+        if world && self.let_go && click && !self.click_was {
+            self.let_go = false;
+        }
+        self.escape_was = escape;
+        self.click_was = click;
+        held
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -1815,7 +1871,7 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1879,6 +1935,9 @@ mod host {
         /// back only puts it there).
         look_smooth: (f32, f32),
         looking: bool,
+        hold: super::Hold,
+        /// A pad's Menu button held at the last poll of the pads.
+        menu_down: bool,
     }
 
     impl Source for Host {
@@ -1895,6 +1954,10 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            if slot == 0 {
+                self.menu_down = false;
+            }
+            self.menu_down |= pad.buttons & MENU != 0;
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -2000,7 +2063,12 @@ mod host {
         fn look(&mut self) -> PadState {
             let sensitivity = super::look_sensitivity();
             let window = focused_window().filter(|_| sensitivity > 0.0);
-            let Some(window) = window else {
+            // SAFETY: virtual-key state queries.
+            let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let world = victory_gpu::shell::recent_draws() >= super::look_draws();
+            let hold = window.is_some() && self.hold.step(world, held(VK_ESCAPE) || self.menu_down, held(VK_LBUTTON));
+            super::CURSOR_HELD.store(hold, std::sync::atomic::Ordering::Relaxed);
+            let Some(window) = window.filter(|_| hold) else {
                 self.looking = false;
                 self.look_smooth = (0.0, 0.0);
                 return PadState::default();
@@ -2028,8 +2096,6 @@ mod host {
             // The mouse device's next motion counts from the middle.
             self.previous_cursor = Some(client_middle);
             let (right_x, right_y) = super::look_stick(delta, sensitivity, &mut self.look_smooth);
-            // SAFETY: virtual-key state queries.
-            let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
             PadState {
                 buttons: if held(VK_MBUTTON) { RIGHT_STICK } else { 0 },
                 left_trigger: if held(VK_RBUTTON) { 1.0 } else { 0.0 },
@@ -2307,6 +2373,29 @@ mod tests {
             look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth);
         }
         assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_look_lets_the_cursor_go_in_menus() {
+        let mut h = Hold::default();
+        // The world: held.
+        assert!(h.step(true, false, false));
+        // A menu by its draws: let go, and held again when the world is back.
+        assert!(!h.step(false, false, false));
+        assert!(h.step(true, false, false));
+        // Esc opens the pause menu: let go at once, before the draws drop.
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(false, false, false));
+        // Closing it (the world drawn again) holds it again.
+        assert!(h.step(true, false, false));
+        // Esc where the draws stay high: a second Esc or a click takes it back.
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(true, false, false));
+        assert!(!h.step(true, false, true));
+        assert!(h.step(true, false, false));
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(true, false, false));
+        assert!(h.step(true, true, false));
     }
 
     #[test]
