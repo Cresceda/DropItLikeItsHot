@@ -69,6 +69,22 @@ param(
     [switch]$PrintEnv
 )
 $ErrorActionPreference = 'Stop'
+
+# Card copies and windows sized by the card's memory unless given: the 1024 / 512 MB above are for 8 GB cards.
+# With 12 GB or more, 4096 / 4096: RTX 5080 16 GB, Series X (4K output), prison cell, port off: 1024 / 512 MB
+# 14-16 fps (the card waiting on title memory read over the bus), 4096 / 4096 MB 34-37 fps (27-29 ms a frame).
+$cardMB = 0
+try {
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $bytes = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+            if ($bytes -and [int64]($bytes / 1MB) -gt $cardMB) { $cardMB = [int64]($bytes / 1MB) }
+        }
+} catch { $cardMB = 0 }
+if ($cardMB -ge 12000) {
+    if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
+}
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
