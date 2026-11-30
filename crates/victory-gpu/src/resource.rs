@@ -1971,7 +1971,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < room_limit(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2075,6 +2075,28 @@ pub(crate) fn room_lately() -> bool {
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
+/// The card memory up to which [`room`] lets texture copies be made: the
+/// budget less `VICTORY_TEXTURE_MARGIN_MB` when that is set (a fixed margin,
+/// as another fork streams against the live budget less 400 MB), else
+/// [`room_percent`] of it.
+#[cfg(windows)]
+fn room_limit(budget: u64) -> u64 {
+    static MARGIN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let margin = *MARGIN.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    });
+    limit_of(budget, margin, room_percent())
+}
+
+/// [`room_limit`] without the environment: a margin (bytes) wins over the
+/// share; a margin above half the budget is taken as half.
+fn limit_of(budget: u64, margin: Option<u64>, percent: u64) -> u64 {
+    match margin {
+        Some(m) => budget - m.min(budget / 2),
+        None => budget / 100 * percent,
+    }
+}
+
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -4435,6 +4457,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_room_is_the_budget_less_a_margin_when_one_is_set() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(limit_of(14_800 * MB, None, 94), 14_800 * MB / 100 * 94);
+        assert_eq!(limit_of(14_800 * MB, Some(400 * MB), 94), 14_400 * MB);
+        // A margin past half the budget is half of it.
+        assert_eq!(limit_of(1_000 * MB, Some(900 * MB), 94), 500 * MB);
+    }
     use crate::object::slot;
 
     #[test]
