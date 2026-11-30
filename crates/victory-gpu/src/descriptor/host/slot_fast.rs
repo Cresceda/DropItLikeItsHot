@@ -279,6 +279,83 @@ pub(crate) fn bad(i: usize, what: std::fmt::Arguments<'_>) {
     }
 }
 
+// ---- P: the placed textures a thread found ----
+
+/// A placed texture's address and description, hashed in one pass (the
+/// description is 14 words; hashed a byte at a time it would cost more than
+/// the map saves).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlacedKey(u64, [u32; 14]);
+
+impl std::hash::Hash for PlacedKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut h = self.0;
+        for &w in &self.1 {
+            h = (h.rotate_left(7) ^ u64::from(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        state.write_u64(h ^ (h >> 29));
+    }
+}
+
+/// The most answers a thread's map keeps: past that it is cleared.
+const PLACED_MOST: usize = 4096;
+
+thread_local! {
+    /// The resources `crate::resource::texture_at` answered on this thread, by
+    /// address and description (answers that were one alone: `None` is not
+    /// kept). The table of placed textures keeps each resource it made for
+    /// the run and finds it again for the same key, so an answer kept stays
+    /// its answer.
+    static PLACED_MAP: std::cell::RefCell<
+        std::collections::HashMap<PlacedKey, usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::default());
+}
+
+/// The resource the thread's map has for a placed texture at `address`
+/// with description `resource` (counted, and 1 in 64 timed). `=check`: the
+/// table is asked too, and its answer must be the map's (BAD otherwise: the
+/// entry is dropped and `None` answered, so the caller asks the table).
+pub(crate) fn placed_found(address: u64, resource: &[u32; 14]) -> Option<crate::object::This> {
+    let began = sampled(T_MAP).then(std::time::Instant::now);
+    let key = PlacedKey(address, *resource);
+    let found = PLACED_MAP.with_borrow(|m| m.get(&key).copied());
+    if let Some(began) = began {
+        timed(T_MAP, began);
+    }
+    let Some(found) = found else {
+        add(c::P_MISSES, 1);
+        return None;
+    };
+    if checking() {
+        let table = crate::resource::texture_at(address, resource);
+        if table.map(|t| t as usize) != Some(found) {
+            bad(c::P_BAD, format_args!("the placed texture at {address:#x}: the map has {found:#x}, the table {table:?}"));
+            PLACED_MAP.with_borrow_mut(|m| m.remove(&key));
+            return None;
+        }
+    }
+    add(c::P_HITS, 1);
+    Some(found as crate::object::This)
+}
+
+/// Keeps the table's answer `texture` for a placed texture at `address` with
+/// description `resource` (the map cleared first if full).
+pub(crate) fn placed_keep(address: u64, resource: &[u32; 14], texture: crate::object::This) {
+    PLACED_MAP.with_borrow_mut(|m| {
+        if m.len() >= PLACED_MOST {
+            m.clear();
+            add(c::P_CLEARS, 1);
+        }
+        m.insert(PlacedKey(address, *resource), texture as usize);
+    });
+}
+
+/// The map's answer without counting or checking it (a look that makes
+/// nothing: `super::placed_known`).
+pub(crate) fn placed_peek(address: u64, resource: &[u32; 14]) -> Option<crate::object::This> {
+    PLACED_MAP.with_borrow(|m| m.get(&PlacedKey(address, *resource)).map(|&t| t as crate::object::This))
+}
+
 /// The mean of a sampled time (ns), 0 with no sample.
 fn mean(t: &[u64; COUNTERS], ns: usize, n: usize) -> f64 {
     if t[n] == 0 { 0.0 } else { t[ns] as f64 / t[n] as f64 }
@@ -426,6 +503,80 @@ mod tests {
         .join()
         .unwrap();
         line(1.0);
+    }
+
+    /// The resource description of a 64x64 BC7 texture, one level (as
+    /// `super::super`'s tests).
+    pub(crate) const PLACED_BC7: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+
+    /// Memory of our own for a texture of description `resource` (it stays).
+    pub(crate) fn placed_memory(resource: &[u32; 14]) -> u64 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let len = crate::resource::placed_bytes(resource).unwrap() as usize;
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// The part `placed`: past the thread's last answer, the map answers as
+    /// the table of placed textures does (`=check` asks the table at every
+    /// hit: BAD 0), for two memories and two descriptions; a full map is
+    /// cleared, and an answer it lost is asked of the table again and kept.
+    #[test]
+    fn the_placed_map_answers_as_the_table_of_placed_textures() {
+        if crate::host::host().is_none() {
+            assert!(std::env::var_os("VICTORY_WARP").is_none(), "WARP was asked for: a host device");
+            return;
+        }
+        std::thread::spawn(|| {
+            for mode in [ON, CHECK] {
+                MODE_IN_TEST.set(Some(mode));
+                PARTS_IN_TEST.set(Some(PLACED));
+                PLACED_MAP.with_borrow_mut(|m| m.clear());
+                let (at, other) = (placed_memory(&PLACED_BC7), placed_memory(&PLACED_BC7));
+                let mut srgb = PLACED_BC7;
+                srgb[8] = 99;
+                let (hits, misses, bad) = (seen(c::P_HITS), seen(c::P_MISSES), seen(c::P_BAD));
+                // Asked of the table once each, then kept.
+                let a = super::super::placed_at(at, &PLACED_BC7).expect("a texture made");
+                let b = super::super::placed_at(other, &PLACED_BC7).expect("a texture made");
+                let s = super::super::placed_at(at, &srgb).expect("a texture made");
+                assert_eq!(seen(c::P_MISSES), misses + 3, "{mode}: three looked up in the table");
+                assert!(a != b && a != s && b != s, "{mode}: three textures");
+                // Past the last answer: the map's, as the table's.
+                for (address, desc, want) in [(at, PLACED_BC7, a), (other, PLACED_BC7, b), (at, srgb, s), (at, srgb, s)] {
+                    assert_eq!(super::super::placed_at(address, &desc), Some(want), "{mode}");
+                    assert_eq!(crate::resource::texture_at(address, &desc), Some(want), "{mode}: the table's answer");
+                    assert_eq!(placed_peek(address, &desc), Some(want), "{mode}: kept");
+                }
+                // (The fourth is the last answer: not the map's.)
+                assert_eq!(seen(c::P_HITS), hits + 3, "{mode}: found in the map");
+                assert_eq!(seen(c::P_BAD), bad, "{mode}: BAD 0");
+                // Filled up: cleared, and asked of the table again.
+                let clears = seen(c::P_CLEARS);
+                for k in 0..PLACED_MOST as u64 {
+                    placed_keep(0x7000_0000_0000 + k * 0x1_0000, &PLACED_BC7, (0x1000 + k as usize * 8) as crate::object::This);
+                }
+                assert_eq!(seen(c::P_CLEARS), clears + 1, "{mode}: cleared once full");
+                assert_eq!(placed_peek(at, &PLACED_BC7), None, "{mode}: gone with the clear");
+                let misses = seen(c::P_MISSES);
+                assert_eq!(super::super::placed_at(at, &PLACED_BC7), Some(a), "{mode}: the table's answer again");
+                assert_eq!(seen(c::P_MISSES), misses + 1, "{mode}");
+                assert_eq!(placed_peek(at, &PLACED_BC7), Some(a), "{mode}: kept again");
+                PLACED_MAP.with_borrow_mut(|m| m.clear());
+            }
+            // Off: nothing kept.
+            MODE_IN_TEST.set(Some(OFF));
+            let at = placed_memory(&PLACED_BC7);
+            let t = super::super::placed_at(at, &PLACED_BC7).expect("a texture made");
+            let elsewhere = placed_memory(&PLACED_BC7);
+            assert!(super::super::placed_at(elsewhere, &PLACED_BC7).is_some());
+            assert_eq!(super::super::placed_at(at, &PLACED_BC7), Some(t));
+            assert_eq!(placed_peek(at, &PLACED_BC7), None, "off: no map");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
