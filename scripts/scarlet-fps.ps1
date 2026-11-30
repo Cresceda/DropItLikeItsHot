@@ -292,16 +292,45 @@ if (-not $NoPrewarm) {
     $before = if (Test-Path -LiteralPath $stampFile) { Get-Content -LiteralPath $stampFile -Raw } else { '' }
     if ($Prewarm -or $before.Trim() -ne $stamp) {
         Write-Host "Translating the title's shaders (this build or its switches changed: a few minutes, once)..." -ForegroundColor Cyan
-        & $exe shaders $gameDir
-        if ($LASTEXITCODE -eq 0) {
+        # The last pass's count (the title 1.0.2.1 has 25,758) for the progress bar.
+        $totalFile = Join-Path $stampDir 'shader-total.txt'
+        $total = 25758
+        if (Test-Path -LiteralPath $totalFile) { [int]::TryParse((Get-Content -LiteralPath $totalFile -Raw).Trim(), [ref]$total) | Out-Null }
+        $began = Get-Date
+        $last = 0
+        & $exe shaders $gameDir 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($line -match '^(\d+) shaders in the cache') {
+                $last = [int]$Matches[1]
+                $pct = [Math]::Min(100, [int](100 * $last / [Math]::Max(1, $total)))
+                Write-Progress -Id 1 -Activity "Translating the title's shaders" -Status ("{0:N0} of about {1:N0}" -f $last, $total) -PercentComplete $pct
+            }
+        }
+        $shadersExit = $LASTEXITCODE
+        Write-Progress -Id 1 -Activity "Translating the title's shaders" -Completed
+        Write-Host ("{0:N0} shaders in the cache, {1:N0} s" -f $last, ((Get-Date) - $began).TotalSeconds)
+        if ($shadersExit -eq 0) {
             New-Item -ItemType Directory -Force -Path $stampDir | Out-Null
             Set-Content -LiteralPath $stampFile -Value $stamp -Encoding utf8
+            if ($last -gt 0) { Set-Content -LiteralPath $totalFile -Value $last -Encoding utf8 }
         } else {
             Write-Host "Shader translation exited with $LASTEXITCODE; the game translates the rest while it plays." -ForegroundColor Yellow
         }
     }
     Write-Host "Compiling the pipelines earlier runs asked for (seconds; longer after a driver or build update)..." -ForegroundColor Cyan
-    & $exe warm
+    $began = Get-Date
+    & $exe warm 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^(\d+) of (\d+), ') {
+            $done = [int]$Matches[1]; $all = [int]$Matches[2]
+            $spent = ((Get-Date) - $began).TotalSeconds
+            $left = if ($done -gt 0) { $spent * ($all - $done) / $done } else { 0 }
+            Write-Progress -Id 2 -Activity 'Compiling pipelines' -Status ("{0:N0} of {1:N0}" -f $done, $all) -PercentComplete ([Math]::Min(100, [int](100 * $done / [Math]::Max(1, $all)))) -SecondsRemaining ([int]$left)
+        } elseif ($line -match 'pipelines known|made in') {
+            Write-Host $line
+        }
+    }
+    Write-Progress -Id 2 -Activity 'Compiling pipelines' -Completed
 }
 
 $runsDir = Join-Path $root 'runs'
