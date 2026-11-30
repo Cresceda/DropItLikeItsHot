@@ -155,10 +155,10 @@ $set = [ordered]@{
     VICTORY_SHOW_AFTER           = '1'
     VICTORY_JOIN_PARTS           = '8'
     VICTORY_UPLOAD_AHEAD         = '1'
-    # Title buffers from 4 KiB get a copy in the card's memory (64 was the script's minimum): below it the card read
-    # thousands of small constant buffers over the bus every frame. RTX 5080, Series S, prison cell: 11 -> 23 fps
-    # (card 61 -> 13 ms a frame); the smallest ones (VICTORY_CARD_ALL=1) gained nothing more and turned skin green.
-    VICTORY_CARD_BUFFERS_MIN_KB  = '4'
+    # 64 KiB, as before: 4 (tried with the graphics heap in place) let shading read stale small buffers - black
+    # shade outdoors and a black patch on the cell wall in 3 of 7 runs - and with renderer port #1 off it is not
+    # needed for speed (64 KiB, port off: 36.6-37.6 fps, no patch in 5 of 5 runs).
+    VICTORY_CARD_BUFFERS_MIN_KB  = '64'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'
