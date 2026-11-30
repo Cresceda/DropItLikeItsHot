@@ -311,9 +311,10 @@ fn look_sensitivity() -> f32 {
     *SET
 }
 
-/// Stick travel per pixel moved in one poll (8 ms): 1,000 pixels a second
-/// is about half of it, a fast flick all of it.
-const LOOK_SENSITIVITY: f32 = 0.06;
+/// Stick travel per pixel moved in one poll (8 ms; 0.06 at first, 25 % up
+/// after a try): 1,000 pixels a second
+/// is about 0.6 of it, a fast flick all of it.
+const LOOK_SENSITIVITY: f32 = 0.075;
 
 /// The least travel a moving mouse gives the stick: titles leave out about
 /// a fifth of the stick's travel around the middle, and slow motion would
