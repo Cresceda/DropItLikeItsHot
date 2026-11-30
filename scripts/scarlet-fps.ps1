@@ -29,8 +29,10 @@ param(
     [string]$DxrReplace = '',
     # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
     [switch]$BackAll,
-    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
+    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place (the default now).
     [switch]$NoPort,
+    # The title's 32-bit graphics heap in place in the PC's memory (renderer port #1), as before.
+    [switch]$Port,
     # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
     [switch]$UavRetry,
     # (#135) Frame-time diagnostics into the log: the per-frame log (VICTORY_FRAME_LOG) and the per-second lines
@@ -166,7 +168,11 @@ $set = [ordered]@{
     VICTORY_SAMPLERS_MADE        = '1'   # 0 loads them from the saved library (faster starts) but colour grading comes out posterized: dark, banded light
     VICTORY_TABLE_NAMED_ONLY     = '1'
     VICTORY_QUEUE_MARKS          = '1'
-    VICTORY_PORT_CONSTANTS       = '1'
+    # Renderer port #1 off: the title's 32-bit graphics heap (its ring of constants, 174 MB) gets a copy in the
+    # card's memory instead of being read in place from the PC's memory over the bus. RTX 5080, Series S, prison
+    # cell: in place, runs came out at 22-24 or 10.5-12 fps by chance (every pass 2-4x slower in the slow ones);
+    # a copy, 3 of 3 runs at 31.9-34.1 fps (29-31 ms a frame), characters posed. -Port puts it back in place.
+    VICTORY_PORT_CONSTANTS       = '0'
     VICTORY_EARLY_DEPTH          = '1'
 
     # Merged build (scarlett 80 ms changes on this fork) + 7800X3D / RTX 4080 open-world tuning
@@ -210,6 +216,9 @@ if ($DxrReplace) {
 if ($BackAll) {
     $set.Remove('VICTORY_GPU_BACK_MAX_KB')
     $set.VICTORY_WC_NO_BACK = '0'
+}
+if ($Port -and -not $NoPort) {
+    $set.VICTORY_PORT_CONSTANTS = '1'
 }
 if ($NoPort) {
     $set.VICTORY_PORT_CONSTANTS = '0'
