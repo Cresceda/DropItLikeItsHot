@@ -648,6 +648,16 @@ namespace Dilih
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
+            else
+            {
+                // "Full (for bug reports)": the per-second frame line (fps, ms a frame, draws and what was dropped) is
+                // logged at info by victory_gpu::host, which the repository launcher's VICTORY_LOG=error leaves out;
+                // added back as the test harness does, everything else at the script's level.
+                string level;
+                if (!env.TryGetValue("VICTORY_LOG", out level)) level = "";
+                if (level.IndexOf("victory_gpu::host", StringComparison.Ordinal) < 0)
+                    env["VICTORY_LOG"] = (level.Length > 0 ? level + "," : "") + "victory_gpu::host=info";
+            }
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
