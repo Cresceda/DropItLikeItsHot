@@ -274,6 +274,10 @@ pub(crate) struct Mirror {
     // shortcut: one read's instances (a title may write several top levels a
     // frame); keep them by top level when tracing needs the right one.
     last: Vec<Instance>,
+    /// Since the last line: structures unreadable from the card's copy, by [`WHY`].
+    card_why: [u64; 6],
+    /// The last top level built from: its instances, and those with a built bottom level.
+    top_from: (u64, u64),
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -290,6 +294,28 @@ fn list(address: u64, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> Option
     read(address.wrapping_add(node_address(0, 0, root.into()))).filter(|w| w.iter().any(|&x| x != 0))?;
     Some(triangle_list(address, root, NODES, read))
 }
+
+/// Why [`list`] gave nothing for the structure at `address`, as an index
+/// into [`WHY`]: no header readable, a version other than 6, still packed
+/// (mark 0x100), not a bottom level (no mark 0x8000), its root node all zeros.
+fn unlisted_why(address: u64, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> usize {
+    let Some(header) = read(address) else { return 0 };
+    if header[0] & 0xFFFF != 6 {
+        return 1;
+    }
+    let marks = header[0] >> 16;
+    if marks & 0x100 != 0 {
+        return 2;
+    }
+    if marks & 0x8000 == 0 {
+        return 3;
+    }
+    4
+}
+
+/// The reasons [`unlisted_why`] tells, then one for a structure that is not
+/// in the card's copy of title memory at all.
+const WHY: [&str; 6] = ["no header", "not version 6", "still packed", "not a bottom level", "root empty", "not in the card's copy"];
 
 impl Mirror {
     /// The instances in upload memory a dispatch named, in `frame`.
@@ -337,7 +363,7 @@ impl Mirror {
         self.build(locate);
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();
         tracing::info!(
-            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; from the card {} more listed with {} triangles and {} still unreadable; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {} (VICTORY_DXR=1)",
+            "dxr: per frame {:.1} reads of instance memory (once per list and page), {:.0} instances, {:.0} bottom levels named; {} bottom levels new since the last line, {} in all, {} named in the last 600 frames; of the new, {} listed with {} triangles ({} with pointers skipped, {} cut at {} nodes) and {} unreadable from the CPU's view, in {:.1} ms; from the card {} more listed with {} triangles and {} still unreadable; on the card {} built ({} failed) since, {} in all, {} KiB ({} compacted, {} KiB saved); top level {}; ray query {}; the last top level's instances {} of {} with a built bottom level; unreadable from the card's copy: {} (VICTORY_DXR=1)",
             self.tops as f64 / frames,
             self.instances as f64 / frames,
             self.named as f64 / frames,
@@ -369,13 +395,17 @@ impl Mirror {
                 Some((Ok(_), None)) => "ready, no self-check since".into(),
                 Some((Err(e), _)) => format!("none ({e})"),
                 None => "none (no host builds)".into(),
-            }
+            },
+            self.top_from.1,
+            self.top_from.0,
+            WHY.iter().zip(self.card_why).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", "),
         );
         tracing::info!("dxr: trace dispatches per frame: {} (VICTORY_DXR=1)", dispatches(frames));
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
         (self.built, self.failed) = (0, 0);
         (self.card_listed, self.card_triangles, self.card_unreadable) = (0, 0, 0);
+        self.card_why = [0; 6];
     }
 
     /// Builds the lists that still have vertices and a top level of the last
@@ -402,7 +432,10 @@ impl Mirror {
                     }
                     self.lists.insert(address, l);
                 }
-                None => self.card_unreadable += 1,
+                None => {
+                    self.card_unreadable += 1;
+                    self.card_why[unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)))] += 1;
+                }
             }
         }
         // The card's copy of what the title's builder wrote is only whole once
@@ -420,6 +453,7 @@ impl Mirror {
             let p = pieces(*address, SPAN, &locate);
             if p.is_empty() {
                 self.card_unreadable += 1;
+                self.card_why[5] += 1;
             } else {
                 bytes += p.iter().map(|p| p.2).sum::<u64>();
                 fetch.push((*address, p));
@@ -428,6 +462,10 @@ impl Mirror {
         });
         let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
         let rays = aim(&self.last, &self.samples, AIMED);
+        if !self.last.is_empty() {
+            let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
+            self.top_from = (self.last.len() as u64, with as u64);
+        }
         if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch) {
             self.last.clear();
             self.built += built;
@@ -444,6 +482,23 @@ mod tests {
 
     fn code(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn unlisted_structures_are_told_by_why() {
+        let header = |first: u32| {
+            move |_: u64| -> Option<[u32; 28]> {
+                let mut w = [0u32; 28];
+                w[0] = first;
+                Some(w)
+            }
+        };
+        assert_eq!(unlisted_why(0x1_0000_0000, &mut |_| None), 0);
+        assert_eq!(unlisted_why(0x1_0000_0000, &mut header(5 | 0x8000 << 16)), 1);
+        assert_eq!(unlisted_why(0x1_0000_0000, &mut header(6 | 0x8100 << 16)), 2);
+        assert_eq!(unlisted_why(0x1_0000_0000, &mut header(6)), 3);
+        assert_eq!(unlisted_why(0x1_0000_0000, &mut header(6 | 0x8000 << 16)), 4);
+        assert_eq!(WHY.len(), 6);
     }
 
     #[test]
