@@ -10701,6 +10701,11 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // (`VICTORY_PORT_GUARD`) Faults opened holding the guards' lock shared.
+            if crate::watch::port_guard() {
+                let n = crate::watch::PORT_GUARD_FAULTS.swap(0, Ordering::Relaxed) as f64 / frames;
+                tracing::info!("VICTORY_PORT_GUARD per frame: {n:.1} write faults opened holding the guards' lock shared");
+            }
             // (`VICTORY_ASK_FIRST`) Submissions whose asking was begun first.
             {
                 let [first, again, more] = [0, 1, 2].map(|i| crate::watch::ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
