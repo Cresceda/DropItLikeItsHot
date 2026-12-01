@@ -2223,8 +2223,63 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
-    /// Blocks opened by a write fault, and when ([`rest`]).
-    opened: std::collections::HashMap<usize, std::time::Instant, std::hash::BuildHasherDefault<PageHash>>,
+    /// Blocks opened by a write fault, when, and how hot each is ([`rest`], [`hot_rest`]).
+    opened: std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>,
+}
+
+/// When a write fault opened a block, and how many times running it had been written again
+/// soon after it was taken ([`hot_rest`]).
+#[derive(Clone, Copy)]
+struct Opened {
+    at: std::time::Instant,
+    hot: u8,
+}
+
+/// (`VICTORY_GUARD_HOT=<ms>`, after UranusT's `URANUST_GUARD_HOT`, avatarmanz/VIctory-7900XTX
+/// renderer port #6, GPL-3.0; unset or 0: off, [`rest`] for all) How long a block the title
+/// writes again soon after each time it is taken rests at most. A block opened by a fault
+/// within its rest and 50 ms more after the last time rests twice as long the next time, up to
+/// this; one that stayed clean longer rests [`rest`] again. A resting block is told as written
+/// at every asking (as it always was), so nothing is missed: what it costs is a look at its
+/// bytes at every refresh over it, in place of a protection change and a fault each time.
+/// The open world took 2,214-2,398 faults a frame, 29.5-32.5 ms of all threads (play session
+/// 2026-11-30 20:23).
+fn hot_rest() -> std::time::Duration {
+    #[cfg(test)]
+    if HOT_IN_TEST.get() != 0 {
+        return std::time::Duration::from_millis(HOT_IN_TEST.get());
+    }
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64).min(1000);
+        tracing::info!(ms, "VICTORY_GUARD_HOT: the longest rest of a block the title writes again and again (0: off)");
+        ms
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`hot_rest`] in milliseconds, for what this thread asks (0: as set).
+    static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// (`VICTORY_GUARD_HOT`) Blocks that rested past [`rest`] for being hot, and faults that made a
+/// block hotter, since the start.
+pub(crate) static GUARD_HOT_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Opened {
+    /// How long a block opened so rests.
+    fn rest(&self, rest: std::time::Duration) -> std::time::Duration {
+        if self.hot == 0 || rest.is_zero() {
+            return rest;
+        }
+        let most = hot_rest();
+        if most.is_zero() {
+            return rest;
+        }
+        rest.saturating_mul(1 << self.hot.min(16)).min(most.max(rest))
+    }
 }
 
 impl Guards {
@@ -2234,20 +2289,42 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        !rest.is_zero() && self.opened.get(&block).is_some_and(|at| at.elapsed() < rest)
+        if rest.is_zero() {
+            return false;
+        }
+        self.opened.get(&block).is_some_and(|o| {
+            let elapsed = o.at.elapsed();
+            let longer = o.rest(rest);
+            if elapsed >= rest && elapsed < longer {
+                GUARD_HOT_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            elapsed < longer
+        })
     }
 
     /// A write fault opened `block`.
     fn opened(&mut self, block: usize) {
         const MANY: usize = 1 << 13;
+        let rest = rest();
+        let hot_most = hot_rest();
         if self.opened.len() >= MANY {
-            self.opened.retain(|_, at| at.elapsed().as_millis() < 50);
+            let keep = std::time::Duration::from_millis(50) + hot_most;
+            self.opened.retain(|_, o| o.at.elapsed() < keep);
             if self.opened.len() >= MANY {
                 self.opened.clear();
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        self.opened.insert(block, std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let hot = match self.opened.get(&block) {
+            // Written again within its rest and a little more: hotter.
+            Some(o) if !hot_most.is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
+                GUARD_HOT_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                o.hot.saturating_add(1).min(16)
+            }
+            _ => 0,
+        };
+        self.opened.insert(block, Opened { at: now, hot });
     }
 }
 
@@ -6421,5 +6498,27 @@ mod many_askers_tests {
         BITS.clear(511);
         assert!(!BITS.all(300, 700) && BITS.all(300, 511) && BITS.all(512, 700));
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+}
+
+#[cfg(test)]
+mod guard_hot_tests {
+    use super::{Opened, HOT_IN_TEST};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hot_blocks_rest_twice_as_long_up_to_the_cap() {
+        let rest = Duration::from_millis(3);
+        HOT_IN_TEST.set(20);
+        let o = |hot| Opened { at: Instant::now(), hot };
+        assert_eq!(o(0).rest(rest), rest);
+        assert_eq!(o(1).rest(rest), Duration::from_millis(6));
+        assert_eq!(o(2).rest(rest), Duration::from_millis(12));
+        // Capped at the most.
+        assert_eq!(o(3).rest(rest), Duration::from_millis(20));
+        assert_eq!(o(16).rest(rest), Duration::from_millis(20));
+        // No rest at all: none for hot blocks either.
+        assert_eq!(o(5).rest(Duration::ZERO), Duration::ZERO);
+        HOT_IN_TEST.set(0);
     }
 }

@@ -10671,6 +10671,16 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // (`VICTORY_GUARD_HOT`) What hot rests did, beside the faults above.
+            {
+                let [rested, hotter] = [0, 1].map(|i| crate::watch::GUARD_HOT_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if rested + hotter > 0.0 {
+                    tracing::info!(
+                        "VICTORY_GUARD_HOT per frame: {rested:.1} askings found a block resting past the usual rest for being hot, \
+                         {hotter:.1} faults made a block hotter"
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
