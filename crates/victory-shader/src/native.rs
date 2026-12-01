@@ -1980,6 +1980,252 @@ const REFLECTIONS_THIRD: Splice = Splice {
     stream: true,
 };
 
+/// (#127, candidate stream) Reflections' fourth walk (loop 0x50C0..), as [`REFLECTIONS_FIRST`] in
+/// its own registers (read from the program by the generator): candidate code at 0x5620, node
+/// v58 and v21, instance v40, words v49.., state v41, results v59..,
+/// kind v63, the lanes leaving with v56 not 3, the iteration's lanes s56.
+const REFLECTIONS_FOURTH: Splice = Splice {
+    tag: 0x819b_5549_368a_f520,
+    at: 0x50C0,
+    found: &[0x877E_1B03, 0xBF80_0000, 0x8149_8149],
+    words: &[
+        0x877E_1B03, // s_and_b32 exec_lo, s3, s27 (the title's loop head: the lanes still walking)
+        0xBF82_000F, // s_branch 0x5104 (NEXT, past the begin)
+        // the first entry: the stream begins
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
+        0x7E90_0280, // v_mov_b32 v72, 0 (no pointer)
+        0x7E92_0280, // v_mov_b32 v73, 0
+        0x7E94_0280, // v_mov_b32 v74, 0 (the smallest distance)
+        0x7E96_020C, // v_mov_b32 v75, s12 (the top level's base, as the walk keeps it)
+        0x7E98_0207, // v_mov_b32 v76, s7
+        0xF19C_AF0F, 0x0004_4048, 0x2C2A_2649, 0x3530_2E2D, 0x004C_4B4A, // image_bvh64_intersect_ray v[64:67] (mode 1 glc)
+        // NEXT: each iteration, the next candidate
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] again (the candidate code writes s16)
+        0xBEB8_037E, // s_mov_b32 s56, s126 (the lanes of this iteration, as the loop bottom restores them)
+        0xF19C_AF17, 0x0004_4048, 0x2C2A_2649, 0x3530_2E2D, 0x004C_4B4A, // image_bvh64_intersect_ray v[64:67] (mode 2 glc)
+        0xF19C_8F27, 0x0004_4448, 0x2C2A_2649, 0x3530_2E2D, 0x004C_4B4A, // image_bvh64_intersect_ray v[68:71] (mode 4)
+        0x7E70_0280, // v_mov_b32 v56, 0 (no candidate: the lane leaves; the title sets 3 for the rest)
+        0x7D8A_8080, // v_cmp_ne_u32 vcc, 0, v64
+        0x8706_6A7E, // s_and_b32 s6, exec_lo, vcc_lo (the lanes with a candidate)
+        // the instance node's words, as the title's walk reads them (copied), from its node pointer and base
+        0x7E7E_0280, // v_mov_b32 v63, 0 (no instance kind)
+        0x7E74_0342, // v_mov_b32 v58, v66
+        0x7E6E_020E, // v_mov_b32 v55, s14
+        0x7E70_0280, // v_mov_b32 v56, 0
+        0x2C62_7483, // copied
+        0x7E64_0280, // copied
+        0xD6FF_0033, 0x0002_6E88, // copied
+        0xD6FF_0031, 0x0002_6286, // copied
+        0xD70F_6A31, 0x0002_6333, // copied
+        0x5064_6534, // copied
+        0x3862_62B0, // copied
+        0xDC38_8000, 0x317D_0031, // copied
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E50_0342, // v_mov_b32 v40, v66 (the instance node)
+        0x7E74_0343, // v_mov_b32 v58, v67 (the triangle node)
+        0x7E2A_0343, // v_mov_b32 v21, v67
+        0x367E_8687, // v_and_b32 v63, 7, v67 (its kind)
+        // the walk's instance state from +52 (copied)
+        0x2C6E_6498, // copied
+        0xBE90_038C, // copied
+        0xD54A_0029, 0x04A6_6E82, // copied
+        0x7E6E_0281, // copied
+        0x3A6E_6EF9, 0x0603_0632, // copied
+        0xD549_0037, 0x0209_0137, // copied
+        0x3670_6E81, // copied
+        0x126E_7137, // copied
+        0x3670_64F9, 0x0386_0610, // copied
+        0x126E_6E81, // copied
+        0xD771_0037, 0x04E1_0737, // copied
+        0x346E_6E82, // copied
+        0xD54A_0029, 0x04A6_6EBC, // copied
+        0x346E_6487, // copied
+        0x366E_6EFF, 0x7FFF_FF80, // copied
+        0xD54A_0029, 0x04A6_6EFF, 0xFFFF_FF80, // copied
+        0x7E70_0280, // v_mov_b32 v56, 0 (again: the lanes without a candidate leave)
+        0x7E6E_0334, // v_mov_b32 v55, v52 (the instance's bottom level >> 8)
+        // the node test's results (t*d, d, u*d, v*d), d = +-1 so the title's facing is the hardware's
+        0x2C90_5281, // v_lshrrev_b32 v72, 1, v41
+        0x3690_9081, // v_and_b32 v72, 1, v72 (the flip bit)
+        0x7D84_8CFF, 0x0000_00FE, // v_cmp_eq_u32 vcc, 0xfe, v70 (front)
+        0xD501_0049, 0x01A9_0280, // v_cndmask_b32 v73, 0, 1, vcc
+        0x3A92_9348, // v_xor_b32 v73, v72, v73
+        0x7D8A_9280, // v_cmp_ne_u32 vcc, 0, v73
+        0xD501_003C, 0x01A9_E4F3, // v_cndmask_b32 v60, -1.0, 1.0, vcc (d)
+        0x1076_7941, // v_mul_f32 v59, v65, v60 (t * d)
+        0x107A_7944, // v_mul_f32 v61, v68, v60 (u * d)
+        0x107C_7945, // v_mul_f32 v62, v69, v60 (v * d)
+        0xBF82_00F6, // s_branch 0x5620 (the title's candidate code)
+    ],
+    head: 0x5620,
+    past: 0x5620,
+    stream: true,
+};
+
+/// (#127, candidate stream) Reflections' fifth walk (loop 0x62A0..), as [`REFLECTIONS_FIRST`] in
+/// its own registers (read from the program by the generator): candidate code at 0x6800, node
+/// v57 and v39, instance v41, words v45.., state v35, results v58..,
+/// kind v62, the lanes leaving with v55 not 3, the iteration's lanes s53.
+const REFLECTIONS_FIFTH: Splice = Splice {
+    tag: 0x819b_5549_368a_f520,
+    at: 0x62A0,
+    found: &[0x877E_1F03, 0xBF80_0000, 0x8146_8146],
+    words: &[
+        0x877E_1F03, // s_and_b32 exec_lo, s3, s31 (the title's loop head: the lanes still walking)
+        0xBF82_000F, // s_branch 0x62e4 (NEXT, past the begin)
+        // the first entry: the stream begins
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
+        0x7E8E_0280, // v_mov_b32 v71, 0 (no pointer)
+        0x7E90_0280, // v_mov_b32 v72, 0
+        0x7E92_0280, // v_mov_b32 v73, 0 (the smallest distance)
+        0x7E94_020C, // v_mov_b32 v74, s12 (the top level's base, as the walk keeps it)
+        0x7E96_0207, // v_mov_b32 v75, s7
+        0xF19C_AF0F, 0x0004_3F47, 0x2B2A_2848, 0x3433_3231, 0x004B_4A49, // image_bvh64_intersect_ray v[63:66] (mode 1 glc)
+        // NEXT: each iteration, the next candidate
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] again (the candidate code writes s16)
+        0xBEB5_037E, // s_mov_b32 s53, s126 (the lanes of this iteration, as the loop bottom restores them)
+        0xF19C_AF17, 0x0004_3F47, 0x2B2A_2848, 0x3433_3231, 0x004B_4A49, // image_bvh64_intersect_ray v[63:66] (mode 2 glc)
+        0xF19C_8F27, 0x0004_4347, 0x2B2A_2848, 0x3433_3231, 0x004B_4A49, // image_bvh64_intersect_ray v[67:70] (mode 4)
+        0x7E6E_0280, // v_mov_b32 v55, 0 (no candidate: the lane leaves; the title sets 3 for the rest)
+        0x7D8A_7E80, // v_cmp_ne_u32 vcc, 0, v63
+        0x8706_6A7E, // s_and_b32 s6, exec_lo, vcc_lo (the lanes with a candidate)
+        // the instance node's words, as the title's walk reads them (copied), from its node pointer and base
+        0x7E7C_0280, // v_mov_b32 v62, 0 (no instance kind)
+        0x7E72_0341, // v_mov_b32 v57, v65
+        0x7E6C_020E, // v_mov_b32 v54, s14
+        0x7E6E_0280, // v_mov_b32 v55, 0
+        0x2C5A_7283, // copied
+        0x7E5C_0280, // copied
+        0xD6FF_002F, 0x0002_6C88, // copied
+        0xD6FF_002D, 0x0002_5A86, // copied
+        0xD70F_6A2D, 0x0002_5B2F, // copied
+        0x505C_5D30, // copied
+        0x385A_5AB0, // copied
+        0xDC38_8000, 0x2D7D_002D, // copied
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E52_0341, // v_mov_b32 v41, v65 (the instance node)
+        0x7E72_0342, // v_mov_b32 v57, v66 (the triangle node)
+        0x7E4E_0342, // v_mov_b32 v39, v66
+        0x367C_8487, // v_and_b32 v62, 7, v66 (its kind)
+        // the walk's instance state from +52 (copied)
+        0x2C6C_5C98, // copied
+        0xBE90_038C, // copied
+        0xD54A_0023, 0x048E_6C82, // copied
+        0x7E6C_0281, // copied
+        0x3A6C_6CF9, 0x0603_062E, // copied
+        0xD549_0036, 0x0209_0136, // copied
+        0x366E_6C81, // copied
+        0x126C_6F36, // copied
+        0x366E_5CF9, 0x0386_0610, // copied
+        0x126C_6C81, // copied
+        0xD771_0036, 0x04DD_0736, // copied
+        0x346C_6C82, // copied
+        0xD54A_0023, 0x048E_6CBC, // copied
+        0x346C_5C87, // copied
+        0x366C_6CFF, 0x7FFF_FF80, // copied
+        0xD54A_0023, 0x048E_6CFF, 0xFFFF_FF80, // copied
+        0x7E6E_0280, // v_mov_b32 v55, 0 (again: the lanes without a candidate leave)
+        0x7E6C_0330, // v_mov_b32 v54, v48 (the instance's bottom level >> 8)
+        // the node test's results (t*d, d, u*d, v*d), d = +-1 so the title's facing is the hardware's
+        0x2C8E_4681, // v_lshrrev_b32 v71, 1, v35
+        0x368E_8E81, // v_and_b32 v71, 1, v71 (the flip bit)
+        0x7D84_8AFF, 0x0000_00FE, // v_cmp_eq_u32 vcc, 0xfe, v69 (front)
+        0xD501_0048, 0x01A9_0280, // v_cndmask_b32 v72, 0, 1, vcc
+        0x3A90_9147, // v_xor_b32 v72, v71, v72
+        0x7D8A_9080, // v_cmp_ne_u32 vcc, 0, v72
+        0xD501_003B, 0x01A9_E4F3, // v_cndmask_b32 v59, -1.0, 1.0, vcc (d)
+        0x1074_7740, // v_mul_f32 v58, v64, v59 (t * d)
+        0x1078_7743, // v_mul_f32 v60, v67, v59 (u * d)
+        0x107A_7744, // v_mul_f32 v61, v68, v59 (v * d)
+        0xBF82_00F6, // s_branch 0x6800 (the title's candidate code)
+    ],
+    head: 0x6800,
+    past: 0x6800,
+    stream: true,
+};
+
+/// (#127, candidate stream) Reflections' sixth walk (loop 0x79D0..), as [`REFLECTIONS_FIRST`] in
+/// its own registers (read from the program by the generator): candidate code at 0x7F30, node
+/// v56 and v38, instance v41, words v42.., state v27, results v57..,
+/// kind v61, the lanes leaving with v54 not 3, the iteration's lanes s53.
+const REFLECTIONS_SIXTH: Splice = Splice {
+    tag: 0x819b_5549_368a_f520,
+    at: 0x79D0,
+    found: &[0x877E_1F03, 0xBF80_0000, 0x8147_8147],
+    words: &[
+        0x877E_1F03, // s_and_b32 exec_lo, s3, s31 (the title's loop head: the lanes still walking)
+        0xBF82_000F, // s_branch 0x7a14 (NEXT, past the begin)
+        // the first entry: the stream begins
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
+        0x7E8C_0280, // v_mov_b32 v70, 0 (no pointer)
+        0x7E8E_0280, // v_mov_b32 v71, 0
+        0x7E90_0280, // v_mov_b32 v72, 0 (the smallest distance)
+        0x7E92_020C, // v_mov_b32 v73, s12 (the top level's base, as the walk keeps it)
+        0x7E94_0207, // v_mov_b32 v74, s7
+        0xF19C_AF0F, 0x0004_3E46, 0x2F2E_2847, 0x3332_3130, 0x004A_4948, // image_bvh64_intersect_ray v[62:65] (mode 1 glc)
+        // NEXT: each iteration, the next candidate
+        0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] again (the candidate code writes s16)
+        0xBEB5_037E, // s_mov_b32 s53, s126 (the lanes of this iteration, as the loop bottom restores them)
+        0xF19C_AF17, 0x0004_3E46, 0x2F2E_2847, 0x3332_3130, 0x004A_4948, // image_bvh64_intersect_ray v[62:65] (mode 2 glc)
+        0xF19C_8F27, 0x0004_4246, 0x2F2E_2847, 0x3332_3130, 0x004A_4948, // image_bvh64_intersect_ray v[66:69] (mode 4)
+        0x7E6C_0280, // v_mov_b32 v54, 0 (no candidate: the lane leaves; the title sets 3 for the rest)
+        0x7D8A_7C80, // v_cmp_ne_u32 vcc, 0, v62
+        0x8706_6A7E, // s_and_b32 s6, exec_lo, vcc_lo (the lanes with a candidate)
+        // the instance node's words, as the title's walk reads them (copied), from its node pointer and base
+        0x7E7A_0280, // v_mov_b32 v61, 0 (no instance kind)
+        0x7E70_0340, // v_mov_b32 v56, v64
+        0x7E6A_020E, // v_mov_b32 v53, s14
+        0x7E6C_0280, // v_mov_b32 v54, 0
+        0x2C54_7083, // copied
+        0x7E56_0280, // copied
+        0xD6FF_002C, 0x0002_6A88, // copied
+        0xD6FF_002A, 0x0002_5486, // copied
+        0xD70F_6A2A, 0x0002_552C, // copied
+        0x5056_572D, // copied
+        0x3854_54B0, // copied
+        0xDC38_8000, 0x2A7D_002A, // copied
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0x7E52_0340, // v_mov_b32 v41, v64 (the instance node)
+        0x7E70_0341, // v_mov_b32 v56, v65 (the triangle node)
+        0x7E4C_0341, // v_mov_b32 v38, v65
+        0x367A_8287, // v_and_b32 v61, 7, v65 (its kind)
+        // the walk's instance state from +52 (copied)
+        0x2C6A_5698, // copied
+        0xBE90_038C, // copied
+        0xD54A_001B, 0x046E_6A82, // copied
+        0x7E6A_0281, // copied
+        0x3A6A_6AF9, 0x0603_062B, // copied
+        0xD549_0035, 0x0209_0135, // copied
+        0x366C_6A81, // copied
+        0x126A_6D35, // copied
+        0x366C_56F9, 0x0386_0610, // copied
+        0x126A_6A81, // copied
+        0xD771_0035, 0x04D9_0735, // copied
+        0x346A_6A82, // copied
+        0xD54A_001B, 0x046E_6ABC, // copied
+        0x346A_5687, // copied
+        0x366A_6AFF, 0x7FFF_FF80, // copied
+        0xD54A_001B, 0x046E_6AFF, 0xFFFF_FF80, // copied
+        0x7E6C_0280, // v_mov_b32 v54, 0 (again: the lanes without a candidate leave)
+        0x7E6A_032D, // v_mov_b32 v53, v45 (the instance's bottom level >> 8)
+        // the node test's results (t*d, d, u*d, v*d), d = +-1 so the title's facing is the hardware's
+        0x2C8C_3681, // v_lshrrev_b32 v70, 1, v27
+        0x368C_8C81, // v_and_b32 v70, 1, v70 (the flip bit)
+        0x7D84_88FF, 0x0000_00FE, // v_cmp_eq_u32 vcc, 0xfe, v68 (front)
+        0xD501_0047, 0x01A9_0280, // v_cndmask_b32 v71, 0, 1, vcc
+        0x3A8E_8F46, // v_xor_b32 v71, v70, v71
+        0x7D8A_8E80, // v_cmp_ne_u32 vcc, 0, v71
+        0xD501_003A, 0x01A9_E4F3, // v_cndmask_b32 v58, -1.0, 1.0, vcc (d)
+        0x1072_753F, // v_mul_f32 v57, v63, v58 (t * d)
+        0x1076_7542, // v_mul_f32 v59, v66, v58 (u * d)
+        0x1078_7543, // v_mul_f32 v60, v67, v58 (v * d)
+        0xBF82_00F6, // s_branch 0x7f30 (the title's candidate code)
+    ],
+    head: 0x7F30,
+    past: 0x7F30,
+    stream: true,
+};
+
 /// Whether candidate-stream splices apply too (`VICTORY_DXR_STREAM=1`, with
 /// `VICTORY_DXR_SPLICE`).
 pub fn dxr_stream_on() -> bool {
@@ -1993,7 +2239,7 @@ fn dxr_splice(code: &mut [u8]) {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH] {
         if s.tag != tag || (s.stream && !dxr_stream_on()) {
             continue;
         }
@@ -2026,7 +2272,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -2154,7 +2400,7 @@ mod splice_tests {
 
     #[test]
     fn the_reflection_stream_splices_decode_as_meant() {
-        for (s, head_text) in [(&REFLECTIONS_FIRST, "s_and_b32 exec_lo, s3, s56"), (&REFLECTIONS_SECOND, "s_and_b32 exec_lo, s3, s27"), (&REFLECTIONS_THIRD, "s_and_b32 exec_lo, s3, s57")] {
+        for (s, head_text) in [(&REFLECTIONS_FIRST, "s_and_b32 exec_lo, s3, s56"), (&REFLECTIONS_SECOND, "s_and_b32 exec_lo, s3, s27"), (&REFLECTIONS_THIRD, "s_and_b32 exec_lo, s3, s57"), (&REFLECTIONS_FOURTH, "s_and_b32 exec_lo, s3, s27"), (&REFLECTIONS_FIFTH, "s_and_b32 exec_lo, s3, s31"), (&REFLECTIONS_SIXTH, "s_and_b32 exec_lo, s3, s31")] {
             // From the walk's first entry (word 2; the loop head's two words branch past it, and the
             // decoder leaves out what nothing before it reaches).
             let body = &s.words[2..s.words.len() - 1];
