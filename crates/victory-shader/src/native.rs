@@ -1763,7 +1763,7 @@ const REFLECTIONS_FIRST: Splice = Splice {
         // 0xB88, where the walk is first entered (0x8F4): the stream begins
         // s[16:19] as the walk makes its node tests' descriptor (numbers)
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s_mov_b32 s16, 0; s_brev_b32 s17, 1; s_mov_b32 s18, -1; s_mov_b32 s19, 0x890003ff
-        0x7E88_0280, // v_mov_b32 v68, 0 (no pointer)
+        0x7E88_0234, // v_mov_b32 v68, s52 (the ray mask of the walk, s52)
         0x7E8A_0280, // v_mov_b32 v69, 0
         0x7E8C_0280, // v_mov_b32 v70, 0 (the smallest distance)
         0x7E8E_020C, // v_mov_b32 v71, s12 (the top level's base, as the walk keeps it)
@@ -1849,7 +1849,7 @@ const REFLECTIONS_SECOND: Splice = Splice {
         0xBF82_000F, // s_branch 0x256c (NEXT, past the begin)
         // 0x2530, where the walk is first entered (0x2520): the stream begins
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
-        0x7E92_0280, // v_mov_b32 v73, 0 (no pointer)
+        0x7E92_0234, // v_mov_b32 v73, s52 (the ray mask of the walk, s52)
         0x7E94_0280, // v_mov_b32 v74, 0
         0x7E96_0280, // v_mov_b32 v75, 0 (the smallest distance)
         0x7E98_020C, // v_mov_b32 v76, s12 (the top level's base, as the walk keeps it)
@@ -1932,7 +1932,7 @@ const REFLECTIONS_THIRD: Splice = Splice {
         0xBF82_000F, // s_branch 0x3854 (NEXT, past the begin)
         // the first entry: the stream begins
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
-        0x7E86_0280, // v_mov_b32 v67, 0 (no pointer)
+        0x7E86_0234, // v_mov_b32 v67, s52 (the ray mask of the walk, s52)
         0x7E88_0280, // v_mov_b32 v68, 0
         0x7E8A_0280, // v_mov_b32 v69, 0 (the smallest distance)
         0x7E8C_020C, // v_mov_b32 v70, s12 (the top level's base, as the walk keeps it)
@@ -2015,7 +2015,7 @@ const REFLECTIONS_FOURTH: Splice = Splice {
         0xBF82_000F, // s_branch 0x5104 (NEXT, past the begin)
         // the first entry: the stream begins
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
-        0x7E90_0280, // v_mov_b32 v72, 0 (no pointer)
+        0x7E90_0234, // v_mov_b32 v72, s52 (the ray mask of the walk, s52)
         0x7E92_0280, // v_mov_b32 v73, 0
         0x7E94_0280, // v_mov_b32 v74, 0 (the smallest distance)
         0x7E96_020C, // v_mov_b32 v75, s12 (the top level's base, as the walk keeps it)
@@ -2098,7 +2098,7 @@ const REFLECTIONS_FIFTH: Splice = Splice {
         0xBF82_000F, // s_branch 0x62e4 (NEXT, past the begin)
         // the first entry: the stream begins
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
-        0x7E8E_0280, // v_mov_b32 v71, 0 (no pointer)
+        0x7E8E_0234, // v_mov_b32 v71, s52 (the ray mask of the walk, s52)
         0x7E90_0280, // v_mov_b32 v72, 0
         0x7E92_0280, // v_mov_b32 v73, 0 (the smallest distance)
         0x7E94_020C, // v_mov_b32 v74, s12 (the top level's base, as the walk keeps it)
@@ -2181,7 +2181,7 @@ const REFLECTIONS_SIXTH: Splice = Splice {
         0xBF82_000F, // s_branch 0x7a14 (NEXT, past the begin)
         // the first entry: the stream begins
         0xBE90_0380, 0xBE91_0B81, 0xBE92_03C1, 0xBE93_03FF, 0x8900_03FF, // s[16:19] as the walk makes its node tests' descriptor (numbers)
-        0x7E8C_0280, // v_mov_b32 v70, 0 (no pointer)
+        0x7E8C_0234, // v_mov_b32 v70, s52 (the ray mask of the walk, s52)
         0x7E8E_0280, // v_mov_b32 v71, 0
         0x7E90_0280, // v_mov_b32 v72, 0 (the smallest distance)
         0x7E92_020C, // v_mov_b32 v73, s12 (the top level's base, as the walk keeps it)

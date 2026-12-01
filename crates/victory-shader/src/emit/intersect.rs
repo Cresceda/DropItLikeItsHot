@@ -137,7 +137,11 @@ impl<'a> Lower<'a> {
                 return self.bvh_spliced_backface(inst, dst, &f, guard);
             }
             if *dim == 1 && cache.glc {
-                return self.bvh_spliced_begin(inst, dst, &f, guard);
+                // Its first operand: the walk's ray mask (instances whose mask byte shares no bit
+                // with it are skipped, as the title's walk skips them).
+                let mask = inst.read(Reg::V(regs[0])).ok_or("an unread operand")?;
+                let mask = self.i32_of(mask)?;
+                return self.bvh_spliced_begin(inst, dst, &f, guard, mask);
             }
             if *dim == 2 && cache.glc {
                 return self.bvh_spliced_next(inst, dst, guard);
@@ -757,11 +761,13 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// (#127, `VICTORY_DXR_SPLICE`) Mode 1 with glc: a candidate stream begins. Its ray query
+    /// (#127, `VICTORY_DXR_SPLICE`) Mode 1 with glc: a candidate stream begins (its first operand the
+    /// walk's ray mask, low byte: run D60 showed reflections over instances the title's walk skips,
+    /// the water itself, dark where the sky was). Its ray query
     /// (made before the lanes' guard, so the loop after it sees it) traces every triangle as a
     /// candidate and commits none: the title's own code after each next marker keeps its own
     /// nearest hit, as its walk did. Gives 0.
-    fn bvh_spliced_begin(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
+    fn bvh_spliced_begin(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>, ray_mask: V) -> Result<(), Why> {
         self.spliced_more = None;
         let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
             return Err("a spliced trace's operands");
@@ -778,7 +784,8 @@ impl<'a> Lower<'a> {
         self.spliced_second = Some(self.spliced_is_second(base));
         let guard = self.spliced_ready(guard);
         let gate = self.begin_guarded(guard);
-        let mask = self.s.m.i32(0xFF);
+        let kff = self.s.m.i32(0xFF);
+        let mask = self.s.m.bin(self.cur, Bin::And, ray_mask, kff);
         self.spliced_start(query, [zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
         self.spliced_from = None;
         let results = self.end_guarded(gate, &[(zero, zero)]);
