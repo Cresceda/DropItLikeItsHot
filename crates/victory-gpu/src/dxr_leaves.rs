@@ -10,7 +10,8 @@
 //!
 //! Before a spliced program's first dispatch of a frame (the title's top level built by then),
 //! a kernel of ours reads the leaves of each top level recorded that frame and writes, per index,
-//! its leaf's node pointer (as the title's walk holds it: ((leaf - base) >> 6) << 3 | 6, the
+//! its leaf's node pointer (a slot past the instance count only where its +52 is the frame's
+//! description's: the rest there are an older frame's leftovers) (as the title's walk holds it: ((leaf - base) >> 6) << 3 | 6, the
 //! instance kind) into a map for that top level; and, to check the reading, counts leaves, those
 //! with an index below the instance count, and of those the ones whose +52 is that frame's
 //! description's dword 13.
@@ -79,8 +80,18 @@ void main(uint i : SV_DispatchThreadID) {
     counts.InterlockedAdd(0, 1, ignored);
     if (index >= instances) return;
     counts.InterlockedAdd(4, 1, ignored);
-    map.Store(index * 4, ((place + i * 2) << 3) | 6);
-    if (descs.Load(index * 64 + 52) == flags) counts.InterlockedAdd(8, 1, ignored);
+    bool same = descs.Load(index * 64 + 52) == flags;
+    // Slots before the instance count are this frame's leaves (run D44: 98.8% match); past it
+    // only split copies are, among an older frame's leftovers (25% match): those mapped only
+    // when their contribution and flags are the frame's description's.
+    if (i < instances || same) map.Store(index * 4, ((place + i * 2) << 3) | 6);
+    if (same) counts.InterlockedAdd(8, 1, ignored);
+    // Slots past the instance count (split leaves, or an older frame's leftovers past the
+    // leaves this frame used): indexed, and of them matched.
+    if (i >= instances) {
+        counts.InterlockedAdd(12, 1, ignored);
+        if (same) counts.InterlockedAdd(16, 1, ignored);
+    }
 }
 "#;
 
@@ -196,21 +207,22 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
     recorded
 }
 
-/// (#127) Since the start: leaves read, those with an index below the instance count, and of
-/// those the ones whose contribution and flags (+52) are that frame's description's dword 13 (a
-/// copy of the counts some frames old).
-pub(crate) fn counts() -> [u32; 3] {
+/// (#127) Since the start: leaves read, those with an index below the instance count, of those
+/// the ones whose contribution and flags (+52) are that frame's description's dword 13, and of
+/// the indexed ones in slots past the instance count, how many and how many matched (a copy of
+/// the counts some frames old).
+pub(crate) fn counts() -> [u32; 5] {
     let kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Ok(k)) = kernel.as_ref() else { return [0; 3] };
+    let Some(Ok(k)) = kernel.as_ref() else { return [0; 5] };
     let mut data = std::ptr::null_mut();
-    let range = D3D12_RANGE { Begin: 0, End: 12 };
-    // SAFETY: a read-back buffer of 16 bytes; a copy in flight leaves older counts.
+    let range = D3D12_RANGE { Begin: 0, End: 20 };
+    // SAFETY: a read-back buffer of 32 bytes; a copy in flight leaves older counts.
     unsafe {
         if k.back.Map(0, Some(&range), Some(&mut data)).is_err() {
-            return [0; 3];
+            return [0; 5];
         }
-        let c = std::slice::from_raw_parts(data.cast::<u32>(), 3);
-        let out = [c[0], c[1], c[2]];
+        let c = std::slice::from_raw_parts(data.cast::<u32>(), 5);
+        let out = [c[0], c[1], c[2], c[3], c[4]];
         k.back.Unmap(0, None);
         out
     }
@@ -250,8 +262,8 @@ impl Kernel {
             root,
             pso,
             maps: [map()?, map()?],
-            counts: buffer(device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?,
-            back: buffer(device, D3D12_HEAP_TYPE_READBACK, 16, D3D12_RESOURCE_STATE_COPY_DEST).map_err(e)?,
+            counts: buffer(device, D3D12_HEAP_TYPE_DEFAULT, 32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?,
+            back: buffer(device, D3D12_HEAP_TYPE_READBACK, 32, D3D12_RESOURCE_STATE_COPY_DEST).map_err(e)?,
         })
     }
 
@@ -276,7 +288,7 @@ impl Kernel {
             list.Dispatch(constants[0].div_ceil(64), 1, 1);
             list.ResourceBarrier(&[uav(map), uav(&self.counts)]);
             list.ResourceBarrier(&[transition(&self.counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&self.back, 0, &self.counts, 0, 16);
+            list.CopyBufferRegion(&self.back, 0, &self.counts, 0, 32);
             list.ResourceBarrier(&[transition(&self.counts, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         }
     }

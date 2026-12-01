@@ -890,10 +890,10 @@ impl Mirror {
                 "dxr: leaf maps since the start: {noted} top levels noted; {asked} asked before spliced dispatches, {idle} with none                  waiting this frame; {unpaired} not of the frame's pair, {unmapped} with leaves not in one run of host pages, {mapped}                  mapped (VICTORY_DXR_SPLICE=1)"
             );
         }
-        let [leaves, indexed, flags] = crate::dxr_leaves::counts();
+        let [leaves, indexed, flags, past, past_flags] = crate::dxr_leaves::counts();
         if leaves > 0 {
             tracing::info!(
-                "dxr: leaf maps since the start: {leaves} leaves read, {indexed} with an index below the instance count, of them                  {flags} whose contribution and flags (+52) are that frame's description's dword 13 (VICTORY_DXR_SPLICE=1)"
+                "dxr: leaf maps since the start: {leaves} leaves read, {indexed} with an index below the instance count, of them                  {flags} whose contribution and flags (+52) are that frame's description's dword 13; in slots past the instance                  count {past} indexed, {past_flags} of them matching (VICTORY_DXR_SPLICE=1)"
             );
         }
         let [builds, positions, same] = descs_counts();
