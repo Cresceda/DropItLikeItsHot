@@ -2634,6 +2634,10 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// (`VICTORY_PRELUDE_RECHECK`) The upload memory of the predicates of
+    /// this list's texture uploads ([`HostList::upload_predicate`]): buffer,
+    /// host address, slots used; held in `plane_uploads` until the list is reset.
+    predicates: Option<(ID3D12Resource, usize, u32)>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -8087,6 +8091,29 @@ impl HostList {
         deferred.plane_uploads.push((chunk, size));
         deferred.copies.push(Step::Plane(read, Box::new(move || fill(destination))));
         Some(source)
+    }
+
+    /// (`VICTORY_PRELUDE_RECHECK`, ported from HotScarlett v0.2.0, after
+    /// VIctory-NVIDIA 3f6ba01, GPL-3.0-or-later) A slot of 8 bytes in upload
+    /// memory this list owns until it is reset, set to 0: the buffer, the
+    /// slot's offset in it and its host address. The texture uploads it
+    /// records are predicated on it (skipped when it is not 0).
+    pub(crate) fn upload_predicate(&self) -> Option<(ID3D12Resource, u64, usize)> {
+        const SLOTS: u32 = 512;
+        let mut deferred = self.deferred();
+        if deferred.predicates.as_ref().is_none_or(|p| p.2 >= SLOTS) {
+            let chunk = take_chunk(host()?, u64::from(SLOTS) * 8)?;
+            deferred.predicates = Some((chunk.buffer.clone(), chunk.data, 0));
+            deferred.plane_uploads.push((chunk, u64::from(SLOTS) * 8));
+        }
+        let (buffer, data, used) = deferred.predicates.as_mut()?;
+        let offset = u64::from(*used) * 8;
+        *used += 1;
+        let at = *data + offset as usize;
+        // SAFETY: 8 bytes of this list's persistently mapped upload chunk,
+        // which the card does not read before the list is submitted.
+        unsafe { (at as *mut u64).write_volatile(0) };
+        Some((buffer.clone(), offset, at))
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
