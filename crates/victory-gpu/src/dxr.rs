@@ -1138,6 +1138,15 @@ impl Mirror {
                     }
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
+                    // (#127, coverage) A header that is not version 6 (a packed bottom level?): its
+                    // first 32 words, for the first few.
+                    if why == 1 && self.dumps.iter().filter(|d| d.starts_with("packed")).count() < 4 {
+                        let dw: Vec<String> = (0..32)
+                            .filter_map(|k| bytes.get(4 * k..4 * k + 4))
+                            .map(|b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                            .collect();
+                        self.dumps.push(format!("packed {address:#x} ({} bytes copied): {}", bytes.len(), dw.join(" ")));
+                    }
                     if self.dumps.iter().filter(|d| d.starts_with("unread")).count() < 8 {
                         self.dumps.push(format!("unread {address:#x}: nearest builder view {}", builder_near(address)));
                     }
