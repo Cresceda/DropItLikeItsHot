@@ -115,6 +115,15 @@ pub const USER_NAN_SLOT: u32 = 0x107;
 /// built (the structure builder is off). A node test then answers as for a
 /// structure with nothing in it.
 pub const USER_BVH_EMPTY: u32 = 0x108;
+/// (`VICTORY_WIDE_SPLIT`, [`super::wide_split`]) `RootType::Other` code of a user-data
+/// dword the host sets: 0, or the groups along X the title asked of a dispatch the host
+/// runs as rows of [`WIDE_ROW`] groups (D3D12 runs at most 65,535 a dimension; the
+/// console's counts are 32 bits). The program then takes `x + y * WIDE_ROW` for its group
+/// along X and 0 along Y, and a group from there on past the count leaves at once. Asked
+/// for by every compute program that reads its group along X.
+pub const USER_WIDE_GROUPS_X: u32 = 0x109;
+/// The groups along X of a row of a wide dispatch ([`USER_WIDE_GROUPS_X`]).
+pub const WIDE_ROW: u32 = 65_535;
 /// (Fox T, `VICTORY_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
 /// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
 /// infinities stored through typed views (images, typed buffers), NaNs and

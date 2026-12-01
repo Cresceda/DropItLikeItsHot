@@ -183,8 +183,26 @@ pub fn counted_halves() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COUNT32").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_WIDE_SPLIT` (on unless `0`): every compute program that reads its group along X
+/// asks for [`super::shader::USER_WIDE_GROUPS_X`], with which the host runs a dispatch of
+/// more than 65,535 groups along X (the most D3D12 runs in a dimension; the console's
+/// counts are 32 bits) as rows of 65,535: the title's tile lists ask for 67,440 at
+/// 2560x1440, and their last tiles, the lowest of the picture, were not drawn. Off: no
+/// program asks for it, and such dispatches are cut to 65,535 as before. A translation
+/// switch: the shader cache keys every `VICTORY_*` name of this crate.
+pub fn wide_split() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_SPLIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_SPLIT").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
+    /// A test's choice for [`wide_split`], for its thread only.
+    pub(super) static TEST_WIDE_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`counted_halves`], for its thread only.
     pub(super) static TEST_COUNTED_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// (Coder W) Tests' choices for [`fault_note_once`] and [`base_reuse`].
@@ -507,6 +525,9 @@ struct Lower<'a> {
     /// cannot leave at entry; this says which threads the console launched, and memory,
     /// EXEC's ballots and the wave's reductions leave the others out.
     partial_active: Option<V>,
+    /// A compute program's groups along X and Y as the title numbers them, made in the
+    /// entry block from the host's ([`super::shader::USER_WIDE_GROUPS_X`]).
+    wide_ids: Option<(V, V)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1758,6 +1779,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             partial_active: None,
+            wide_ids: None,
             wave_base: None,
             flat: None,
             sums64: HashMap::new(),
@@ -2499,13 +2521,15 @@ impl<'a> Lower<'a> {
         // (Fox T) The paired form (one host thread runs two console lanes) has no
         // per-lane form of the partial group: such a program is lowered as before.
         let counted = counted && (self.twin.is_none() || !self.x.native.wave64 || host_max_wave() >= 64);
+        // Before anything else too (the counted lanes below number their groups so).
+        self.wide_groups();
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
             let original = self.s.entry;
             let width = self.s.threads.expect("compute thread count")[0];
             let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
-            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            let Val::I32(group) = self.group_id(0) else {
                 unreachable!()
             };
             let Val::I32(thread) = self.thread_id(0) else {
@@ -2792,7 +2816,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => return self.group_id(c),
             // Bits 0-5 the group's console waves, 6-11 this wave's index
             // among them (as Mesa reads `tg_size`).
             Input::GroupInfo => {
@@ -2874,6 +2898,49 @@ impl<'a> Lower<'a> {
     }
 
     /// A component of a compute thread or group id, read in the entry block.
+    /// The program's group along `c` as the title numbers it ([`Self::wide_groups`]).
+    fn group_id(&mut self, c: u8) -> Val {
+        match (self.wide_ids, c) {
+            (Some((x, _)), 0) => Val::I32(x),
+            (Some((_, y)), 1) => Val::I32(y),
+            _ => self.compute_id("groupId.i32", 94, c),
+        }
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, [`wide_split`]) A compute program that reads its group along X
+    /// may be dispatched as rows of [`super::shader::WIDE_ROW`] groups standing for one row
+    /// of the title's: when the host's word ([`super::shader::USER_WIDE_GROUPS_X`]) is not 0
+    /// it is the title's count along X, the group along X is `x + y * WIDE_ROW` and along Y
+    /// 0, and the groups at or past the count (the last row's tail) leave at once, all of a
+    /// group's threads together (no barrier is left waiting). Made in the entry block,
+    /// before anything else; the program's entry moves past the test.
+    fn wide_groups(&mut self) {
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return;
+        };
+        if !wide_split() || cs.system_sgprs().0[0].is_none() {
+            return;
+        }
+        let original = self.s.entry;
+        let count = self.host_word(RootType::Other(super::shader::USER_WIDE_GROUPS_X), 0, 0);
+        let (Val::I32(x), Val::I32(y)) = (self.compute_id("groupId.i32", 94, 0), self.compute_id("groupId.i32", 94, 1)) else {
+            unreachable!()
+        };
+        let (zero, row) = (self.s.m.i32(0), self.s.m.i32(super::shader::WIDE_ROW));
+        let rows = self.s.m.bin(original, Bin::Mul, y, row);
+        let flat = self.s.m.bin(original, Bin::Add, x, rows);
+        let wide = self.s.m.cmp(original, pred::NE, count, zero);
+        let past = self.s.m.cmp(original, pred::IUGE, flat, count);
+        let leaves = self.s.m.bin(original, Bin::And, wide, past);
+        let x = self.s.m.select(original, wide, flat, x);
+        let y = self.s.m.select(original, wide, zero, y);
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(original, Term::CondBr(leaves, done, body));
+        self.s.m.terminate(done, Term::Ret);
+        self.s.entry = body;
+        self.wide_ids = Some((x, y));
+    }
+
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
