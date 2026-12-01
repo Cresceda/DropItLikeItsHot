@@ -5207,10 +5207,10 @@ impl State {
         let views: Vec<(usize, u64)> =
             self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
         crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
-        // (LeafRehydration takes its two buffers' addresses from its constants, read at byte 0x4c:
-        // dwords 19-20 a buffer it reads, 21-22 the one it rewrites in place.)
+        // (LeafRehydration reads its buffers' addresses at user-data byte 0x4c, past its 19
+        // constants: its first two root views, which name one buffer, rewritten in place.)
         let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
-        crate::dxr::rehydration_constants(name.contains("LeafRehydration"), &constants);
+        crate::dxr::rehydration_constants(name.contains("LeafRehydration"), &constants, &views);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

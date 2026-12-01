@@ -156,11 +156,31 @@ pub(crate) fn rehydrated(leaf: bool, views: &[(usize, u64)]) {
     for &(slot, v) in views {
         map.insert(v, (frame, slot, views.to_vec()));
     }
+    drop(r);
+    let mut s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(slot, v) in views {
+        s.insert(v, (leaf, slot));
+    }
+}
+
+/// (#127) Every root view a rehydration dispatch named: which program, which slot.
+static SLOTS: Mutex<std::collections::BTreeMap<u64, (bool, usize)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The rehydration view nearest at or below `address` within 64 KiB, as "L1+0x100" (L:
+/// LeafRehydration, H: DecompressHeader; then the slot and the distance), or "-".
+fn slot_near(address: u64) -> String {
+    let s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    s.range(..=address).next_back().filter(|(v, _)| address - **v < 64 << 10).map_or("-".to_owned(), |(v, (leaf, slot))| {
+        let d = address - v;
+        // Exact, within a 256-byte header, or further in.
+        let near = if d == 0 { "+0".to_owned() } else if d <= 0x100 { format!("+{d:#x}") } else { "+far".to_owned() };
+        format!("{}{slot}{near}", if *leaf { 'L' } else { 'H' })
+    })
 }
 
 /// (#127) The first rehydration dispatches' root constants, said once each (up to six of each
 /// kind): where their buffers' addresses are.
-pub(crate) fn rehydration_constants(leaf: bool, constants: &[u32]) {
+pub(crate) fn rehydration_constants(leaf: bool, constants: &[u32], views: &[(usize, u64)]) {
     static SAID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
     if SAID[usize::from(!leaf)].fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 6 {
         return;
@@ -169,12 +189,13 @@ pub(crate) fn rehydration_constants(leaf: bool, constants: &[u32]) {
     // As 40-bit addresses where two dwords make one (19-20 and 21-22 for LeafRehydration).
     let at = |i: usize| constants.get(i).zip(constants.get(i + 1)).map(|(&lo, &hi)| u64::from(lo) | u64::from(hi & 0xFFFF) << 32);
     tracing::info!(
-        "dxr: {} constants ({}): {}; dwords 19-20 as an address {:#x?}, 21-22 {:#x?} (VICTORY_DXR=1)",
+        "dxr: {} constants ({}): {}; dwords 19-20 as an address {:#x?}, 21-22 {:#x?}; views {} (VICTORY_DXR=1)",
         if leaf { "LeafRehydration" } else { "DecompressHeader" },
         constants.len(),
         words.join(" "),
         at(19),
-        at(21)
+        at(21),
+        views.iter().map(|(s, v)| format!("{s}:{v:#x}")).collect::<Vec<_>>().join(" ")
     );
 }
 
@@ -614,11 +635,14 @@ impl Mirror {
                     self.card_unreadable += 1;
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
+                    if self.dumps.iter().filter(|d| d.starts_with("unread")).count() < 8 {
+                        self.dumps.push(format!("unread {address:#x}: nearest rehydration view {}", slot_near(address)));
+                    }
                     if let Some((view, at, slot, all)) = rehydrated_at(address) {
                         self.rehydrated_unread[0] += 1;
                         // (The copy was asked for at least a line ago: within 2 frames is "after".)
                         self.rehydrated_unread[if at + 2 < crate::frame::current() { 1 } else { 2 }] += 1;
-                        if self.dumps.iter().filter(|d| d.starts_with("inside")).count() < 4 {
+                        if self.dumps.iter().filter(|d| d.starts_with("inside")).count() < 1 {
                             let others: Vec<String> = all.iter().filter(|(s, _)| *s != slot).map(|(s, v)| format!("slot {s} {v:#x}")).collect();
                             self.dumps.push(format!(
                                 "inside {address:#x}: {} bytes past a rehydration's view {view:#x} in root slot {slot} (frame {at}, now {}); its other views: {}",
@@ -703,6 +727,18 @@ impl Mirror {
             let sampled: Vec<&&Instance> = seen.iter().filter(|i| self.samples.contains_key(&i.bottom)).collect();
             let ready = sampled.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
             self.aim_from = [seen.len() as u64, sampled.len() as u64, ready as u64, rays.len() as u64];
+            // (#127) The instances' bottom levels, by the rehydration view at or just below each.
+            let mut kinds: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+            for i in &self.last {
+                *kinds.entry(slot_near(i.bottom)).or_default() += 1;
+            }
+            if self.dumps.iter().filter(|d| d.starts_with("slots")).count() < 3 {
+                self.dumps.push(format!(
+                    "slots of the {} instances' bottom levels: {}",
+                    self.last.len(),
+                    kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+                ));
+            }
         }
         if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch) {
             self.last.clear();
