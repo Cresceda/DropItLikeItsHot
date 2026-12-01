@@ -566,6 +566,9 @@ pub(crate) struct Mirror {
     /// Since the last line, from the card: listed, their triangles, still unreadable.
     card_listed: u64,
     card_triangles: u64,
+    /// (#127, coverage) Since the last line, of those listed from the card: with no triangle,
+    /// cut at the node limit, with pointers skipped.
+    card_shape: [u64; 3],
     card_unreadable: u64,
     /// Made with the first line; `Some(None)`: the device cannot.
     builder: Option<Option<crate::dxr_build::Builder>>,
@@ -785,6 +788,10 @@ impl Mirror {
                 "dxr: big top-level builds since the last line: {builds} compared with the one before, {same} of {positions}                  positions with the same bottom level (VICTORY_DXR=1)"
             );
         }
+        let [empty, cut, skipped] = std::mem::take(&mut self.card_shape);
+        tracing::info!(
+            "dxr: of the bottom levels listed from the card since the last line: {empty} with no triangle (never built), {cut}              cut at the {NODES}-node limit, {skipped} with pointers skipped (instances, procedural, unread nodes)              (VICTORY_DXR=1)"
+        );
         let [at_once, asked, later] = std::mem::take(&mut self.compacted_counts);
         tracing::info!(
             "dxr: compacted bottom levels since the last line: {at_once} given their source's triangles at once, {asked}              sources asked for, {later} given them once the source listed; {} waiting (VICTORY_DXR=1)",
@@ -906,6 +913,9 @@ impl Mirror {
             match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
                 Some(l) => {
                     self.card_listed += 1;
+                    self.card_shape[0] += u64::from(l.vertices.is_empty());
+                    self.card_shape[1] += u64::from(l.truncated);
+                    self.card_shape[2] += u64::from(l.skipped > 0);
                     // Compacted copies of this one take its triangles too.
                     for to in self.compacted_waiting.remove(&address).unwrap_or_default() {
                         self.compacted_counts[2] += 1;
