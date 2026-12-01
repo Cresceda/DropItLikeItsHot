@@ -1658,13 +1658,68 @@ const SHADOWS_THIRD: Splice = Splice {
     past: 0x1D70,
 };
 
+/// (#127) The irradiance cache's shadow program (CS_IrradianceCache_ShadowTrace_WithFar), its
+/// first walk: an any-hit ray toward the light over the top level s4 s5 (masked) from v16 v47
+/// v17 along v19 v21 v5 for v14, spliced at its setup's last word (the branch into the loop);
+/// its exit block (0xB38, kept) tests v7 with the lanes in s7.
+const IRRADIANCE_NEAR: Splice = Splice {
+    tag: 0x8ea4_b86c_aa7f_f0dd,
+    at: 0x428,
+    found: &[0xBF82_0003],
+    words: &[
+        0x7E50_0280, // v_mov_b32 v40, 0 (no pointer)
+        0x7E52_0280, // v_mov_b32 v41, 0
+        0x7E54_0280, // v_mov_b32 v42, 0 (the smallest distance)
+        0x7E70_0204, // v_mov_b32 v56, s4 (the top level's base words, masked as the walk masks them)
+        0x7E72_0205, // v_mov_b32 v57, s5
+        // s[0:3] as the walk makes its node tests' descriptor (numbers)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
+        // mode 0 (any hit) v[48:51], [v40, v41, v14, v16, v47, v17, v19, v21, v5, v42, v56, v57], s[0:3]
+        0xF19C_8F07, 0x0000_3028, 0x2F10_0E29, 0x0515_1311, 0x0039_382A, // image_bvh64_intersect_ray v[48:51] (mode 0)
+        0x7E0E_0330, // v_mov_b32 v7, v48 (a hit: what the exit block tests)
+        0xBF82_01B3, // s_branch 0xb38 (the title's exit block)
+    ],
+    head: 0xB38,
+    past: 0xB38,
+};
+
+/// (#127) The irradiance cache's shadow program, its second walk (the far field, for lanes the
+/// first missed): over the top level s20 s21 (masked) from v14 v15 v9 along v17 v18 v13 for
+/// v46; its exit block (0x1340, kept) turns v7 into the shadow.
+const IRRADIANCE_FAR: Splice = Splice {
+    tag: 0x8ea4_b86c_aa7f_f0dd,
+    at: 0xC24,
+    found: &[0xBF82_0002, 0x877E_0600, 0xBF80_0000],
+    words: &[
+        0x7E50_0280, // v_mov_b32 v40, 0 (no pointer)
+        0x7E52_0280, // v_mov_b32 v41, 0
+        0x7E54_0280, // v_mov_b32 v42, 0 (the smallest distance)
+        0x7E70_0214, // v_mov_b32 v56, s20 (the top level's base words, masked as the walk masks them)
+        0x7E72_0215, // v_mov_b32 v57, s21
+        // s[0:3] as the walk makes its node tests' descriptor (numbers)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
+        // mode 0 (any hit) v[48:51], [v40, v41, v46, v14, v15, v9, v17, v18, v13, v42, v56, v57], s[0:3]
+        0xF19C_8F07, 0x0000_3028, 0x0F0E_2E29, 0x0D12_1109, 0x0039_382A, // image_bvh64_intersect_ray v[48:51] (mode 0)
+        0x7E0E_0330, // v_mov_b32 v7, v48 (a hit: what the exit block tests)
+        0xBF82_01B6, // s_branch 0x1340 (the title's exit block)
+    ],
+    head: 0x1340,
+    past: 0x1340,
+};
+
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
 fn dxr_splice(code: &mut [u8]) {
     if !dxr_splice_on() {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR] {
         if s.tag != tag {
             continue;
         }
@@ -1697,7 +1752,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -1790,6 +1845,36 @@ mod splice_tests {
                 })
                 .collect();
             assert_eq!(walks, [(false, 0, false)]);
+        }
+    }
+
+    #[test]
+    fn the_irradiance_splices_decode_as_meant() {
+        for (s, regs) in [
+            (&IRRADIANCE_NEAR, [40, 41, 14, 16, 47, 17, 19, 21, 5, 42, 56, 57]),
+            (&IRRADIANCE_FAR, [40, 41, 46, 14, 15, 9, 17, 18, 13, 42, 56, 57]),
+        ] {
+            let body = &s.words[..s.words.len() - 1];
+            let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            let insts = crate::gfx10::decode(&bytes).unwrap();
+            let walks: Vec<_> = insts
+                .iter()
+                .filter_map(|i| match i.fields(false) {
+                    crate::gfx10::Fields::Image { unorm, dim, cache, addr, .. } => {
+                        let regs: Vec<u8> = addr
+                            .iter()
+                            .flat_map(|a| match *a {
+                                crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                                _ => Vec::new(),
+                            })
+                            .collect();
+                        Some((unorm, dim, cache.glc, regs))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(walks, [(false, 0, false, regs.to_vec())]);
+            assert!(insts.iter().any(|i| i.text(false) == "v_mov_b32 v7, v48"));
         }
     }
 
