@@ -5204,7 +5204,8 @@ impl State {
         if !(name.contains("LeafRehydration") || name.contains("DecompressHeader")) {
             return;
         }
-        let views: Vec<u64> = self.compute.iter().filter_map(|r| if let Root::View(a) = r { Some(*a) } else { None }).collect();
+        let views: Vec<(usize, u64)> =
+            self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
         crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
     }
 

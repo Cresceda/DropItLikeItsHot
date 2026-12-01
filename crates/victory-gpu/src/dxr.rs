@@ -143,25 +143,27 @@ pub(crate) fn traces(code: &[u8]) -> bool {
 
 /// (#127) The root view addresses the builder's rehydration dispatches named (LeafRehydration,
 /// DecompressHeader), with the frame of the last; and since the last line: dispatches of each.
-static REHYDRATED: Mutex<Option<(std::collections::BTreeMap<u64, u64>, [u64; 2])>> = Mutex::new(None);
+static REHYDRATED: Mutex<Option<(std::collections::BTreeMap<u64, (u64, usize, Vec<(usize, u64)>)>, [u64; 2])>> = Mutex::new(None);
 
 /// A rehydration dispatch (`leaf`: LeafRehydration, else DecompressHeader) with root `views`.
-pub(crate) fn rehydrated(leaf: bool, views: &[u64]) {
+pub(crate) fn rehydrated(leaf: bool, views: &[(usize, u64)]) {
     let frame = crate::frame::current();
     let mut r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
     let (map, counts) = r.get_or_insert_with(|| (std::collections::BTreeMap::new(), [0, 0]));
     counts[usize::from(!leaf)] += 1;
-    for &v in views {
-        map.insert(v, frame);
+    // Each view with its root slot and the dispatch's other views (which is written is told by
+    // the slot: LeafRehydration loads and stores through one of them).
+    for &(slot, v) in views {
+        map.insert(v, (frame, slot, views.to_vec()));
     }
 }
 
 /// The nearest root view a rehydration named at or below `address`, within 256 MiB (a view
 /// may be the start of a buffer holding many bottom levels): its address and frame.
-fn rehydrated_at(address: u64) -> Option<(u64, u64)> {
+fn rehydrated_at(address: u64) -> Option<(u64, u64, usize, Vec<(usize, u64)>)> {
     let r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
     let (m, _) = r.as_ref()?;
-    m.range(..=address).next_back().filter(|(v, _)| address - **v < 256 << 20).map(|(v, f)| (*v, *f))
+    m.range(..=address).next_back().filter(|(v, _)| address - **v < 256 << 20).map(|(v, (f, s, all))| (*v, *f, *s, all.clone()))
 }
 
 /// The nearest view a rehydration named above `address` (its distance), for the line.
@@ -592,15 +594,17 @@ impl Mirror {
                     self.card_unreadable += 1;
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
-                    if let Some((view, at)) = rehydrated_at(address) {
+                    if let Some((view, at, slot, all)) = rehydrated_at(address) {
                         self.rehydrated_unread[0] += 1;
                         // (The copy was asked for at least a line ago: within 2 frames is "after".)
                         self.rehydrated_unread[if at + 2 < crate::frame::current() { 1 } else { 2 }] += 1;
                         if self.dumps.iter().filter(|d| d.starts_with("inside")).count() < 4 {
+                            let others: Vec<String> = all.iter().filter(|(s, _)| *s != slot).map(|(s, v)| format!("slot {s} {v:#x}")).collect();
                             self.dumps.push(format!(
-                                "inside {address:#x}: {} bytes past a rehydration's view {view:#x} (frame {at}, now {})",
+                                "inside {address:#x}: {} bytes past a rehydration's view {view:#x} in root slot {slot} (frame {at}, now {}); its other views: {}",
                                 address - view,
-                                crate::frame::current()
+                                crate::frame::current(),
+                                others.join(", ")
                             ));
                         }
                     } else if self.dumps.iter().filter(|d| d.starts_with("outside")).count() < 4 {
