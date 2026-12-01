@@ -158,6 +158,26 @@ pub(crate) fn rehydrated(leaf: bool, views: &[(usize, u64)]) {
     }
 }
 
+/// (#127) The first rehydration dispatches' root constants, said once each (up to six of each
+/// kind): where their buffers' addresses are.
+pub(crate) fn rehydration_constants(leaf: bool, constants: &[u32]) {
+    static SAID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+    if SAID[usize::from(!leaf)].fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 6 {
+        return;
+    }
+    let words: Vec<String> = constants.iter().map(|w| format!("{w:08x}")).collect();
+    // As 40-bit addresses where two dwords make one (19-20 and 21-22 for LeafRehydration).
+    let at = |i: usize| constants.get(i).zip(constants.get(i + 1)).map(|(&lo, &hi)| u64::from(lo) | u64::from(hi & 0xFFFF) << 32);
+    tracing::info!(
+        "dxr: {} constants ({}): {}; dwords 19-20 as an address {:#x?}, 21-22 {:#x?} (VICTORY_DXR=1)",
+        if leaf { "LeafRehydration" } else { "DecompressHeader" },
+        constants.len(),
+        words.join(" "),
+        at(19),
+        at(21)
+    );
+}
+
 /// The nearest root view a rehydration named at or below `address`, within 256 MiB (a view
 /// may be the start of a buffer holding many bottom levels): its address and frame.
 fn rehydrated_at(address: u64) -> Option<(u64, u64, usize, Vec<(usize, u64)>)> {
