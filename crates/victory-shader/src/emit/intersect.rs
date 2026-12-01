@@ -136,6 +136,12 @@ impl<'a> Lower<'a> {
             if *dim == 0 && cache.glc {
                 return self.bvh_spliced_backface(inst, dst, &f, guard);
             }
+            if *dim == 1 && cache.glc {
+                return self.bvh_spliced_begin(inst, dst, &f, guard);
+            }
+            if *dim == 2 && cache.glc {
+                return self.bvh_spliced_next(inst, dst, guard);
+            }
             return self.bvh_spliced_trace(inst, dst, &f, guard, *dim);
         }
         let site = (b, i);
@@ -744,6 +750,61 @@ impl<'a> Lower<'a> {
         let t = self.as_int(t);
         let front_t = self.as_int(front_t);
         let pairs = [(answer, zero), (t, extent_bits), (front_t, extent_bits), (zero, zero)];
+        let results = self.end_guarded(gate, &pairs);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// (#127, `VICTORY_DXR_SPLICE`) Mode 1 with glc: a candidate stream begins. Its ray query
+    /// (made before the lanes' guard, so the loop after it sees it) traces every triangle as a
+    /// candidate and commits none: the title's own code after each next marker keeps its own
+    /// nearest hit, as its walk did. Gives 0.
+    fn bvh_spliced_begin(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
+        self.spliced_more = None;
+        let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
+            return Err("a spliced trace's operands");
+        };
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        let c = self.cur;
+        // RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES.
+        let flags = self.s.m.i32(0x202);
+        let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        self.spliced_query = Some(query);
+        let guard = self.spliced_ready(guard);
+        let gate = self.begin_guarded(guard);
+        let mask = self.s.m.i32(0xFF);
+        self.spliced_start(query, [zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
+        self.spliced_from = None;
+        let results = self.end_guarded(gate, &[(zero, zero)]);
+        self.write(inst, Reg::V(dst), results[0], guard);
+        Ok(())
+    }
+
+    /// (#127, `VICTORY_DXR_SPLICE`) Mode 2 with glc: a candidate stream's next candidate (the
+    /// stream begun by a mode 1 with glc before it): whether there is one, its distance, its
+    /// instance index (the title's: the host's top level keeps its order), its primitive index
+    /// (0 for none).
+    fn bvh_spliced_next(&mut self, inst: &Inst, dst: u8, guard: Option<V>) -> Result<(), Why> {
+        let Some(query) = self.spliced_query else {
+            return Err("a candidate stream's next marker without its begin");
+        };
+        let (i32t, i1t, f32t) = (self.s.t.i32, self.s.t.i1, self.s.t.f32);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let guard = self.spliced_ready(guard);
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        let more = self.s.op(c, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
+        let answer = self.s.m.select(c, more, one, zero);
+        let t = self.s.op(c, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query]);
+        let t = self.as_int(t);
+        let scalar = |l: &mut Self, op: u32| l.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query]);
+        let index = scalar(self, 201);
+        let prim = scalar(self, 204);
+        let pick = |l: &mut Self, v: V| l.s.m.select(c, more, v, zero);
+        let pairs = [(answer, zero), (pick(self, t), zero), (pick(self, index), zero), (pick(self, prim), zero)];
         let results = self.end_guarded(gate, &pairs);
         for (k, &r) in results.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);

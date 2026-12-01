@@ -843,3 +843,29 @@ fn the_back_face_walk_validates() {
     let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
     assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
 }
+
+#[test]
+fn a_candidate_stream_validates_across_a_loop() {
+    // (#127) Mode 1 + glc begins a stream at the node test's place; then a loop: mode 2 + glc
+    // (next candidate) into v[13:16], the distances summed into v18, round again while any lane
+    // had one. The query made before the loop is used in its body: the validator checks it.
+    let mut words = program(true, Descriptor::Table);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    let test: Vec<u32> = words[at..at + 5].to_vec();
+    words[at] = 0xF19C_AF0F; // mode 1, glc
+    let mut next = test.clone();
+    next[0] = 0xF19C_AF17; // mode 2, glc
+    let mut body = vec![0x7E24_0280]; // v_mov_b32 v18, 0
+    let head = body.len();
+    body.extend(next);
+    body.extend([
+        0x0624_2512, // v_add_f32 v18, v18, v18 (keeps it live; the sum's value is not checked)
+        0x7D8A_1A80, // v_cmp_ne_u32 vcc, 0, v13
+    ]);
+    // s_cbranch_vccnz back to the next marker.
+    let back = -((body.len() - head + 1) as i32) as u16;
+    body.push(0xBF87_0000 | u32::from(back));
+    words.splice(at + 5..at + 5, body);
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}

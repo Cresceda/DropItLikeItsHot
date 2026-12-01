@@ -541,6 +541,9 @@ struct Lower<'a> {
     /// primitive index, barycentrics, hit kind; nearest "bit 9" distance, its material, nearest
     /// transparent distance, 0.
     spliced_more: Option<[V; 12]>,
+    /// (#127) A candidate stream's ray query (mode 1 with glc began it), for the stream's next
+    /// markers (mode 2 with glc) in the loop after it.
+    spliced_query: Option<V>,
     /// (#127) The title top level's descriptor base a spliced trace was over (set by the node
     /// test, taken by [`Self::spliced_start`]), and the block its traces left from.
     spliced_base: Option<(V, V)>,
@@ -1785,6 +1788,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             spliced_more: None,
+            spliced_query: None,
             spliced_base: None,
             spliced_from: None,
             abort: None,
