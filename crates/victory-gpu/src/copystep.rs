@@ -151,6 +151,17 @@ pub(crate) fn clean_stamp() -> u8 {
     })
 }
 
+/// `VICTORY_CLEAN_STAMP_JOURNAL=1` (with `VICTORY_CLEAN_STAMP`; default off): a range the
+/// journal answered clean is stamped too, not only one its blocks' bits answered, and trusted
+/// again while the submission's asking still covers it and no block of it changed
+/// (`watch::journal_still_clean`, after UranusT's `URANUST_REFRESH_GEN`, GPL-3.0). Write-watched
+/// copies (the 174 MB constants ring among them) are answered by the journal: 13,592 looks a
+/// frame, 12,358 clean, 6.5-6.8 ms of the submitting thread in the cell (run B2-refreshfront).
+pub(crate) fn clean_stamp_journal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clean_stamp() != 0 && std::env::var("VICTORY_CLEAN_STAMP_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) const S_HIT: usize = 0;
 const S_LOOKS: usize = 1;
 const S_LOOK_NS: usize = 2;

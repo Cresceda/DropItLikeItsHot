@@ -56,8 +56,9 @@ pub(crate) struct Shadow {
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
     /// (Coder W, `VICTORY_CLEAN_STAMP`) The last range [`Shadow::nothing_new`] found clean,
-    /// with `crate::watch::block_seq_now` read before it looked: (number, from, to); 0 = none.
-    clean: Mutex<(u64, usize, usize)>,
+    /// with `crate::watch::block_seq_now` read before it looked: (number, from, to, from the
+    /// journal); 0 = none. ([`clean_stamp_holds`])
+    clean: Mutex<(u64, usize, usize, bool)>,
     /// (Coder W, `VICTORY_REFRESH_STALE`) The copy's stale pages (a bit per 64 KiB page from the
     /// copy's first) and where it read the note log to, per region; `None` before its first use.
     stale: Mutex<Option<(Vec<u64>, std::collections::HashMap<usize, u64>)>>,
@@ -3446,6 +3447,21 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// (Coder W, `VICTORY_CLEAN_STAMP`) Whether the stamp `(number, from, to, journal)` still
+/// answers `[from, to)` clean: inside it, and no block of it changed since the number; a stamp
+/// the journal gave also needs an asking that still covers the range
+/// (`VICTORY_CLEAN_STAMP_JOURNAL`, [`crate::watch::journal_still_clean`]).
+fn clean_stamp_holds(c: (u64, usize, usize, bool), from: usize, to: usize) -> bool {
+    c.0 != 0
+        && c.1 <= from
+        && to <= c.2
+        && if c.3 {
+            crate::watch::journal_still_clean(from, to, c.0)
+        } else {
+            crate::watch::blocks_unchanged_since(from, to, c.0)
+        }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3579,7 +3595,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
-            clean: Mutex::new((0, 0, 0)),
+            clean: Mutex::new((0, 0, 0, false)),
             stale: Mutex::new(None),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3681,7 +3697,7 @@ impl Shadow {
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // (Coder W) Shaders may write it now: what was found clean is not known any more.
-        *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
+        *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, false);
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -4415,10 +4431,7 @@ impl Shadow {
         // on changed since: clean, with no other lock, no walk.
         let stamp = crate::copystep::clean_stamp();
         let generation = crate::watch::block_seq_now();
-        let stamped = stamp != 0 && {
-            let c = *self.clean.lock().unwrap_or_else(|e| e.into_inner());
-            c.0 != 0 && c.1 <= from && to <= c.2 && crate::watch::blocks_unchanged_since(from, to, c.0)
-        };
+        let stamped = stamp != 0 && clean_stamp_holds(*self.clean.lock().unwrap_or_else(|e| e.into_inner()), from, to);
         if stamped && stamp == 1 {
             crate::copystep::stamp_count(crate::copystep::S_HIT, 1);
             return true;
@@ -4433,13 +4446,17 @@ impl Shadow {
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         drop(copied);
         crate::copystep::stamp_looked(stamped, same, looked);
-        // (Only an answer the blocks' bits gave: one the submission's asking gave can change
-        // with the asking, which no block number follows.)
-        if same && stamp != 0 && crate::watch::known_by_bits(from, to) {
-            let mut c = self.clean.lock().unwrap_or_else(|e| e.into_inner());
-            // (A wider range still clean is kept.)
-            if !(c.0 != 0 && c.1 <= from && to <= c.2 && crate::watch::blocks_unchanged_since(from, to, c.0)) {
-                *c = (generation, from, to);
+        // An answer the blocks' bits gave; with `VICTORY_CLEAN_STAMP_JOURNAL=1` also one the
+        // submission's asking gave, which is trusted again only while an asking still covers
+        // the range (`watch::journal_still_clean`).
+        if same && stamp != 0 {
+            let bits = crate::watch::known_by_bits(from, to);
+            if bits || crate::copystep::clean_stamp_journal() {
+                let mut c = self.clean.lock().unwrap_or_else(|e| e.into_inner());
+                // (A wider range still clean is kept.)
+                if !clean_stamp_holds(*c, from, to) {
+                    *c = (generation, from, to, !bits);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

@@ -424,6 +424,23 @@ pub(crate) fn blocks_unchanged_since(start: usize, end: usize, n: u64) -> bool {
         .all(|b| BLOCK_SEQS.piece(b).is_none_or(|p| p[b % BlockSeqs::IN_PIECE].load(std::sync::atomic::Ordering::SeqCst) <= n))
 }
 
+/// (`VICTORY_CLEAN_STAMP_JOURNAL`, after UranusT's `URANUST_REFRESH_GEN`, GPL-3.0) Whether a
+/// range [`nothing_new`] answered clean from the journal when the block counter was `n` is
+/// still clean: the submission's asking still covers it (or its bits know it), and no block of
+/// it changed since. Sound for the same reason as UranusT's: the journal changes only in
+/// [`Journal::note`], under its lock held alone, and every note raises its block's number
+/// first; with the journal held shared here, every note of an asking that covers the range is
+/// in the blocks' numbers, so none above `n` means none since the answer. A range the asking
+/// no longer covers is looked at again (writes since are not in the journal yet).
+pub(crate) fn journal_still_clean(start: usize, end: usize, n: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = journal();
+    let quiet = (known || j.ahead.holds(first, last)) && blocks_unchanged_since(start, end, n);
+    drop(j);
+    quiet
+}
+
 /// Whether every block of `[start, end)` is known clean by its bits ([`published`]).
 pub(crate) fn known_by_bits(start: usize, end: usize) -> bool {
     published(start, end)
