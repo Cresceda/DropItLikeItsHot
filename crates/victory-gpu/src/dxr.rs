@@ -857,6 +857,35 @@ impl Mirror {
                 self.versions.iter().map(|(v, n)| format!("{v:#010x} x{n}")).collect::<Vec<_>>().join(", ")
             },
         );
+        // (#127, coverage) The bottom levels named but not built, by why: never listed, listed
+        // with no triangle, listed with some (left for a later run, or the build failed); and of
+        // those named in the last 600 frames.
+        if let Some(Some(builder)) = self.builder.as_ref() {
+            let mut why = [[0usize; 3]; 2];
+            for (&address, &seen) in &self.bottoms {
+                if builder.built.contains_key(&address) {
+                    continue;
+                }
+                let k = match self.lists.get(&address) {
+                    None => 0,
+                    Some(l) if l.vertices.is_empty() => 1,
+                    Some(_) => 2,
+                };
+                why[0][k] += 1;
+                if frame.wrapping_sub(seen) < 600 {
+                    why[1][k] += 1;
+                }
+            }
+            tracing::info!(
+                "dxr: bottom levels named but not built: {} never listed, {} listed with no triangle, {} listed with triangles; of those named in the last 600 frames: {}, {}, {} (VICTORY_DXR=1)",
+                why[0][0],
+                why[0][1],
+                why[0][2],
+                why[1][0],
+                why[1][1],
+                why[1][2]
+            );
+        }
         let (named, counts) = REHYDRATED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
