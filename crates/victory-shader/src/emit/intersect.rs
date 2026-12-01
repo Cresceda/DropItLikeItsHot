@@ -367,6 +367,7 @@ impl<'a> Lower<'a> {
                 let low24 = self.s.m.i32(0xFF_FFFF);
                 let first = self.s.m.bin(done, Bin::And, first, low24);
                 let at = self.s.m.bin(done, Bin::Add, first, prim);
+                let at = self.tris_index(done, at, Some(hit));
                 let k3 = self.s.m.i32(3);
                 let byte = self.s.m.bin(done, Bin::Shl, at, k3);
                 let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
@@ -470,6 +471,7 @@ impl<'a> Lower<'a> {
         let low24 = k(self, 0xFF_FFFF);
         let first = self.s.m.bin(body, Bin::And, first, low24);
         let at = self.s.m.bin(body, Bin::Add, first, prim);
+        let at = self.tris_index(body, at, None);
         let k3 = k(self, 3);
         let byte = self.s.m.bin(body, Bin::Shl, at, k3);
         let res = self.s.t.res_ret;
@@ -548,6 +550,7 @@ impl<'a> Lower<'a> {
         let contribution = scalar(self, done, 215);
         let first = self.s.m.bin(done, Bin::And, first, low24);
         let at = self.s.m.bin(done, Bin::Add, first, prim);
+        let at = self.tris_index(done, at, Some(hit));
         let byte = self.s.m.bin(done, Bin::Shl, at, k3);
         let both = self.s.m.i8(3);
         let pair = self.s.op(done, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, both, align]);
@@ -632,6 +635,23 @@ impl<'a> Lower<'a> {
         self.spliced_from = Some(head);
         self.cur = entry;
         entry
+    }
+
+    /// (#127) A triangle's place in [`SLOT_DXR_TRIS`](crate::emit::SLOT_DXR_TRIS), made safe to
+    /// read through a root view (which bounds nothing): at most the buffer's last (the host
+    /// makes it [`DXR_TRIS`](crate::emit::DXR_TRIS) long; an instance of the builder's own top level, whose id is the
+    /// title's, names anything), and 0 where `hit` is false (before the host has bottom levels
+    /// it binds a buffer of a few, and no ray hits).
+    fn tris_index(&mut self, block: usize, at: V, hit: Option<V>) -> V {
+        let (i32t, last) = (self.s.t.i32, self.s.m.i32(crate::emit::DXR_TRIS - 1));
+        let at = self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
+        match hit {
+            Some(hit) => {
+                let zero = self.s.m.i32(0);
+                self.s.m.select(block, hit, at, zero)
+            }
+            None => at,
+        }
     }
 
     fn bvh_walk_count(&mut self, is_box: V, is_triangle: V) {

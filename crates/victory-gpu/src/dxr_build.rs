@@ -101,16 +101,33 @@ pub(crate) fn published() -> u64 {
     PUBLISHED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// (#127, hit identity) Triangles the triangle buffer holds (8 bytes each: 64 MiB).
-const TRIS: u32 = 8 << 20;
+/// (#127, hit identity) Triangles the triangle buffer holds (8 bytes each: 64 MiB): what spliced
+/// traces clamp their reads to (victory_shader's `TRIS`).
+const TRIS: u32 = victory_shader::emit::DXR_TRIS;
 
 /// The triangle buffer's address once made (0 before): what a spliced trace reads a hit
 /// triangle's object word and primitive index from (`victory_shader::emit::SLOT_DXR_TRIS`).
 static TRIS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// See [`TRIS_AT`].
+/// See [`TRIS_AT`]; before the builder has made it, a small zeroed buffer of its own (no ray hits
+/// then, and a miss reads triangle 0): a root view at address 0 would be read anyway (run D32:
+/// the device was removed during loading).
 pub(crate) fn tris_at() -> u64 {
-    TRIS_AT.load(std::sync::atomic::Ordering::Acquire)
+    match TRIS_AT.load(std::sync::atomic::Ordering::Acquire) {
+        0 => {
+            static SMALL: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+            SMALL
+                .get_or_init(|| {
+                    use windows::core::Interface;
+                    let device = crate::host::host()?.device.cast::<ID3D12Device5>().ok()?;
+                    buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON).ok()
+                })
+                .as_ref()
+                // SAFETY: a live buffer.
+                .map_or(0, |b| unsafe { b.GetGPUVirtualAddress() })
+        }
+        at => at,
+    }
 }
 
 /// Builder runs a replaced result is kept for (see `Builder::graveyard`): runs come with the
