@@ -6054,6 +6054,24 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        /// The ranges a submission's one asking takes (`VICTORY_ASK_ONCE`): per copy asked
+        /// ahead, the span of its refreshed ranges.
+        fn ask_spans(runs: &[&HostList]) -> Vec<(usize, usize)> {
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step
+                        && shadow.asked_ahead()
+                    {
+                        let span = spans
+                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                            .or_insert((*address, *address + *len));
+                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    }
+                }
+            }
+            spans.into_values().collect()
+        }
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6077,6 +6095,10 @@ impl Host {
         submitting(1, runs.len());
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // (`VICTORY_ASK_FIRST=1`) The submission's one asking begun now, on a thread of its
+        // own, beside the steps done on the card and the wait for flights; waited for before
+        // the sweep, and made again whole if flights were waited for meanwhile.
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| crate::watch::ask_first(ask_spans(runs)));
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -6148,6 +6170,10 @@ impl Host {
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
+        if let Some(first) = &asked_first {
+            first.wait();
+        }
+        let mut settled_for_sweep = false;
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6164,6 +6190,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            settled_for_sweep = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -6193,23 +6220,26 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let ranges = ask_spans(runs);
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            match asked_first {
+                // (`VICTORY_ASK_FIRST`) Begun beside the first steps and waited for before the
+                // sweep. Made again, whole, if flights were waited for or settled since (what
+                // they landed is title memory written); else only what it does not hold is
+                // asked: the ranges of the list of steps done on the card, made after it.
+                Some(_) => {
+                    use crate::watch::ASKED_FIRST;
+                    ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    if waited_for_flights || settled_for_sweep {
+                        ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                        crate::watch::ask_once(&ranges);
+                    } else if crate::watch::ask_more(&ranges) {
+                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => crate::watch::ask_once(&ranges),
+            }
             // (Coder W, `VICTORY_ASK_ONCE_GUARDS`) The guarded copies' spans, which that asking leaves out.
             if crate::watch::ask_once_guards() != 0 {
                 let mut guarded: ByCopy<(usize, usize)> = ByCopy::default();
@@ -10671,6 +10701,15 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // (`VICTORY_ASK_FIRST`) Submissions whose asking was begun first.
+            {
+                let [first, again, more] = [0, 1, 2].map(|i| crate::watch::ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if first > 0.0 {
+                    tracing::info!(
+                        "VICTORY_ASK_FIRST per frame: {first:.1} submissions asked first, {again:.1} of them asked again whole (flights                          waited for), {more:.1} asked for more"
+                    );
+                }
+            }
             // (`VICTORY_GUARD_HOT`) What hot rests did, beside the faults above.
             {
                 let [rested, hotter] = [0, 1].map(|i| crate::watch::GUARD_HOT_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);

@@ -1044,6 +1044,111 @@ pub(crate) fn ported_line(frames: f64) {
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
+/// (`VICTORY_ASK_FIRST=1`, after UranusT's `URANUST_ASK_FIRST`, from foxhound 1af17ab, GPL-3.0;
+/// off by default; with [`once`]) A submission's one asking is begun as soon as the submission
+/// has the lock, on a thread kept for it ([`ask_first`]), beside the steps done on the card and
+/// the wait for flights; the submission waits for it before its sweep (which may write title
+/// memory and end the asking), and asks for more where it asked before if it has to
+/// ([`ask_more`]).
+///
+/// Why: the asking is the kernel resetting the pages found written, 4 to 5 ms a frame on the
+/// thread a frame waits for (UranusT, session 2026-11-28: 4.3-5.4 ms of asking, 5.8-18.5 ms of
+/// planning ahead of it), and it reads nothing the steps before it make. Memory the title's
+/// other threads write meanwhile is seen by the next submission's asking, as what they write
+/// while the refreshes run is today. After a wait for flights (what they landed is title
+/// memory written) the asking is made again, whole, where it was made before.
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    once() && *ON.get_or_init(|| std::env::var("VICTORY_ASK_FIRST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A submission's one asking, begun by [`ask_first`]: whether it is made.
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl AskedFirst {
+    /// Until that asking is made (or has given up: [`ask_more`] finds out).
+    pub(crate) fn wait(&self) {
+        let done = &*self.0;
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*made {
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]); here and now if there
+/// is no such thread.
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        // (However it ends, the submission that waits goes on: where no asking stands it
+        // makes its own.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-ask".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-ask");
+                // (The submitting thread waits for it: above normal, as that thread is.)
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                // SAFETY: this thread's own priority.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                jobs.into_iter().for_each(|job| job())
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
+}
+
+/// After [`ask_first`] was waited for: asks about what of `ranges` the asking that stands does
+/// not hold, and it stands on; all of them, as [`ask_once`] does, if none stands (it found
+/// nothing to hold, gave up, or was ended since). Whether anything was asked.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !once() {
+        return false;
+    }
+    let not_held: Option<Vec<(usize, usize)>> = {
+        let j = journal();
+        j.kept.then(|| {
+            ranges
+                .iter()
+                .copied()
+                .filter(|&(start, end)| start < end && !j.ahead.holds(start / PAGE, end.div_ceil(PAGE)))
+                .collect()
+        })
+    };
+    let Some(not_held) = not_held else {
+        ask_once(ranges);
+        return true;
+    };
+    // (Outside the journal's lock: `published` has locks of its own.)
+    if not_held.iter().all(|&(start, end)| published(start, end)) {
+        return false;
+    }
+    ask_rest(ranges);
+    true
+}
+
+/// (`VICTORY_ASK_FIRST`) Submissions whose asking was begun first, those asked again whole,
+/// and those that asked for more, since the last frame-rate line.
+pub(crate) static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
