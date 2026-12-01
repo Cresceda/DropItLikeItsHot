@@ -1277,7 +1277,9 @@ struct Splice {
     past: usize,
     /// (#127) A candidate stream's splice: applied only with `VICTORY_DXR_STREAM=1` as well.
     stream: bool,
-    /// (#127) A switch the splice also needs set to 1 (its own opt-in), if any.
+    /// (#127) The switch of the ray-tracing element the splice belongs to (global illumination,
+    /// reflections, shadows, irradiance): set to 0, that element keeps the title's own walks (the
+    /// launcher's Ray tracing rows).
     switch: Option<&'static str>,
 }
 
@@ -1316,7 +1318,7 @@ const SHADOWS_SUN: Splice = Splice {
     head: 0xDE0,
     past: 0xDE0,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_SHADOWS"),
 };
 
 /// `CS_TraceShadowRays_Checkerboard_c568be8a` (host hash 559d9f0184e15fe3): the sun's shadow
@@ -1353,7 +1355,7 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
     head: 0x14A8,
     past: 0x20B8,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_SHADOWS"),
 };
 
 /// `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92` (host hash
@@ -1431,7 +1433,7 @@ const PROBES_FIRST: Splice = Splice {
     head: 0x147C,
     past: 0x147C,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_PROBES"),
 };
 
 /// (#127) The screen probes' second and third walks (same program as [`PROBES_FIRST`]): the
@@ -1547,7 +1549,7 @@ const PROBES_NEAR: Splice = Splice {
     head: 0x2EF0,
     past: 0x2EF0,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_PROBES"),
 };
 
 /// (#127) The screen probes' fourth walk (same program): lanes the near and far fields left
@@ -1584,7 +1586,7 @@ const PROBES_INSIDE: Splice = Splice {
     head: 0x3818,
     past: 0x3818,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_PROBES"),
 };
 
 /// (#127) The screen probes' fifth walk (same program): lanes the near or far field hit (with
@@ -1621,7 +1623,7 @@ const PROBES_OUTSIDE: Splice = Splice {
     head: 0x4220,
     past: 0x4220,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_PROBES"),
 };
 
 /// (#127) The mixed shadow program's second walk (same program as [`SHADOWS_SUN`]): an any-hit
@@ -1651,7 +1653,7 @@ const SHADOWS_SECOND: Splice = Splice {
     head: 0x1630,
     past: 0x1630,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_SHADOWS"),
 };
 
 /// (#127) The mixed shadow program's third walk: the same ray as [`SHADOWS_SECOND`] for the
@@ -1680,7 +1682,7 @@ const SHADOWS_THIRD: Splice = Splice {
     head: 0xE90,
     past: 0x1D70,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_SHADOWS"),
 };
 
 /// (#127) The irradiance cache's shadow program (CS_IrradianceCache_ShadowTrace_WithFar), its
@@ -1710,7 +1712,7 @@ const IRRADIANCE_NEAR: Splice = Splice {
     head: 0xB38,
     past: 0xB38,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_IRRADIANCE"),
 };
 
 /// (#127) The irradiance cache's shadow program, its second walk (the far field, for lanes the
@@ -1739,7 +1741,7 @@ const IRRADIANCE_FAR: Splice = Splice {
     head: 0x1340,
     past: 0x1340,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_IRRADIANCE"),
 };
 
 /// (#127, candidate stream, `VICTORY_DXR_STREAM`) Reflections' first walk (CS_RaytraceVBuffer,
@@ -1831,7 +1833,7 @@ const REFLECTIONS_FIRST: Splice = Splice {
     head: 0x10F0,
     past: 0x10F0,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127, candidate stream) Reflections' second walk (loop 0x2528..0x36CC, first entered at
@@ -1914,7 +1916,7 @@ const REFLECTIONS_SECOND: Splice = Splice {
     head: 0x2A88,
     past: 0x2A88,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127, candidate stream) Reflections' third walk (loop 0x3810..0x479C, first entered at
@@ -1997,7 +1999,7 @@ const REFLECTIONS_THIRD: Splice = Splice {
     head: 0x3D80,
     past: 0x3D80,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127, candidate stream) Reflections' fourth walk (loop 0x50C0..), as [`REFLECTIONS_FIRST`] in
@@ -2080,7 +2082,7 @@ const REFLECTIONS_FOURTH: Splice = Splice {
     head: 0x5620,
     past: 0x5620,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127, candidate stream) Reflections' fifth walk (loop 0x62A0..), as [`REFLECTIONS_FIRST`] in
@@ -2163,7 +2165,7 @@ const REFLECTIONS_FIFTH: Splice = Splice {
     head: 0x6800,
     past: 0x6800,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127, candidate stream) Reflections' sixth walk (loop 0x79D0..), as [`REFLECTIONS_FIRST`] in
@@ -2246,7 +2248,7 @@ const REFLECTIONS_SIXTH: Splice = Splice {
     head: 0x7F30,
     past: 0x7F30,
     stream: true,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// (#127) Reflections' seventh walk (loop 0xA330..0xAAB4): the inside-geometry test, as the
@@ -2276,7 +2278,7 @@ const REFLECTIONS_INSIDE: Splice = Splice {
     head: 0xAAB8,
     past: 0xAAB8,
     stream: false,
-    switch: None,
+    switch: Some("VICTORY_RT_REFLECTIONS"),
 };
 
 /// Whether candidate-stream splices apply too (`VICTORY_DXR_STREAM=1`, with
@@ -2293,7 +2295,7 @@ fn dxr_splice(code: &mut [u8]) {
     }
     let tag = crate::emit::code_tag(code);
     for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE] {
-        if s.tag != tag || (s.stream && !dxr_stream_on()) || s.switch.is_some_and(|name| std::env::var(name).map_or(true, |v| v != "1")) {
+        if s.tag != tag || (s.stream && !dxr_stream_on()) || s.switch.is_some_and(|name| std::env::var(name).is_ok_and(|v| v == "0")) {
             continue;
         }
         let word = |code: &[u8], k: usize| code.get(s.at + 4 * k..s.at + 4 * k + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
