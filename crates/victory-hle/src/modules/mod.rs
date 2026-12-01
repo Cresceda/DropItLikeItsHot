@@ -38,6 +38,7 @@ pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub(crate) mod prefetch; // (UranusT) VICTORY_PREFETCH: boot read-ahead
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;

@@ -149,8 +149,14 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // (`VICTORY_PREFETCH`) The first file opened starts the read-ahead; each is noted.
+    super::prefetch::start();
+    let opened = if super::prefetch::on() { file.try_clone().ok() } else { None };
     let files = Files::new(file, Io::chosen());
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    if let Some(opened) = opened {
+        super::prefetch::file_opened(file as usize, &opened);
+    }
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -1687,6 +1693,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
+    super::prefetch::read(request.source as usize, request.offset, out.len() as u64);
     let started = std::time::Instant::now();
     let (mut done, mut tries) = (0, 0);
     let result = loop {
