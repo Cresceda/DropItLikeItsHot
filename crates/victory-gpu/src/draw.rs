@@ -5201,11 +5201,16 @@ impl State {
     /// DecompressHeader): the root views it reads and writes, for the mirror.
     fn note_rehydration(&self) {
         let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return };
-        if !(name.contains("LeafRehydration") || name.contains("DecompressHeader")) {
+        if !name.starts_with("builder") {
             return;
         }
         let views: Vec<(usize, u64)> =
             self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
+        // Every builder program's views, by kernel, for the mirror's unreadable ones.
+        crate::dxr::builder_views(&name, &views);
+        if !(name.contains("LeafRehydration") || name.contains("DecompressHeader")) {
+            return;
+        }
         crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
         // (LeafRehydration reads its buffers' addresses at user-data byte 0x4c, past its 19
         // constants: its first two root views, which name one buffer, rewritten in place.)

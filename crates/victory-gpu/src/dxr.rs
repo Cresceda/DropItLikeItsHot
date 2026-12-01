@@ -156,25 +156,37 @@ pub(crate) fn rehydrated(leaf: bool, views: &[(usize, u64)]) {
     for &(slot, v) in views {
         map.insert(v, (frame, slot, views.to_vec()));
     }
-    drop(r);
-    let mut s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+/// (#127) Every root view a builder dispatch named (the last to name it): its kernel (the
+/// counted name's second word, its hash's first 4 digits for unnamed ones), its slot.
+static BUILDER_VIEWS: Mutex<std::collections::BTreeMap<u64, (Arc<str>, usize)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// A builder dispatch of the program counted as `name` ("builder <kernel> <hash>").
+pub(crate) fn builder_views(name: &str, views: &[(usize, u64)]) {
+    let mut words = name.split(' ').skip(1);
+    let kernel = match (words.next(), words.next()) {
+        (Some("?"), Some(h)) => format!("?{}", &h[..h.len().min(4)]),
+        (Some(k), _) => k.to_owned(),
+        _ => "?".to_owned(),
+    };
+    let kernel: Arc<str> = kernel.into();
+    let mut m = BUILDER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > 1 << 20 {
+        m.clear();
+    }
     for &(slot, v) in views {
-        s.insert(v, (leaf, slot));
+        m.insert(v, (kernel.clone(), slot));
     }
 }
 
-/// (#127) Every root view a rehydration dispatch named: which program, which slot.
-static SLOTS: Mutex<std::collections::BTreeMap<u64, (bool, usize)>> = Mutex::new(std::collections::BTreeMap::new());
-
-/// The rehydration view nearest at or below `address` within 64 KiB, as "L1+0x100" (L:
-/// LeafRehydration, H: DecompressHeader; then the slot and the distance), or "-".
-fn slot_near(address: u64) -> String {
-    let s = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    s.range(..=address).next_back().filter(|(v, _)| address - **v < 64 << 10).map_or("-".to_owned(), |(v, (leaf, slot))| {
+/// The builder view at or nearest below `address` within 16 MiB: "Kernel/slot+distance", or "-".
+fn builder_near(address: u64) -> String {
+    let m = BUILDER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    m.range(..=address).next_back().filter(|(v, _)| address - **v < 16 << 20).map_or("-".to_owned(), |(v, (k, s))| {
         let d = address - v;
-        // Exact, within a 256-byte header, or further in.
-        let near = if d == 0 { "+0".to_owned() } else if d <= 0x100 { format!("+{d:#x}") } else { "+far".to_owned() };
-        format!("{}{slot}{near}", if *leaf { 'L' } else { 'H' })
+        let near = if d == 0 { "+0".to_owned() } else if d <= 0x100 { format!("+{d:#x}") } else { format!("+{}K", d >> 10) };
+        format!("{k}/{s}{near}")
     })
 }
 
@@ -657,7 +669,7 @@ impl Mirror {
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
                     if self.dumps.iter().filter(|d| d.starts_with("unread")).count() < 8 {
-                        self.dumps.push(format!("unread {address:#x}: nearest rehydration view {}", slot_near(address)));
+                        self.dumps.push(format!("unread {address:#x}: nearest builder view {}", builder_near(address)));
                     }
                     if let Some((view, at, slot, all)) = rehydrated_at(address) {
                         self.rehydrated_unread[0] += 1;
@@ -759,7 +771,11 @@ impl Mirror {
             // (#127) The instances' bottom levels, by the rehydration view at or just below each.
             let mut kinds: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
             for i in &self.last {
-                *kinds.entry(slot_near(i.bottom)).or_default() += 1;
+                let listed = if self.lists.contains_key(&i.bottom) { "listed " } else { "unlisted " };
+                // (Just the kernel and slot, and whether at the view itself.)
+                let near = builder_near(i.bottom);
+                let near = near.split_once('+').map_or(near.clone(), |(k, d)| format!("{k}{}", if d == "0" { "=" } else { "~" }));
+                *kinds.entry(format!("{listed}{near}")).or_default() += 1;
             }
             if self.dumps.iter().filter(|d| d.starts_with("slots")).count() < 3 {
                 self.dumps.push(format!(
