@@ -325,8 +325,8 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory, with the title range each holds
-/// (`[start, start + len)`), in order of `start`: [`send_copied`] looks at the ranges first.
+/// The copies in the card's memory, with the title range each holds as `(start, end)`, in
+/// order of `start`: [`send_copied`] looks at the ranges first.
 static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// (Task #34, after another developer's report of duplicate shadow buffers on 8 GB cards) Of
@@ -336,7 +336,13 @@ static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec:
 /// dedup by byte range would give back.
 pub(crate) fn card_coverage() -> (u64, u64, u64, u64) {
     let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    coverage_of(carded.iter().filter(|(_, len, copy)| *len != 0 && copy.strong_count() > 0).map(|&(start, len, _)| (start, len)))
+    // (Entries are `(start, end)`.)
+    coverage_of(
+        carded
+            .iter()
+            .filter(|(start, end, copy)| end > start && copy.strong_count() > 0)
+            .map(|&(start, end, _)| (start, end - start)),
+    )
 }
 
 /// [`card_coverage`] of ranges `(start, len)` in order of start.
