@@ -89,6 +89,9 @@ if ($cardMB -ge 12000) {
     if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
     if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
 }
+# Cards under 12 GB (8 GB measured, VIctory-NVIDIA and an 8 GB RTX 4070 Mobile report): windows of title memory
+# off the card leave ~1 GB to textures (distant buildings no longer black, +3-4 fps in the city there).
+elseif ($cardMB -gt 0 -and -not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 0 }
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
@@ -238,6 +241,9 @@ if ($NarrowWrites) {
 # native 1440p: 36.6-37.9 fps as before, 2.3 GB more RAM free while playing (5.8 against 3.4 GB), peak commit
 # 27.2 against 29.6 GB.
 if ($cardMB -ge 12000) { $set.VICTORY_WINDOWS_BAR_MB = '4096' }
+# The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on Series S
+# (VIctory-NVIDIA docs/windows-memory.md): on cards under 12 GB 768 MB, the rest to textures.
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768' }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
     # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
