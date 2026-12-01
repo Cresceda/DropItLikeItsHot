@@ -26,7 +26,8 @@ What it does
   minutes, once), and the pipelines earlier runs asked for are compiled (seconds; minutes after an
   update of DILIH or of the graphics driver; "Skip" starts at once). Without this the first scenes
   run slowly with objects missing while their pipelines compile.
-- Ray tracing: off (a lighting stand-in, the lightest), the title's own (its ray casting as written for the
+- Ray tracing: Auto by default (native DXR on a card with DirectX Raytracing 1.1 or later, else off),
+  off (a lighting stand-in, the lightest), the title's own (its ray casting as written for the
   console: a software walk on the card, slow), or native DXR (the card's ray-tracing hardware, about 4-5x less
   card time for global light and reflections). With native DXR the rows below it choose per element (global
   light, reflections, sun shadows, irradiance shadows); each row's text says what it is and what it costs.

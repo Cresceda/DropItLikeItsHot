@@ -57,6 +57,44 @@ namespace Dilih
         [DllImport("dxgi.dll")] public static extern int CreateDXGIFactory1([In] ref Guid iid, out IDxgiFactory1 factory);
     }
 
+    // (#127) The card's DirectX Raytracing tier, for the Ray tracing choice's Auto: a D3D12 device on the
+    // default adapter asked for D3D12_FEATURE_D3D12_OPTIONS5 (27), whose third dword is the tier
+    // (0 none, 10 tier 1.0, 11 tier 1.1: inline ray queries, what the native passes use). Asked once.
+    static class Dxr
+    {
+        [DllImport("d3d12.dll")] static extern int D3D12CreateDevice(IntPtr adapter, int minimumFeatureLevel, [In] ref Guid riid, out IntPtr device);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CheckFeatureSupport(IntPtr self, int feature, IntPtr data, int size);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint Release(IntPtr self);
+        static int tier = -1;
+
+        public static int Tier()
+        {
+            if (tier >= 0) return tier;
+            tier = 0;
+            try
+            {
+                Guid iid = new Guid("189819f1-1db6-4b57-be54-1821339b85f7"); // ID3D12Device
+                IntPtr device;
+                // D3D_FEATURE_LEVEL_11_0.
+                if (D3D12CreateDevice(IntPtr.Zero, 0xb000, ref iid, out device) < 0 || device == IntPtr.Zero) return tier;
+                IntPtr table = Marshal.ReadIntPtr(device);
+                // ID3D12Device's slots: IUnknown 0-2, ID3D12Object 3-6, GetNodeCount 7 ... CheckFeatureSupport 13.
+                CheckFeatureSupport check = (CheckFeatureSupport)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, 13 * IntPtr.Size), typeof(CheckFeatureSupport));
+                IntPtr data = Marshal.AllocHGlobal(12);
+                for (int k = 0; k < 12; k += 4) Marshal.WriteInt32(data, k, 0);
+                if (check(device, 27, data, 12) >= 0) tier = Marshal.ReadInt32(data, 8);
+                Marshal.FreeHGlobal(data);
+                Release release = (Release)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, 2 * IntPtr.Size), typeof(Release));
+                release(device);
+            }
+            catch (Exception) { tier = 0; }
+            return tier;
+        }
+
+        /// Native DXR on this card: tier 1.1 or higher.
+        public static bool Native() { return Tier() >= 11; }
+    }
+
     // DXGI's list of graphics adapters (only the calls the card choice makes; the others hold their
     // places in the interfaces' tables).
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -470,13 +508,13 @@ namespace Dilih
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
-                new Opt("raytracing", "Ray tracing", false, "off",
-                    new string[] { "off", "emulated", "native" },
-                    new string[] { "Off (lighting stand-in, fastest)", "On: the title's own (emulated)", "On: native DXR (hardware ray tracing)" },
-                    "The title's ray-traced lighting: global light from probes, reflections, sun and irradiance shadows. Off: a lighting stand-in, the lightest. " +
+                new Opt("raytracing", "Ray tracing", false, "auto",
+                    new string[] { "auto", "off", "emulated", "native" },
+                    new string[] { "Auto: native DXR if the card supports it", "Off (lighting stand-in, fastest)", "On: the title's own (emulated)", "On: native DXR (hardware ray tracing)" },
+                    "The title's ray-traced lighting: global light from probes, reflections, sun, irradiance and laser shadows. Auto (the default): native DXR on a card with DirectX Raytracing 1.1, else off. Off: a lighting stand-in, the lightest. " +
                     "The title's own: its ray casting run as written for the console, a software walk through its structures on the card (slow: about 16 ms a frame for the probes alone on an RTX 5080). " +
                     "Native DXR: the same rays traced by the card's ray-tracing hardware against structures DILIH builds each frame (the rows below choose per element; about 4-5x less card time for the probes and reflections, run D50-D53). " +
-                    "Native needs a card with DirectX Raytracing 1.1. About 68% of the scene's objects have native structures yet; rays miss the rest."),
+                    "Native needs a card with DirectX Raytracing 1.1. About three quarters of the scene's objects have native structures once an area has loaded (fewer while it streams in); rays miss the rest. Distant shadows stay the title's own."),
                 new Opt("rt_gi", "  Global light", false, "native",
                     new string[] { "native", "emulated" },
                     new string[] { "Native DXR", "The title's own" },
@@ -541,6 +579,14 @@ namespace Dilih
                 if (File.Exists(p)) return p;
             }
             return null;
+        }
+
+        /// The Ray tracing choice as it applies: Auto is native DXR where the card supports it, else off.
+        public static string RayTracing(Store s)
+        {
+            string rt = s.Get("raytracing", "auto");
+            if (rt == "auto") return Dxr.Native() ? "native" : "off";
+            return rt;
         }
 
         static Dictionary<string, string> BaseSwitches(string game, string console, string mipDrop, bool rayTracing)
@@ -615,7 +661,7 @@ namespace Dilih
             string mip = textureChoice == "sharp" || (textureChoice == "auto" && card.Gb >= 12) ? "0" : "1";
             // (#127) Ray tracing: the script's -RayTracing -Dxr (the structure builder; no lighting stand-in),
             // and with native DXR the layer's splices, each element's switch 0 where it keeps the title's walks.
-            string rt = s.Get("raytracing", "off");
+            string rt = RayTracing(s);
             Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), res == "1080" ? "series-s" : "series-x", mip, rt != "off");
             if (rt == "native")
             {
@@ -1609,7 +1655,7 @@ namespace Dilih
             boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
             // The ray-tracing elements choose only with native DXR.
-            bool native = store.Get("raytracing", "off") == "native";
+            bool native = Settings.RayTracing(store) == "native";
             foreach (string k in new string[] { "rt_gi", "rt_reflections", "rt_shadows", "rt_irradiance" }) boxes[k].Enabled = native;
             filling = false;
         }
