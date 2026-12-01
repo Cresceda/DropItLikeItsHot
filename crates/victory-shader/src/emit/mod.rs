@@ -322,14 +322,17 @@ pub fn builder_bounds() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
-        let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+        let mut passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
         // (portB) `VICTORY_HOIST_LOADS=1`: reads reused across blocks and
         // loop-invariant work before the loop, in modules that write no memory.
-        if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
-            passes | bitcode::opt::HOIST
-        } else {
-            passes
+        // `VICTORY_GUARD_SINK=1` (after UranusT's `URANUST_GUARD_SINK`): one select per run
+        // of guarded writes (`bitcode::opt::GUARDS`).
+        for (name, bit) in [("VICTORY_HOIST_LOADS", bitcode::opt::HOIST), ("VICTORY_GUARD_SINK", bitcode::opt::GUARDS)] {
+            if std::env::var_os(name).is_some_and(|v| v == "1") {
+                passes |= bit;
+            }
         }
+        passes
     })
 }
 
@@ -1772,8 +1775,9 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST);
-        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS);
+        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
