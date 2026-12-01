@@ -1332,13 +1332,76 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
     past: 0x20B8,
 };
 
+/// `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92` (host hash
+/// f22a76fcb967ee59): its first walk (code 0x7BC up to the code after its hit is read, 0x147C),
+/// a closest-hit walk with the title's material rules, then what reads the hit. Replaced by the
+/// spliced walk (modes 3, 4, 5: the material table's descriptor s[16:19] in the pointer
+/// operands) and the registers the code at 0x147C reads, as the walk and its reading left them:
+///
+/// | | hit | none |
+/// |---|---|---|
+/// | v39 | object index | -1 |
+/// | v18 | its triangle's node word at 48, shifted down 8 | -1 |
+/// | v19 | instance index | -1 |
+/// | v22 | primitive index | -1 |
+/// | v23 | distance + 1e-4 | -1.0 |
+/// | v24 | front face | 0 |
+/// | v25, v20 | barycentrics | 0 |
+/// | v26, v21 | 1 | 0 |
+/// | v15 | nearest bit-9 material if at or before the hit, else 31 | the same against the extent |
+///
+/// The ray: origin v10 v12 v13 moved 1e-4 along the direction v7 v8 v9 (as the title moves it),
+/// extent 10000. Temporaries v40-v56 (the walk wrote them too). s6 and s3 are set first as there.
+const PROBES_FIRST: Splice = Splice {
+    tag: 0xead3_8add_9ea8_5e08,
+    at: 0x7BC,
+    found: &[0x8706_FF14, 0xFFFF_FF00, 0x8703_FF15, 0x0000_00FF, 0x8801_B006],
+    words: &[
+        0x8706_FF14, 0xFFFF_FF00, // s_and_b32 s6, s20, 0xffffff00
+        0x8703_FF15, 0x0000_00FF, // s_and_b32 s3, s21, 0xff
+        0x7E1E_030A, // v_mov_b32 v15, v10
+        0x7E26_030D, // v_mov_b32 v19, v13
+        0x7E24_030C, // v_mov_b32 v18, v12
+        0x5626_12FF, 0x38D1_B717, // v_fmac_f32 v19, 1e-4, v9
+        0x561E_0EFF, 0x38D1_B717, // v_fmac_f32 v15, 1e-4, v7
+        0x5624_10FF, 0x38D1_B717, // v_fmac_f32 v18, 1e-4, v8
+        0x7E50_0210, // v_mov_b32 v40, s16
+        0x7E52_0211, // v_mov_b32 v41, s17
+        0x7E54_02FF, 0x461C_4000, // v_mov_b32 v42, 10000.0
+        0x7E56_0280, // v_mov_b32 v43, 0
+        // image_bvh64_intersect_ray v[44:47] (mode 3), v[48:51] (4), v[52:55] (5),
+        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v43, v43], s[16:19]
+        0xF19C_8F1F, 0x0004_2C28, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        0xF19C_8F27, 0x0004_3028, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        0xF19C_8F2F, 0x0004_3428, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        0x7D8A_5880, // v_cmp_ne_u32 vcc, 0, v44 (a hit)
+        0x024E_5CC1, // v_cndmask_b32 v39, -1, v46
+        0x0224_6EC1, // v_cndmask_b32 v18, -1, v55
+        0x0226_5EC1, // v_cndmask_b32 v19, -1, v47
+        0x022C_60C1, // v_cndmask_b32 v22, -1, v48
+        0x0670_5AFF, 0x38D1_B717, // v_add_f32 v56, 1e-4, v45
+        0x022E_70F3, // v_cndmask_b32 v23, -1.0, v56
+        0x7E34_032C, // v_mov_b32 v26, v44
+        0x7E2A_032C, // v_mov_b32 v21, v44
+        0x7E32_0331, // v_mov_b32 v25, v49
+        0x7E28_0332, // v_mov_b32 v20, v50
+        0x7D84_66FF, 0x0000_00FE, // v_cmp_eq_u32 vcc, 0xfe, v51 (front face)
+        0xD501_0018, 0x01A9_0280, // v_cndmask_b32 v24, 0, 1, vcc
+        0x7C06_5B34, // v_cmp_le_f32 vcc, v52, v45 (nearest bit-9 at or before the hit)
+        0x021E_6A9F, // v_cndmask_b32 v15, 31, v53
+        0xBF82_02FC, // s_branch 0x147C
+    ],
+    head: 0x8A8,
+    past: 0x147C,
+};
+
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
 fn dxr_splice(code: &mut [u8]) {
     if !dxr_splice_on() {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST] {
         if s.tag != tag {
             continue;
         }
@@ -1371,7 +1434,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -1422,6 +1485,39 @@ mod splice_tests {
             })
             .collect();
         assert_eq!(regs, [39, 40, 8, 4, 5, 6, 9, 10, 11, 7, 10, 11]);
+    }
+
+    #[test]
+    fn the_first_probe_splice_decodes_as_meant() {
+        let s = &PROBES_FIRST;
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        let names: Vec<_> = insts.iter().map(|i| i.name().unwrap_or("?")).collect();
+        let tests: Vec<u8> = insts
+            .iter()
+            .filter(|i| i.name() == Some("image_bvh64_intersect_ray"))
+            .map(|i| match i.fields(false) {
+                crate::gfx10::Fields::Image { unorm: false, dim, .. } => dim,
+                _ => 0xFF,
+            })
+            .collect();
+        assert_eq!(tests, [3, 4, 5], "{names:?}");
+        assert_eq!(names.iter().filter(|n| n.starts_with("v_cndmask")).count(), 7, "{names:?}");
+        assert_eq!(names.last(), Some(&"s_endpgm"));
+        let crate::gfx10::Fields::Image { addr, data, .. } = insts.iter().find(|i| i.name() == Some("image_bvh64_intersect_ray")).unwrap().fields(false)
+        else {
+            panic!()
+        };
+        let regs: Vec<u8> = addr
+            .iter()
+            .flat_map(|a| match *a {
+                crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(regs, [40, 41, 42, 15, 18, 19, 7, 8, 9, 43, 43, 43]);
+        assert!(matches!(data, crate::gfx10::Operand::Vector { reg: 44, dwords: 4 }));
     }
 
     #[test]

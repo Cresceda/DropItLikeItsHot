@@ -414,7 +414,8 @@ impl<'a> Lower<'a> {
     /// Mode 3: hit, distance (the extent for none), object index, instance index. Mode 4:
     /// primitive index, barycentrics, hit kind (0xFE front, 0xFF back). Mode 5: the nearest
     /// bit-9 distance (the extent for none), its material (31 for none), the nearest
-    /// transparent distance (the extent for none), 0.
+    /// transparent distance (the extent for none), the hit triangle's node word at byte 48
+    /// shifted down 8 (0 for none).
     // shortcut: the instance's opacity override bits (the title's walk reads them beside the
     // triangle's bit 0) are not known to the host's top level: the triangle's bit decides.
     fn bvh_spliced_material(&mut self, inst: &Inst, dst: u8, f: &[V], table: (V, V), guard: Option<V>, mode: u8) -> Result<(), Why> {
@@ -550,9 +551,9 @@ impl<'a> Lower<'a> {
         let pair = self.s.op(done, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, both, align]);
         let (word, title_prim) = (self.s.m.extract(done, pair, 0), self.s.m.extract(done, pair, 1));
         let (word, title_prim) = (self.as_int(word), self.as_int(title_prim));
-        let object = self.s.m.bin(done, Bin::LShr, word, k8);
+        let object_part = self.s.m.bin(done, Bin::LShr, word, k8);
         let contribution = self.s.m.bin(done, Bin::And, contribution, low24);
-        let object = self.s.m.bin(done, Bin::Add, contribution, object);
+        let object = self.s.m.bin(done, Bin::Add, contribution, object_part);
         let bary = |l: &mut Self, comp: u8| {
             let comp = l.s.m.i8(comp);
             let b = l.s.op(done, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, comp]);
@@ -577,7 +578,7 @@ impl<'a> Lower<'a> {
             near,
             material,
             clear,
-            zero,
+            pick(self, object_part),
         ];
         let outside = [zero, extent_bits, zero, zero, zero, zero, zero, none_kind, extent_bits, none_material, extent_bits, zero];
         let pairs: Vec<(V, V)> = inside.into_iter().zip(outside).collect();
