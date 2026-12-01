@@ -812,3 +812,24 @@ fn a_spliced_trace_over_a_descriptor_from_a_table_translates() {
         }
     }
 }
+
+#[test]
+fn the_near_and_far_walks_and_their_followers_validate() {
+    // (#127, probes) Modes 6 (near walk) and 7 (far walk), each followed by modes 4, 5 and 4 with
+    // glc (the third page: 0x1000 and 0x800 distances, the transparent identity).
+    for walk in [6u32, 7] {
+        let mut words = program(true, Descriptor::Table);
+        let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+        let test: Vec<u32> = words[at..at + 5].to_vec();
+        words[at] = 0xF19C_8F07 | walk << 3;
+        let mut after = Vec::new();
+        for (mode, glc) in [(4u32, 0u32), (5, 0), (4, 1 << 13)] {
+            let mut t = test.clone();
+            t[0] = 0xF19C_8F07 | mode << 3 | glc;
+            after.extend(t);
+        }
+        words.splice(at + 5..at + 5, after);
+        let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    }
+}

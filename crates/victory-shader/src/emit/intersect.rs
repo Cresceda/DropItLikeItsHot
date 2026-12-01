@@ -78,6 +78,7 @@ impl<'a> Lower<'a> {
             lwe,
             unorm,
             dim,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -130,7 +131,7 @@ impl<'a> Lower<'a> {
                     let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
                     ptr.push(self.i32_of(v)?);
                 }
-                return self.bvh_spliced_material(inst, dst, &f, (ptr[0], ptr[1]), guard, *dim);
+                return self.bvh_spliced_material(inst, dst, &f, (ptr[0], ptr[1]), guard, *dim, cache.glc);
             }
             return self.bvh_spliced_trace(inst, dst, &f, guard, *dim);
         }
@@ -408,27 +409,40 @@ impl<'a> Lower<'a> {
     }
 
     /// (#127, `VICTORY_DXR_SPLICE`) A spliced closest-hit walk with the title's material rules
-    /// (mode 3; its node test's pointer operands are the title's material table's buffer
-    /// descriptor words 0 and 1: base, and high base bits with the stride above them), then the
-    /// markers after it (modes 4, 5) give what it left. Every triangle is a candidate:
-    /// - its node's +48 word (the triangle buffer) has bit 0: opaque, committed;
-    /// - else its object (instance contribution + word >> 8) is looked up in the table:
-    ///   flags 0x1800 ignored; a class of 0x3C000: its distance kept if nearest (transparent);
-    ///   bit 9: its distance and material (word & 0x3FF) kept if nearest; else committed.
+    /// (its node test's pointer operands are the title's material table's buffer descriptor
+    /// words 0 and 1: base, and high base bits with the stride above them), then the markers
+    /// after it give what it left. Every triangle is a candidate: its node's +48 word (the
+    /// triangle buffer) with bit 0 is opaque and committed; else its object (instance
+    /// contribution + word >> 8) is looked up in the table, and the walk's rules decide:
+    /// - mode 3 (the screen probes' first walk): flags 0x1800 ignored; a class of 0x3C000 keeps
+    ///   its distance if nearest (transparent); bit 9 keeps its distance and material
+    ///   (word & 0x3FF) if nearest; the rest commit;
+    /// - mode 6 (their near walk): 0x1000 keeps the nearest distance; 0x800 its distance and
+    ///   material + 1 if nearest; a 0x3C000 class sets the identity's bit 31 if 0x20000, and if
+    ///   nearest keeps its distance and, without 0x20000, its identity (object index, 0x4000,
+    ///   primitive index << 15); bit 9 as in mode 3; the rest commit;
+    /// - mode 7 (their far walk): 0x1000 and 0x800 as in mode 6; a 0x3C000 class keeps the
+    ///   nearest distance; bit 9 neither commits nor is kept; the rest commit.
     ///
-    /// Mode 3: hit, distance (the extent for none), object index, instance index. Mode 4:
-    /// primitive index, barycentrics, hit kind (0xFE front, 0xFF back). Mode 5: the nearest
-    /// bit-9 distance (the extent for none), its material (31 for none), the nearest
-    /// transparent distance (the extent for none), the hit triangle's node word at byte 48
-    /// shifted down 8 (0 for none).
+    /// The walk gives hit, distance (the extent for none), object index, instance index. Mode 4
+    /// after it: primitive index, barycentrics, hit kind (0xFE front, 0xFF back); with `glc`:
+    /// nearest 0x1000 distance, nearest 0x800 distance, its material + 1, the transparent
+    /// identity. Mode 5: nearest bit-9 distance, its material (31 for none), nearest transparent
+    /// distance, the hit triangle's node word at byte 48 shifted down 8. Distances kept are the
+    /// extent for none, the others 0.
     // shortcut: the instance's opacity override bits (the title's walk reads them beside the
     // triangle's bit 0) are not known to the host's top level: the triangle's bit decides.
-    fn bvh_spliced_material(&mut self, inst: &Inst, dst: u8, f: &[V], table: (V, V), guard: Option<V>, mode: u8) -> Result<(), Why> {
-        if mode != 3 {
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_spliced_material(&mut self, inst: &Inst, dst: u8, f: &[V], table: (V, V), guard: Option<V>, mode: u8, glc: bool) -> Result<(), Why> {
+        if mode == 4 || mode == 5 {
             let Some(more) = self.spliced_more else {
-                return Err("a spliced trace's mode 4 or 5 without a mode 3 before it");
+                return Err("a spliced trace's mode 4 or 5 without a walk before it");
             };
-            let at = if mode == 4 { 0 } else { 4 };
+            let at = match (mode, glc) {
+                (4, false) => 0,
+                (5, _) => 4,
+                _ => 8,
+            };
             for k in 0..4 {
                 self.write(inst, Reg::V(dst + k as u8), more[at + k], guard);
             }
@@ -458,10 +472,16 @@ impl<'a> Lower<'a> {
         let head = self.spliced_start(query, [zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
         let c = self.spliced_from.take().unwrap_or(c);
         let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
-        // Carried round the loop: nearest bit-9 distance, its material, nearest transparent distance.
+        // Carried round the loop: nearest bit-9 distance and its material, nearest transparent
+        // distance, nearest 0x1000 distance, nearest 0x800 distance and its material + 1, the
+        // transparent identity.
         let near = self.s.m.phi(head, f32t);
         let material = self.s.m.phi(head, i32t);
         let clear = self.s.m.phi(head, f32t);
+        let k1000 = self.s.m.phi(head, f32t);
+        let k800 = self.s.m.phi(head, f32t);
+        let k800_mat = self.s.m.phi(head, i32t);
+        let packed = self.s.m.phi(head, i32t);
         let more = self.s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
         self.s.m.terminate(head, Term::CondBr(more, body, done));
         self.cur = body;
@@ -477,10 +497,10 @@ impl<'a> Lower<'a> {
         let k3 = k(self, 3);
         let byte = self.s.m.bin(body, Bin::Shl, at, k3);
         let res = self.s.t.res_ret;
-        let (iu, one_word, align) = (self.s.m.undef(i32t), self.s.m.i8(1), k(self, 4));
-        let word = self.s.op(body, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, one_word, align]);
-        let word = self.s.m.extract(body, word, 0);
-        let word = self.as_int(word);
+        let (iu, one_word, both, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i8(3), k(self, 4));
+        let pair = self.s.op(body, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, both, align]);
+        let (word, cand_prim) = (self.s.m.extract(body, pair, 0), self.s.m.extract(body, pair, 1));
+        let (word, cand_prim) = (self.as_int(word), self.as_int(cand_prim));
         let k8 = k(self, 8);
         let object = self.s.m.bin(body, Bin::LShr, word, k8);
         let contribution = self.s.m.bin(body, Bin::And, contribution, low24);
@@ -503,32 +523,79 @@ impl<'a> Lower<'a> {
             l.s.m.cmp(read, pred::NE, x, zero)
         };
         let t_ = self.s.m.bool(true);
-        let opaque = test(self, word, 1);
-        let ignored = test(self, entry, 0x1800);
-        let transparent = test(self, entry, 0x3C000);
-        let bit9 = test(self, entry, 0x200);
+        let f_ = self.s.m.bool(false);
         let not = |l: &mut Self, v: V| l.s.m.bin(read, Bin::Xor, v, t_);
         let and = |l: &mut Self, a: V, b: V| l.s.m.bin(read, Bin::And, a, b);
         let or = |l: &mut Self, a: V, b: V| l.s.m.bin(read, Bin::Or, a, b);
+        let opaque = test(self, word, 1);
         let shaded = not(self, opaque);
-        let kept = not(self, ignored);
-        let kept = and(self, shaded, kept);
-        let is_clear = and(self, kept, transparent);
-        let not_clear = not(self, transparent);
-        let rest = and(self, kept, not_clear);
-        let is_bit9 = and(self, rest, bit9);
-        let not_bit9 = not(self, bit9);
-        let solid = and(self, rest, not_bit9);
+        let classed = test(self, entry, 0x3C000);
+        let bit9 = test(self, entry, 0x200);
+        let (has_1000, has_800) = (test(self, entry, 0x1000), test(self, entry, 0x800));
+        // Each class of a candidate that is not opaque, by the walk's rules.
+        let (is_1000, is_800, rest) = if mode == 3 {
+            let either = or(self, has_1000, has_800);
+            let kept = not(self, either);
+            (f_, f_, and(self, shaded, kept))
+        } else {
+            let is_1000 = and(self, shaded, has_1000);
+            let no_1000 = not(self, has_1000);
+            let after = and(self, shaded, no_1000);
+            let is_800 = and(self, after, has_800);
+            let no_800 = not(self, has_800);
+            (is_1000, is_800, and(self, after, no_800))
+        };
+        let is_clear = and(self, rest, classed);
+        let unclassed = not(self, classed);
+        let plain = and(self, rest, unclassed);
+        let is_bit9 = and(self, plain, bit9);
+        let no_bit9 = not(self, bit9);
+        let solid = and(self, plain, no_bit9);
         let commit = or(self, opaque, solid);
+        let k3ff = k(self, 0x3FF);
+        let mat = self.s.m.bin(read, Bin::And, word, k3ff);
+        // Nearest transparent distance.
         let nearer_clear = self.s.m.cmp(read, pred::OLT, t, clear);
         let take_clear = and(self, is_clear, nearer_clear);
         let clear2 = self.s.m.select(read, take_clear, t, clear);
+        // Nearest bit-9 distance and material (not in the far walk).
         let nearer = self.s.m.cmp(read, pred::OLT, t, near);
         let take_near = and(self, is_bit9, nearer);
+        let take_near = if mode == 7 { f_ } else { take_near };
         let near2 = self.s.m.select(read, take_near, t, near);
-        let k3ff = k(self, 0x3FF);
-        let mat = self.s.m.bin(read, Bin::And, word, k3ff);
         let material2 = self.s.m.select(read, take_near, mat, material);
+        // Nearest 0x1000 distance; nearest 0x800 distance and material + 1.
+        let nearer_1000 = self.s.m.cmp(read, pred::OLT, t, k1000);
+        let take_1000 = and(self, is_1000, nearer_1000);
+        let k1000_2 = self.s.m.select(read, take_1000, t, k1000);
+        let nearer_800 = self.s.m.cmp(read, pred::OLT, t, k800);
+        let take_800 = and(self, is_800, nearer_800);
+        let k800_2 = self.s.m.select(read, take_800, t, k800);
+        let one = k(self, 1);
+        let mat1 = self.s.m.bin(read, Bin::Add, mat, one);
+        let k800_mat2 = self.s.m.select(read, take_800, mat1, k800_mat);
+        // The transparent identity (near walk only): bit 31 of any 0x20000 class, and the nearest
+        // one's without 0x20000.
+        let packed2 = if mode == 6 {
+            let k20000 = k(self, 0x20000);
+            let flag = self.s.m.bin(read, Bin::And, entry, k20000);
+            let k14 = k(self, 14);
+            let sticky = self.s.m.bin(read, Bin::Shl, flag, k14);
+            let sticky = self.s.m.bin(read, Bin::Or, packed, sticky);
+            let sticky = self.s.m.select(read, is_clear, sticky, packed);
+            let plain_clear = self.s.m.cmp(read, pred::EQ, flag, zero);
+            let renamed = and(self, take_clear, plain_clear);
+            let (k31, k15, kprim, k4000) = (k(self, 0x8000_0000), k(self, 15), k(self, 0x7FFF_8000), k(self, 0x4000));
+            let top = self.s.m.bin(read, Bin::And, sticky, k31);
+            let p = self.s.m.bin(read, Bin::Shl, cand_prim, k15);
+            let p = self.s.m.bin(read, Bin::And, p, kprim);
+            let id = self.s.m.bin(read, Bin::Or, top, object);
+            let id = self.s.m.bin(read, Bin::Or, id, p);
+            let id = self.s.m.bin(read, Bin::Or, id, k4000);
+            self.s.m.select(read, renamed, id, sticky)
+        } else {
+            packed
+        };
         let (committing, latch) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(read, Term::CondBr(commit, committing, latch));
         self.s.op(committing, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
@@ -537,10 +604,13 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(near, vec![(extent, c), (near2, latch)]);
         self.s.m.set_phi(material, vec![(none_material, c), (material2, latch)]);
         self.s.m.set_phi(clear, vec![(extent, c), (clear2, latch)]);
+        self.s.m.set_phi(k1000, vec![(extent, c), (k1000_2, latch)]);
+        self.s.m.set_phi(k800, vec![(extent, c), (k800_2, latch)]);
+        self.s.m.set_phi(k800_mat, vec![(zero, c), (k800_mat2, latch)]);
+        self.s.m.set_phi(packed, vec![(zero, c), (packed2, latch)]);
         self.cur = done;
         // The committed hit.
         let status = scalar(self, done, 184);
-        let one = k(self, 1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         let answer = self.s.m.select(done, hit, one, zero);
         let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query]);
@@ -554,7 +624,6 @@ impl<'a> Lower<'a> {
         let at = self.s.m.bin(done, Bin::Add, first, prim);
         let at = self.tris_index(done, at, Some(hit));
         let byte = self.s.m.bin(done, Bin::Shl, at, k3);
-        let both = self.s.m.i8(3);
         let pair = self.s.op(done, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, both, align]);
         let (word, title_prim) = (self.s.m.extract(done, pair, 0), self.s.m.extract(done, pair, 1));
         let (word, title_prim) = (self.as_int(word), self.as_int(title_prim));
@@ -573,6 +642,8 @@ impl<'a> Lower<'a> {
         let pick = |l: &mut Self, v: V| l.s.m.select(done, hit, v, zero);
         let near = self.as_int(near);
         let clear = self.as_int(clear);
+        let k1000 = self.as_int(k1000);
+        let k800 = self.as_int(k800);
         let inside = [
             answer,
             t,
@@ -586,8 +657,29 @@ impl<'a> Lower<'a> {
             material,
             clear,
             pick(self, object_part),
+            k1000,
+            k800,
+            k800_mat,
+            packed,
         ];
-        let outside = [zero, extent_bits, zero, zero, zero, zero, zero, none_kind, extent_bits, none_material, extent_bits, zero];
+        let outside = [
+            zero,
+            extent_bits,
+            zero,
+            zero,
+            zero,
+            zero,
+            zero,
+            none_kind,
+            extent_bits,
+            none_material,
+            extent_bits,
+            zero,
+            extent_bits,
+            extent_bits,
+            zero,
+            zero,
+        ];
         let pairs: Vec<(V, V)> = inside.into_iter().zip(outside).collect();
         let results = self.end_guarded(gate, &pairs);
         for (k, &r) in results[..4].iter().enumerate() {

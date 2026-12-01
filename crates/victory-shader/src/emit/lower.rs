@@ -540,7 +540,7 @@ struct Lower<'a> {
     /// (#127) What a spliced trace in mode 3 left for the markers after it (modes 4 and 5):
     /// primitive index, barycentrics, hit kind; nearest "bit 9" distance, its material, nearest
     /// transparent distance, 0.
-    spliced_more: Option<[V; 8]>,
+    spliced_more: Option<[V; 12]>,
     /// (#127) The title top level's descriptor base a spliced trace was over (set by the node
     /// test, taken by [`Self::spliced_start`]), and the block its traces left from.
     spliced_base: Option<(V, V)>,
