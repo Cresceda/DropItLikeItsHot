@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(spares_of(m(14 * GB), true, false), SPARE);
         // By headroom: half the room under 85 %, in blocks, within the bounds.
         let near = spares_of(m(13 * GB), true, true);
-        assert!(near >= SPARE && near < SPARE_KEPT, "{near}");
+        assert!((SPARE..SPARE_KEPT).contains(&near), "{near}");
         assert_eq!(spares_of(m(14 * GB), true, true), SPARE);
         assert!(spares_of(m(GB), true, true) <= SPARE_KEPT);
     }

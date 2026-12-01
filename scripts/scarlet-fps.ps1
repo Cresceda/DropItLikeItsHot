@@ -6,6 +6,10 @@ param(
     [int]$CardWindowsMB = 512,
     [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
     [switch]$NoThin,
+    # (Kryogenik 7c, after Whiplash NVIDIA) The stutter set, on by default: idle sweep wrap, out-of-memory
+    # texture retry, async pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal
+    # priority, a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
+    [switch]$NoWhip,
     [switch]$NoWcBar,
     [switch]$NoTiled,
     [switch]$Tiled,
@@ -285,6 +289,17 @@ if ($LowRam) {
     foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
     # (Windows on the card stay when the card's memory sized them: 12 GB or more, see above.)
     if (-not $PSBoundParameters.ContainsKey('CardWindowsMB') -and $cardMB -lt 12000) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
+}
+if (-not $NoWhip) {
+    # Kryogenik's same-session A/B: frame-time jumps over 30 ms 38 -> 19 a minute, long frames 63 -> 24.
+    $set.VICTORY_SWEEP_WRAP = '1'
+    $set.VICTORY_TEXTURE_RETRY = '1'
+    $set.VICTORY_ASYNC_PSO_SAVE = '1'
+    $set.VICTORY_TABLED_REREAD = '1'
+    $set.VICTORY_SPARES_BY_HEADROOM = '1'
+    $set.VICTORY_HELPER_PRIORITY = '0'
+    $set.VICTORY_TEXTURE_STAGE_MS = '16'
+    $set.VICTORY_STAGING_SPARE_BLOCKS = '8'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
