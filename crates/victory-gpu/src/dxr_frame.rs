@@ -20,22 +20,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Root: t0-t7 the title's descriptions page by page (each 64 KiB page's start in the host copy
-/// holding it), t8 the table of built bottom levels (title address, host address: 4 words each,
-/// sorted by title address), u0 the host's descriptions, b0 (count, byte of the first
-/// description in the first page, entries in t8).
+/// Root: u0-u7 the title's descriptions page by page (each 64 KiB page's start in the host copy
+/// holding it; unordered-access views, as the title's shaders use those copies: a read view
+/// would promote a copy in the common state to a read state for the rest of the list, and the
+/// title's later writes to it, its skinning's in run D27, would go wrong), t0 the table of
+/// built bottom levels (title address, host address: 4 words each, sorted by title address), u8
+/// the host's descriptions, b0 (count, byte of the first description in the first page,
+/// entries in t0).
 const SOURCE: &str = r#"
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), RootConstants(num32BitConstants=3, b0)"
-ByteAddressBuffer p0 : register(t0);
-ByteAddressBuffer p1 : register(t1);
-ByteAddressBuffer p2 : register(t2);
-ByteAddressBuffer p3 : register(t3);
-ByteAddressBuffer p4 : register(t4);
-ByteAddressBuffer p5 : register(t5);
-ByteAddressBuffer p6 : register(t6);
-ByteAddressBuffer p7 : register(t7);
-ByteAddressBuffer built : register(t8);
-RWByteAddressBuffer host : register(u0);
+#define RS "UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), SRV(t0), UAV(u8), RootConstants(num32BitConstants=3, b0)"
+RWByteAddressBuffer p0 : register(u0);
+RWByteAddressBuffer p1 : register(u1);
+RWByteAddressBuffer p2 : register(u2);
+RWByteAddressBuffer p3 : register(u3);
+RWByteAddressBuffer p4 : register(u4);
+RWByteAddressBuffer p5 : register(u5);
+RWByteAddressBuffer p6 : register(u6);
+RWByteAddressBuffer p7 : register(u7);
+ByteAddressBuffer built : register(t0);
+RWByteAddressBuffer host : register(u8);
 cbuffer C : register(b0) { uint count; uint first; uint entries; };
 // 16 bytes at byte `at` of the title's descriptions: page at >> 16 (each page's own view).
 uint4 title(uint at) {
@@ -251,7 +254,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -
 
 impl Frame {
     /// Records the kernel over `count` title descriptions from byte `first` of the first of
-    /// `pages` (GPU addresses where each 64 KiB page starts, readable as shader resources) with
+    /// `pages` (GPU addresses where each 64 KiB page starts, in unordered-access state) with
     /// the table of `entries` at `table`, then the build into the ring's next slot: its top
     /// level's address.
     ///
@@ -268,7 +271,7 @@ impl Frame {
             list4.SetComputeRootSignature(&self.root);
             list4.SetPipelineState(&self.pso);
             for k in 0..PAGES {
-                list4.SetComputeRootShaderResourceView(k as u32, pages.get(k).or(pages.first()).copied().unwrap_or(table));
+                list4.SetComputeRootUnorderedAccessView(k as u32, pages.get(k).or(pages.first()).copied().unwrap_or(descs_at));
             }
             list4.SetComputeRootShaderResourceView(PAGES as u32, table);
             list4.SetComputeRootUnorderedAccessView(PAGES as u32 + 1, descs_at);
@@ -343,7 +346,7 @@ mod tests {
             let staging = upload(&device, &words).unwrap();
             let title = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 2 * 65536, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
             list.CopyResource(&title, &staging);
-            list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             list.ResourceBarrier(&[uav(&blas.result)]);
             let at = title.GetGPUVirtualAddress();
             let tlas = frame.record_with(&list, &[at, at + 65536], 65536 - 64, 2, table.GetGPUVirtualAddress(), 1);
