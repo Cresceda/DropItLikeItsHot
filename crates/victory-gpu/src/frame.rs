@@ -159,6 +159,15 @@ fn hold_at_first_world_frame() {
     );
 }
 
+/// (`VICTORY_LOAD_UNPACED=1`, after UranusT's `URANUST_LOAD_UNPACED`, GPL-3.0; off by default)
+/// Until the gameplay clock starts ([`gameplay_ms`]: boot, logos, menus, loading screens) the
+/// title's frame waits end at once, so those frames are not held to its interval. UranusT
+/// booted cleanly with it; its load-time gain was inside the boot-to-boot spread there.
+fn load_unpaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOAD_UNPACED").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// When the first frame of 500 draws or more was presented: the gameplay clock's zero
 /// ([`gameplay_ms`]).
 static GAMEPLAY_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -255,7 +264,15 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
+    // (`VICTORY_LOAD_UNPACED=1`) Before the world: no wait, and no tick taken, so pacing goes
+    // on from the clock when the world shows.
+    let unpaced = load_unpaced() && gameplay_ms().is_none();
+    if unpaced {
+        wait = Duration::ZERO;
+    }
+    let hr = if unpaced {
+        S_OK
+    } else if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
     } else {
