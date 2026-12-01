@@ -200,6 +200,42 @@ fn pieces<T>(address: u64, len: u64, locate: impl Fn(u64) -> Option<(T, u64, u64
     out
 }
 
+/// (#127, probe) How far before an instance's node a header is looked for: an instance can
+/// name an inner node of a structure (its address ends `..700`, no header there), whose
+/// header lies before it.
+const BACK: u64 = 64 << 10;
+
+/// (#127, probe) What is found before the node at byte `node` of `bytes` (copied from title
+/// address `start`): the nearest header (256-byte aligned, version 1 or 6, bottom-level mark)
+/// within [`BACK`], and the triangles listed from the node as a root of each kind under it.
+fn probe_report(start: u64, node: u64, bytes: &[u8]) -> String {
+    let hex = |w: &[u32; 28]| w.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ");
+    let at_node = words(bytes, node).map(|w| hex(&w)).unwrap_or_default();
+    for back in (0..=node.min(BACK)).step_by(256) {
+        let at = node - back;
+        let Some(h) = words(bytes, at) else { continue };
+        let (version, marks) = (h[0] & 0xFFFF, h[0] >> 16);
+        if (version == 1 || version == 6) && marks & 0x8000 != 0 {
+            let base = start + at;
+            let counts: Vec<String> = [5u32, 4, 0, 1, 2, 3]
+                .iter()
+                .map(|&k| {
+                    let root = ((back >> 6) << 3) as u32 | k;
+                    let l = triangle_list(base, root, NODES, |a| words(bytes, a.wrapping_sub(start)));
+                    format!("{k}:{}{}", l.vertices.len(), if l.truncated { "+" } else { "" })
+                })
+                .collect();
+            return format!(
+                "probe node {:#x}: header {back} bytes before at {base:#x} ({}), triangles from the node by kind {}; node: {at_node}",
+                start + node,
+                hex(&h),
+                counts.join(" ")
+            );
+        }
+    }
+    format!("probe node {:#x}: no header within {} KiB before; node: {at_node}", start + node, BACK >> 10)
+}
+
 /// The first 28 dwords at byte `at` of `bytes`, if all are there.
 fn words(bytes: &[u8], at: u64) -> Option<[u32; 28]> {
     let at = usize::try_from(at).ok()?;
@@ -283,6 +319,10 @@ pub(crate) struct Mirror {
     dumps: Vec<String>,
     /// The last top level built from: its instances, and those with a built bottom level.
     top_from: (u64, u64),
+    /// (#127, probe) Nodes an instance named with no header there, to be copied from the
+    /// card with [`BACK`] bytes before them; the starts of those copies asked for.
+    probes: Vec<(u64, Option<u64>)>,
+    probe_starts: std::collections::HashSet<u64>,
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -442,6 +482,13 @@ impl Mirror {
         // Those whose copy failed are not tried again.
         self.card_unreadable += std::mem::take(&mut builder.lost);
         for (address, bytes) in fetched {
+            // (#127, probe) A node copied with what lies before it.
+            if self.probe_starts.remove(&address) {
+                if self.dumps.iter().filter(|d| d.starts_with("probe")).count() < 4 {
+                    self.dumps.push(probe_report(address, BACK, &bytes));
+                }
+                continue;
+            }
             match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
                 Some(l) => {
                     self.card_listed += 1;
@@ -462,8 +509,18 @@ impl Mirror {
                         && let Some(h) = words(&bytes, 0)
                     {
                         *self.versions.entry(h[0]).or_default() += 1;
-                        if self.dumps.iter().filter(|d| d.starts_with("other")).count() < 2 {
-                            self.dumps.push(format!("other {address:#x}: {}", h.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
+                        if h[0] >> 16 & 0x8000 == 0 {
+                            // No bottom-level mark: a node, its header before it (probed).
+                            if self.probes.len() < 8 && !self.probes.iter().any(|p| p.0 == address) {
+                                self.probes.push((address, None));
+                            }
+                        } else if self.dumps.iter().filter(|d| d.starts_with("other")).count() < 4 {
+                            // Another header version: twice the words, for its layout.
+                            let more = words(&bytes, 112).map(|w| w.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                            self.dumps.push(format!(
+                                "other {address:#x}: {} | {more}",
+                                h.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")
+                            ));
                         }
                     }
                 }
@@ -488,6 +545,21 @@ impl Mirror {
             } else {
                 bytes += p.iter().map(|p| p.2).sum::<u64>();
                 fetch.push((*address, p));
+            }
+            false
+        });
+        // (#127, probe) The nodes with what lies before them, once their writers have finished.
+        let probe_starts = &mut self.probe_starts;
+        self.probes.retain_mut(|(node, due)| {
+            if *due.get_or_insert(mark) > finished || bytes >= FETCH {
+                return true;
+            }
+            let start = node.saturating_sub(BACK);
+            let p = pieces(start, BACK + SPAN, &locate);
+            if !p.is_empty() {
+                bytes += p.iter().map(|p| p.2).sum::<u64>();
+                fetch.push((start, p));
+                probe_starts.insert(start);
             }
             false
         });
