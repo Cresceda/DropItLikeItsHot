@@ -179,7 +179,38 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// (`VICTORY_SEND_WARM_MB=<n>`, after vesper's warm `SEND_OWN` slab, monte-alt/vesper 04e1a70,
+/// GPL-3.0; default 0, off) The first submission that sends makes one buffer of n MiB (at most
+/// 512) and puts it with the spares, so that sends of up to that much later find memory
+/// instead of making an upload buffer on the submitting thread then (vesper: one such
+/// stall 862.9 ms, 2.1 ms with the slab). The first send happens while the title boots.
+fn send_warm() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SEND_WARM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(512);
+        if mb > 0 {
+            tracing::info!(mb, "send buffers: one of {mb} MiB made at the first send (VICTORY_SEND_WARM_MB)");
+        }
+        mb
+    }) << 20
+}
+
+/// Makes the [`send_warm`] buffer once.
+fn warm(host: &Host) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    let size = send_warm();
+    if size == 0 {
+        return;
+    }
+    DONE.call_once(|| {
+        if let Some(m) = made(host, size) {
+            SPARE.lock().unwrap_or_else(|e| e.into_inner()).push(m);
+        }
+    });
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    warm(host);
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
@@ -189,7 +220,11 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    made(host, size.max(8 << 20).next_power_of_two())
+}
+
+/// A send buffer of `size` bytes, made now.
+fn made(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,

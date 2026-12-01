@@ -170,6 +170,9 @@ $set = [ordered]@{
     # the upscaler's 24 MB network is made, which then runs from PC memory (UranusT: 31-41 ms a pass on an RTX 3060
     # against 0.2-0.9). 256 MB past the cap for buffers of 16 MiB or more; the budget rule still holds.
     VICTORY_CARD_BIG_ROOM        = '256'
+    # One 128 MiB send buffer made at the first send (boot), so bursts in the world reuse it instead of making an
+    # upload buffer on the submitting thread (vesper: an 863 ms stall became 2 ms).
+    VICTORY_SEND_WARM_MB         = '128'
     # Windows of title memory cut on a 1 MiB grid instead of 4 MiB, longer tails taking over shorter ones, and
     # windows wholly inside a live one let go: RTX 5080, Series X native 1440p, cell: windows 3,548 -> 2,906 MB,
     # card memory in use 12,050 -> 11,427 MB, 35.3-36.7 fps (32.1-35.9 with 4 MiB).
