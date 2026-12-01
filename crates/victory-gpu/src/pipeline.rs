@@ -926,6 +926,8 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 pub(crate) mod library;
+/// Static samplers in one order in every process (`VICTORY_SAMPLERS_FIXED`).
+mod samplers;
 #[cfg(windows)]
 mod make;
 
