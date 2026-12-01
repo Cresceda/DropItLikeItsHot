@@ -152,6 +152,15 @@ pub fn commit(at: usize, len: usize) {
     }
 }
 
+/// Whether `address` lies in memory committed on touch whose block is committed.
+fn committed_lazy(address: usize) -> bool {
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    lazy.iter().find(|l| (l.start..l.end).contains(&address)).is_some_and(|l| {
+        let (w, bit) = l.bit(l.start + (address - l.start) / BLOCK * BLOCK);
+        l.committed[w] & bit != 0
+    })
+}
+
 /// For the memory line: bytes reserved to be committed on touch, bytes
 /// committed by faults and by writes, faults.
 pub fn stats() -> [u64; 4] {
@@ -184,6 +193,11 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         STATS[3].fetch_add(1, Relaxed);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    // Two threads touched the same block at once: the other's fault
+    // committed it between this fault and this look. The access runs again.
+    if committed_lazy(address) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -206,6 +220,9 @@ mod tests {
         // SAFETY: as above, committed now.
         assert_eq!(unsafe { ((at + 3 * BLOCK + 100) as *const u8).read_volatile() }, 7);
         assert_eq!(stats()[1] - before[1], BLOCK as u64);
+        // A second fault on a block already committed (two threads at once) is the lazy memory's.
+        assert!(committed_lazy(at + 3 * BLOCK + 5000));
+        assert!(!committed_lazy(at + 4 * BLOCK));
         // A write of ours over blocks 5 and 6 commits both first.
         commit_blocks(at + 5 * BLOCK + 10, BLOCK, 2);
         assert_eq!(stats()[2] - before[2], 2 * BLOCK as u64);
