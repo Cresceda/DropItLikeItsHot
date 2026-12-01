@@ -4532,6 +4532,16 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // (#127, `VICTORY_DXR_SPLICE`) Before a spliced program's first dispatch of a frame: the
+        // maps from instance index to the title's leaf node of the frame's top levels (built by
+        // now); then the title's root signature and pipeline are set again.
+        if victory_shader::native::dxr_splice_on()
+            && p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_DXR_TLAS))
+            && crate::dxr_leaves::record(&list.list)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         if self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return;
@@ -5313,7 +5323,10 @@ impl State {
         let (Some(&b0), Some(&b1), Some(&lo), Some(&hi), Some(&count)) = (c.first(), c.get(1), c.get(2), c.get(3), c.get(6)) else {
             return false;
         };
-        crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count)
+        // (Its view 0: where its leaves start; dword 7 their budget, split instances included.)
+        let leaves = self.compute.iter().find_map(|r| if let Root::View(a) = r { Some(*a) } else { None }).unwrap_or(0);
+        let budget = c.get(7).copied().unwrap_or(count);
+        crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count, leaves, budget)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

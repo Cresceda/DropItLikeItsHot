@@ -98,6 +98,7 @@ mod dxr;
 mod dxr_build;
 #[cfg(windows)]
 mod dxr_frame;
+mod dxr_leaves;
 #[cfg(windows)]
 #[allow(dead_code)] // (#127 DXR-3) nothing dispatches the kernel from the game path yet
 mod dxr_trace;

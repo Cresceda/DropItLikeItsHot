@@ -246,10 +246,10 @@ fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RE
 }
 
 /// After the title's top-level step over `count` descriptions at title address `descs` (into the
-/// title top level at `base`),
+/// title top level at `base`, its leaves from `leaves`, at most `budget`),
 /// recorded in `list`: the host's top level of the same descriptions. Whether it recorded
 /// anything (the caller then sets its own root signature and pipeline again).
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, count: u32) -> bool {
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, count: u32, leaves: u64, budget: u32) -> bool {
     if count < SMALLEST {
         return false;
     }
@@ -281,8 +281,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, co
     let Ok(first) = u32::try_from(first) else { return false };
     // SAFETY: the copy and the table outlive the run (the table's old buffers wait out the
     // builder's grace).
-    let tlas = unsafe { f.record_with(&list4, &pages, first, count, table.GetGPUVirtualAddress(), entries) };
+    let (tlas, host_descs) = unsafe { f.record_with(&list4, &pages, first, count, table.GetGPUVirtualAddress(), entries) };
     paired(base, tlas, count);
+    crate::dxr_leaves::noted(base, leaves, budget, host_descs, count);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -291,12 +292,12 @@ impl Frame {
     /// Records the kernel over `count` title descriptions from byte `first` of the first of
     /// `pages` (GPU addresses where each 64 KiB page starts, in unordered-access state) with
     /// the table of `entries` at `table`, then the build into the ring's next slot: its top
-    /// level's address.
+    /// level's address and its descriptions'.
     ///
     /// # Safety
     /// An open list; the pages and `table` stay alive until the list has run (the ring is reused
     /// [`RING`] builds later).
-    unsafe fn record_with(&mut self, list4: &ID3D12GraphicsCommandList4, pages: &[u64], first: u32, count: u32, table: u64, entries: u32) -> u64 {
+    unsafe fn record_with(&mut self, list4: &ID3D12GraphicsCommandList4, pages: &[u64], first: u32, count: u32, table: u64, entries: u32) -> (u64, u64) {
         let slot = &self.ring[self.next];
         self.next = (self.next + 1) % RING;
         // SAFETY: as the caller promises.
@@ -321,7 +322,7 @@ impl Frame {
             };
             list4.BuildRaytracingAccelerationStructure(&build, None);
             list4.ResourceBarrier(&[uav(&slot.tlas)]);
-            tlas_at
+            (tlas_at, descs_at)
         }
     }
 }
@@ -399,7 +400,7 @@ mod tests {
             list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             list.ResourceBarrier(&[uav(&blas.result)]);
             let at = title.GetGPUVirtualAddress();
-            let tlas = frame.record_with(&list, &[at, at + 65536], 65536 - 64, 2, table.GetGPUVirtualAddress(), 1);
+            let (tlas, _) = frame.record_with(&list, &[at, at + 65536], 65536 - 64, 2, table.GetGPUVirtualAddress(), 1);
             let check = shadows.check(&device, &list, tlas, &rays).unwrap();
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

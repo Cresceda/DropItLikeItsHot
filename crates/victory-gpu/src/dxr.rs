@@ -884,6 +884,12 @@ impl Mirror {
                 "dxr: same-frame top levels since the last line: {made} built on the title's queue; left out: {no_copy} with                  no host copy of the descriptions in one piece, {no_table} before the builder's table, {too_many} too big                  (VICTORY_DXR_SPLICE=1)"
             );
         }
+        let [leaves, indexed, flags] = crate::dxr_leaves::counts();
+        if leaves > 0 {
+            tracing::info!(
+                "dxr: leaf maps since the start: {leaves} leaves read, {indexed} with an index below the instance count, of them                  {flags} whose contribution and flags (+52) are that frame's description's dword 13 (VICTORY_DXR_SPLICE=1)"
+            );
+        }
         let [builds, positions, same] = descs_counts();
         if builds > 0 {
             tracing::info!(
