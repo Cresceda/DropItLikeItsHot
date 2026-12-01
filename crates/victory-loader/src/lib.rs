@@ -26,10 +26,15 @@ pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+/// (Ported from Kryogenik 7g, after Marvisak/VIctory PR #3817 / ToLIManl/VIctory-Hydra 85e7e07) The title's
+/// engine settings (LOD scale, small-object cull, vehicle LOD bias, shadows, volumetrics), each off unless asked.
+pub mod engine;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
+/// Byte-checked, all-or-nothing patches of the title image (for `engine`).
+pub mod site_patch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
