@@ -2238,8 +2238,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
-        // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        // All of every group, unless the dispatch says otherwise. The groups as the host
+        // numbers them, unless a wide dispatch says otherwise (`wide_dispatch`).
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X || kind == victory_shader::emit::USER_WIDE_GROUPS_X {
             return 0;
         }
         // (#127, `VICTORY_DXR_SPLICE`) The title addresses of the frame's two big top levels the
@@ -4603,6 +4604,7 @@ impl State {
                 }
             }
         }
+        let [x, y, z] = self.wide_dispatch(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
         // SAFETY: an open list with everything set.
@@ -4631,6 +4633,31 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, `crate::indirect::splits`) The groups to dispatch for the
+    /// title's `groups`: more than 65,535 along X (the most D3D12 runs in a dimension) and 1
+    /// along Y and Z run as rows of 65,535, the program told the title's count
+    /// (`victory_shader::emit::USER_WIDE_GROUPS_X`) to number them as the title does. Else
+    /// as asked.
+    fn wide_dispatch(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> [u32; 3] {
+        let [x, y, z] = groups;
+        if x <= victory_shader::emit::WIDE_ROW {
+            return groups;
+        }
+        WIDE_DIRECT[0].fetch_add(1, Ordering::Relaxed);
+        let word = compute_word(p, victory_shader::emit::USER_WIDE_GROUPS_X);
+        let (Some((param, word)), [1, 1]) = (word.filter(|_| crate::indirect::splits()), [y, z]) else {
+            return groups;
+        };
+        WIDE_DIRECT[1].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: an open list; the root signature has the word.
+        unsafe { list.list.SetComputeRoot32BitConstant(param, x, word) };
+        // (`VICTORY_BIND_FILTER`) Set outside the record.
+        if let Some(g) = self.given[1].get_mut(param as usize) {
+            *g = GivenRoot::None;
+        }
+        wide_rows(x)
     }
 
     // (Port of trustno1-coder/VIctory-NVIDIA 7c04c61's `ambient`, GPL-3.0: the reflections stand-in's views.)
@@ -6529,7 +6556,8 @@ impl State {
         } else {
             None
         };
-        if batch.is_some() {
+        let batched = batch.is_some();
+        if batched {
             self.window = None;
         }
         // A window of records clamped in one pass (`windows`): for single
@@ -6641,6 +6669,19 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (`VICTORY_WIDE_SPLIT`) The record's wide form, for a program that numbers its groups
+        // as the title does (`crate::indirect::WIDE_AT`): a record of more than 65,535 groups
+        // along X runs as rows of 65,535.
+        let wide = (kind == DISPATCH && max == 1 && (batched || crate::indirect::wide_slot((kind, stride, max))) && crate::indirect::splits())
+            .then(|| {
+                WIDE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+                compute_word(p, victory_shader::emit::USER_WIDE_GROUPS_X)
+            })
+            .flatten()
+            .and_then(|(param, word)| {
+                WIDE_INDIRECT[1].fetch_add(1, Ordering::Relaxed);
+                Some((crate::indirect::wide_signature(&p.root, param, word)?, param))
+            });
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6663,14 +6704,21 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                wide.as_ref().map_or(&signature, |w| &w.0),
                 max,
                 &bounded,
-                at,
+                at + wide.as_ref().map_or(0, |_| u64::from(crate::indirect::WIDE_AT)),
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if let Some((_, param)) = wide {
+            WIDE_INDIRECT[2].fetch_add(1, Ordering::Relaxed);
+            // The signature set the word: the next bind sets it again (`VICTORY_BIND_FILTER`).
+            if let Some(g) = self.given[1].get_mut(param as usize) {
+                *g = GivenRoot::None;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_end();
         #[cfg(feature = "diagnostics")]
@@ -6789,6 +6837,21 @@ mod thread_tests {
     use super::*;
 
     #[test]
+    fn wide_dispatches_run_as_rows_of_65535() {
+        assert_eq!(wide_rows(65_536), [65_535, 2, 1]);
+        assert_eq!(wide_rows(67_440), [65_535, 2, 1]);
+        assert_eq!(wide_rows(131_070), [65_535, 2, 1]);
+        assert_eq!(wide_rows(131_071), [65_535, 3, 1]);
+        assert_eq!(wide_rows(1 << 20), [65_535, 17, 1]);
+        // Every group of the title's once, numbered `x + y * 65,535`, the rest past it.
+        for x in [65_536u32, 67_440, 131_071] {
+            let [w, h, _] = wide_rows(x);
+            assert!(u64::from(w) * u64::from(h) >= u64::from(x));
+            assert!(u64::from(w) * u64::from(h - 1) < u64::from(x), "a whole row past {x}");
+        }
+    }
+
+    #[test]
     fn threads_are_counted_in_the_programs_groups() {
         assert_eq!(dispatch_groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
@@ -6796,6 +6859,20 @@ mod thread_tests {
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
     }
 }
+
+/// The groups that run the title's `x` groups along X (more than 65,535) as rows of 65,535
+/// (`victory_shader::emit::USER_WIDE_GROUPS_X`; the rows' last groups past `x` leave).
+fn wide_rows(x: u32) -> [u32; 3] {
+    let row = victory_shader::emit::WIDE_ROW;
+    [row, x.div_ceil(row), 1]
+}
+
+/// (`VICTORY_WIDE_SPLIT`) Direct dispatches of more than 65,535 groups along X, and those
+/// of them run as rows (`State::wide_dispatch`).
+pub(crate) static WIDE_DIRECT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (`VICTORY_WIDE_SPLIT`) Indirect dispatches of one record with a wide form, those whose
+/// program asks for the title's count, and those that read the wide form.
+pub(crate) static WIDE_INDIRECT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made

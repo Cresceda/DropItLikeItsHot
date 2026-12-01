@@ -29,7 +29,7 @@
 //! garbage records cannot run for seconds either.
 //!
 //! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex instances, 65,535
-//! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
+//! groups per dimension, in x 2^20 ([`widest`], [`split`]), and 2^20 per dispatch, one-dimensional mesh
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
@@ -77,6 +77,7 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+WIDE_RECORD
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -94,6 +95,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+    uint4 wide = uint4(0, 0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
@@ -121,14 +123,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
-        uint3 g = src_args.Load3(src_at);
+        uint3 asked_g = src_args.Load3(src_at);
+        uint3 g = asked_g;
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        wide = wide_record(asked_g, g);
+        cost = (wide.x != 0 ? wide.x : g.x * g.y * g.z) * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -231,10 +235,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else {
         if (over) {
             groups = uint3(0, 0, 0);
+            wide = uint4(0, 0, 0, 0);
         }
         dst_args.Store3(dst_at, groups);
         for (uint off = 12; off < stride; off += 4) {
             dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        }
+        // One dispatch record: its wide form after it (`wide_slot`).
+        if (SPLIT != 0 && kind == 2 && records == 1 && stride <= WIDE_AT) {
+            dst_args.Store4(WIDE_AT, wide);
         }
     }
 }
@@ -284,10 +293,120 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
+/// indirect counts. Other cards stay at 65,535, and run more as rows of 65,535
+/// ([`split`]).
 fn widest(amd: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
     if amd && on { 1 << 20 } else { 65_535 }
+}
+
+/// (`VICTORY_WIDE_SPLIT`, `victory_shader::emit::wide_split`) Whether a dispatch of more
+/// than 65,535 groups along X (the most D3D12 runs in a dimension) runs as rows of
+/// 65,535, each program numbering its groups as the title does
+/// (`victory_shader::emit::USER_WIDE_GROUPS_X`), where it was cut to 65,535: on cards
+/// that do not run it as asked ([`widest`]).
+///
+/// The title's tile lists ask for 67,440 and 47,760 groups at 2560x1440 (the classes of the
+/// picture's 8x4 tiles; [`widest`]): cut to 65,535, the first lost its last 1,905 tiles,
+/// the lowest of the picture, which kept what earlier frames left there (on NVIDIA, a band
+/// at the bottom of the picture at the house's deck).
+fn split(amd: bool) -> bool {
+    victory_shader::emit::wide_split() && widest(amd) == 65_535
+}
+
+/// [`split`] on the host's device, once.
+pub(crate) fn splits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| host().is_some_and(|h| split(amd(&h.device))))
+}
+
+/// The byte offset, from a clamped dispatch record (a batch's slot, [`batch::SLOT`], or
+/// one record clamped alone, [`wide_slot`]), of its wide form ([`split`]): the title's
+/// count along X (0: the record as clamped), then the groups to run: `(65,535,
+/// ceil(x / 65,535), 1)` for a record of more than 65,535 along X and 1 along Y and Z
+/// (and no more than 2^20 in all), else the clamped record. Read through a signature that
+/// sets the count as the program's root constant ([`wide_signature`]).
+pub(crate) const WIDE_AT: u32 = 16;
+
+/// The wide form of a dispatch record ([`WIDE_AT`]): `asked` by the title, `g` as clamped.
+const WIDE_RECORD: &str = r#"
+uint4 wide_record(uint3 asked, uint3 g) {
+    if (SPLIT != 0 && asked.x > 65535u && asked.x <= GROUPS && asked.y == 1u && asked.z == 1u) {
+        return uint4(asked.x, 65535u, (asked.x + 65534u) / 65535u, 1u);
+    }
+    return uint4(0, g);
+}
+"#;
+
+/// Whether one execution of `records` records of `kind` `stride` bytes apart, clamped
+/// alone ([`bound`]), has its wide form at [`WIDE_AT`] ([`split`]).
+pub(crate) fn wide_slot((kind, stride, records): (u32, u32, u32)) -> bool {
+    kind == 2 && records == 1 && stride <= WIDE_AT && splits()
+}
+
+/// The command signature that sets the root constant `word` of root parameter `param` of
+/// `root` and then dispatches, records [`WIDE_AT`] bytes long ([`split`]): made once per
+/// root signature, parameter and word, and kept with the root signature it names.
+pub(crate) fn wide_signature(root: &ID3D12RootSignature, param: u32, word: u32) -> Option<ID3D12CommandSignature> {
+    wide_signature_on(&host()?.device, root, param, word)
+}
+
+/// [`wide_signature`] on `device`.
+fn wide_signature_on(device: &ID3D12Device, root: &ID3D12RootSignature, param: u32, word: u32) -> Option<ID3D12CommandSignature> {
+    type Made = Vec<((usize, u32, u32), ID3D12RootSignature, ID3D12CommandSignature)>;
+    static MADE: std::sync::Mutex<Made> = std::sync::Mutex::new(Vec::new());
+    use windows::core::Interface;
+    let key = (root.as_raw() as usize, param, word);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, s)) = made.iter().find(|m| m.0 == key) {
+        return Some(s.clone());
+    }
+    let arguments = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param,
+                    DestOffsetIn32BitValues: word,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: WIDE_AT,
+        NumArgumentDescs: arguments.len() as u32,
+        pArgumentDescs: arguments.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of two arguments that outlive the call; a live root signature.
+    let result = unsafe { device.CreateCommandSignature(&desc, root, &mut signature) };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, param, word, "wide dispatch signature refused");
+        return None;
+    }
+    let signature = signature?;
+    made.push((key, root.clone(), signature.clone()));
+    Some(signature)
+}
+
+/// (`VICTORY_WIDE_SPLIT`) Says, with the host's other counts, how many dispatches could run
+/// as rows of 65,535 ([`split`]) so far: indirect ones of one record, those whose program
+/// numbers its groups as the title does, and those that read the record's wide form
+/// (whatever its count); direct ones of more than 65,535 groups along X, and those of
+/// them run as rows.
+pub(crate) fn tell_wide() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [direct, rows] = [0, 1].map(|i| crate::draw::WIDE_DIRECT[i].load(Relaxed));
+    let [single, numbered, read] = [0, 1, 2].map(|i| crate::draw::WIDE_INDIRECT[i].load(Relaxed));
+    if splits() || direct > 0 {
+        tracing::info!(
+            "wide dispatches (VICTORY_WIDE_SPLIT={}): indirect {single} of one record, {numbered} of programs that number their groups as the title, {read} read the wide form; direct {direct} of more than 65,535 groups along X, {rows} of them as rows",
+            u8::from(splits())
+        );
+    }
 }
 
 /// Whether `device` is an AMD card's.
@@ -330,7 +449,15 @@ pub(crate) fn mesh_x() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define MESH_X {}\n{source}", widest(amd(device)), rest(), mesh_x());
+    let amd = amd(device);
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define MESH_X {}\n#define SPLIT {}\n#define WIDE_AT {WIDE_AT}u\n{}",
+        widest(amd),
+        rest(),
+        mesh_x(),
+        u32::from(split(amd)),
+        source.replacen("WIDE_RECORD", WIDE_RECORD, 1)
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -424,6 +551,8 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    // Room for the wide form of one dispatch record (`wide_slot`).
+    let bytes = if wide_slot(spec) { bytes.max(u64::from(WIDE_AT) + 16) } else { bytes };
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
@@ -3051,6 +3180,162 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 assert_eq!([word(0), word(1), word(2)], [runs, runs - 1, runs - 1], "asked for {asked}, batched {batched}");
                 let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
                 assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
+            }
+        }
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, [`split`]) Where a card runs no more than 65,535 groups along X,
+    /// a dispatch of more runs as rows of 65,535 read through [`wide_signature`], the program
+    /// told the title's count: every group of the title's runs once under its own number,
+    /// clamped one by one and in a batch. AMD cards, which run them as asked, are not asked.
+    #[test]
+    fn card_runs_wide_dispatches_as_rows() {
+        // The translated program's numbering (`victory_shader::emit::USER_WIDE_GROUPS_X`).
+        const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), UAV(u0)"
+cbuffer Wide : register(b0) { uint asked; };
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 group : SV_GroupID) {
+    uint x = group.x;
+    uint y = group.y;
+    if (asked != 0) {
+        x = group.x + group.y * 65535u;
+        y = 0;
+        if (x >= asked) {
+            return;
+        }
+    }
+    uint was;
+    seen.InterlockedAdd(0, 1, was);
+    seen.InterlockedMax(4, x, was);
+    seen.InterlockedMax(8, y, was);
+    seen.InterlockedAdd(16 + x * 4, 1, was);
+}
+"#;
+        let Some(mut gpu) = WarpHarness::on(false) else {
+            return;
+        };
+        if !split(amd(&gpu.device)) {
+            return;
+        }
+        let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
+        let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
+        let sig = wide_signature_on(&gpu.device, &worker.root, 0, 0).expect("the wide signature");
+        // As asked, then the title's tile lists, then the most a dispatch runs; past it,
+        // garbage: cut to 65,535 as before.
+        for asked in [65_535u32, 65_536, 67_440, 115_200, 1 << 20, (1 << 20) + 1] {
+            let runs = if asked > 1 << 20 { 65_535 } else { asked };
+            for batched in [false, true] {
+                let (src, src_ptr, src_gpu) = gpu.shared_buffer(1024);
+                let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+                let (_table, table_ptr, table_gpu) = gpu.shared_buffer(batch::TABLE);
+                let size = 16 + (4 << 20) + 16;
+                let seen = gpu.default_uav(size);
+                let (back, back_ptr, _) = gpu.shared_buffer(size);
+                let dst = gpu.default_uav(64 << 10);
+                // SAFETY: mapped buffers, which nothing reads yet; an open
+                // list and live buffers.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    for (w, word) in [asked, 1, 1].into_iter().enumerate() {
+                        src_ptr.cast::<u32>().add(w).write_volatile(word);
+                    }
+                    if batched {
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                    } else {
+                        let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                    }
+                    gpu.list.SetComputeRootSignature(&worker.root);
+                    gpu.list.SetPipelineState(&worker.pso);
+                    gpu.list.SetComputeRootUnorderedAccessView(1, seen.GetGPUVirtualAddress());
+                    gpu.list.ExecuteIndirect(&sig, 1, &dst, u64::from(WIDE_AT), None, 0);
+                    gpu.list.ResourceBarrier(&[uav_barrier()]);
+                    gpu.list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
+                }
+                gpu.submit_and_wait();
+                // SAFETY: the list has run; mapped words.
+                let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+                assert_eq!([word(0), word(1), word(2)], [runs, runs - 1, 0], "asked for {asked}, batched {batched}");
+                let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
+                assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
+            }
+        }
+        eprintln!("ran on the hardware device: up to 2^20 groups along X as rows of 65,535, every group once");
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, [`WIDE_AT`]) The wide form a clamp writes after a dispatch record,
+    /// one by one and in a batch: rows of 65,535 and the title's count for a record of more
+    /// than 65,535 along X, 1 along Y and Z and no more than 2^20 groups; else the record as
+    /// clamped with no count. A record past the budget is empty in both forms.
+    #[test]
+    fn warp_writes_the_wide_form_of_dispatch_records() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        if !split(amd(&warp.device)) {
+            return;
+        }
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let (src, src_ptr, src_gpu) = warp.shared_buffer(1024);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(1024);
+        let dst = warp.default_uav(64 << 10);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let cases: [([u32; 3], u32, [u32; 4]); 11] = [
+            ([7, 3, 2], 0, [0, 7, 3, 2]),
+            ([65_535, 1, 1], 0, [0, 65_535, 1, 1]),
+            ([65_536, 1, 1], 0, [65_536, 65_535, 2, 1]),
+            ([67_440, 1, 1], 0, [67_440, 65_535, 2, 1]),
+            ([47_760, 1, 1], 0, [0, 47_760, 1, 1]),
+            ([131_071, 1, 1], 0, [131_071, 65_535, 3, 1]),
+            ([1 << 20, 1, 1], 0, [1 << 20, 65_535, 17, 1]),
+            // Past 2^20, or wide along Y or Z too: clamped as before.
+            ([(1 << 20) + 1, 1, 1], 0, [0, 65_535, 1, 1]),
+            ([67_440, 2, 1], 0, [0, 65_535, 2, 1]),
+            ([u32::MAX, u32::MAX, u32::MAX], 0, [0, 0, 0, 0]),
+            // A list whose budget is spent: empty.
+            ([67_440, 1, 1], 1 << 27, [0, 0, 0, 0]),
+        ];
+        for (asked, spent, want) in cases {
+            for batched in [false, true] {
+                // SAFETY: mapped buffers; nothing runs.
+                unsafe {
+                    std::ptr::write_bytes(budget_ptr, 0, 256);
+                    budget_ptr.cast::<u32>().write_volatile(spent);
+                    for (w, word) in asked.into_iter().enumerate() {
+                        src_ptr.cast::<u32>().add(w).write_volatile(word);
+                    }
+                }
+                if batched {
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                    // SAFETY: the mapped table; the list has not run.
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+                    assert_eq!(table.place(1, 0, 2), Some(0));
+                } else {
+                    let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
+                    assert!(record_clamp_as(&warp.clamp, &warp.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
+                }
+                // SAFETY: an open list; the records are readable as arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, 32);
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                // SAFETY: the list has run; mapped words.
+                let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+                let wide = [word(4), word(5), word(6), word(7)];
+                assert_eq!(wide, want, "asked for {asked:?} (budget spent {spent}), batched {batched}");
+                if want[0] == 0 {
+                    assert_eq!([word(0), word(1), word(2)], [want[1], want[2], want[3]], "the record as clamped, {asked:?}");
+                } else {
+                    assert_eq!([word(0), word(1), word(2)], [65_535, 1, 1], "the record as clamped before, {asked:?}");
+                }
             }
         }
     }
