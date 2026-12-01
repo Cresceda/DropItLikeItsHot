@@ -769,19 +769,22 @@ impl Mirror {
             let ready = sampled.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
             self.aim_from = [seen.len() as u64, sampled.len() as u64, ready as u64, rays.len() as u64];
             // (#127) The instances' bottom levels, by the rehydration view at or just below each.
-            let mut kinds: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-            for i in &self.last {
+            // (With the positions in the block they hold: instances read past the title's count,
+            // from an older frame's leftovers, would sit at its end.)
+            let mut kinds: std::collections::BTreeMap<String, (usize, usize, usize)> = std::collections::BTreeMap::new();
+            for (at, i) in self.last.iter().enumerate() {
                 let listed = if self.lists.contains_key(&i.bottom) { "listed " } else { "unlisted " };
                 // (Just the kernel and slot, and whether at the view itself.)
                 let near = builder_near(i.bottom);
                 let near = near.split_once('+').map_or(near.clone(), |(k, d)| format!("{k}{}", if d == "0" { "=" } else { "~" }));
-                *kinds.entry(format!("{listed}{near}")).or_default() += 1;
+                let k = kinds.entry(format!("{listed}{near}")).or_insert((0, usize::MAX, 0));
+                *k = (k.0 + 1, k.1.min(at), k.2.max(at));
             }
             if self.dumps.iter().filter(|d| d.starts_with("slots")).count() < 3 {
                 self.dumps.push(format!(
                     "slots of the {} instances' bottom levels: {}",
                     self.last.len(),
-                    kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")
+                    kinds.iter().map(|(k, (n, lo, hi))| format!("{k} {n} (at {lo}-{hi})")).collect::<Vec<_>>().join(", ")
                 ));
             }
         }
