@@ -4448,6 +4448,7 @@ impl State {
             return;
         }
         crate::pipeline::note_trace(self.pipeline as This);
+        self.note_rehydration();
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5194,6 +5195,17 @@ impl State {
             && !crate::pipeline::builder_runs()
             && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// (#127, `VICTORY_DXR`) A dispatch of the builder's rehydration (LeafRehydration,
+    /// DecompressHeader): the root views it reads and writes, for the mirror.
+    fn note_rehydration(&self) {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return };
+        if !(name.contains("LeafRehydration") || name.contains("DecompressHeader")) {
+            return;
+        }
+        let views: Vec<u64> = self.compute.iter().filter_map(|r| if let Root::View(a) = r { Some(*a) } else { None }).collect();
+        crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6268,6 +6280,7 @@ impl State {
             return false;
         }
         crate::pipeline::note_trace(self.pipeline as This);
+        self.note_rehydration();
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }

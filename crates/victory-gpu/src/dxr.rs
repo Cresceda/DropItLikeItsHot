@@ -141,6 +141,26 @@ pub(crate) fn traces(code: &[u8]) -> bool {
         .is_ok_and(|insts| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
 }
 
+/// (#127) The root view addresses the builder's rehydration dispatches named (LeafRehydration,
+/// DecompressHeader), with the frame of the last; and since the last line: dispatches of each.
+static REHYDRATED: Mutex<Option<(HashMap<u64, u64>, [u64; 2])>> = Mutex::new(None);
+
+/// A rehydration dispatch (`leaf`: LeafRehydration, else DecompressHeader) with root `views`.
+pub(crate) fn rehydrated(leaf: bool, views: &[u64]) {
+    let frame = crate::frame::current();
+    let mut r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
+    let (map, counts) = r.get_or_insert_with(|| (HashMap::new(), [0, 0]));
+    counts[usize::from(!leaf)] += 1;
+    for &v in views {
+        map.insert(v, frame);
+    }
+}
+
+/// The frame a rehydration last named `address` as a root view, if any did.
+fn rehydrated_at(address: u64) -> Option<u64> {
+    REHYDRATED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(m, _)| m.get(&address).copied())
+}
+
 /// Dispatches of trace programs since the last line, by program.
 static DISPATCHES: Mutex<Option<HashMap<Arc<str>, u64>>> = Mutex::new(None);
 
@@ -359,6 +379,9 @@ pub(crate) struct Mirror {
     /// (#127) Of the last top level's instances: a ray can see them (mask set), of those with a
     /// sample triangle, of those with a built bottom level; and the rays aimed (`aim`).
     aim_from: [u64; 4],
+    /// (#127) Since the last line, of the structures the card's copy could not list: those a
+    /// rehydration named, rehydrated before the copy was read, and after.
+    rehydrated_unread: [u64; 3],
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -491,6 +514,19 @@ impl Mirror {
                 self.versions.iter().map(|(v, n)| format!("{v:#010x} x{n}")).collect::<Vec<_>>().join(", ")
             },
         );
+        let (named, counts) = REHYDRATED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map_or((0, [0, 0]), |(m, c)| (m.len(), std::mem::take(c)));
+        let [hit, before, after] = std::mem::take(&mut self.rehydrated_unread);
+        tracing::info!(
+            "dxr: rehydration since the last line: {} LeafRehydration and {} DecompressHeader dispatches, {named} views named in \
+             all; of the structures the card's copy could not list, {hit} were named by one ({before} rehydrated before the \
+             copy was read, {after} after) (VICTORY_DXR=1)",
+            counts[0],
+            counts[1]
+        );
         let [seen, sampled, ready, aimed] = self.aim_from;
         tracing::info!(
             "dxr: self-check aim: of the last top level's {} instances {seen} visible to rays (mask set), {sampled} of those with a              sample triangle, {ready} of those built; {aimed} rays aimed (VICTORY_DXR=1)",
@@ -546,6 +582,11 @@ impl Mirror {
                     self.card_unreadable += 1;
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
+                    if let Some(at) = rehydrated_at(address) {
+                        self.rehydrated_unread[0] += 1;
+                        // (The copy was asked for at least a line ago: within 2 frames is "after".)
+                        self.rehydrated_unread[if at + 2 < crate::frame::current() { 1 } else { 2 }] += 1;
+                    }
                     if why == 1
                         && let Some(h) = words(&bytes, 0)
                     {

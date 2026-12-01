@@ -362,6 +362,12 @@ fn builder_kernel(container: &[u8]) -> Option<&'static str> {
     KERNELS.iter().copied().find(|k| container.windows(k.len()).any(|w| w == k.as_bytes()))
 }
 
+/// (#127) The name a pipeline's dispatches are counted under (`VICTORY_DXR`), if any.
+#[cfg(windows)]
+pub(crate) fn counted_name(this: This) -> Option<Arc<str>> {
+    (!this.is_null()).then(|| pipeline(this).tracer.clone()).flatten()
+}
+
 /// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
 #[cfg(windows)]
 pub(crate) fn note_trace(this: This) {
