@@ -3083,6 +3083,20 @@ struct Sent {
 /// first waits, under the submission lock, until every one published was sent ([`wait_sent`]).
 /// The sender never takes the submission lock nor waits for the line's thread, only for
 /// landings of flights it sent; a failed send, a lost card or a panic on it is [`fail`].
+/// Whether the descriptor slots a published submission's steps on the card fill
+/// ([`card_steps::Slots`]) are written by [`sender`], not by the line's thread
+/// (`VICTORY_OFF_LINE=1`, and only with [`split_send`]; unset: written on the line's thread, as
+/// before). After UranusT's `URANUST_OFF_LINE` (from Biskwit/VIctory-reloaded 821867c,
+/// GPL-3.0): there the line's thread was 37 of a 39 ms frame, 1.9 ms of it these slots (11,000
+/// a frame), while the sender was idle 30 ms; frames came out about 1.7 ms shorter. The sender
+/// writes them after the submission's heaps' records and before its lists go; a slot two
+/// submissions fill is written in their order: both by the sender, or the later one by the
+/// line's thread once every published one was sent ([`wait_sent`]).
+fn off_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_OFF_LINE").is_ok_and(|v| v.trim() == "1")) && split_send()
+}
+
 fn split_send() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -3115,6 +3129,8 @@ struct Handoff {
     flown: bool,
     /// The heaps' records round begun for it: the sender waits for it before the lists go.
     heaps: crate::descriptor::SyncedHeaps,
+    /// The slots its steps on the card fill ([`off_line`]).
+    slots: Option<card_steps::Slots>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the thread that publishes
@@ -6064,6 +6080,11 @@ impl Host {
         drop(h.heaps);
         // The slots that waited for a texture's host copy, before the lists that may read them run.
         crate::descriptor::make_waiting();
+        // (`VICTORY_OFF_LINE`) The slots its steps on the card fill, after the records.
+        if let Some(slots) = h.slots.take() {
+            stage.next("sending: the slots steps on the card fill");
+            slots.write();
+        }
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
@@ -6418,7 +6439,7 @@ impl Host {
             let written = line().written.clone();
             place::redirect_fills(runs, &written);
         }
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -6694,6 +6715,7 @@ impl Host {
                 take,
                 flown,
                 heaps: heaps_synced,
+                slots: own.as_mut().and_then(card_steps::Taken::slots),
             };
             let sent = Sent {
                 number: this_submission,
