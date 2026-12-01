@@ -256,15 +256,17 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
         let mut probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner());
         if probe.is_none() {
             let descs = u64::from(d0) | u64::from(d1) << 32;
-            let mut w = [0u64; 32];
-            if crate::texture::committed(descs as *const u8, 256) {
-                crate::host::copy_mapped(w.as_mut_ptr().cast(), descs as *const u8, 256, false);
+            let n = constants[6].min(1 << 16) as usize;
+            let mut w = vec![0u64; n * 8];
+            if crate::texture::committed(descs as *const u8, n * 64) {
+                crate::host::copy_mapped(w.as_mut_ptr().cast(), descs as *const u8, n * 64, false);
             }
+            let all: Vec<u64> = w.chunks_exact(8).map(|d| d[7]).collect();
             *probe = Some(TopProbe {
                 base: u64::from(b0) | u64::from(b1) << 32,
                 leaves,
-                bottoms: [w[7], w[15], w[23], w[31]],
                 count: constants[6],
+                all: Arc::new(all),
             });
         }
     }
@@ -292,12 +294,13 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
 }
 
 /// (#127, hit identity) A built top level to look into (see `top_build_dispatch`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct TopProbe {
     base: u64,
     leaves: u64,
-    bottoms: [u64; 4],
     count: u32,
+    /// Every description's bottom level, in order.
+    all: Arc<Vec<u64>>,
 }
 
 /// The one top level to probe, taken by the mirror once its build is done.
@@ -776,9 +779,11 @@ impl Mirror {
         self.card_unreadable += std::mem::take(&mut builder.lost);
         for (address, bytes) in fetched {
             // (#127, hit identity) The probed top level's header, and its first leaf nodes.
-            if let Some((p, _)) = self.top_probe
-                && (address == p.base || address == p.leaves)
+            let probed = self.top_probe.as_ref().map(|(p, _)| (p.base, p.leaves - (p.leaves - p.base).min(512 * 128)));
+            if let Some((base, from)) = probed
+                && (address == base || address == from)
             {
+                let Some((p, _)) = self.top_probe.clone() else { continue };
                 let dw = |at: usize, n: usize| {
                     (0..n)
                         .filter_map(|k| bytes.get(at + 4 * k..at + 4 * k + 4))
@@ -789,14 +794,40 @@ impl Mirror {
                 if address == p.base {
                     self.dumps.push(format!("tlas header {:#x} ({} instances): {}", p.base, p.count, dw(0, 32)));
                 } else {
-                    for k in 0..4 {
-                        self.dumps.push(format!(
-                            "tlas leaf {k} at {:#x} (offset {:#x}; description {k}'s bottom level {:#x}): {}",
-                            p.leaves + 128 * k as u64,
-                            p.leaves + 128 * k as u64 - p.base,
-                            p.bottoms[k],
-                            dw(128 * k, 32)
-                        ));
+                    // Every 128-byte slot from `from`: its bottom level (+60, shifted 8) and its
+                    // index (+112); then which order maps slots to descriptions.
+                    let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                    let slots = bytes.len() / 128;
+                    let (mut first_index, mut indexed, mut same_k, mut by_index, mut runs) = (None, 0usize, 0usize, 0usize, 0usize);
+                    let mut last: Option<u32> = None;
+                    for s in 0..slots {
+                        let (Some(blas), Some(index)) = (word(128 * s + 60), word(128 * s + 112)) else { break };
+                        let blas = u64::from(blas) << 8;
+                        if (index as usize) < p.all.len() {
+                            indexed += 1;
+                            first_index.get_or_insert((s, index));
+                            if p.all[index as usize] == blas {
+                                by_index += 1;
+                            }
+                        }
+                        if last.is_some_and(|l| l + 1 != index) {
+                            runs += 1;
+                        }
+                        last = Some(index);
+                        // The slot's place counted from view 0, as a description's index.
+                        let k = s as i64 - ((p.leaves - from) / 128) as i64;
+                        if k >= 0 && (k as usize) < p.all.len() && p.all[k as usize] == blas {
+                            same_k += 1;
+                        }
+                    }
+                    self.dumps.push(format!(
+                        "tlas leaves from {from:#x} (view 0 at slot {}): {slots} slots, {indexed} with an index (+112) below the {}                          descriptions; slot's bottom level (+60) is that of the description its index names: {by_index}; that of the                          description of its place from view 0: {same_k}; breaks in the index run: {runs}; first indexed slot {:?}",
+                        (p.leaves - from) / 128,
+                        p.all.len(),
+                        first_index
+                    ));
+                    for s in [0usize, 1, slots / 2] {
+                        self.dumps.push(format!("tlas slot {s}: {}", dw(128 * s, 32)));
                     }
                 }
                 continue;
@@ -941,14 +972,15 @@ impl Mirror {
         });
         // (#127, hit identity) The probed top level's header and first leaf nodes, once built.
         if !self.top_probed && self.top_probe.is_none() {
-            self.top_probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner()).map(|p| (p, None));
+            self.top_probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|p| (p, None));
         }
         if let Some((p, due)) = self.top_probe.as_mut()
             && !self.top_probed
             && *due.get_or_insert(mark) <= finished
             && bytes < FETCH
         {
-            for (start, len) in [(p.base, 256), (p.leaves, 4 * 128)] {
+            let back = (p.leaves - p.base).min(512 * 128);
+            for (start, len) in [(p.base, 256), (p.leaves - back, back + u64::from(p.count) * 128)] {
                 let ps = pieces(start, len, &locate);
                 if !ps.is_empty() {
                     bytes += ps.iter().map(|p| p.2).sum::<u64>();
