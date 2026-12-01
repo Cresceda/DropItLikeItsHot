@@ -146,7 +146,9 @@ impl<'a> Lower<'a> {
             if *dim == 2 && cache.glc {
                 return self.bvh_spliced_next(inst, dst, guard);
             }
-            return self.bvh_spliced_trace(inst, dst, &f, guard, *dim);
+            // (#127, laser) Mode 0 with slc: the nearest hit, not the first found.
+            let nearest = *dim == 0 && cache.slc;
+            return self.bvh_spliced_trace(inst, dst, &f, guard, *dim, nearest);
         }
         let site = (b, i);
         let nodes = self
@@ -332,7 +334,10 @@ impl<'a> Lower<'a> {
     ///
     /// Modes 1 and 2 need the host's top level of the same frame (instance ids naming each
     /// bottom level's triangles there); every value but the hit is 0 for none.
-    fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>, mode: u8) -> Result<(), Why> {
+    ///
+    /// `nearest` (mode 0 with `slc`, the laser lights' walk): the nearest hit and its distance
+    /// rather than the first found (where a beam stops, not whether anything is in its way).
+    fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>, mode: u8, nearest: bool) -> Result<(), Why> {
         if mode > 2 {
             return Err("a spliced trace of an unknown mode");
         }
@@ -348,8 +353,9 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
         let c = self.cur;
-        // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES.
-        let flags = self.s.m.i32(0x204);
+        // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES (the
+        // nearest: the latter alone, every candidate committed and the nearest kept).
+        let flags = self.s.m.i32(if nearest { 0x200 } else { 0x204 });
         let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let (none, mask) = (self.s.m.i32(0), self.s.m.i32(0xFF));
         let ray = [none, mask, ox, oy, oz, tmin, dx, dy, dz, extent];

@@ -1685,6 +1685,43 @@ const SHADOWS_THIRD: Splice = Splice {
     switch: Some("VICTORY_RT_SHADOWS"),
 };
 
+/// `CS_LaserLightShadowRaytracing_c3ab3042` (host hash 32ed072b9f845048): laser lights' beams,
+/// each lane's ray from the beam's start to where it stops. The title's walk is wave-coherent
+/// (the node pointer scalar, s32; the top level's stack in lanes of v5; a per-lane walk with an
+/// LDS stack and parent pointers in the bottom levels) and keeps the nearest hit in [0, extent)
+/// that the instance's facing rules let through: v7 its node (nonzero a hit), v4 its distance;
+/// the exit (0xCC8) stores the distance + 0.04, FLT_MAX for none. The words at its loop head
+/// (0x170): the node test's descriptor (numbers), then a nearest-hit trace (mode 0 with slc:
+/// extent v4, origin v1-v3, direction v6 v9 v11, smallest distance 0, the top level's
+/// descriptor words s20 and s1 as data), its hit into v7 and distance into v4, one iteration
+/// into v14 (the give-up count the exit reads), a branch to the exit.
+// shortcut: the instance's facing rules (+52, bits 24-25: which faces it culls) are not known
+// to the host's top level: every face stops a beam.
+const LASER: Splice = Splice {
+    tag: 0x0487_af5c_d93b_33bd,
+    at: 0x170,
+    found: &[0xD51A_001B, 0x0001_030D, 0x7E28_02C1, 0x8706_8720, 0x4A1C_1C81],
+    words: &[
+        // 0x170, the walk's loop head (first entered from 0x16C): one nearest-hit trace instead
+        0xBE80_0314, 0xBE81_0B81, 0xBE82_03C1, 0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s0, s20; s_brev_b32 s1, 1; s_mov_b32 s2, -1; s_mov_b32 s3, 0x890003ff (the walk's node-test descriptor, numbers)
+        0x7E38_0280, // v_mov_b32 v28, 0 (no pointer)
+        0x7E3A_0280, // v_mov_b32 v29, 0
+        0x7E3C_0280, // v_mov_b32 v30, 0 (the smallest distance: the title takes hits from 0)
+        0x7E3E_0214, // v_mov_b32 v31, s20 (the top level's descriptor word 0, as the walk makes it)
+        0x7E40_0201, // v_mov_b32 v32, s1 (word 1)
+        // mode 0 + slc (nearest) v[41:44]: hit, distance (the extent for none); extent v4, origin v1-v3, direction v6 v9 v11
+        0xF39C_8F07, 0x0000_291C, 0x0201_041D, 0x0B09_0603, 0x0020_1F1E, // image_bvh64_intersect_ray v[41:44] (mode 0 slc)
+        0x7E0E_0329, // v_mov_b32 v7, v41 (the hit: nonzero for one, as the exit reads it)
+        0x7E08_032A, // v_mov_b32 v4, v42 (its distance: the exit gives it + 0.04, FLT_MAX for none)
+        0x7E1C_0281, // v_mov_b32 v14, 1 (one iteration: under the give-up count)
+        0xBF82_02C3, // s_branch 0xcc8 (the walk's exit)
+    ],
+    head: 0x1BC,
+    past: 0xCC8,
+    stream: false,
+    switch: Some("VICTORY_RT_SHADOWS"),
+};
+
 /// (#127) The irradiance cache's shadow program (CS_IrradianceCache_ShadowTrace_WithFar), its
 /// first walk: an any-hit ray toward the light over the top level s4 s5 (masked) from v16 v47
 /// v17 along v19 v21 v5 for v14, spliced at its setup's last word (the branch into the loop);
@@ -2294,7 +2331,7 @@ fn dxr_splice(code: &mut [u8]) {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE, &LASER] {
         if s.tag != tag || (s.stream && !dxr_stream_on()) || s.switch.is_some_and(|name| std::env::var(name).is_ok_and(|v| v == "0")) {
             continue;
         }
@@ -2327,7 +2364,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE, &LASER] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -2501,6 +2538,32 @@ mod splice_tests {
         // The back-face walk, its descriptor in s[20:23] (s16 is live after the walk).
         assert_eq!(walks, [(false, 0, true, crate::gfx10::Operand::Scalar { code: 20, dwords: 4 })]);
         assert!(!s.stream);
+    }
+
+    #[test]
+    fn the_laser_splice_decodes_as_meant() {
+        let s = &LASER;
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        let walks: Vec<_> = insts
+            .iter()
+            .filter_map(|i| match i.fields(false) {
+                crate::gfx10::Fields::Image { unorm, dim, cache, addr, .. } => {
+                    let regs: Vec<u8> = addr
+                        .iter()
+                        .flat_map(|a| match *a {
+                            crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                            _ => Vec::new(),
+                        })
+                        .collect();
+                    Some((unorm, dim, cache.glc, cache.slc, regs))
+                }
+                _ => None,
+            })
+            .collect();
+        // One nearest-hit trace: mode 0, slc, not glc; extent v4, origin v1-v3, direction v6 v9 v11.
+        assert_eq!(walks, [(false, 0, false, true, vec![28, 29, 4, 1, 2, 3, 6, 9, 11, 30, 31, 32])]);
     }
 
     #[test]
