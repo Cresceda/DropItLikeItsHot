@@ -106,13 +106,13 @@ impl<'a> Lower<'a> {
         // console's node test never has): one hardware ray query, below.
         if !*unorm {
             let guard = self.guard(b, i)?;
-            // The title top level the walk was over: its descriptor's base (words 0, 1).
-            let Operand::Scalar { code, .. } = *rsrc else {
-                return Err("a spliced trace's descriptor not in SGPRs");
-            };
+            // The title top level the walk was over: its descriptor's base words 0 and 1 as data
+            // in the last two operands (where the inverse direction goes; a descriptor's words
+            // are not read as data from its SGPRs: the translation refuses that).
+            let n = regs.len();
             let mut base = [None, None];
             for (k, w) in base.iter_mut().enumerate() {
-                let v = inst.read(Reg::S(code + k as u8)).ok_or("an unread operand")?;
+                let v = inst.read(Reg::V(regs[n - 2 + k])).ok_or("an unread operand")?;
                 *w = Some(self.i32_of(v)?);
             }
             let (Some(base_lo), Some(base_hi)) = (base[0], base[1]) else { unreachable!() };

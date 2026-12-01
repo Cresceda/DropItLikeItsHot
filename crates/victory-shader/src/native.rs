@@ -1294,11 +1294,13 @@ const SHADOWS_SUN: Splice = Splice {
         0x341A_1A82, // v_lshlrev_b32 v13, 2, v13
         0xBE89_037E, // s_mov_b32 s9, exec_lo
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E4E_0200, // v_mov_b32 v39, s0 (the top level's descriptor words, as data)
+        0x7E50_0201, // v_mov_b32 v40, s1
         // image_bvh64_intersect_ray v[39:42], [v39, v40, v8, v4, v5, v6, v9, v10, v11, v7,
-        // v10, v11], s[0:3] (unorm clear: the spliced trace)
-        0xF19C_8F07, 0x0000_2727, 0x0504_0828, 0x0B0A_0906, 0x000B_0A07,
+        // v39, v40], s[0:3] (unorm clear: the spliced trace; the last two its top level's base)
+        0xF19C_8F07, 0x0000_2727, 0x0504_0828, 0x0B0A_0906, 0x0028_2707,
         0x7E1E_0327, // v_mov_b32 v15, v39
-        0xBF82_01DF, // s_branch 0xDE0
+        0xBF82_01DD, // s_branch 0xDE0
     ],
     head: 0x6D8,
     past: 0xDE0,
@@ -1319,14 +1321,16 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
     found: &[0xD54A_0011, 0x0201_00FF, 0xFFFF_FF80, 0x7E36_0280, 0x7E2A_5535],
     words: &[
         0xBE82_3C16, // s_and_saveexec_b32 s2, s22
-        // image_bvh_intersect_ray v[31:34], [v31, v15, v11, v14, v13, v18, v19, v53, v17, v17,
-        // v17], s[4:7] (unorm clear: the spliced trace)
-        0xF198_8F07, 0x0001_1F1F, 0x0D0E_0B0F, 0x1135_1312, 0x0000_1111,
+        0x7E3E_0204, // v_mov_b32 v31, s4 (the top level's descriptor words, as data)
+        0x7E40_0205, // v_mov_b32 v32, s5
+        // image_bvh_intersect_ray v[31:34], [v31, v15, v11, v14, v13, v18, v19, v53, v17, v31,
+        // v32], s[4:7] (unorm clear: the spliced trace; the last two its top level's base)
+        0xF198_8F07, 0x0001_1F1F, 0x0D0E_0B0F, 0x1135_1312, 0x0000_201F,
         0x7E22_031F, // v_mov_b32 v17, v31
         0x7E1E_0320, // v_mov_b32 v15, v32
         0xBEFE_0302, // s_mov_b32 exec_lo, s2
         0x7E30_0280, // v_mov_b32 v24, 0
-        0xBF82_030A, // s_branch 0x20B8
+        0xBF82_0308, // s_branch 0x20B8
     ],
     head: 0x14A8,
     past: 0x20B8,
@@ -1335,8 +1339,8 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
 /// `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92` (host hash
 /// f22a76fcb967ee59): its first walk (code 0x7BC up to the code after its hit is read, 0x147C),
 /// a closest-hit walk with the title's material rules, then what reads the hit. Replaced by the
-/// spliced walk (modes 3, 4, 5: the material table's descriptor s[16:19] in the pointer
-/// operands, the walk's top level's s[20:23] as their resource) and the registers the code at 0x147C reads, as the walk and its reading left them:
+/// spliced walk (modes 3, 4, 5: the material table's descriptor words s16 s17 in the pointer
+/// operands, the walk's top level's base s6 s3 in the last two) and the registers the code at 0x147C reads, as the walk and its reading left them:
 ///
 /// | | hit | none |
 /// |---|---|---|
@@ -1369,12 +1373,14 @@ const PROBES_FIRST: Splice = Splice {
         0x7E52_0211, // v_mov_b32 v41, s17
         0x7E54_02FF, 0x461C_4000, // v_mov_b32 v42, 10000.0
         0x7E56_0280, // v_mov_b32 v43, 0
+        0x7E70_0206, // v_mov_b32 v56, s6 (the walk's top level's base, as it masks it)
+        0x7E72_0203, // v_mov_b32 v57, s3
         // image_bvh64_intersect_ray v[44:47] (mode 3), v[48:51] (4), v[52:55] (5),
-        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v43, v43], s[20:23] (the walk's top
-        // level's descriptor: which host top level the trace takes)
-        0xF19C_8F1F, 0x0005_2C28, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
-        0xF19C_8F27, 0x0005_3028, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
-        0xF19C_8F2F, 0x0005_3428, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v56, v57], s[16:19] (the last two
+        // the walk's top level's base: which host top level the trace takes)
+        0xF19C_8F1F, 0x0004_2C28, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
+        0xF19C_8F27, 0x0004_3028, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
+        0xF19C_8F2F, 0x0004_3428, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
         0x7D8A_5880, // v_cmp_ne_u32 vcc, 0, v44 (a hit)
         0x024E_5CC1, // v_cndmask_b32 v39, -1, v46
         0x0224_6EC1, // v_cndmask_b32 v18, -1, v55
@@ -1390,7 +1396,7 @@ const PROBES_FIRST: Splice = Splice {
         0xD501_0018, 0x01A9_0280, // v_cndmask_b32 v24, 0, 1, vcc
         0x7C06_5B34, // v_cmp_le_f32 vcc, v52, v45 (nearest bit-9 at or before the hit)
         0x021E_6A9F, // v_cndmask_b32 v15, 31, v53
-        0xBF82_02FC, // s_branch 0x147C
+        0xBF82_02FA, // s_branch 0x147C
     ],
     head: 0x8A8,
     past: 0x147C,
@@ -1455,9 +1461,9 @@ mod splice_tests {
         let names: Vec<_> = insts.iter().map(|i| i.name().unwrap_or("?")).collect();
         assert_eq!(
             names,
-            ["s_and_saveexec_b32", "image_bvh_intersect_ray", "v_mov_b32", "v_mov_b32", "s_mov_b32", "v_mov_b32", "s_endpgm"]
+            ["s_and_saveexec_b32", "v_mov_b32", "v_mov_b32", "image_bvh_intersect_ray", "v_mov_b32", "v_mov_b32", "s_mov_b32", "v_mov_b32", "s_endpgm"]
         );
-        let crate::gfx10::Fields::Image { unorm, addr, .. } = insts[1].fields(false) else { panic!() };
+        let crate::gfx10::Fields::Image { unorm, addr, .. } = insts[3].fields(false) else { panic!() };
         assert!(!unorm);
         let regs: Vec<u8> = addr
             .iter()
@@ -1466,12 +1472,12 @@ mod splice_tests {
                 _ => Vec::new(),
             })
             .collect();
-        assert_eq!(regs, [31, 15, 11, 14, 13, 18, 19, 53, 17, 17, 17]);
+        assert_eq!(regs, [31, 15, 11, 14, 13, 18, 19, 53, 17, 31, 32]);
     }
 
     #[test]
     fn the_spliced_node_test_decodes_with_unorm_clear() {
-        let words = &SHADOWS_SUN.words[7..12];
+        let words = &SHADOWS_SUN.words[9..14];
         // (Then s_endpgm: the decoder reads to a program's end.)
         let bytes: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
         let insts = crate::gfx10::decode(&bytes).unwrap();
@@ -1485,7 +1491,7 @@ mod splice_tests {
                 _ => Vec::new(),
             })
             .collect();
-        assert_eq!(regs, [39, 40, 8, 4, 5, 6, 9, 10, 11, 7, 10, 11]);
+        assert_eq!(regs, [39, 40, 8, 4, 5, 6, 9, 10, 11, 7, 39, 40]);
     }
 
     #[test]
@@ -1517,7 +1523,7 @@ mod splice_tests {
                 _ => Vec::new(),
             })
             .collect();
-        assert_eq!(regs, [40, 41, 42, 15, 18, 19, 7, 8, 9, 43, 43, 43]);
+        assert_eq!(regs, [40, 41, 42, 15, 18, 19, 7, 8, 9, 43, 56, 57]);
         assert!(matches!(data, crate::gfx10::Operand::Vector { reg: 44, dwords: 4 }));
     }
 

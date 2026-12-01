@@ -793,3 +793,22 @@ fn a_spliced_walk_with_material_rules_and_its_followers_validate() {
     assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
     assert!(shader.root_srvs.contains(&super::SLOT_MEMORY), "the material table through title memory");
 }
+
+#[test]
+fn a_spliced_trace_over_a_descriptor_from_a_table_translates() {
+    // (#127, run D30) The title's walks name their top level by a descriptor loaded from a
+    // table, whose words the translation will not read as data: a spliced trace takes the
+    // base from its last two operands instead, so it translates over such a descriptor too.
+    for (wide, test) in [(true, 0xF19C_9F07u32), (false, 0xF198_9F07)] {
+        for mode in [0u32, 3] {
+            if mode == 3 && !wide {
+                continue;
+            }
+            let mut words = program(wide, Descriptor::Table);
+            let at = words.iter().position(|&w| w == test).expect("the node test");
+            words[at] = (test & !0x1000) | mode << 3;
+            let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+            assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+        }
+    }
+}
