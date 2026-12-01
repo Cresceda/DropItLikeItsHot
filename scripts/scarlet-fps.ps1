@@ -301,6 +301,7 @@ if ($ProbeRays -and -not $RayTracing) {
 } elseif (-not $RayTracing) {
     $set.VICTORY_AMBIENT = '0.8'
     $set.VICTORY_AMBIENT_AIR = '0.6'       # trimmed from 1.5 to reduce washed-out haze and deepen blacks
+    $set.VICTORY_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors (HotScarlett v0.2.0)
     $set.VICTORY_AMBIENT_SHADE = '0.5,0.4' # contact-shadow crease contrast
     $set.VICTORY_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
     $set.VICTORY_AMBIENT_SPECULAR = '1'    # reflections stand-in (from trustno1-coder/VIctory-NVIDIA)
@@ -320,7 +321,7 @@ if (-not $NoPrewarm) {
     # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
     $notOfShaders = 'VICTORY_GAME_DIR', 'VICTORY_LOG', 'VICTORY_FRAME_INTERVAL_MS', 'VICTORY_AUTO_A', 'VICTORY_DLSS',
         'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_FRAMES', 'VICTORY_FSR_FRAMEGEN',
-        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
+        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_ALPHA', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
         'VICTORY_AMBIENT_SPECULAR', 'VICTORY_LEVELS_ON_DEMAND', 'VICTORY_DATA_DIR'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
