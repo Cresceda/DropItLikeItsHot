@@ -767,6 +767,12 @@ impl Mirror {
                 crate::dxr_build::published()
             );
         }
+        let [made, no_copy, no_table, too_many] = crate::dxr_frame::counts();
+        if made + no_copy + no_table + too_many > 0 {
+            tracing::info!(
+                "dxr: same-frame top levels since the last line: {made} built on the title's queue; left out: {no_copy} with                  no host copy of the descriptions in one piece, {no_table} before the builder's table, {too_many} too big                  (VICTORY_DXR_SPLICE=1)"
+            );
+        }
         let [builds, positions, same] = descs_counts();
         if builds > 0 {
             tracing::info!(

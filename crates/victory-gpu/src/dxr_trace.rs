@@ -54,7 +54,7 @@ fn compiler_path() -> Vec<u16> {
 }
 
 /// `source`'s `main` for `profile`, compiled by `dxcompiler.dll` and signed.
-fn compile(source: &str, profile: PCWSTR) -> Result<Vec<u8>, String> {
+pub(crate) fn compile(source: &str, profile: PCWSTR) -> Result<Vec<u8>, String> {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let name = compiler_path();
     // SAFETY: a NUL-terminated name; the module stays loaded (never freed),

@@ -338,6 +338,8 @@ pub(crate) struct Builder {
     /// top levels): a published top level ([`published`]) may still be traced by title work in
     /// flight on another queue, naming them.
     graveyard: std::collections::VecDeque<Vec<ID3D12Resource>>,
+    /// (#127) A compaction moved a bottom level: the table of built ones is published again.
+    table_stale: bool,
     /// The compacted sizes of the last run's new bottom levels.
     sizes: Option<Sizes>,
     /// Bottom levels compacted, and the bytes that saved, in all.
@@ -372,7 +374,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -424,6 +426,7 @@ impl Builder {
                 if let Some(old) = self.built.insert(title, new) {
                     self.retired.push(old.result);
                 }
+                self.table_stale = true;
             }
         }
         let mut new = Vec::new();
@@ -443,6 +446,15 @@ impl Builder {
         }
         if !new.is_empty() {
             self.sizes = Sizes::record(&self.device, &self.list, new).ok();
+        }
+        // (#127, same-frame top level) The table of built bottom levels for the title queue's
+        // pass, when it changed; the one it replaces waits out the grace.
+        if built > 0 || self.table_stale {
+            let pairs: Vec<(u64, u64)> = self.built.iter().map(|(&t, b)| (t, b.address)).collect();
+            if let Some(old) = crate::dxr_frame::publish(&self.device, &pairs) {
+                self.retired.push(old);
+            }
+            self.table_stale = false;
         }
         // After the bottom levels' barriers, so it reads them built.
         let descs: Vec<[u64; 8]> = instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect();

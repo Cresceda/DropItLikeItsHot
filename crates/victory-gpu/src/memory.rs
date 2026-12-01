@@ -940,6 +940,35 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// (#127, same-frame top level) The host copy holding title memory `[address, address + len)`
+/// whole (its pages in one copy, in order), and the byte of `address` in it: what the title's
+/// shaders read there, for a pass of ours recorded beside theirs.
+pub(crate) fn copy_at(address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.as_ref()?;
+    let directory = m.directory.0;
+    let entry = |page: u64| -> Option<(u32, u32)> {
+        if page >= u64::from(MEMORY_PAGES) {
+            return None;
+        }
+        // SAFETY: an entry of the directory, under the mutex.
+        Some(unsafe {
+            let e = directory.add(page as usize * 2);
+            (e.read() & !MEMORY_READ_ONLY, e.add(1).read())
+        })
+    };
+    let first = address / PAGE;
+    let (n, offset) = entry(first)?;
+    for page in first + 1..=(address + len.max(1) - 1) / PAGE {
+        let (n2, o2) = entry(page)?;
+        if n2 != n || u64::from(o2) != u64::from(offset) + (page - first) * PAGE {
+            return None;
+        }
+    }
+    let copy = m.copies.get((n as usize).checked_sub(1)?)?;
+    Some((copy.buffer.clone(), u64::from(offset) + address % PAGE))
+}
+
 /// (#127, `VICTORY_DXR`) A top-level build of the title's (its ComputeInstanceBounds step)
 /// over `count` instance descriptions at `address` (run D16: its constant dwords 2-3 and 6):
 /// they are read whole, from the CPU's view, for the mirror.

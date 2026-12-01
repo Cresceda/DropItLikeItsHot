@@ -1,0 +1,328 @@
+//! (#127, `VICTORY_DXR_SPLICE`) The host's top level of the same frame as the title's.
+//!
+//! The title rebuilds its top level each frame from instance descriptions it writes in another
+//! order each time (run D24: 36% of places keep their bottom level from one build to the next),
+//! and the programs that use a hit read the instance's index in that frame's order (its leaf
+//! node's +112) and its contribution and flags (+52, a copy of the description's dword 13: run
+//! D25). A host top level built from an older copy of the descriptions names other instances.
+//!
+//! So where the title records its top-level build (its `ComputeInstanceBounds` step), a pass of
+//! ours is recorded right after it in the same list: a kernel that turns that frame's
+//! descriptions (read from the host copy the title's step reads) into the host's (each title
+//! bottom level's address replaced by the host's build of it, looked up in a table the builder
+//! publishes; an instance whose bottom level the host has not built made inactive, so the
+//! instance index stays the title's), then the host's top-level build of them into one of a
+//! ring of buffers, with the barriers between. A spliced traversal ([`victory_shader::native`])
+//! traces the last one built ([`current`]).
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
+
+/// Root: u0 the title's descriptions (the host copy, raw), t0 the table of built bottom levels
+/// (title address, host address: 4 words each, sorted by title address), u1 the host's
+/// descriptions, b0 (count, byte of the first description in u0, entries in t0).
+const SOURCE: &str = r#"
+#define RS "UAV(u0), SRV(t0), UAV(u1), RootConstants(num32BitConstants=3, b0)"
+RWByteAddressBuffer title : register(u0);
+ByteAddressBuffer built : register(t0);
+RWByteAddressBuffer host : register(u1);
+cbuffer C : register(b0) { uint count; uint first; uint entries; };
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+    if (i >= count) return;
+    uint at = first + i * 64;
+    uint4 t0 = title.Load4(at);
+    uint4 t1 = title.Load4(at + 16);
+    uint4 t2 = title.Load4(at + 32);
+    uint4 t3 = title.Load4(at + 48);
+    // The bottom level's address (dwords 14-15) in the table, by halving.
+    uint lo = 0, hi = entries;
+    uint2 found = uint2(0, 0);
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2;
+        uint4 e = built.Load4(mid * 16);
+        bool less = e.y < t3.w || (e.y == t3.w && e.x < t3.z);
+        if (e.x == t3.z && e.y == t3.w) { found = e.zw; break; }
+        if (less) lo = mid + 1; else hi = mid;
+    }
+    bool ready = found.x != 0 || found.y != 0;
+    // Id 0 (ours, unread on this path), the title's mask where built, else none.
+    t3.x = ready ? (t3.x & 0xFF000000u) : 0u;
+    t3.zw = found;
+    uint dst = i * 64;
+    host.Store4(dst, t0);
+    host.Store4(dst + 16, t1);
+    host.Store4(dst + 32, t2);
+    host.Store4(dst + 48, t3);
+}
+"#;
+
+/// Most instances one top level takes.
+const MOST: u32 = 1 << 14;
+/// Top levels in the ring: only big builds take one (two a frame, run D15), so a slot is
+/// reused some eight frames later, after the title's frames in flight.
+const RING: usize = 16;
+/// Smallest title build that gets one (the scene's, not the title's one-instance builds).
+const SMALLEST: u32 = 256;
+
+struct Slot {
+    descs: ID3D12Resource,
+    tlas: ID3D12Resource,
+    scratch: ID3D12Resource,
+}
+
+struct Frame {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    ring: Vec<Slot>,
+    next: usize,
+}
+
+static FRAME: Mutex<Option<Result<Frame, String>>> = Mutex::new(None);
+
+/// The table of built bottom levels the builder publishes: buffer and entries.
+static TABLE: Mutex<Option<(ID3D12Resource, u32)>> = Mutex::new(None);
+
+/// The last host top level recorded (its address), and since the last line: recorded, left
+/// out (no host copy of the descriptions in one piece, no table yet, too many).
+static CURRENT: AtomicU64 = AtomicU64::new(0);
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// See [`CURRENT`]; 0 before the first.
+pub(crate) fn current() -> u64 {
+    CURRENT.load(Ordering::Acquire)
+}
+
+/// (recorded, no copy, no table, too many) since the last call.
+pub(crate) fn counts() -> [u64; 4] {
+    std::array::from_fn(|k| COUNTS[k].swap(0, Ordering::Relaxed))
+}
+
+/// The builder's table of built bottom levels: (title address, host address), any order.
+/// Returns the buffer it replaces (kept by the caller until title work in flight is done).
+pub(crate) fn publish(device: &ID3D12Device5, built: &[(u64, u64)]) -> Option<ID3D12Resource> {
+    let mut entries: Vec<(u64, u64)> = built.to_vec();
+    entries.sort_unstable();
+    let words: Vec<u32> = entries.iter().flat_map(|&(t, h)| [t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32]).collect();
+    let buffer = crate::dxr_build::upload(device, &words).ok()?;
+    TABLE.lock().unwrap_or_else(|e| e.into_inner()).replace((buffer, entries.len() as u32)).map(|(b, _)| b)
+}
+
+impl Frame {
+    fn new(device: &ID3D12Device5) -> Result<Self, String> {
+        let bytes = crate::dxr_trace::compile(SOURCE, windows::core::w!("cs_6_5"))?;
+        // SAFETY: the container holds the root signature too; both read during the calls.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes).map_err(|e| format!("root signature: {e}"))?;
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .map_err(|e| format!("pipeline: {e}"))?;
+            (root, pso)
+        };
+        let inputs = inputs(0, MOST);
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: a plain query.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        use crate::dxr_build::buffer;
+        let mut ring = Vec::with_capacity(RING);
+        for _ in 0..RING {
+            let e = |e: windows::core::Error| format!("buffers: {e}");
+            ring.push(Slot {
+                descs: buffer(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(MOST) * 64, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).map_err(e)?,
+                tlas: buffer(device, D3D12_HEAP_TYPE_DEFAULT, info.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)
+                    .map_err(e)?,
+                scratch: buffer(device, D3D12_HEAP_TYPE_DEFAULT, info.ScratchDataSizeInBytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?,
+            });
+        }
+        Ok(Self { root, pso, ring, next: 0 })
+    }
+}
+
+/// A top level's inputs: `count` descriptions at `descs`, built fast (once a frame).
+fn inputs(descs: u64, count: u32) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+        NumDescs: count,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: descs },
+    }
+}
+
+/// A UAV barrier on `r` (null: all).
+fn uav(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        // SAFETY: a borrowed pointer for the call that takes the barrier.
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: unsafe { std::mem::transmute_copy(r) } }) },
+    }
+}
+
+/// A transition of buffer `r`.
+fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: a borrowed pointer for the call that takes the barrier.
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// After the title's top-level step over `count` descriptions at title address `descs`,
+/// recorded in `list`: the host's top level of the same descriptions. Whether it recorded
+/// anything (the caller then sets its own root signature and pipeline again).
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -> bool {
+    if count < SMALLEST {
+        return false;
+    }
+    if count > MOST {
+        COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let Some((copy, first)) = crate::memory::copy_at(descs, u64::from(count) * 64) else {
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let Some((table, entries)) = TABLE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        COUNTS[2].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    if frame.is_none() {
+        let made = crate::host::host()
+            .and_then(|h| h.device.cast::<ID3D12Device5>().ok())
+            .ok_or_else(|| "no ID3D12Device5".to_owned())
+            .and_then(|d| Frame::new(&d));
+        if let Err(e) = &made {
+            tracing::warn!("dxr: the same-frame top level cannot be made: {e} (VICTORY_DXR_SPLICE=1)");
+        }
+        *frame = Some(made);
+    }
+    let Some(Ok(f)) = frame.as_mut() else { return false };
+    let Ok(first) = u32::try_from(first) else { return false };
+    // SAFETY: the copy and the table outlive the run (the table's old buffers wait out the
+    // builder's grace).
+    let tlas = unsafe { f.record_with(&list4, copy.GetGPUVirtualAddress(), first, count, table.GetGPUVirtualAddress(), entries) };
+    CURRENT.store(tlas, Ordering::Release);
+    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+impl Frame {
+    /// Records the kernel over `count` title descriptions from byte `first` of the buffer at
+    /// `title` (unordered-access state) with the table of `entries` at `table`, then the build
+    /// into the ring's next slot: its top level's address.
+    ///
+    /// # Safety
+    /// An open list; `title` and `table` stay alive until the list has run (the ring is reused
+    /// [`RING`] builds later).
+    unsafe fn record_with(&mut self, list4: &ID3D12GraphicsCommandList4, title: u64, first: u32, count: u32, table: u64, entries: u32) -> u64 {
+        let slot = &self.ring[self.next];
+        self.next = (self.next + 1) % RING;
+        // SAFETY: as the caller promises.
+        unsafe {
+            let (descs_at, tlas_at, scratch_at) = (slot.descs.GetGPUVirtualAddress(), slot.tlas.GetGPUVirtualAddress(), slot.scratch.GetGPUVirtualAddress());
+            list4.ResourceBarrier(&[transition(&slot.descs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list4.SetComputeRootSignature(&self.root);
+            list4.SetPipelineState(&self.pso);
+            list4.SetComputeRootUnorderedAccessView(0, title);
+            list4.SetComputeRootShaderResourceView(1, table);
+            list4.SetComputeRootUnorderedAccessView(2, descs_at);
+            list4.SetComputeRoot32BitConstants(3, 3, [count, first, entries].as_ptr().cast(), 0);
+            list4.Dispatch(count.div_ceil(64), 1, 1);
+            list4.ResourceBarrier(&[transition(&slot.descs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: tlas_at,
+                Inputs: inputs(descs_at, count),
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch_at,
+            };
+            list4.BuildRaytracingAccelerationStructure(&build, None);
+            list4.ResourceBarrier(&[uav(&slot.tlas)]);
+            tlas_at
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_compiles() {
+        let Some(host) = crate::host::host() else { return };
+        let Ok(device) = host.device.cast::<ID3D12Device5>() else { return };
+        match Frame::new(&device) {
+            Ok(_) => {}
+            Err(e) if e.contains("dxcompiler") => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// Two title descriptions: one over a bottom level the table names (moved 2 in x), one
+    /// over a title address it does not (moved 5 in x: inactive). Rays through the shadow
+    /// kernel against the host's top level of them hit only the first.
+    #[test]
+    fn the_pass_turns_title_descriptions_into_the_hosts_top_level() {
+        use crate::dxr_build::{buffer, build_blas, upload};
+        use crate::dxr_trace::{Ray, Shadows};
+        let Some(host) = crate::host::host() else { return };
+        let Ok(device) = host.device.cast::<ID3D12Device5>() else { return };
+        let (Ok(mut frame), Ok(shadows)) = (Frame::new(&device), Shadows::new(&device)) else {
+            eprintln!("dxr_frame: skipped (no tier 1.1 or no dxcompiler.dll)");
+            return;
+        };
+        let square = [[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]];
+        let (known, unknown) = (0x0ab_cd00_0100u64, 0x0ab_cd00_0200u64);
+        let desc = |x: f32, bottom: u64| -> [u32; 16] {
+            let f = |v: f32| v.to_bits();
+            [f(1.0), 0, 0, f(x), 0, f(1.0), 0, 0, 0, 0, f(1.0), 0, 0xFF00_0007, 0, bottom as u32, (bottom >> 32) as u32]
+        };
+        let words: Vec<u32> = desc(2.0, known).into_iter().chain(desc(5.0, unknown)).collect();
+        let ray = |x: f32| Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 10.0 };
+        let rays = [ray(2.25), ray(5.25), ray(0.25)];
+        // SAFETY: a list, a queue and buffers of the test's own; waited on before anything is dropped or read.
+        let hits: Vec<u32> = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            let (blas, _b) = build_blas(&device, &list, &square).unwrap().unwrap();
+            let table_words = [known as u32, (known >> 32) as u32, blas.address as u32, (blas.address >> 32) as u32];
+            let table = upload(&device, &table_words).unwrap();
+            // The title's descriptions in a buffer the kernel reads as the host copy (unordered access).
+            let staging = upload(&device, &words).unwrap();
+            let title = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 128, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+            list.CopyResource(&title, &staging);
+            list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.ResourceBarrier(&[uav(&blas.result)]);
+            let tlas = frame.record_with(&list, title.GetGPUVirtualAddress(), 0, 2, table.GetGPUVirtualAddress(), 1);
+            let check = shadows.check(&device, &list, tlas, &rays).unwrap();
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+            check.read().unwrap()
+        };
+        assert_eq!(hits, [1, 0, 0]);
+    }
+}

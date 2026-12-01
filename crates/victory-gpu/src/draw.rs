@@ -2950,7 +2950,11 @@ impl State {
                     // (#127, `VICTORY_DXR_SPLICE`) Ours: the host's last finished top level, for a
                     // spliced traversal's ray query (0 before the first: every ray misses).
                     if srv && slot == victory_shader::emit::SLOT_DXR_TLAS {
-                        let at = crate::dxr_build::published();
+                        // The same frame's when there is one, else the builder's last.
+                        let at = match crate::dxr_frame::current() {
+                            0 => crate::dxr_build::published(),
+                            at => at,
+                        };
                         crate::dxr::spliced_bind(at != 0);
                         if !self.same_root(compute, param, GivenRoot::View(1, at)) {
                             // SAFETY: an open list; the top level outlives the title's frames in
@@ -4544,6 +4548,12 @@ impl State {
         list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        // (#127, `VICTORY_DXR_SPLICE`) The host's top level of the same frame, right after the
+        // title's top-level step; then the title's root signature and pipeline are set again.
+        if victory_shader::native::dxr_splice_on() && self.same_frame_top(list) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_end();
         #[cfg(feature = "diagnostics")]
@@ -5256,6 +5266,19 @@ impl State {
         {
             crate::memory::note_top_instances(u64::from(lo) | u64::from(hi) << 32, count);
         }
+    }
+
+    /// (#127) After a dispatch of the builder's ComputeInstanceBounds: the host's top level of
+    /// the same descriptions ([`crate::dxr_frame::record`], constant dwords 2-3 and 6). Whether
+    /// it recorded anything.
+    fn same_frame_top(&self, list: &HostList) -> bool {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return false };
+        if !name.contains("ComputeInstanceBounds") {
+            return false;
+        }
+        let Some(c) = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c) } else { None }) else { return false };
+        let (Some(&lo), Some(&hi), Some(&count)) = (c.get(2), c.get(3), c.get(6)) else { return false };
+        crate::dxr_frame::record(&list.list, u64::from(lo) | u64::from(hi) << 32, count)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
