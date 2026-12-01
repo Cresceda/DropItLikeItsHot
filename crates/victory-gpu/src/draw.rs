@@ -5231,6 +5231,13 @@ impl State {
             self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
         let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
         crate::dxr::top_build_dispatch(&name, &constants, &views, groups);
+        // (Run D16: ComputeInstanceBounds' constant dwords 2-3 name the instance descriptions,
+        // dword 6 counts them.)
+        if name.contains("ComputeInstanceBounds")
+            && let (Some(&lo), Some(&hi), Some(&count)) = (constants.get(2), constants.get(3), constants.get(6))
+        {
+            crate::memory::note_top_instances(u64::from(lo) | u64::from(hi) << 32, count);
+        }
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

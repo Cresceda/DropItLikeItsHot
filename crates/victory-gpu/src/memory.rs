@@ -181,6 +181,9 @@ struct Memory {
     stats: Stats,
     /// (#127) `VICTORY_DXR=1`: the instances of top-level builds.
     dxr: Option<crate::dxr::Mirror>,
+    /// (#127) The title's top-level builds have named their instance arrays (read whole from
+    /// there): the upload blocks' reads are then left out.
+    top_arrays: bool,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -257,6 +260,7 @@ impl Memory {
             refused: Default::default(),
             stats: Stats::default(),
             dxr: crate::switch::on("VICTORY_DXR").then(Default::default),
+            top_arrays: false,
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -716,7 +720,7 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        if let Some(dxr) = self.dxr.as_mut() {
+        if let Some(dxr) = self.dxr.as_mut().filter(|_| !self.top_arrays) {
             // What the CPU sees there: the card's unpacking and builds are not in it.
             let read = |at: u64| {
                 let mut w = [0u32; 28];
@@ -925,6 +929,33 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
         }
     }
     changed
+}
+
+/// (#127, `VICTORY_DXR`) A top-level build of the title's (its ComputeInstanceBounds step)
+/// over `count` instance descriptions at `address` (run D16: its constant dwords 2-3 and 6):
+/// they are read whole, from the CPU's view, for the mirror.
+pub(crate) fn note_top_instances(address: u64, count: u32) {
+    // (Up to 64 Ki descriptions, 4 MiB.)
+    let len = (count.min(1 << 16) as usize) * 64;
+    if len == 0 || !crate::texture::committed(address as *const u8, len) {
+        return;
+    }
+    let mut words = vec![0u64; len / 8];
+    crate::host::copy_mapped(words.as_mut_ptr().cast(), address as *const u8, len, false);
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    m.top_arrays = true;
+    let frame = m.frame;
+    if let Some(dxr) = m.dxr.as_mut() {
+        let read = |at: u64| {
+            let mut w = [0u32; 28];
+            crate::texture::committed(at as *const u8, 112).then(|| {
+                crate::host::copy_mapped(w.as_mut_ptr().cast(), at as *const u8, 112, false);
+                w
+            })
+        };
+        dxr.note(&words, frame, read);
+    }
 }
 
 /// Before a draw whose shader reads title memory by address: what its
