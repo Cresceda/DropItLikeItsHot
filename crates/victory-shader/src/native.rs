@@ -1270,7 +1270,8 @@ struct Splice {
     at: usize,
     found: &'static [u32],
     words: &'static [u32],
-    /// The loop's head: no-ops from the words' end up to it (nothing reaches it now).
+    /// No-ops from the words' end up to here (nothing reaches what lay there now: the walk and,
+    /// where the splice says so, all the code up to where it branches).
     head: usize,
     /// Where the words' last one (a branch) goes: past the loop.
     past: usize,
@@ -1296,13 +1297,19 @@ const SHADOWS_SUN: Splice = Splice {
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         0x7E4E_0200, // v_mov_b32 v39, s0 (the top level's descriptor words, as data)
         0x7E50_0201, // v_mov_b32 v40, s1
+        // s[0:3] as the walk makes its node tests' descriptor (numbers, not the descriptor loaded
+        // from the table: a loaded one used as a resource cannot be read as data, run D31)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
         // image_bvh64_intersect_ray v[39:42], [v39, v40, v8, v4, v5, v6, v9, v10, v11, v7,
         // v39, v40], s[0:3] (unorm clear: the spliced trace; the last two its top level's base)
         0xF19C_8F07, 0x0000_2727, 0x0504_0828, 0x0B0A_0906, 0x0028_2707,
         0x7E1E_0327, // v_mov_b32 v15, v39
-        0xBF82_01DD, // s_branch 0xDE0
+        0xBF82_01D8, // s_branch 0xDE0
     ],
-    head: 0x6D8,
+    head: 0xDE0,
     past: 0xDE0,
 };
 
@@ -1369,18 +1376,28 @@ const PROBES_FIRST: Splice = Splice {
         0x5626_12FF, 0x38D1_B717, // v_fmac_f32 v19, 1e-4, v9
         0x561E_0EFF, 0x38D1_B717, // v_fmac_f32 v15, 1e-4, v7
         0x5624_10FF, 0x38D1_B717, // v_fmac_f32 v18, 1e-4, v8
-        0x7E50_0210, // v_mov_b32 v40, s16
-        0x7E52_0211, // v_mov_b32 v41, s17
+        // The material table's descriptor words 0, 1 loaded again (s16-s19 are a resource of
+        // the program's: their words are not read as data, run D31), into s22 s23 (which the
+        // walk wrote and what follows writes before it reads)
+        0xF404_0582, 0xFA00_0260, // s_load_dwordx2 s[22:23], s[4:5], 0x260
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E50_0216, // v_mov_b32 v40, s22
+        0x7E52_0217, // v_mov_b32 v41, s23
         0x7E54_02FF, 0x461C_4000, // v_mov_b32 v42, 10000.0
         0x7E56_0280, // v_mov_b32 v43, 0
         0x7E70_0206, // v_mov_b32 v56, s6 (the walk's top level's base, as it masks it)
         0x7E72_0203, // v_mov_b32 v57, s3
+        // s[24:27] as the walk makes its node tests' descriptor (numbers)
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF, 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
         // image_bvh64_intersect_ray v[44:47] (mode 3), v[48:51] (4), v[52:55] (5),
-        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v56, v57], s[16:19] (the last two
+        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v56, v57], s[24:27] (the last two
         // the walk's top level's base: which host top level the trace takes)
-        0xF19C_8F1F, 0x0004_2C28, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
-        0xF19C_8F27, 0x0004_3028, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
-        0xF19C_8F2F, 0x0004_3428, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
+        0xF19C_8F1F, 0x0006_2C28, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
+        0xF19C_8F27, 0x0006_3028, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
+        0xF19C_8F2F, 0x0006_3428, 0x120F_2A29, 0x0908_0713, 0x0039_382B,
         0x7D8A_5880, // v_cmp_ne_u32 vcc, 0, v44 (a hit)
         0x024E_5CC1, // v_cndmask_b32 v39, -1, v46
         0x0224_6EC1, // v_cndmask_b32 v18, -1, v55
@@ -1396,9 +1413,9 @@ const PROBES_FIRST: Splice = Splice {
         0xD501_0018, 0x01A9_0280, // v_cndmask_b32 v24, 0, 1, vcc
         0x7C06_5B34, // v_cmp_le_f32 vcc, v52, v45 (nearest bit-9 at or before the hit)
         0x021E_6A9F, // v_cndmask_b32 v15, 31, v53
-        0xBF82_02FA, // s_branch 0x147C
+        0xBF82_02F2, // s_branch 0x147C
     ],
-    head: 0x8A8,
+    head: 0x147C,
     past: 0x147C,
 };
 
@@ -1477,7 +1494,7 @@ mod splice_tests {
 
     #[test]
     fn the_spliced_node_test_decodes_with_unorm_clear() {
-        let words = &SHADOWS_SUN.words[9..14];
+        let words = &SHADOWS_SUN.words[14..19];
         // (Then s_endpgm: the decoder reads to a program's end.)
         let bytes: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
         let insts = crate::gfx10::decode(&bytes).unwrap();
