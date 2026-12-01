@@ -191,6 +191,21 @@ pub(crate) fn stamp_looked(stamped: bool, same: bool, at: std::time::Instant) {
     }
 }
 
+/// (`VICTORY_CLEAN_STAMP=verify`, diagnostics) Stamped answers whose bytes were compared with
+/// title memory: [look agreed: checked, bytes differed], [look disagreed: checked, differed],
+/// since the start.
+static STAMP_BYTES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A stamped answer's bytes compared ([`STAMP_BYTES`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_bytes(look: bool, differs: bool) {
+    let i = if look { 0 } else { 2 };
+    STAMP_BYTES[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if differs {
+        STAMP_BYTES[i + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Per kind (0 known clean, 1 known by final chunks, 2 refreshed): count, nanoseconds.
 static FLUSHED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -214,6 +229,16 @@ pub(crate) fn flushed(kind: usize, at: std::time::Instant) {
         *last = Some((now, frame));
         (frame.saturating_sub(f)).max(1) as f64
     };
+    let b: [u64; 4] = std::array::from_fn(|i| STAMP_BYTES[i].load(Relaxed));
+    if b[0] + b[2] > 0 {
+        tracing::info!(
+            "clean stamps' bytes against title memory since the start (VICTORY_CLEAN_STAMP=verify): where the look agreed {}              checked, {} differed; where the look disagreed {} checked, {} differed",
+            b[0],
+            b[1],
+            b[2],
+            b[3]
+        );
+    }
     let f: [u64; 6] = std::array::from_fn(|i| FLUSHED[i].swap(0, Relaxed));
     let s: [u64; 6] = std::array::from_fn(|i| STAMPS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;

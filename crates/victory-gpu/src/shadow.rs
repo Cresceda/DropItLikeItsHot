@@ -4502,6 +4502,11 @@ impl Shadow {
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         drop(copied);
         crate::copystep::stamp_looked(stamped, same, looked);
+        // (`VICTORY_CLEAN_STAMP=verify`) Of a stamped answer: are the copy's bytes title memory's?
+        #[cfg(feature = "diagnostics")]
+        if stamped && stamp == 2 {
+            self.stamp_bytes_check(from, to, same);
+        }
         // An answer the blocks' bits gave; with `VICTORY_CLEAN_STAMP_JOURNAL=1` also one the
         // submission's asking gave, which is trusted again only while an asking still covers
         // the range (`watch::journal_still_clean`).
@@ -4522,6 +4527,33 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// (Diagnostics, `VICTORY_CLEAN_STAMP=verify`) Every 8th stamped answer: whether the copy's
+    /// CPU side holds what title memory holds over `[from, to)` (its first 256 KiB), counted by
+    /// whether the look agreed (`look`). A stamp is sound if it finds bytes that differ no more
+    /// often where the look disagreed than where it agreed: a look can say "ask" for want of a
+    /// note (`ranged` keeps two ranges) while nothing was written.
+    #[cfg(feature = "diagnostics")]
+    fn stamp_bytes_check(&self, from: usize, to: usize, look: bool) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8) || self.data.is_null() || !crate::safecopy::on() {
+            return;
+        }
+        let start = self.start as usize;
+        let to = to.min(from + (256 << 10));
+        if from < start || to <= from {
+            return;
+        }
+        let mut title = vec![0u8; to - from];
+        // SAFETY: our own buffer; title memory read through the safe copy, which fails on a
+        // page it cannot read.
+        if !unsafe { crate::safecopy::copy(title.as_mut_ptr(), from as *const u8, to - from) } {
+            return;
+        }
+        // SAFETY: inside the copy's mapping (`[from, to)` is cut to the copy by the caller).
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), to - from) };
+        crate::copystep::stamp_bytes(look, held != &title[..]);
     }
 
     /// The latest asking after which a range that holds `[from, to)` was
