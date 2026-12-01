@@ -141,7 +141,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // MESH_X (`mesh_x`): y and z are not read, as the console does not (the title leaves
+        // them 0 in some records it means to run).
+        // (A record with no groups is clamped as before: it runs nothing either way.)
+        bool x_only = MESH_X != 0 && g.x != 0u;
+        g = uint3(min(g.x, 65535u), x_only ? 1u : min(g.y, 1u), x_only ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -312,10 +316,21 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// (Ported from Kryogenik 4x, after LloydNicholson/VIctory-Linux b9f8f3a, GPL-3.0-or-later;
+/// also eikkapine victory-amd 803a301c's `MESH_ONE_DIM`) Whether an indirect mesh record runs
+/// as `(x, 1, 1)` whatever its y and z hold, as a direct mesh dispatch does here
+/// (`crate::draw`) and as the console runs them: its mesh dispatches are one-dimensional.
+/// Records the title leaves as `[n, 0, 0]` ran empty under `min(y, 1)` (elsewhere: the near
+/// ground's terrain tiles - grey sand, black ground - and trees and props popping in and out).
+/// On unless `VICTORY_MESH_X_ONLY=0`.
+pub(crate) fn mesh_x() -> u32 {
+    u32::from(std::env::var("VICTORY_MESH_X_ONLY").map_or(true, |v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n#define MESH_X {}\n{source}", widest(amd(device)), rest(), mesh_x());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
