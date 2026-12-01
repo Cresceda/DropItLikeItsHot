@@ -227,6 +227,7 @@ pub(crate) fn spliced_bind(published: bool) {
 /// constants, views (those in an upload block marked "upload": an instance block, with the
 /// descriptions the block holds from there to its end), groups.
 pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize, u64)], groups: Option<[u32; 3]>) {
+    let raw_views = views;
     static SAID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
     let which = usize::from(name.contains("SplitInstances"));
     if SAID[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
@@ -244,6 +245,29 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
         constants.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "),
         views.join(" ")
     );
+    // (#127, hit identity) The first big top-level build: its base (constant dwords 0-1), its
+    // view 0 (perhaps where its leaf instance nodes start, 128 bytes each in instance order, as
+    // AMD's builder lays them out) and the first four descriptions' bottom levels, for a probe.
+    if name.contains("ComputeInstanceBounds")
+        && constants.get(6).is_some_and(|&n| n >= 256)
+        && let (Some(&b0), Some(&b1), Some(&d0), Some(&d1)) = (constants.first(), constants.get(1), constants.get(2), constants.get(3))
+        && let Some(&(_, leaves)) = raw_views.first()
+    {
+        let mut probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        if probe.is_none() {
+            let descs = u64::from(d0) | u64::from(d1) << 32;
+            let mut w = [0u64; 32];
+            if crate::texture::committed(descs as *const u8, 256) {
+                crate::host::copy_mapped(w.as_mut_ptr().cast(), descs as *const u8, 256, false);
+            }
+            *probe = Some(TopProbe {
+                base: u64::from(b0) | u64::from(b1) << 32,
+                leaves,
+                bottoms: [w[7], w[15], w[23], w[31]],
+                count: constants[6],
+            });
+        }
+    }
     // (Run D15: ComputeInstanceBounds' groups x 32 threads cover dword 6 (3542 in one), and
     // dwords 0-1 and 2-3 are addresses: one should hold the title's instance descriptions.)
     // The first two descriptions at each, from the CPU's view.
@@ -266,6 +290,18 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
         );
     }
 }
+
+/// (#127, hit identity) A built top level to look into (see `top_build_dispatch`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TopProbe {
+    base: u64,
+    leaves: u64,
+    bottoms: [u64; 4],
+    count: u32,
+}
+
+/// The one top level to probe, taken by the mirror once its build is done.
+static TOP_PROBE: Mutex<Option<TopProbe>> = Mutex::new(None);
 
 /// (#127) The first rehydration dispatches' root constants, said once each (up to six of each
 /// kind): where their buffers' addresses are.
@@ -535,6 +571,9 @@ pub(crate) struct Mirror {
     /// sources asked for, given them once the source listed.
     compacted_waiting: HashMap<u64, Vec<u64>>,
     compacted_counts: [u64; 3],
+    /// (#127, hit identity) The top level being probed and its fetch's mark; done once dumped.
+    top_probe: Option<(TopProbe, Option<u64>)>,
+    top_probed: bool,
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -736,6 +775,32 @@ impl Mirror {
         // Those whose copy failed are not tried again.
         self.card_unreadable += std::mem::take(&mut builder.lost);
         for (address, bytes) in fetched {
+            // (#127, hit identity) The probed top level's header, and its first leaf nodes.
+            if let Some((p, _)) = self.top_probe
+                && (address == p.base || address == p.leaves)
+            {
+                let dw = |at: usize, n: usize| {
+                    (0..n)
+                        .filter_map(|k| bytes.get(at + 4 * k..at + 4 * k + 4))
+                        .map(|b| format!("{:08x}", u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                if address == p.base {
+                    self.dumps.push(format!("tlas header {:#x} ({} instances): {}", p.base, p.count, dw(0, 32)));
+                } else {
+                    for k in 0..4 {
+                        self.dumps.push(format!(
+                            "tlas leaf {k} at {:#x} (offset {:#x}; description {k}'s bottom level {:#x}): {}",
+                            p.leaves + 128 * k as u64,
+                            p.leaves + 128 * k as u64 - p.base,
+                            p.bottoms[k],
+                            dw(128 * k, 32)
+                        ));
+                    }
+                }
+                continue;
+            }
             // (#127, probe) A node copied with what lies before it.
             if self.probe_starts.remove(&address) {
                 if self.dumps.iter().filter(|d| d.starts_with("probe")).count() < 4 {
@@ -874,6 +939,24 @@ impl Mirror {
             }
             false
         });
+        // (#127, hit identity) The probed top level's header and first leaf nodes, once built.
+        if !self.top_probed && self.top_probe.is_none() {
+            self.top_probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner()).map(|p| (p, None));
+        }
+        if let Some((p, due)) = self.top_probe.as_mut()
+            && !self.top_probed
+            && *due.get_or_insert(mark) <= finished
+            && bytes < FETCH
+        {
+            for (start, len) in [(p.base, 256), (p.leaves, 4 * 128)] {
+                let ps = pieces(start, len, &locate);
+                if !ps.is_empty() {
+                    bytes += ps.iter().map(|p| p.2).sum::<u64>();
+                    fetch.push((start, ps));
+                }
+            }
+            self.top_probed = true;
+        }
         // (#127, probe) The nodes with what lies before them, once their writers have finished.
         let probe_starts = &mut self.probe_starts;
         self.probes.retain_mut(|(node, due)| {
