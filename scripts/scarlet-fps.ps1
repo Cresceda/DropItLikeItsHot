@@ -174,9 +174,10 @@ $set = [ordered]@{
     VICTORY_WINDOW_KB            = '1024'
     VICTORY_WINDOW_TAILS         = '1'
     VICTORY_WINDOW_COVERED       = '1'
-    # Variable rate shading by need (VICTORY_VRS=auto): full rate while the CPU is the limit, coarser on the HDR
-    # lighting and forward passes only while the card is. VICTORY_VRS=0 in Further switches turns it off.
-    VICTORY_VRS                  = 'auto'
+    # Variable rate shading off by default (owner's call, 2026-11-30: it made no fps difference in the open world,
+    # 16-20 fps either way, and softens the picture). VRS=auto in Further switches turns it on by need: full rate
+    # while the CPU is the limit, coarser on the HDR lighting and forward passes only while the card is.
+    VICTORY_VRS                  = '0'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'
