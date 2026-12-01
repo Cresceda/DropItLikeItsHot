@@ -20,24 +20,47 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Root: u0 the title's descriptions (the host copy, raw), t0 the table of built bottom levels
-/// (title address, host address: 4 words each, sorted by title address), u1 the host's
-/// descriptions, b0 (count, byte of the first description in u0, entries in t0).
+/// Root: t0-t7 the title's descriptions page by page (each 64 KiB page's start in the host copy
+/// holding it), t8 the table of built bottom levels (title address, host address: 4 words each,
+/// sorted by title address), u0 the host's descriptions, b0 (count, byte of the first
+/// description in the first page, entries in t8).
 const SOURCE: &str = r#"
-#define RS "UAV(u0), SRV(t0), UAV(u1), RootConstants(num32BitConstants=3, b0)"
-RWByteAddressBuffer title : register(u0);
-ByteAddressBuffer built : register(t0);
-RWByteAddressBuffer host : register(u1);
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), RootConstants(num32BitConstants=3, b0)"
+ByteAddressBuffer p0 : register(t0);
+ByteAddressBuffer p1 : register(t1);
+ByteAddressBuffer p2 : register(t2);
+ByteAddressBuffer p3 : register(t3);
+ByteAddressBuffer p4 : register(t4);
+ByteAddressBuffer p5 : register(t5);
+ByteAddressBuffer p6 : register(t6);
+ByteAddressBuffer p7 : register(t7);
+ByteAddressBuffer built : register(t8);
+RWByteAddressBuffer host : register(u0);
 cbuffer C : register(b0) { uint count; uint first; uint entries; };
+// 16 bytes at byte `at` of the title's descriptions: page at >> 16 (each page's own view).
+uint4 title(uint at) {
+    uint o = at & 0xFFFF;
+    switch (at >> 16) {
+        case 0: return p0.Load4(o);
+        case 1: return p1.Load4(o);
+        case 2: return p2.Load4(o);
+        case 3: return p3.Load4(o);
+        case 4: return p4.Load4(o);
+        case 5: return p5.Load4(o);
+        case 6: return p6.Load4(o);
+        default: return p7.Load4(o);
+    }
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint i : SV_DispatchThreadID) {
     if (i >= count) return;
+    // A description is 64 bytes on 64: never across a page.
     uint at = first + i * 64;
-    uint4 t0 = title.Load4(at);
-    uint4 t1 = title.Load4(at + 16);
-    uint4 t2 = title.Load4(at + 32);
-    uint4 t3 = title.Load4(at + 48);
+    uint4 t0 = title(at);
+    uint4 t1 = title(at + 16);
+    uint4 t2 = title(at + 32);
+    uint4 t3 = title(at + 48);
     // The bottom level's address (dwords 14-15) in the table, by halving.
     uint lo = 0, hi = entries;
     uint2 found = uint2(0, 0);
@@ -62,6 +85,8 @@ void main(uint i : SV_DispatchThreadID) {
 
 /// Most instances one top level takes.
 const MOST: u32 = 1 << 14;
+/// Pages of descriptions the kernel reads (8 of 64 KiB: some 8000 instances).
+const PAGES: usize = 8;
 /// Top levels in the ring: only big builds take one (two a frame, run D15), so a slot is
 /// reused some eight frames later, after the title's frames in flight.
 const RING: usize = 16;
@@ -194,7 +219,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -
         COUNTS[3].fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    let Some((copy, first)) = crate::memory::copy_at(descs, u64::from(count) * 64) else {
+    let Some((pages, first)) = crate::memory::pages_at(descs, u64::from(count) * 64, PAGES) else {
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
         return false;
     };
@@ -218,21 +243,22 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -
     let Ok(first) = u32::try_from(first) else { return false };
     // SAFETY: the copy and the table outlive the run (the table's old buffers wait out the
     // builder's grace).
-    let tlas = unsafe { f.record_with(&list4, copy.GetGPUVirtualAddress(), first, count, table.GetGPUVirtualAddress(), entries) };
+    let tlas = unsafe { f.record_with(&list4, &pages, first, count, table.GetGPUVirtualAddress(), entries) };
     CURRENT.store(tlas, Ordering::Release);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
 
 impl Frame {
-    /// Records the kernel over `count` title descriptions from byte `first` of the buffer at
-    /// `title` (unordered-access state) with the table of `entries` at `table`, then the build
-    /// into the ring's next slot: its top level's address.
+    /// Records the kernel over `count` title descriptions from byte `first` of the first of
+    /// `pages` (GPU addresses where each 64 KiB page starts, readable as shader resources) with
+    /// the table of `entries` at `table`, then the build into the ring's next slot: its top
+    /// level's address.
     ///
     /// # Safety
-    /// An open list; `title` and `table` stay alive until the list has run (the ring is reused
+    /// An open list; the pages and `table` stay alive until the list has run (the ring is reused
     /// [`RING`] builds later).
-    unsafe fn record_with(&mut self, list4: &ID3D12GraphicsCommandList4, title: u64, first: u32, count: u32, table: u64, entries: u32) -> u64 {
+    unsafe fn record_with(&mut self, list4: &ID3D12GraphicsCommandList4, pages: &[u64], first: u32, count: u32, table: u64, entries: u32) -> u64 {
         let slot = &self.ring[self.next];
         self.next = (self.next + 1) % RING;
         // SAFETY: as the caller promises.
@@ -241,10 +267,12 @@ impl Frame {
             list4.ResourceBarrier(&[transition(&slot.descs, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             list4.SetComputeRootSignature(&self.root);
             list4.SetPipelineState(&self.pso);
-            list4.SetComputeRootUnorderedAccessView(0, title);
-            list4.SetComputeRootShaderResourceView(1, table);
-            list4.SetComputeRootUnorderedAccessView(2, descs_at);
-            list4.SetComputeRoot32BitConstants(3, 3, [count, first, entries].as_ptr().cast(), 0);
+            for k in 0..PAGES {
+                list4.SetComputeRootShaderResourceView(k as u32, pages.get(k).or(pages.first()).copied().unwrap_or(table));
+            }
+            list4.SetComputeRootShaderResourceView(PAGES as u32, table);
+            list4.SetComputeRootUnorderedAccessView(PAGES as u32 + 1, descs_at);
+            list4.SetComputeRoot32BitConstants(PAGES as u32 + 2, 3, [count, first, entries].as_ptr().cast(), 0);
             list4.Dispatch(count.div_ceil(64), 1, 1);
             list4.ResourceBarrier(&[transition(&slot.descs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -294,7 +322,11 @@ mod tests {
             let f = |v: f32| v.to_bits();
             [f(1.0), 0, 0, f(x), 0, f(1.0), 0, 0, 0, 0, f(1.0), 0, 0xFF00_0007, 0, bottom as u32, (bottom >> 32) as u32]
         };
-        let words: Vec<u32> = desc(2.0, known).into_iter().chain(desc(5.0, unknown)).collect();
+        // The two either side of a page's end (64 bytes before 64 KiB, and at it), read
+        // through two page views as the host copies give them.
+        let mut words = vec![0u32; 2 * 65536 / 4];
+        words[(65536 - 64) / 4..65536 / 4].copy_from_slice(&desc(2.0, known));
+        words[65536 / 4..(65536 + 64) / 4].copy_from_slice(&desc(5.0, unknown));
         let ray = |x: f32| Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 10.0 };
         let rays = [ray(2.25), ray(5.25), ray(0.25)];
         // SAFETY: a list, a queue and buffers of the test's own; waited on before anything is dropped or read.
@@ -307,13 +339,14 @@ mod tests {
             let (blas, _b) = build_blas(&device, &list, &square).unwrap().unwrap();
             let table_words = [known as u32, (known >> 32) as u32, blas.address as u32, (blas.address >> 32) as u32];
             let table = upload(&device, &table_words).unwrap();
-            // The title's descriptions in a buffer the kernel reads as the host copy (unordered access).
+            // The title's descriptions in a buffer the kernel reads as the host copy's one page.
             let staging = upload(&device, &words).unwrap();
-            let title = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 128, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+            let title = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 2 * 65536, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
             list.CopyResource(&title, &staging);
-            list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.ResourceBarrier(&[transition(&title, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
             list.ResourceBarrier(&[uav(&blas.result)]);
-            let tlas = frame.record_with(&list, title.GetGPUVirtualAddress(), 0, 2, table.GetGPUVirtualAddress(), 1);
+            let at = title.GetGPUVirtualAddress();
+            let tlas = frame.record_with(&list, &[at, at + 65536], 65536 - 64, 2, table.GetGPUVirtualAddress(), 1);
             let check = shadows.check(&device, &list, tlas, &rays).unwrap();
             list.Close().unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

@@ -940,33 +940,30 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
-/// (#127, same-frame top level) The host copy holding title memory `[address, address + len)`
-/// whole (its pages in one copy, in order), and the byte of `address` in it: what the title's
-/// shaders read there, for a pass of ours recorded beside theirs.
-pub(crate) fn copy_at(address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+/// (#127, same-frame top level) Title memory `[address, address + len)` page by page (64 KiB
+/// pages, as the title's shaders read it through the directory): the GPU address where each
+/// page starts in the host copy holding it, and the byte of `address` in the first. `None` if
+/// a page has no copy, or more than `most` pages.
+pub(crate) fn pages_at(address: u64, len: u64, most: usize) -> Option<(Vec<u64>, u64)> {
     let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let m = guard.as_ref()?;
     let directory = m.directory.0;
-    let entry = |page: u64| -> Option<(u32, u32)> {
-        if page >= u64::from(MEMORY_PAGES) {
-            return None;
-        }
+    let (first, last) = (address / PAGE, (address + len.max(1) - 1) / PAGE);
+    if (last - first + 1) as usize > most || last >= u64::from(MEMORY_PAGES) {
+        return None;
+    }
+    let mut pages = Vec::new();
+    for page in first..=last {
         // SAFETY: an entry of the directory, under the mutex.
-        Some(unsafe {
+        let (n, offset) = unsafe {
             let e = directory.add(page as usize * 2);
             (e.read() & !MEMORY_READ_ONLY, e.add(1).read())
-        })
-    };
-    let first = address / PAGE;
-    let (n, offset) = entry(first)?;
-    for page in first + 1..=(address + len.max(1) - 1) / PAGE {
-        let (n2, o2) = entry(page)?;
-        if n2 != n || u64::from(o2) != u64::from(offset) + (page - first) * PAGE {
-            return None;
-        }
+        };
+        let copy = m.copies.get((n as usize).checked_sub(1)?)?;
+        // SAFETY: a live buffer.
+        pages.push(unsafe { copy.buffer.GetGPUVirtualAddress() } + u64::from(offset));
     }
-    let copy = m.copies.get((n as usize).checked_sub(1)?)?;
-    Some((copy.buffer.clone(), u64::from(offset) + address % PAGE))
+    Some((pages, address % PAGE))
 }
 
 /// (#127, `VICTORY_DXR`) A top-level build of the title's (its ComputeInstanceBounds step)
