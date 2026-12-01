@@ -1603,13 +1603,68 @@ const PROBES_OUTSIDE: Splice = Splice {
     past: 0x4220,
 };
 
+/// (#127) The mixed shadow program's second walk (same program as [`SHADOWS_SUN`]): an any-hit
+/// shadow ray over the top level s4 s5 from v4-v6 along v9-v11 for v8. Its exit block (0x1630,
+/// kept) tests v14 (a hit) with the lanes in s5.
+const SHADOWS_SECOND: Splice = Splice {
+    tag: 0x0022_57ff_1290_96eb,
+    at: 0xE90,
+    found: &[0x8706_FF04, 0xFFFF_FF00],
+    words: &[
+        0x7E4C_0204, // v_mov_b32 v38, s4 (the top level's base words, as data)
+        0x7E4E_0205, // v_mov_b32 v39, s5
+        0xBE85_037E, // s_mov_b32 s5, exec_lo (the lanes the exit block restores)
+        0x7E46_0280, // v_mov_b32 v35, 0 (no pointer)
+        0x7E48_0280, // v_mov_b32 v36, 0
+        0x7E4A_0280, // v_mov_b32 v37, 0 (the smallest distance)
+        // s[0:3] as the walk makes its node tests' descriptor (numbers)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
+        // mode 0 (any hit) v[40:43], [v35, v36, v8, v4, v5, v6, v9, v10, v11, v37, v38, v39], s[0:3]
+        0xF19C_8F07, 0x0000_2823, 0x0504_0824, 0x0B0A_0906, 0x0027_2625, // image_bvh64_intersect_ray v[40:43] (mode 0)
+        0x7E1C_0328, // v_mov_b32 v14, v40 (a hit: what the exit block tests)
+        0xBF82_01D6, // s_branch 0x1630 (the title's exit block)
+    ],
+    head: 0x1630,
+    past: 0x1630,
+};
+
+/// (#127) The mixed shadow program's third walk: the same ray as [`SHADOWS_SECOND`] for the
+/// other lanes, its exit block at 0x1D70 (kept). Its setup ends where the second walk's begins.
+const SHADOWS_THIRD: Splice = Splice {
+    tag: 0x0022_57ff_1290_96eb,
+    at: 0xE00,
+    found: &[0x8706_FF04, 0xFFFF_FF00],
+    words: &[
+        0x7E4C_0204, // v_mov_b32 v38, s4 (the top level's base words, as data)
+        0x7E4E_0205, // v_mov_b32 v39, s5
+        0xBE85_037E, // s_mov_b32 s5, exec_lo (the lanes the exit block restores)
+        0x7E46_0280, // v_mov_b32 v35, 0 (no pointer)
+        0x7E48_0280, // v_mov_b32 v36, 0
+        0x7E4A_0280, // v_mov_b32 v37, 0 (the smallest distance)
+        // s[0:3] as the walk makes its node tests' descriptor (numbers)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
+        // mode 0 (any hit) v[40:43], [v35, v36, v8, v4, v5, v6, v9, v10, v11, v37, v38, v39], s[0:3]
+        0xF19C_8F07, 0x0000_2823, 0x0504_0824, 0x0B0A_0906, 0x0027_2625, // image_bvh64_intersect_ray v[40:43] (mode 0)
+        0x7E1C_0328, // v_mov_b32 v14, v40 (a hit: what the exit block tests)
+        0xBF82_03CA, // s_branch 0x1d70 (the title's exit block)
+    ],
+    head: 0xE90,
+    past: 0x1D70,
+};
+
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
 fn dxr_splice(code: &mut [u8]) {
     if !dxr_splice_on() {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD] {
         if s.tag != tag {
             continue;
         }
@@ -1642,7 +1697,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -1713,6 +1768,28 @@ mod splice_tests {
                 })
                 .collect();
             assert_eq!(walks, [(false, 0, true, crate::gfx10::Operand::Scalar { code: 0, dwords: 4 }, 12)]);
+        }
+    }
+
+    #[test]
+    fn the_second_and_third_shadow_splices_decode_as_meant() {
+        for s in [&SHADOWS_SECOND, &SHADOWS_THIRD] {
+            let body = &s.words[..s.words.len() - 1];
+            let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            let insts = crate::gfx10::decode(&bytes).unwrap();
+            let texts: Vec<String> = insts.iter().map(|i| i.text(false)).collect();
+            // The base leaves s4 s5 before s5 takes the lanes.
+            let base = texts.iter().position(|t| t == "v_mov_b32 v39, s5").unwrap();
+            let lanes = texts.iter().position(|t| t == "s_mov_b32 s5, exec_lo").unwrap();
+            assert!(base < lanes, "{texts:?}");
+            let walks: Vec<_> = insts
+                .iter()
+                .filter_map(|i| match i.fields(false) {
+                    crate::gfx10::Fields::Image { unorm, dim, cache, .. } => Some((unorm, dim, cache.glc)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(walks, [(false, 0, false)]);
         }
     }
 
