@@ -262,11 +262,13 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
                 crate::host::copy_mapped(w.as_mut_ptr().cast(), descs as *const u8, n * 64, false);
             }
             let all: Vec<u64> = w.chunks_exact(8).map(|d| d[7]).collect();
+            let ids: Vec<u64> = w.chunks_exact(8).map(|d| d[6]).collect();
             *probe = Some(TopProbe {
                 base: u64::from(b0) | u64::from(b1) << 32,
                 leaves,
                 count: constants[6],
                 all: Arc::new(all),
+                ids: Arc::new(ids),
             });
         }
     }
@@ -293,14 +295,43 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
     }
 }
 
+/// (#127, hit identity) The last big build's descriptions' bottom levels, and since the last line:
+/// big builds compared with the one before, positions compared, positions with the same
+/// bottom level.
+static LAST_DESCS: Mutex<(Vec<u64>, [u64; 3])> = Mutex::new((Vec::new(), [0; 3]));
+
+/// A big top-level build's descriptions (`words`, 8 to one): compared with the last one's.
+pub(crate) fn descs_compared(words: &[u64]) {
+    if words.len() < 256 * 8 {
+        return;
+    }
+    let now: Vec<u64> = words.chunks_exact(8).map(|d| d[7]).collect();
+    let mut l = LAST_DESCS.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, counts) = &mut *l;
+    if !last.is_empty() {
+        counts[0] += 1;
+        let n = last.len().min(now.len());
+        counts[1] += n as u64;
+        counts[2] += (0..n).filter(|&k| last[k] == now[k]).count() as u64;
+    }
+    *last = now;
+}
+
+/// See [`LAST_DESCS`]: (builds, positions, same), taken.
+fn descs_counts() -> [u64; 3] {
+    std::mem::take(&mut LAST_DESCS.lock().unwrap_or_else(|e| e.into_inner()).1)
+}
+
 /// (#127, hit identity) A built top level to look into (see `top_build_dispatch`).
 #[derive(Debug, Clone)]
 pub(crate) struct TopProbe {
     base: u64,
     leaves: u64,
     count: u32,
-    /// Every description's bottom level, in order.
+    /// Every description's bottom level, in order, and its dwords 12-13 (id and mask,
+    /// contribution and flags).
     all: Arc<Vec<u64>>,
+    ids: Arc<Vec<u64>>,
 }
 
 /// The one top level to probe, taken by the mirror once its build is done.
@@ -736,6 +767,12 @@ impl Mirror {
                 crate::dxr_build::published()
             );
         }
+        let [builds, positions, same] = descs_counts();
+        if builds > 0 {
+            tracing::info!(
+                "dxr: big top-level builds since the last line: {builds} compared with the one before, {same} of {positions}                  positions with the same bottom level (VICTORY_DXR=1)"
+            );
+        }
         let [at_once, asked, later] = std::mem::take(&mut self.compacted_counts);
         tracing::info!(
             "dxr: compacted bottom levels since the last line: {at_once} given their source's triangles at once, {asked}              sources asked for, {later} given them once the source listed; {} waiting (VICTORY_DXR=1)",
@@ -799,6 +836,7 @@ impl Mirror {
                     let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
                     let slots = bytes.len() / 128;
                     let (mut first_index, mut indexed, mut same_k, mut by_index, mut runs) = (None, 0usize, 0usize, 0usize, 0usize);
+                    let mut ids_match = 0usize;
                     let mut last: Option<u32> = None;
                     for s in 0..slots {
                         let (Some(blas), Some(index)) = (word(128 * s + 60), word(128 * s + 112)) else { break };
@@ -808,6 +846,10 @@ impl Mirror {
                             first_index.get_or_insert((s, index));
                             if p.all[index as usize] == blas {
                                 by_index += 1;
+                            }
+                            let id = word(128 * s + 48).zip(word(128 * s + 52)).map(|(a, b)| u64::from(a) | u64::from(b) << 32);
+                            if id == Some(p.ids[index as usize]) {
+                                ids_match += 1;
                             }
                         }
                         if last.is_some_and(|l| l + 1 != index) {
@@ -821,7 +863,7 @@ impl Mirror {
                         }
                     }
                     self.dumps.push(format!(
-                        "tlas leaves from {from:#x} (view 0 at slot {}): {slots} slots, {indexed} with an index (+112) below the {}                          descriptions; slot's bottom level (+60) is that of the description its index names: {by_index}; that of the                          description of its place from view 0: {same_k}; breaks in the index run: {runs}; first indexed slot {:?}",
+                        "tlas leaves from {from:#x} (view 0 at slot {}): {slots} slots, {indexed} with an index (+112) below the {}                          descriptions; slot's bottom level (+60) is that of the description its index names: {by_index}; that of the                          description of its place from view 0: {same_k}; its id and flags (+48, +52) those of the description its                          index names: {ids_match}; breaks in the index run: {runs}; first indexed slot {:?}",
                         (p.leaves - from) / 128,
                         p.all.len(),
                         first_index

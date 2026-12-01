@@ -951,6 +951,7 @@ pub(crate) fn note_top_instances(address: u64, count: u32) {
     }
     let mut words = vec![0u64; len / 8];
     crate::host::copy_mapped(words.as_mut_ptr().cast(), address as *const u8, len, false);
+    crate::dxr::descs_compared(&words);
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = guard.as_mut() else { return };
     m.top_arrays = true;
