@@ -11053,6 +11053,18 @@ impl Meter {
                 let n = crate::watch::PORT_GUARD_FAULTS.swap(0, Ordering::Relaxed) as f64 / frames;
                 tracing::info!("VICTORY_PORT_GUARD per frame: {n:.1} write faults opened holding the guards' lock shared");
             }
+            // (Task #34) Copies in the card's memory against the title memory they cover.
+            {
+                let (count, total, covered, overlapping) = crate::shadow::card_coverage();
+                if count > 0 {
+                    tracing::info!(
+                        "card copies of title buffers: {count} alive holding {} MB over {} MB of title memory ({:.2}x); {overlapping}                          overlap another",
+                        total >> 20,
+                        covered >> 20,
+                        total as f64 / covered.max(1) as f64
+                    );
+                }
+            }
             // (`VICTORY_SUBMIT_SPLIT`) What the sender did.
             if split_send() {
                 let [sent, worked, waited_landings, waited_for] = [0, 1, 2, 3].map(|i| SEND_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);

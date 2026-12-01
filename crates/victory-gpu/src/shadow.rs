@@ -329,6 +329,56 @@ pub(crate) fn card_room_kept() -> u64 {
 /// (`[start, start + len)`), in order of `start`: [`send_copied`] looks at the ranges first.
 static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
+/// (Task #34, after another developer's report of duplicate shadow buffers on 8 GB cards) Of
+/// the live copies in the card's memory: how many, their bytes, the bytes of title memory they
+/// cover between them (overlaps counted once), and how many overlap another live copy. Bytes
+/// well above the coverage are copies of the same title bytes held twice or more: what a
+/// dedup by byte range would give back.
+pub(crate) fn card_coverage() -> (u64, u64, u64, u64) {
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    coverage_of(carded.iter().filter(|(_, len, copy)| *len != 0 && copy.strong_count() > 0).map(|&(start, len, _)| (start, len)))
+}
+
+/// [`card_coverage`] of ranges `(start, len)` in order of start.
+fn coverage_of(ranges: impl Iterator<Item = (u64, u64)>) -> (u64, u64, u64, u64) {
+    let (mut count, mut total, mut covered, mut overlapping) = (0u64, 0u64, 0u64, 0u64);
+    let mut reach = 0u64;
+    let mut last_overlapped = false;
+    for (start, len) in ranges {
+        count += 1;
+        total += len;
+        let end = start + len;
+        if count > 1 && start < reach {
+            // (The copy it overlaps counts too, once.)
+            overlapping += if last_overlapped { 1 } else { 2 };
+            last_overlapped = true;
+            if end > reach {
+                covered += end - reach;
+                reach = end;
+            }
+        } else {
+            last_overlapped = false;
+            covered += len;
+            reach = end;
+        }
+    }
+    (count, total, covered, overlapping)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    #[test]
+    fn overlaps_are_covered_once_and_counted() {
+        // Three apart: no overlap.
+        assert_eq!(super::coverage_of([(0, 10), (20, 5), (30, 5)].into_iter()), (3, 20, 20, 0));
+        // [0,100) holds [10,20) and [50,60); [200,210) twice.
+        let ranges = [(0, 100), (10, 10), (50, 10), (200, 10), (200, 10)];
+        assert_eq!(super::coverage_of(ranges.into_iter()), (5, 140, 110, 5));
+        // A chain reaching further each time.
+        assert_eq!(super::coverage_of([(0, 10), (5, 10), (12, 10)].into_iter()), (3, 30, 22, 3));
+    }
+}
+
 /// The longest range ever in [`CARDED`]: how far before a title copy one there may start and
 /// still reach into it.
 static CARDED_LONGEST: AtomicU64 = AtomicU64::new(0);
