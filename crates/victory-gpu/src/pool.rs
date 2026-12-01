@@ -123,10 +123,34 @@ fn staging_spares() -> Option<usize> {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
+    spares_of(memory, keep, by_headroom())
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_SPARES_BY_HEADROOM`,
+/// off unless set; `-Whip` sets it) Whether the empty blocks kept follow the
+/// card's room below 85 % of its budget (at most half of it) instead of
+/// jumping to [`SPARE_KEPT`], 4 GiB, as soon as the card is below that line.
+/// Staging blocks take the same number unless `VICTORY_STAGING_SPARE_BLOCKS`
+/// says less, and they are the PC's memory.
+fn by_headroom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SPARES_BY_HEADROOM"))
+}
+
+/// [`spares`], the choice made for it.
+fn spares_of(memory: Option<[u64; 4]>, keep: bool, by_headroom: bool) -> usize {
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+    if !keep {
+        return SPARE;
     }
+    if !by_headroom {
+        return if u128::from(used) * 100 < u128::from(budget) * 85 { SPARE_KEPT } else { SPARE };
+    }
+    let ceiling = u128::from(budget) * 85 / 100;
+    let headroom = ceiling.saturating_sub(u128::from(used));
+    ((headroom / 2 / u128::from(BLOCK)) as usize).clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -1624,6 +1648,20 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_blocks_follow_the_cards_room_when_asked() {
+        const GB: u64 = 1 << 30;
+        let m = |used: u64| Some([16 * GB, used, 0, 0]);
+        // As before: all of SPARE_KEPT below 85 %, SPARE above.
+        assert_eq!(spares_of(m(8 * GB), true, false), SPARE_KEPT);
+        assert_eq!(spares_of(m(14 * GB), true, false), SPARE);
+        // By headroom: half the room under 85 %, in blocks, within the bounds.
+        let near = spares_of(m(13 * GB), true, true);
+        assert!(near >= SPARE && near < SPARE_KEPT, "{near}");
+        assert_eq!(spares_of(m(14 * GB), true, true), SPARE);
+        assert!(spares_of(m(GB), true, true) <= SPARE_KEPT);
+    }
 
     /// Tests that set the card's figures ([`CARD`]) one at a time.
     pub(super) static CARD_TEST: Mutex<()> = Mutex::new(());

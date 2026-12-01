@@ -972,6 +972,18 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_TABLED_REREAD`,
+/// off unless set; `-Whip` sets it) Whether a table read of a slot the queue
+/// holds takes it out also when the slot was read through a table before in
+/// the same frame (off: once a frame, as before).
+fn tabled_reread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLED_REREAD"))
+}
+
+/// Since the start: slots [`tabled_reread`] took out of the queue.
+pub(crate) static TABLED_REREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether slots draws read through tables leave the queue of textures
 /// picked by index; `VICTORY_TABLED_TEXTURES=1` keeps them in it as
 /// before.
@@ -3051,6 +3063,16 @@ impl HostHeap {
                 if textures.take_out(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
+            }
+        } else if tabled_out() && tabled_reread() && self.queued(index) != Some(false) {
+            // (Kryogenik 7c, Whiplash `VICTORY_TABLED_REREAD`) Read again in the
+            // frame of its first read, and queued since that read (the title
+            // wrote it again): this draw brought it up to date too, so the
+            // pass over textures picked by index need not.
+            let mut textures = self.queue();
+            if textures.take_out(index) {
+                TABLED_WRITES[1].fetch_add(1, Relaxed);
+                TABLED_REREADS.fetch_add(1, Relaxed);
             }
         }
     }
