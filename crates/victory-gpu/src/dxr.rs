@@ -624,6 +624,13 @@ pub(crate) struct Mirror {
     /// (#127, hit identity) The probed top level's leaves (from where) and descriptions as the
     /// card's copy gave them, until both are in.
     top_leaves: Option<(u64, Vec<u8>)>,
+    /// (#127, coverage) Bottom-level roots by address as the title's top level names them (its
+    /// leaves' +60 shifted 8 and +56's low 30 bits), for bottom levels without a header; and
+    /// the frame the leaves are copied again from.
+    roots: HashMap<u64, u32>,
+    next_probe: u64,
+    /// Bottom levels asked of the card again once a leaf gave their root (since the start).
+    roots_asked: u64,
     top_descs: Option<Vec<u8>>,
     top_list: Option<Vec<u8>>,
     /// (#127) A builder run between lines ([`Self::run`]): no top level of the builder's own.
@@ -721,12 +728,16 @@ impl Mirror {
 /// dwords at a byte address) gives its header, unpacked, and its root node.
 /// Header: dword 0 version 6 with marks (0x8000 bottom level, 0x100 still
 /// packed), dword 12 the root's node pointer, counted from the header.
-fn list(address: u64, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> Option<TriangleList> {
+/// (#127, coverage) Without such a header, `root` (the root the title's top level names for
+/// this address: its leaves' +56 for this +60) if known: run D56 showed bottom levels whose
+/// address holds node or vertex data, no header (the title's walk enters them by +56, run D57).
+fn list(address: u64, root: Option<u32>, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> Option<TriangleList> {
     let header = read(address)?;
-    if header[0] & 0xFFFF != 6 || (header[0] >> 16) & 0x8100 != 0x8000 {
-        return None;
-    }
-    let root = header[12];
+    let root = if header[0] & 0xFFFF != 6 || (header[0] >> 16) & 0x8100 != 0x8000 {
+        root?
+    } else {
+        header[12]
+    };
     // A node of zeros is memory nothing wrote (or the card wrote, unseen here).
     read(address.wrapping_add(node_address(0, 0, root.into()))).filter(|w| w.iter().any(|&x| x != 0))?;
     Some(triangle_list(address, root, NODES, read))
@@ -776,7 +787,7 @@ impl Mirror {
                 // and at most NODES nodes; move to a worker if the line's
                 // milliseconds say so.
                 let started = std::time::Instant::now();
-                match list(i.bottom, &mut read) {
+                match list(i.bottom, self.roots.get(&i.bottom).copied(), &mut read) {
                     Some(l) => {
                         self.listed += 1;
                         self.triangles += l.vertices.len() as u64;
@@ -877,13 +888,15 @@ impl Mirror {
                 }
             }
             tracing::info!(
-                "dxr: bottom levels named but not built: {} never listed, {} listed with no triangle, {} listed with triangles; of those named in the last 600 frames: {}, {}, {} (VICTORY_DXR=1)",
+                "dxr: bottom levels named but not built: {} never listed, {} listed with no triangle, {} listed with triangles; of those named in the last 600 frames: {}, {}, {}; roots known from the title's leaves {}, bottom levels asked again with one {} (VICTORY_DXR=1)",
                 why[0][0],
                 why[0][1],
                 why[0][2],
                 why[1][0],
                 why[1][1],
-                why[1][2]
+                why[1][2],
+                self.roots.len(),
+                self.roots_asked
             );
         }
         let (named, counts) = REHYDRATED
@@ -928,10 +941,10 @@ impl Mirror {
                 "dxr: leaf maps since the start: {noted} top levels noted; {asked} asked before spliced dispatches, {idle} with none                  waiting this frame; {unpaired} not of the frame's pair, {unmapped} with leaves not in one run of host pages, {mapped}                  mapped (VICTORY_DXR_SPLICE=1)"
             );
         }
-        let [leaves, indexed, flags, past, past_flags] = crate::dxr_leaves::counts();
+        let [leaves, indexed, flags, past, past_flags, unbuilt, rootless] = crate::dxr_leaves::counts();
         if leaves > 0 {
             tracing::info!(
-                "dxr: leaf maps since the start: {leaves} leaves read, {indexed} with an index below the instance count, of them                  {flags} whose contribution and flags (+52) are that frame's description's dword 13; in slots past the instance                  count {past} indexed, {past_flags} of them matching (VICTORY_DXR_SPLICE=1)"
+                "dxr: leaf maps since the start: {leaves} leaves read, {indexed} with an index below the instance count, of them                  {flags} whose contribution and flags (+52) are that frame's description's dword 13; in slots past the instance                  count {past} indexed, {past_flags} of them matching; of this frame's leaves {unbuilt} with no host bottom                  level, {rootless} of them with no root (the title's walk skips them too) (VICTORY_DXR_SPLICE=1)"
             );
         }
         let [builds, positions, same] = descs_counts();
@@ -1069,6 +1082,24 @@ impl Mirror {
                     for s in [0usize, 1, slots / 2] {
                         self.dumps.push(format!("tlas slot {s}: {}", dw(128 * s, 32)));
                     }
+                    // (#127, coverage) Every leaf's bottom level and root.
+                    for s in 0..slots {
+                        if let (Some(blas), Some(root)) = (word(128 * s + 60), word(128 * s + 56)) {
+                            let root = root & 0x3FFF_FFFF;
+                            let address = u64::from(blas) << 8;
+                            if blas != 0 && root != 0x3FFF_FFFF && self.roots.len() < 1 << 16 && self.roots.insert(address, root).is_none() {
+                                // Named, never listed: from the card again, now with its root.
+                                if self.bottoms.contains_key(&address) && !self.lists.contains_key(&address) {
+                                    self.card.push((address, None));
+                                    self.roots_asked += 1;
+                                }
+                            }
+                        }
+                    }
+                    // The leaves again some frames on (new bottom levels, new roots).
+                    self.top_probed = false;
+                    self.top_probe = None;
+                    self.next_probe = crate::frame::current() + 300;
                     self.top_leaves = Some((from, bytes));
                 }
                 continue;
@@ -1080,7 +1111,7 @@ impl Mirror {
                 }
                 continue;
             }
-            match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
+            match list(address, self.roots.get(&address).copied(), &mut |a| words(&bytes, a.wrapping_sub(address))) {
                 Some(l) => {
                     self.card_listed += 1;
                     self.card_shape[0] += u64::from(l.vertices.is_empty());
@@ -1224,7 +1255,7 @@ impl Mirror {
             false
         });
         // (#127, hit identity) The probed top level's header and first leaf nodes, once built.
-        if !self.top_probed && self.top_probe.is_none() {
+        if !self.top_probed && self.top_probe.is_none() && crate::frame::current() >= self.next_probe {
             self.top_probe = TOP_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|p| (p, None));
         }
         if let Some((p, due)) = self.top_probe.as_mut()
@@ -1517,13 +1548,13 @@ mod tests {
 
     #[test]
     fn a_bottom_level_copied_from_the_card_lists_as_from_the_cpus_view() {
-        let from_cpu = list(0x1_0000_0000, &mut |a| tree(a, false)).unwrap();
+        let from_cpu = list(0x1_0000_0000, None, &mut |a| tree(a, false)).unwrap();
         let bytes = tree_bytes(384);
-        let from_card = list(0x1_0000_0000, &mut |a| words(&bytes, a.wrapping_sub(0x1_0000_0000))).unwrap();
+        let from_card = list(0x1_0000_0000, None, &mut |a| words(&bytes, a.wrapping_sub(0x1_0000_0000))).unwrap();
         assert_eq!((from_card.vertices, from_card.ids), (from_cpu.vertices, from_cpu.ids));
         // Cut inside the triangle node's 28 dwords: that pointer is skipped.
         let short = tree_bytes(300);
-        let cut = list(0x1_0000_0000, &mut |a| words(&short, a.wrapping_sub(0x1_0000_0000))).unwrap();
+        let cut = list(0x1_0000_0000, None, &mut |a| words(&short, a.wrapping_sub(0x1_0000_0000))).unwrap();
         assert_eq!((cut.vertices.len(), cut.skipped), (0, 1));
         // Before the copy's start (the offset wraps): nothing.
         assert_eq!(words(&bytes, 0u64.wrapping_sub(4)), None);

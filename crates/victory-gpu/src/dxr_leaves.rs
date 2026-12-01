@@ -91,6 +91,15 @@ void main(uint i : SV_DispatchThreadID) {
     if (i >= instances) {
         counts.InterlockedAdd(12, 1, ignored);
         if (same) counts.InterlockedAdd(16, 1, ignored);
+    } else {
+        // Coverage: of this frame's leaves, those whose description the host has no bottom
+        // level for (its dwords 14-15 zero), and of them those the title's own walk skips (no
+        // root: +56's low 30 bits all ones).
+        uint2 host = descs.Load2(index * 64 + 56);
+        if ((host.x | host.y) == 0) {
+            counts.InterlockedAdd(20, 1, ignored);
+            if ((leaf(at + 56) & 0x3FFFFFFFu) == 0x3FFFFFFFu) counts.InterlockedAdd(24, 1, ignored);
+        }
     }
 }
 "#;
@@ -209,20 +218,21 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
 
 /// (#127) Since the start: leaves read, those with an index below the instance count, of those
 /// the ones whose contribution and flags (+52) are that frame's description's dword 13, and of
-/// the indexed ones in slots past the instance count, how many and how many matched (a copy of
-/// the counts some frames old).
-pub(crate) fn counts() -> [u32; 5] {
+/// the indexed ones in slots past the instance count, how many and how many matched; of the
+/// indexed ones before it, those whose description has no host bottom level, and of those the
+/// ones with no root (+56: the title's own walk skips them) (a copy of the counts some frames old).
+pub(crate) fn counts() -> [u32; 7] {
     let kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Ok(k)) = kernel.as_ref() else { return [0; 5] };
+    let Some(Ok(k)) = kernel.as_ref() else { return [0; 7] };
     let mut data = std::ptr::null_mut();
-    let range = D3D12_RANGE { Begin: 0, End: 20 };
+    let range = D3D12_RANGE { Begin: 0, End: 28 };
     // SAFETY: a read-back buffer of 32 bytes; a copy in flight leaves older counts.
     unsafe {
         if k.back.Map(0, Some(&range), Some(&mut data)).is_err() {
-            return [0; 5];
+            return [0; 7];
         }
-        let c = std::slice::from_raw_parts(data.cast::<u32>(), 5);
-        let out = [c[0], c[1], c[2], c[3], c[4]];
+        let c = std::slice::from_raw_parts(data.cast::<u32>(), 7);
+        let out = [c[0], c[1], c[2], c[3], c[4], c[5], c[6]];
         k.back.Unmap(0, None);
         out
     }
