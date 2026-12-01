@@ -1493,11 +1493,44 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
 
 fn made_now(texture: &ID3D12Resource) {
     let now = now();
-    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-        recent.pop_front();
+    let raw = texture.as_raw() as usize;
+    {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
+            recent.pop_front();
+        }
+        recent.push_back((raw, now));
     }
-    recent.push_back((texture.as_raw() as usize, now));
+    if !crate::descriptor::host::show_new_later() {
+        return;
+    }
+    let (begun, finished) = crate::host::submissions();
+    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
+    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Those every submission begun before them has left behind are no one's concern any
+    // more (and a raw pointer may come again).
+    unseen.retain(|_, b| *b > finished);
+    unseen.insert(raw, begun);
+}
+
+/// (`VICTORY_SHOW_NEW_LATER`, UranusT via foxhound, from Belobug/VIctory-Belobug-AMD 4cd2d13)
+/// Pooled textures made while submissions begun before them may still run: the submissions
+/// begun when each was made.
+static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
+/// The newest of those numbers (nothing to look up once it has finished).
+static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// The submissions begun when `texture` was made in a block, if one of those may still be on
+/// the card: lists already sent then must not find it in a slot they read by index
+/// (`crate::descriptor::host::show_new_later`).
+pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+    let finished = crate::host::submissions().1;
+    if NEWEST_BEGUN.load(Ordering::Relaxed) <= finished {
+        return None;
+    }
+    let raw = texture.as_raw() as usize;
+    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
