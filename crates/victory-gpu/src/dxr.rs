@@ -267,6 +267,7 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
                 base: u64::from(b0) | u64::from(b1) << 32,
                 leaves,
                 count: constants[6],
+                descs,
                 all: Arc::new(all),
                 ids: Arc::new(ids),
             });
@@ -328,6 +329,9 @@ pub(crate) struct TopProbe {
     base: u64,
     leaves: u64,
     count: u32,
+    /// The descriptions' address: fetched in the same copy as the leaves (the CPU's view of
+    /// them at the build may be older than what the card read).
+    descs: u64,
     /// Every description's bottom level, in order, and its dwords 12-13 (id and mask,
     /// contribution and flags).
     all: Arc<Vec<u64>>,
@@ -611,8 +615,70 @@ pub(crate) struct Mirror {
     /// (#127, hit identity) The top level being probed and its fetch's mark; done once dumped.
     top_probe: Option<(TopProbe, Option<u64>)>,
     top_probed: bool,
+    /// (#127, hit identity) The probed top level's leaves (from where) and descriptions as the
+    /// card's copy gave them, until both are in.
+    top_leaves: Option<(u64, Vec<u8>)>,
+    top_descs: Option<Vec<u8>>,
     /// (#127) A builder run between lines ([`Self::run`]): no top level of the builder's own.
     between: bool,
+}
+
+impl Mirror {
+    /// (#127, hit identity) With the probed top level's leaves and descriptions from one copy:
+    /// whether a leaf's index (+112) names the description it was made from (its bottom level
+    /// +60, id and flags +48 +52, either 48-byte matrix), whether each index is one leaf's, and
+    /// how many of the CPU's descriptions at the build were the card's (the run D28 numbers
+    /// used them).
+    fn top_leaf_check(&mut self) {
+        let (Some((p, _)), Some((from, leaves)), Some(descs)) = (self.top_probe.as_ref(), self.top_leaves.as_ref(), self.top_descs.as_ref()) else {
+            return;
+        };
+        let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let n = descs.len() / 64;
+        let desc_blas = |i: usize| word(descs, 64 * i + 56).zip(word(descs, 64 * i + 60)).map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32);
+        let cpu_same = (0..n.min(p.all.len())).filter(|&i| desc_blas(i) == Some(p.all[i])).count();
+        let first = ((p.leaves - from) / 128) as usize;
+        let slots = leaves.len() / 128;
+        let (mut indexed, mut blas, mut ids, mut first_m, mut second_m, mut close) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut seen = vec![0u8; n];
+        let mut dups = 0usize;
+        for s in first..slots {
+            let at = 128 * s;
+            let Some(i) = word(leaves, at + 112).map(|i| i as usize) else { break };
+            if i >= n {
+                continue;
+            }
+            indexed += 1;
+            if seen[i] > 0 {
+                dups += 1;
+            }
+            seen[i] = seen[i].saturating_add(1);
+            let leaf_blas = word(leaves, at + 60).map(|w| u64::from(w) << 8);
+            if leaf_blas.is_some() && leaf_blas == desc_blas(i).map(|b| b & !0xFF) {
+                blas += 1;
+            }
+            if word(leaves, at + 48) == word(descs, 64 * i + 48) && word(leaves, at + 52) == word(descs, 64 * i + 52) {
+                ids += 1;
+            }
+            let same = |off: usize| (0..12).all(|k| word(leaves, at + off + 4 * k) == word(descs, 64 * i + 4 * k));
+            first_m += usize::from(same(0));
+            second_m += usize::from(same(64));
+            // The second matrix within 1e-3 of the description's (a copy through another form).
+            let near = (0..12).all(|k| match (word(leaves, at + 64 + 4 * k), word(descs, 64 * i + 4 * k)) {
+                (Some(a), Some(b)) => (f32::from_bits(a) - f32::from_bits(b)).abs() <= 1e-3 * f32::from_bits(b).abs().max(1.0),
+                _ => false,
+            });
+            close += usize::from(near);
+        }
+        self.dumps.push(format!(
+            "tlas leaves vs the card's descriptions (one copy): {} leaves from view 0, {indexed} with an index below the {n} descriptions ({dups} an index              another leaf has, {} descriptions named by none); of those the description's bottom level: {blas}, id and flags (+48 +52): {ids},              matrix at +0 its transform: {first_m}, at +64: {second_m} (within 1e-3: {close}); the CPU's descriptions at the build that were the              card's: {cpu_same} of {}",
+            slots - first,
+            seen.iter().filter(|&&c| c == 0).count(),
+            n.min(p.all.len())
+        ));
+        self.top_leaves = None;
+        self.top_descs = None;
+    }
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -828,6 +894,8 @@ impl Mirror {
         if self.last.is_empty() && self.card.is_empty() && !fetching && self.lists.values().all(|l| l.vertices.is_empty()) {
             return;
         }
+        // (Both of the probe's copies in from an earlier pass.)
+        self.top_leaf_check();
         let builder = self.builder.get_or_insert_with(|| crate::host::host().and_then(|h| crate::dxr_build::Builder::new(&h.device)));
         let Some(builder) = builder.as_mut() else { return };
         let Some(fetched) = builder.fetched() else { return };
@@ -836,6 +904,13 @@ impl Mirror {
         for (address, bytes) in fetched {
             // (#127, hit identity) The probed top level's header, and its first leaf nodes.
             let probed = self.top_probe.as_ref().map(|(p, _)| (p.base, p.leaves - (p.leaves - p.base).min(512 * 128)));
+            if let Some((p, _)) = self.top_probe.as_ref()
+                && address == p.descs
+                && probed.is_some_and(|(b, f)| address != b && address != f)
+            {
+                self.top_descs = Some(bytes);
+                continue;
+            }
             if let Some((base, from)) = probed
                 && (address == base || address == from)
             {
@@ -900,6 +975,7 @@ impl Mirror {
                     for s in [0usize, 1, slots / 2] {
                         self.dumps.push(format!("tlas slot {s}: {}", dw(128 * s, 32)));
                     }
+                    self.top_leaves = Some((from, bytes));
                 }
                 continue;
             }
@@ -1054,7 +1130,7 @@ impl Mirror {
             && bytes < FETCH
         {
             let back = (p.leaves - p.base).min(512 * 128);
-            for (start, len) in [(p.base, 256), (p.leaves - back, back + u64::from(p.count) * 128)] {
+            for (start, len) in [(p.base, 256), (p.leaves - back, back + u64::from(p.count) * 128), (p.descs, u64::from(p.count) * 64)] {
                 let ps = pieces(start, len, &locate);
                 if !ps.is_empty() {
                     bytes += ps.iter().map(|p| p.2).sum::<u64>();
