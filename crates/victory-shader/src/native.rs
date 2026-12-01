@@ -1329,9 +1329,10 @@ const SHADOWS_SUN: Splice = Splice {
 /// (what the code after the loop takes as the occluder's), EXEC back, the step count v24 0 (no
 /// overflow), a branch to the code after the loop (0x20B8).
 ///
-/// Opt-in (`VICTORY_DXR_CHECKER=1`): runs D50/D51 timed it at 3.6 ms a frame against the title's
-/// own walk's 0.5-1.3 ms. The title walks the near-field top level (its table + 0x60), which the
-/// host may not have among the frame's pair, so the hardware trace falls back to the main one.
+/// Its walk is over the near-field top level (the title's table + 0x60, 40-80 instances): with
+/// only the frame's two big top levels bound the hardware trace fell back to the main one (run
+/// D50: 3.6 ms a frame against the title's own walk's 0.5-1.3 ms); with the third bound
+/// ([`crate::emit::SLOT_DXR_TLAS_C`]) it is under 0.24 ms (run D53).
 const SHADOWS_CHECKERBOARD: Splice = Splice {
     tag: 0x8cf4_fea5_e616_778d,
     at: 0x1464,
@@ -1352,7 +1353,7 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
     head: 0x14A8,
     past: 0x20B8,
     stream: false,
-    switch: Some("VICTORY_DXR_CHECKER"),
+    switch: None,
 };
 
 /// `CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92` (host hash
