@@ -163,6 +163,12 @@ $set = [ordered]@{
     # shade outdoors and a black patch on the cell wall in 3 of 7 runs - and with renderer port #1 off it is not
     # needed for speed (64 KiB, port off: 36.6-37.6 fps, no patch in 5 of 5 runs).
     VICTORY_CARD_BUFFERS_MIN_KB  = '64'
+    # Windows of title memory cut on a 1 MiB grid instead of 4 MiB, longer tails taking over shorter ones, and
+    # windows wholly inside a live one let go: RTX 5080, Series X native 1440p, cell: windows 3,548 -> 2,906 MB,
+    # card memory in use 12,050 -> 11,427 MB, 35.3-36.7 fps (32.1-35.9 with 4 MiB).
+    VICTORY_WINDOW_KB            = '1024'
+    VICTORY_WINDOW_TAILS         = '1'
+    VICTORY_WINDOW_COVERED       = '1'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'

@@ -46,6 +46,10 @@ pub struct ProcessorNumber {
 enum Mode {
     Free,
     Console,
+    /// `VICTORY_AFFINITY=spread`: passed to Windows through
+    /// `victory_gpu::cores::SpreadMap` (one host core per console core, the
+    /// last fast core kept for the submitting thread).
+    Spread,
 }
 
 fn mode() -> Mode {
@@ -53,17 +57,28 @@ fn mode() -> Mode {
     match MODE.load(Relaxed) {
         1 => return Mode::Free,
         2 => return Mode::Console,
+        3 => return Mode::Spread,
         _ => {}
     }
     let m = match std::env::var("VICTORY_AFFINITY").ok().as_deref().map(str::trim) {
         Some("free") => Mode::Free,
+        // Too few cores to spread over: as on the console.
+        Some("spread") if victory_gpu::cores::spread_map().is_some() => Mode::Spread,
+        Some("spread") => Mode::Console,
         None | Some("") | Some("console") => Mode::Console,
         Some(other) => {
             tracing::warn!(value = other, "VICTORY_AFFINITY: unknown value, using console (the fox base)");
             Mode::Console
         }
     };
-    MODE.store(if m == Mode::Free { 1 } else { 2 }, Relaxed);
+    MODE.store(
+        match m {
+            Mode::Free => 1,
+            Mode::Console => 2,
+            Mode::Spread => 3,
+        },
+        Relaxed,
+    );
     m
 }
 
@@ -142,6 +157,23 @@ fn note_ignored() {
     }
 }
 
+/// As [`note_ignored`], for masks passed on through the spread map.
+fn note_spread() {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        // SAFETY: registering a plain function with the CRT.
+        unsafe { atexit(at_exit) };
+    });
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last.is_none_or(|t| now - t >= Duration::from_secs(5)) {
+        *last = Some(now);
+        drop(last);
+        log_summary();
+    }
+}
+
 fn log_summary() {
     if let Some(line) = with_book(|b| {
         (b.ignored + b.ideal_ignored != b.logged).then(|| {
@@ -149,6 +181,7 @@ fn log_summary() {
             b.summary()
         })
     }) {
+        let line = if mode() == Mode::Spread { line.replace("set calls ignored", "set calls passed on through the spread map") } else { line };
         tracing::info!("{line}");
     }
 }
@@ -198,6 +231,20 @@ pub extern "system" fn SetThreadGroupAffinity(
     previous: *mut GroupAffinity,
 ) -> i32 {
     let id = thread_id(thread);
+    if mode() == Mode::Spread
+        && !affinity.is_null()
+        && let Some(map) = victory_gpu::cores::spread_map()
+    {
+        // SAFETY: the title passes a valid GROUP_AFFINITY.
+        let asked = unsafe { *affinity };
+        let host = GroupAffinity { mask: map.map(asked.mask), group: 0, reserved: [0; 3] };
+        if let Some(id) = id {
+            with_book(|b| b.set(id, asked));
+            note_spread();
+        }
+        // SAFETY: the title's thread, our mask, its room for the previous one.
+        return unsafe { host_set_group(thread, &host, previous) };
+    }
     let (Mode::Free, Some(id), false) = (mode(), id, affinity.is_null()) else {
         // SAFETY: the title's own arguments.
         return unsafe { host_set_group(thread, affinity, previous) };
@@ -227,6 +274,17 @@ pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mu
 }
 
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    if mode() == Mode::Spread
+        && mask != 0
+        && let Some(map) = victory_gpu::cores::spread_map()
+    {
+        if let Some(id) = thread_id(thread) {
+            with_book(|b| b.set(id, GroupAffinity { mask, ..Default::default() }));
+            note_spread();
+        }
+        // SAFETY: the title's thread and our mask.
+        return unsafe { host_set_mask(thread, map.map(mask)) };
+    }
     let (Mode::Free, Some(id), true) = (mode(), thread_id(thread), mask != 0) else {
         // SAFETY: the title's own arguments.
         return unsafe { host_set_mask(thread, mask) };
@@ -244,7 +302,8 @@ pub extern "system" fn SetThreadIdealProcessorEx(
     ideal: *const ProcessorNumber,
     previous: *mut ProcessorNumber,
 ) -> i32 {
-    let (Mode::Free, Some(id), false) = (mode(), thread_id(thread), ideal.is_null()) else {
+    // (Spread: the console's processor numbers mean nothing here; not applied, as with free.)
+    let (Mode::Free | Mode::Spread, Some(id), false) = (mode(), thread_id(thread), ideal.is_null()) else {
         // SAFETY: the title's own arguments.
         return unsafe { host_set_ideal(thread, ideal, previous) };
     };
