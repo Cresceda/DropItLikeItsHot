@@ -837,6 +837,9 @@ impl Mirror {
                     let slots = bytes.len() / 128;
                     let (mut first_index, mut indexed, mut same_k, mut by_index, mut runs) = (None, 0usize, 0usize, 0usize, 0usize);
                     let mut ids_match = 0usize;
+                    // Of those whose bottom level is the named description's: +52 alone the
+                    // description's dword 13 (contribution and flags), and +48 alone its dword 12.
+                    let (mut flags_match, mut id_match) = (0usize, 0usize);
                     let mut last: Option<u32> = None;
                     for s in 0..slots {
                         let (Some(blas), Some(index)) = (word(128 * s + 60), word(128 * s + 112)) else { break };
@@ -846,6 +849,13 @@ impl Mirror {
                             first_index.get_or_insert((s, index));
                             if p.all[index as usize] == blas {
                                 by_index += 1;
+                                let d = p.ids[index as usize];
+                                if word(128 * s + 52) == Some((d >> 32) as u32) {
+                                    flags_match += 1;
+                                }
+                                if word(128 * s + 48) == Some(d as u32) {
+                                    id_match += 1;
+                                }
                             }
                             let id = word(128 * s + 48).zip(word(128 * s + 52)).map(|(a, b)| u64::from(a) | u64::from(b) << 32);
                             if id == Some(p.ids[index as usize]) {
@@ -863,7 +873,7 @@ impl Mirror {
                         }
                     }
                     self.dumps.push(format!(
-                        "tlas leaves from {from:#x} (view 0 at slot {}): {slots} slots, {indexed} with an index (+112) below the {}                          descriptions; slot's bottom level (+60) is that of the description its index names: {by_index}; that of the                          description of its place from view 0: {same_k}; its id and flags (+48, +52) those of the description its                          index names: {ids_match}; breaks in the index run: {runs}; first indexed slot {:?}",
+                        "tlas leaves from {from:#x} (view 0 at slot {}): {slots} slots, {indexed} with an index (+112) below the {}                          descriptions; slot's bottom level (+60) is that of the description its index names: {by_index}; that of the                          description of its place from view 0: {same_k}; its id and flags (+48, +52) those of the description its                          index names: {ids_match}; of the bottom-level matches, +52 alone the description's dword 13:                          {flags_match}, +48 alone its dword 12: {id_match}; breaks in the index run: {runs}; first indexed slot {:?}",
                         (p.leaves - from) / 128,
                         p.all.len(),
                         first_index
