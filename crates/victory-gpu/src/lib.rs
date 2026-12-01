@@ -22,13 +22,14 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod lazy; // VICTORY_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) VICTORY_REFRESH_ACCOUNT=1 (per-copy refresh account)
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]

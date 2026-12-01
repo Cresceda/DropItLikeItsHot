@@ -3219,6 +3219,8 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (`VICTORY_COMMIT_ON_TOUCH`) Ours go through the kernel too.
+    crate::lazy::commit(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::OurCopy, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Ours, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::OurCopy, at, len);
@@ -3249,6 +3251,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (`VICTORY_COMMIT_ON_TOUCH`) A kernel write into memory not committed yet fails.
+    crate::lazy::commit(at, len);
     // (V2, `VICTORY_SOFT_VIEWS`) The kernel's write does not fault into our
     // handler: views in the runtime's books alone there are made real first.
     soft_make_real(at, len, SOFT_BY_TITLE_CALL);

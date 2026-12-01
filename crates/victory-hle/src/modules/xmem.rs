@@ -158,6 +158,18 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_RESERVE_PLACEHOLDER == 0 {
             kind |= MEM_WRITE_WATCH;
         }
+    }
+    // (`VICTORY_COMMIT_ON_TOUCH`) A big allocation asked committed is only
+    // reserved: its blocks are committed when first touched (`victory_gpu::lazy`).
+    let lazy = victory_gpu::lazy::on()
+        && constrained
+        && !placeholder
+        && kind & MEM_COMMIT != 0
+        && size >= victory_gpu::lazy::min_bytes();
+    if lazy {
+        kind &= !MEM_COMMIT;
+    }
+    if constrained {
     } else if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 && watch_title_at() {
         // (#139) A new reservation at an address the title chose: watched too, so its
         // copies refresh only the written pages (a commit inside one keeps the reservation's).
@@ -207,6 +219,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // reservation of the title's is a stretch of the tiled image.
     if base.is_null() && !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         victory_gpu::tiled::reserved(at as usize, size);
+    }
+    if lazy && !at.is_null() {
+        victory_gpu::lazy::reserve(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
@@ -275,6 +290,10 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // (`VICTORY_COMMIT_ON_TOUCH`) Committed as far as the title knows.
+        if info.host.State != MEM_COMMIT && victory_gpu::lazy::covers(address as usize) {
+            info.host.State = MEM_COMMIT;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -4473,6 +4492,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        victory_gpu::lazy::released(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
