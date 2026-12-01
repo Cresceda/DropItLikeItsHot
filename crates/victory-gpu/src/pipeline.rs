@@ -308,6 +308,11 @@ fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
     if shader.stage != "compute" || !crate::switch::on("VICTORY_DXR") {
         return None;
     }
+    // (#127) The structure builder's programs are counted too, by hash: whether the ones that
+    // rehydrate the title's compressed bottom levels (LeafRehydration, DecompressHeader) run.
+    if of_builder(shaders) {
+        return Some(Arc::from(format!("builder {}", shader.hash)));
+    }
     let c = Container::parse(&shader.container).ok()?;
     let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     let p = programs.iter().find(|p| crate::dxr::traces(&p.code))?;
