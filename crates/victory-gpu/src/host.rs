@@ -718,8 +718,15 @@ fn worked() -> u64 {
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
-    CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = since.elapsed().as_micros() as u64;
+    CARD_CLOCK_US[2].fetch_add(us, Ordering::Relaxed);
+    CARD_TOTAL_US[1].fetch_add(us, Ordering::Relaxed);
 }
+
+/// Since the start, never taken: microseconds the card stood idle with
+/// nothing of ours queued, and the submitting thread stood waiting for the
+/// card (`crate::draw`'s VRS controller samples them each few frames).
+pub(crate) static CARD_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
@@ -805,6 +812,9 @@ fn copy_back(i: usize, n: u64) {
 /// (Fox port C) [`CARD_CLOCK_US`] and the frame log's card idle times.
 fn card_clock_us(i: usize, us: u64) {
     CARD_CLOCK_US[i].fetch_add(us, Ordering::Relaxed);
+    if i == 0 {
+        CARD_TOTAL_US[0].fetch_add(us, Ordering::Relaxed);
+    }
     crate::framelog::add([crate::framelog::T::CardIdleUs, crate::framelog::T::CardIdleBehindUs][i], us);
 }
 

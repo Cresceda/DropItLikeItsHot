@@ -7259,8 +7259,8 @@ mod record_hash_tests {
     }
 }
 
-/// (`VICTORY_VRS=1`, off by default; it changes the picture) Coarse shading
-/// (2x2) on the colour passes it costs least in, 1x1 everywhere else: the
+/// (`VICTORY_VRS`, off by default; it changes the picture) Coarse shading
+/// on the colour passes it costs least in, full rate everywhere else: the
 /// lit scene into its HDR target with its R32_UINT mask (two targets,
 /// RGBA16F and R32_UINT; ~1.9 ms of the card's time at 2x2 in the VRS study,
 /// RTX 5080, Series X native 1440p) and forward/transparent colour into the
@@ -7268,26 +7268,70 @@ mod record_hash_tests {
 /// motion vectors), post-processing, the interface and our composite stay
 /// 1x1. The title's own shading-rate calls (list slot 0x3f0, always 1x1 with
 /// passthrough) are ignored, so nothing undoes this. Needs VRS tier 1.
-fn vrs_rate(formats: &[u32; 9]) -> D3D12_SHADING_RATE {
+///
+/// - `1` or `2x2` (also `2x1`, `1x2`, `4x2`, `2x4`, `4x4`): that rate.
+/// - `auto`: by need ([`vrs_next_level`]): full rate while the card keeps up
+///   (the CPU is the limit: coarse shading would cost picture for nothing),
+///   coarser a step at a time while the card is the limit, finer again when
+///   it has room.
+fn vrs_pass_allowed(formats: &[u32; 9]) -> bool {
     const RGBA16F: u32 = 10;
     const R32_UINT: u32 = 42;
     let colour: Vec<u32> = formats[..8].iter().copied().filter(|&f| f != 0).collect();
     let depth = formats[8] != 0;
-    match colour.as_slice() {
-        [RGBA16F, R32_UINT] => D3D12_SHADING_RATE_2X2,
-        [RGBA16F] if depth => D3D12_SHADING_RATE_2X2,
-        _ => D3D12_SHADING_RATE_1X1,
+    matches!(colour.as_slice(), [RGBA16F, R32_UINT]) || (colour.as_slice() == [RGBA16F] && depth)
+}
+
+/// The rates `auto` steps through, finest first ([`vrs_next_level`]).
+const VRS_LEVELS: [D3D12_SHADING_RATE; 5] =
+    [D3D12_SHADING_RATE_1X1, D3D12_SHADING_RATE_2X1, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum VrsMode {
+    Off,
+    Fixed(D3D12_SHADING_RATE),
+    Auto,
+}
+
+fn vrs_mode_of(set: Option<&str>) -> VrsMode {
+    match set.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "2x2") => VrsMode::Fixed(D3D12_SHADING_RATE_2X2),
+        Some("2x1") => VrsMode::Fixed(D3D12_SHADING_RATE_2X1),
+        Some("1x2") => VrsMode::Fixed(D3D12_SHADING_RATE_1X2),
+        Some("4x2") => VrsMode::Fixed(D3D12_SHADING_RATE_4X2),
+        Some("2x4") => VrsMode::Fixed(D3D12_SHADING_RATE_2X4),
+        Some("4x4") => VrsMode::Fixed(D3D12_SHADING_RATE_4X4),
+        Some("auto") => VrsMode::Auto,
+        _ => VrsMode::Off,
     }
 }
 
-/// Whether coarse shading is asked for and the card has it (tier 1 or more).
-fn vrs_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        if std::env::var_os("VICTORY_VRS").is_none_or(|v| v != "1") {
-            return false;
+/// The level `auto` goes to from `level` (an index into [`VRS_LEVELS`], up
+/// to `most`): `busy` the card's busy share of the frames sampled, `waited`
+/// the share of them the submitting thread stood waiting for the card. The
+/// card is the limit when the submitting thread waits for it (5 % of the
+/// time or more) or it is busy nearly all the time (97 %): a step coarser.
+/// With room (busy under 85 % and almost no waiting): a step finer.
+fn vrs_next_level(level: usize, busy: f64, waited: f64, most: usize) -> usize {
+    if waited >= 0.05 || busy >= 0.97 {
+        (level + 1).min(most)
+    } else if busy < 0.85 && waited < 0.01 {
+        level.saturating_sub(1)
+    } else {
+        level
+    }
+}
+
+/// The mode, and the coarsest level the card has (4x2 and 4x4 are its
+/// additional rates); `None` when off or the card has no VRS.
+fn vrs_setup() -> Option<(VrsMode, usize)> {
+    static SETUP: std::sync::OnceLock<Option<(VrsMode, usize)>> = std::sync::OnceLock::new();
+    *SETUP.get_or_init(|| {
+        let mode = vrs_mode_of(std::env::var("VICTORY_VRS").ok().as_deref());
+        if mode == VrsMode::Off {
+            return None;
         }
-        let Some(host) = crate::host::host() else { return false };
+        let host = crate::host::host()?;
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         // SAFETY: a query into our own structure of its size.
         let ok = unsafe {
@@ -7295,27 +7339,69 @@ fn vrs_on() -> bool {
         }
         .is_ok();
         let tier = if ok { o.VariableShadingRateTier.0 } else { 0 };
-        tracing::info!(tier, tile = o.ShadingRateImageTileSize, "VICTORY_VRS=1: 2x2 on the HDR lighting and forward passes, 1x1 elsewhere");
-        tier >= 1
+        let extra = ok && o.AdditionalShadingRatesSupported.as_bool();
+        tracing::info!(
+            ?mode,
+            tier,
+            additional_rates = extra,
+            tile = o.ShadingRateImageTileSize,
+            "VICTORY_VRS: coarse shading on the HDR lighting and forward passes, 1x1 elsewhere"
+        );
+        (tier >= 1).then_some((mode, if extra { 4 } else { 2 }))
     })
 }
 
-/// [`vrs_rate`] set on the list for the targets just bound.
-fn vrs_apply(list: &HostList, formats: &[u32; 9]) {
-    if !vrs_on() {
-        return;
+/// `auto`'s level now: judged again every 8 frames from the card's clock.
+fn vrs_auto_level(most: usize) -> usize {
+    use std::sync::Mutex;
+    const EVERY: u64 = 8;
+    // (frame, when, card idle us, waited us, level) at the last judgement.
+    static STATE: Mutex<Option<(u64, std::time::Instant, u64, u64, usize)>> = Mutex::new(None);
+    let frame = crate::frame::current();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let totals = [0, 1].map(|i| crate::host::CARD_TOTAL_US[i].load(Ordering::Relaxed));
+    let Some((at, when, idle, waited, level)) = *state else {
+        *state = Some((frame, std::time::Instant::now(), totals[0], totals[1], 0));
+        return 0;
+    };
+    if frame < at + EVERY {
+        return level;
     }
-    let rate = vrs_rate(formats);
+    let wall = when.elapsed().as_micros().max(1) as f64;
+    let busy = (1.0 - totals[0].saturating_sub(idle) as f64 / wall).clamp(0.0, 1.0);
+    let share = (totals[1].saturating_sub(waited) as f64 / wall).clamp(0.0, 1.0);
+    let next = vrs_next_level(level, busy, share, most);
+    if next != level {
+        tracing::info!(from = ?VRS_LEVELS[level], to = ?VRS_LEVELS[next], busy, waited = share, "VICTORY_VRS=auto: shading rate changed");
+    }
+    *state = Some((frame, std::time::Instant::now(), totals[0], totals[1], next));
+    next
+}
+
+/// The rate for the targets just bound, set on the list.
+fn vrs_apply(list: &HostList, formats: &[u32; 9]) {
+    let Some((mode, most)) = vrs_setup() else {
+        return;
+    };
+    let rate = if !vrs_pass_allowed(formats) {
+        D3D12_SHADING_RATE_1X1
+    } else {
+        match mode {
+            VrsMode::Fixed(rate) => rate,
+            VrsMode::Auto => VRS_LEVELS[vrs_auto_level(most)],
+            VrsMode::Off => return,
+        }
+    };
     if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
         // SAFETY: an open list; no combiners (passthrough: the rate as set).
         unsafe { l5.RSSetShadingRate(rate, None) };
-        if rate == D3D12_SHADING_RATE_2X2 {
+        if rate != D3D12_SHADING_RATE_1X1 {
             VRS_COARSE.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-/// Target bindings shaded 2x2 since the start ([`vrs_apply`]).
+/// Target bindings shaded coarse since the start ([`vrs_apply`]).
 pub(crate) static VRS_COARSE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -7328,13 +7414,35 @@ mod vrs_tests {
             let mut a = [0u32; 9];
             a[..c.len()].copy_from_slice(c);
             a[8] = if depth { 45 } else { 0 };
-            vrs_rate(&a)
+            vrs_pass_allowed(&a)
         };
-        assert_eq!(f(&[10, 42], true), D3D12_SHADING_RATE_2X2);
-        assert_eq!(f(&[10], true), D3D12_SHADING_RATE_2X2);
+        assert!(f(&[10, 42], true));
+        assert!(f(&[10], true));
         // The G-buffer (5 x RGBA8 + R16G16F), a full-screen pass, HDR without depth.
-        assert_eq!(f(&[28, 28, 28, 28, 28, 34], true), D3D12_SHADING_RATE_1X1);
-        assert_eq!(f(&[24], false), D3D12_SHADING_RATE_1X1);
-        assert_eq!(f(&[10], false), D3D12_SHADING_RATE_1X1);
+        assert!(!f(&[28, 28, 28, 28, 28, 34], true));
+        assert!(!f(&[24], false));
+        assert!(!f(&[10], false));
+    }
+
+    #[test]
+    fn auto_shading_rate_follows_the_card() {
+        // The CPU is the limit (card 70 % busy, no waiting): back to full rate.
+        assert_eq!(vrs_next_level(2, 0.70, 0.0, 4), 1);
+        assert_eq!(vrs_next_level(0, 0.70, 0.0, 4), 0);
+        // The card is the limit: coarser, up to the card's coarsest.
+        assert_eq!(vrs_next_level(0, 0.99, 0.0, 4), 1);
+        assert_eq!(vrs_next_level(1, 0.90, 0.10, 4), 2);
+        assert_eq!(vrs_next_level(2, 0.99, 0.2, 2), 2);
+        // In between: as it is.
+        assert_eq!(vrs_next_level(2, 0.90, 0.02, 4), 2);
+    }
+
+    #[test]
+    fn vrs_settings() {
+        assert_eq!(vrs_mode_of(None), VrsMode::Off);
+        assert_eq!(vrs_mode_of(Some("1")), VrsMode::Fixed(D3D12_SHADING_RATE_2X2));
+        assert_eq!(vrs_mode_of(Some("4x4")), VrsMode::Fixed(D3D12_SHADING_RATE_4X4));
+        assert_eq!(vrs_mode_of(Some("Auto")), VrsMode::Auto);
+        assert_eq!(vrs_mode_of(Some("0")), VrsMode::Off);
     }
 }
