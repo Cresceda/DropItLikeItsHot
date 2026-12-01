@@ -435,6 +435,12 @@ pub(crate) struct Mirror {
     /// (#127) Since the last line, of the structures the card's copy could not list: those a
     /// rehydration named, rehydrated before the copy was read, and after.
     rehydrated_unread: [u64; 3],
+    /// (#127) Unreadable from the card's copy: asked again 60 frames on (address, frame due),
+    /// those asked again, and since the last line of those: listed now, still unreadable
+    /// while instances still name them, still unreadable and no longer named.
+    retry: Vec<(u64, u64)>,
+    retried: std::collections::HashSet<u64>,
+    retry_counts: [u64; 3],
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -580,6 +586,11 @@ impl Mirror {
             counts[0],
             counts[1]
         );
+        let [now_listed, still_named, still_gone] = std::mem::take(&mut self.retry_counts);
+        tracing::info!(
+            "dxr: unreadable bottom levels asked again 60 frames on, since the last line: {now_listed} listed now,              {still_named} still unreadable while instances name them, {still_gone} still unreadable and no longer named;              {} waiting (VICTORY_DXR=1)",
+            self.retry.len()
+        );
         let [seen, sampled, ready, aimed] = self.aim_from;
         tracing::info!(
             "dxr: self-check aim: of the last top level's {} instances {seen} visible to rays (mask set), {sampled} of those with a              sample triangle, {ready} of those built; {aimed} rays aimed (VICTORY_DXR=1)",
@@ -622,6 +633,9 @@ impl Mirror {
             match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
                 Some(l) => {
                     self.card_listed += 1;
+                    if self.retried.remove(&address) {
+                        self.retry_counts[0] += 1;
+                    }
                     self.card_triangles += l.vertices.len() as u64;
                     if self.dumps.iter().all(|d| !d.starts_with("listed")) && let Some(h) = words(&bytes, 0) {
                         self.dumps.push(format!("listed {address:#x}: {}", h.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
@@ -633,6 +647,13 @@ impl Mirror {
                 }
                 None => {
                     self.card_unreadable += 1;
+                    let now = crate::frame::current();
+                    if self.retried.remove(&address) {
+                        let named = self.bottoms.get(&address).is_some_and(|&f| now.wrapping_sub(f) < 60);
+                        self.retry_counts[if named { 1 } else { 2 }] += 1;
+                    } else if self.retry.len() < 256 {
+                        self.retry.push((address, now + 60));
+                    }
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
                     if self.dumps.iter().filter(|d| d.starts_with("unread")).count() < 8 {
@@ -687,6 +708,14 @@ impl Mirror {
         // title's not yet begun counted in); copied once all those finished.
         let (begun, finished) = crate::host::submissions();
         let mark = begun + crate::queue::queued();
+        // (#127) Those unreadable a while ago, asked again.
+        let now = crate::frame::current();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retry).into_iter().partition(|&(_, f)| f <= now);
+        self.retry = wait;
+        for (address, _) in due {
+            self.retried.insert(address);
+            self.card.push((address, None));
+        }
         let (mut fetch, mut bytes) = (Vec::new(), 0);
         // Each once: taken out whether its bytes are on the card or not.
         self.card.retain_mut(|(address, due)| {
