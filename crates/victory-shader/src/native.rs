@@ -1533,13 +1533,48 @@ const PROBES_NEAR: Splice = Splice {
     past: 0x2EF0,
 };
 
+/// (#127) The screen probes' fourth walk (same program): lanes the near and far fields left
+/// without a hit test whether the probe is inside geometry, over the top level at table + 0xC0
+/// (s20 s21), from the probe for 10000: back faces commit, front faces keep the nearest. Its
+/// loop's state as the title's exit block (0x3818, kept) reads it: v16 the committed distance,
+/// v28 the nearest front face, v31 a hit, v49 0 (the walk budget not spent), s23 the lanes.
+const PROBES_INSIDE: Splice = Splice {
+    tag: 0xead3_8add_9ea8_5e08,
+    at: 0x2F38,
+    found: &[0x8706_FF14, 0xFFFF_FF00, 0x8707_FF15, 0x0000_00FF],
+    words: &[
+        0xBE97_037E, // s_mov_b32 s23, exec_lo (the lanes the exit block restores)
+        0x7E50_0280, // v_mov_b32 v40, 0 (no material table)
+        0x7E52_0280, // v_mov_b32 v41, 0
+        0x7E54_02FF, 0x461C_4000, // v_mov_b32 v42, 0x461c4000 (the extent)
+        0x7E56_0280, // v_mov_b32 v43, 0
+        0x7E70_0214, // v_mov_b32 v56, s20 (the top level's base words, as data)
+        0x7E72_0215, // v_mov_b32 v57, s21
+        // s[0:3] as the walk makes its node tests' descriptor (numbers)
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0B81, // s_brev_b32 s1, 1
+        0xBE82_03C1, // s_mov_b32 s2, -1
+        0xBE83_03FF, 0x8900_03FF, // s_mov_b32 s3, 0x890003ff
+        // mode 0 + glc (back faces commit) v[44:47], [v40, v41, v42, v10, v12, v13, v7, v8, v9,
+        // v43, v56, v57], s[0:3]
+        0xF19C_AF07, 0x0000_2C28, 0x0C0A_2A29, 0x0908_070D, 0x0039_382B, // image_bvh64_intersect_ray v[44:47] (mode 0 glc)
+        0x7E20_032D, // v_mov_b32 v16, v45 (the nearest back face: the walk's extent)
+        0x7E38_032E, // v_mov_b32 v28, v46 (the nearest front face)
+        0x7E3E_032C, // v_mov_b32 v31, v44 (a hit)
+        0x7E62_0280, // v_mov_b32 v49, 0 (the walk budget not spent)
+        0xBF82_0221, // s_branch 0x3818 (the title's exit block)
+    ],
+    head: 0x3818,
+    past: 0x3818,
+};
+
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
 fn dxr_splice(code: &mut [u8]) {
     if !dxr_splice_on() {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE] {
         if s.tag != tag {
             continue;
         }
@@ -1572,7 +1607,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -1624,6 +1659,25 @@ mod splice_tests {
         let names: Vec<_> = insts.iter().map(|i| i.name().unwrap_or("?")).collect();
         assert!(!names.contains(&"?"), "{names:?}");
         assert_eq!(names.iter().filter(|n| **n == "s_and_saveexec_b32").count(), 2);
+    }
+
+    #[test]
+    fn the_inside_splice_decodes_as_meant() {
+        let s = &PROBES_INSIDE;
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        let texts: Vec<String> = insts.iter().map(|i| i.text(false)).collect();
+        assert!(texts.contains(&"s_mov_b32 s23, exec_lo".to_string()), "{texts:?}");
+        assert!(texts.contains(&"s_mov_b32 s2, -1".to_string()), "{texts:?}");
+        let walks: Vec<_> = insts
+            .iter()
+            .filter_map(|i| match i.fields(false) {
+                crate::gfx10::Fields::Image { unorm, dim, cache, rsrc, addr, .. } => Some((unorm, dim, cache.glc, rsrc, addr.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(walks, [(false, 0, true, crate::gfx10::Operand::Scalar { code: 0, dwords: 4 }, 12)]);
     }
 
     #[test]

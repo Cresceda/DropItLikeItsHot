@@ -133,6 +133,9 @@ impl<'a> Lower<'a> {
                 }
                 return self.bvh_spliced_material(inst, dst, &f, (ptr[0], ptr[1]), guard, *dim, cache.glc);
             }
+            if *dim == 0 && cache.glc {
+                return self.bvh_spliced_backface(inst, dst, &f, guard);
+            }
             return self.bvh_spliced_trace(inst, dst, &f, guard, *dim);
         }
         let site = (b, i);
@@ -690,6 +693,61 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         self.spliced_more = Some(std::array::from_fn(|k| results[4 + k]));
+        Ok(())
+    }
+
+    /// (#127, `VICTORY_DXR_SPLICE`) Mode 0 with glc: the screen probes' inside-geometry walk
+    /// (their fourth): every triangle a candidate, whatever its instance; a back face commits,
+    /// a front face keeps the nearest front-face distance. Gives hit, distance (the extent for
+    /// none), the nearest front-face distance (the extent for none), 0.
+    // shortcut: the title also commits a triangle of an instance whose flags say so whatever
+    // its facing (bits the host's top level does not keep): the facing decides here.
+    fn bvh_spliced_backface(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
+        self.spliced_more = None;
+        let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
+            return Err("a spliced trace's operands");
+        };
+        let (i32t, i1t, f32t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.f32, self.s.t.void);
+        let zero = self.s.m.i32(0);
+        let extent_bits = self.as_int(extent);
+        let guard = self.spliced_ready(guard);
+        let gate = self.begin_guarded(guard);
+        let c = self.cur;
+        // RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: every triangle a candidate.
+        let flags = self.s.m.i32(0x202);
+        let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let mask = self.s.m.i32(0xFF);
+        let head = self.spliced_start(query, [zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
+        let c = self.spliced_from.take().unwrap_or(c);
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+        let front_t = self.s.m.phi(head, f32t);
+        let more = self.s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
+        self.s.m.terminate(head, Term::CondBr(more, body, done));
+        let t = self.s.op(body, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query]);
+        let front = self.s.op(body, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[query]);
+        let nearer = self.s.m.cmp(body, pred::OLT, t, front_t);
+        let take = self.s.m.bin(body, Bin::And, front, nearer);
+        let front_t2 = self.s.m.select(body, take, t, front_t);
+        let (committing, latch) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(body, Term::CondBr(front, latch, committing));
+        self.s.op(committing, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+        self.s.m.terminate(committing, Term::Br(latch));
+        self.s.m.terminate(latch, Term::Br(head));
+        self.s.m.set_phi(front_t, vec![(extent, c), (front_t2, latch)]);
+        self.cur = done;
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query]);
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(done, pred::EQ, status, one);
+        let answer = self.s.m.select(done, hit, one, zero);
+        let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query]);
+        let t = self.s.m.select(done, hit, t, extent);
+        let t = self.as_int(t);
+        let front_t = self.as_int(front_t);
+        let pairs = [(answer, zero), (t, extent_bits), (front_t, extent_bits), (zero, zero)];
+        let results = self.end_guarded(gate, &pairs);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
         Ok(())
     }
 

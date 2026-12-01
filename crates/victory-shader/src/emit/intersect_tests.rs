@@ -833,3 +833,13 @@ fn the_near_and_far_walks_and_their_followers_validate() {
         assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
     }
 }
+
+#[test]
+fn the_back_face_walk_validates() {
+    // (#127, probes) Mode 0 with glc: back faces commit, the nearest front face is kept.
+    let mut words = program(true, Descriptor::Table);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    words[at] = 0xF19C_AF07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}
