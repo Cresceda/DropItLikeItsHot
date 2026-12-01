@@ -813,26 +813,35 @@ impl Memory {
             s.came[3],
             self.faulted
         );
-        if let Some(dxr) = self.dxr.as_mut() {
-            let (directory, copies) = (self.directory.0, &self.copies);
-            // Where the card's shaders read a byte address (the directory's
-            // entry of its page): the copy, the offset there, bytes to the page's end.
-            let locate = |at: u64| {
-                let page = at / PAGE;
-                if page >= u64::from(MEMORY_PAGES) {
-                    return None;
-                }
-                // SAFETY: an entry of the directory, under the mutex.
-                let (n, offset) = unsafe {
-                    let entry = directory.add(page as usize * 2);
-                    (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
-                };
-                let copy = copies.get((n as usize).checked_sub(1)?)?;
-                Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
-            };
-            dxr.report(frames, self.frame, locate);
-        }
+        self.dxr_run(Some(frames));
         self.stats.from = Some((now, self.frame));
+    }
+
+    /// (#127, `VICTORY_DXR`) The mirror's builder run: with the line (`frames` since the last),
+    /// which it also says; or each frame (`None`) when spliced traversals trace its top level
+    /// (`VICTORY_DXR_SPLICE`), so moving instances are where the title has them.
+    fn dxr_run(&mut self, frames: Option<f64>) {
+        let Some(dxr) = self.dxr.as_mut() else { return };
+        let (directory, copies) = (self.directory.0, &self.copies);
+        // Where the card's shaders read a byte address (the directory's
+        // entry of its page): the copy, the offset there, bytes to the page's end.
+        let locate = |at: u64| {
+            let page = at / PAGE;
+            if page >= u64::from(MEMORY_PAGES) {
+                return None;
+            }
+            // SAFETY: an entry of the directory, under the mutex.
+            let (n, offset) = unsafe {
+                let entry = directory.add(page as usize * 2);
+                (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
+            };
+            let copy = copies.get((n as usize).checked_sub(1)?)?;
+            Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
+        };
+        match frames {
+            Some(frames) => dxr.report(frames, self.frame, locate),
+            None => dxr.run(locate),
+        }
     }
 }
 
@@ -985,6 +994,10 @@ pub(crate) fn ready(
         m.take_faults();
         m.look_again();
         m.report();
+        // (#127) Spliced traversals trace the mirror's top level: built each frame.
+        if victory_shader::native::dxr_splice_on() {
+            m.dxr_run(None);
+        }
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }

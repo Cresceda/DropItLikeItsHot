@@ -621,6 +621,12 @@ impl Mirror {
     /// The line, with what came since the last one over `frames` frames.
     /// `locate`: a byte address's place in the copy the card's shaders read
     /// it from (copy, offset, bytes to its page's end), if it has one.
+    /// A builder run between lines (`VICTORY_DXR_SPLICE`: each frame): the bottom levels listed
+    /// since, and a top level over the last instances read (`locate`: see [`Self::report`]).
+    pub(crate) fn run(&mut self, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
+        self.build(locate);
+    }
+
     pub(crate) fn report(&mut self, frames: f64, frame: u64, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
         self.build(locate);
         let recent = self.bottoms.values().filter(|&&f| frame.wrapping_sub(f) < 600).count();

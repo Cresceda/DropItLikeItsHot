@@ -102,8 +102,9 @@ pub(crate) fn published() -> u64 {
 }
 
 /// Builder runs a replaced result is kept for (see `Builder::graveyard`): runs come with the
-/// mirror's lines, seconds apart, far more than the title's frames in flight.
-const GRACE: usize = 8;
+/// mirror's lines (seconds apart), or each frame with `VICTORY_DXR_SPLICE`: 32 frames is still
+/// many more than the title's frames in flight.
+const GRACE: usize = 32;
 
 /// Records the build of a top level from instance descriptions (64 bytes
 /// each, bottom levels already the host's addresses), then a UAV barrier.
