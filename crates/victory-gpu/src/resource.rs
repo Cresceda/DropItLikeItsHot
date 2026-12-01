@@ -1287,6 +1287,9 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// (`VICTORY_TEXTURE_RETRY`) When a texture the card had no memory for may
+    /// be asked for again (`crate::host::coarse_ms`; 0: not waiting).
+    retry_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1658,6 +1661,72 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA, GPL-3.0-or-later;
+/// `VICTORY_SWEEP_WRAP`, off unless set; the launcher's `-Whip` sets it)
+/// Whether the idle sweep's part starts again from the first texture when
+/// nothing is left after where the last part ended. Without it a part that
+/// ended on the last texture, or past textures let go since, finds nothing,
+/// never stores a new start, and the sweep of idle copies stops for the rest
+/// of the run.
+#[cfg(windows)]
+fn sweep_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SWEEP_WRAP"))
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_TEXTURE_RETRY`,
+/// off unless set; `-Whip` sets it) A texture the card had no memory for
+/// (an out-of-memory refusal) is asked for again after [`RETRY_MS`] instead
+/// of never: without it one refused once in a full moment stayed missing for
+/// the rest of the run.
+#[cfg(windows)]
+fn texture_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_RETRY"))
+}
+
+/// How long a texture the card had no memory for waits before it is asked
+/// for again.
+#[cfg(windows)]
+const RETRY_MS: u64 = 500;
+
+/// Since the start: textures [`texture_retry`] left to ask for again.
+pub(crate) static TEXTURE_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether title texture `this` has no host copy because the card had no
+/// memory for it, and will be asked for again ([`texture_retry`]).
+#[cfg(windows)]
+pub(crate) fn retrying(this: This) -> bool {
+    !this.is_null()
+        && resource(this).desc.dimension != BUFFER
+        && resource(this).host.retry_at.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Whether the host will not make `r`'s copy now: refused for good, or
+/// waiting after an out-of-memory refusal.
+#[cfg(windows)]
+fn refused(r: &Resource) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    r.host.refused.load(Relaxed) || crate::host::coarse_ms() < r.host.retry_at.load(Relaxed)
+}
+
+
+/// Since the start: sweeps [`sweep_wraps`] started again from the first texture.
+pub(crate) static SWEEP_WRAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The textures one part of the idle sweep looks at: up to `limit` from
+/// `from` on; with `wrap`, from the first if none is left after `from`.
+fn sweep_batch_with(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize, wrap: bool) -> impl Iterator<Item = usize> + '_ {
+    let tail = all.range(from..);
+    let batch = if wrap && from != 0 && tail.clone().next().is_none() {
+        SWEEP_WRAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        all.range(..)
+    } else {
+        tail
+    };
+    batch.take(limit).copied()
+}
+
 /// Whether a texture described by `desc` gets its host copy when a view of
 /// it is written into a view heap, instead of on its first use: one the
 /// host writes through unordered access alone (no target or depth flag)
@@ -1724,7 +1793,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     }
     let r = resource(this);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !refused(r)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1739,9 +1808,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make || refused(r) {
             return None;
         }
+        if texture_retry() {
+            // A refusal from before this attempt is not this one's.
+            let _ = crate::residency::take_out_of_memory();
+        }
+
         let clear = r
             .host
             .clear
@@ -1850,9 +1924,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // (`VICTORY_TEXTURE_RETRY`) Out of memory: asked again once the card
+            // may have room; any other refusal is for good.
+            if texture_retry() && crate::residency::take_out_of_memory() {
+                r.host.retry_at.store(crate::host::coarse_ms().saturating_add(RETRY_MS).max(1), Relaxed);
+                TEXTURE_RETRIES.fetch_add(1, Relaxed);
+            } else {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
+        r.host.retry_at.store(0, Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -2529,7 +2611,7 @@ pub(crate) fn let_go_idle() {
     // (coder K2, `VICTORY_GPU_ONLY_HOLD=1`) Idle copies under the rule the room rule passed over, in its
     // order (least recently used first): taken only when the others did not make the room.
     let mut last: Vec<usize> = Vec::new();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in sweep_batch_with(&all, from, part, sweep_wraps()).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -3826,6 +3908,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -4457,6 +4540,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_idle_sweep_starts_again_from_the_first_texture_when_it_ran_off_the_end() {
+        let all: std::collections::BTreeSet<usize> = [10, 20, 30].into_iter().collect();
+        // A part that ended past the last texture: nothing, unless it wraps.
+        assert_eq!(sweep_batch_with(&all, 31, 2, false).count(), 0);
+        assert_eq!(sweep_batch_with(&all, 31, 2, true).collect::<Vec<_>>(), [10, 20]);
+        // With textures left after the start, as before.
+        assert_eq!(sweep_batch_with(&all, 15, 5, true).collect::<Vec<_>>(), [20, 30]);
+    }
 
     #[test]
     fn texture_room_is_the_budget_less_a_margin_when_one_is_set() {

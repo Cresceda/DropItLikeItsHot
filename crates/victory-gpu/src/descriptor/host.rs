@@ -3860,6 +3860,19 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // (Kryogenik 7c, Whiplash, `VICTORY_TEXTURE_RETRY`) A texture the card had no
+            // memory for (`crate::resource::retrying`): the slot is not noted as made from
+            // this record, so the next ask makes it again.
+            let retry = !later
+                && kept.is_none()
+                && match &view {
+                    View::Shader(resource, _) => crate::resource::retrying(*resource as crate::object::This),
+                    _ => placed_texture(&view)
+                        .is_some_and(|p| matches!(p, View::Shader(r, _) if crate::resource::retrying(r as crate::object::This))),
+                };
+            if retry {
+                self.made.set(index, 0);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
