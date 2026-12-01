@@ -2250,8 +2250,13 @@ impl State {
             if dword == 4 {
                 return u32::from(a_host != 0 || crate::dxr_build::published() != 0);
             }
-            let at = if dword < 2 { a } else { b };
-            return if dword.is_multiple_of(2) { at as u32 } else { (at >> 32) as u32 };
+            // Dwords 5, 6: the third's (the near field).
+            let at = match dword {
+                0 | 1 => a,
+                2 | 3 => b,
+                _ => crate::dxr_frame::third().0,
+            };
+            return if matches!(dword, 0 | 2 | 5) { at as u32 } else { (at >> 32) as u32 };
         }
         // (Fox T, `VICTORY_PROBE_RAYS`) The structures are empty: never built.
         if kind == victory_shader::emit::USER_BVH_EMPTY {
@@ -2689,7 +2694,7 @@ impl State {
     /// for the indirect light, or are the structure builder's; nor when the
     /// host list does not hold this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
-        use victory_shader::emit::{SLOT_DXR_MAP, SLOT_DXR_MAP_B, SLOT_DXR_NODES, SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+        use victory_shader::emit::{SLOT_DXR_MAP, SLOT_DXR_MAP_B, SLOT_DXR_NODES, SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
             return None;
         }
@@ -2704,7 +2709,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let h = &t.host;
-            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B || s == SLOT_DXR_NODES || s == SLOT_DXR_MAP || s == SLOT_DXR_MAP_B)
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B || s == SLOT_DXR_TLAS_C || s == SLOT_DXR_NODES || s == SLOT_DXR_MAP || s == SLOT_DXR_MAP_B)
                 || h.root_uavs.contains(&SLOT_WALK)
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
@@ -2960,14 +2965,20 @@ impl State {
                 for &(slot, param) in views {
                     // (#127, `VICTORY_DXR_SPLICE`) Ours: the host's last finished top level, for a
                     // spliced traversal's ray query (0 before the first: every ray misses).
-                    if srv && (slot == victory_shader::emit::SLOT_DXR_TLAS || slot == victory_shader::emit::SLOT_DXR_TLAS_B) {
-                        // The frame's biggest title top level's (B: its second's, else the
-                        // biggest's again), else the builder's last.
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_DXR_TLAS
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_B
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_C)
+                    {
+                        // The frame's biggest title top level's (B: its second's, C: its third's,
+                        // else the biggest's again), else the builder's last.
                         let ((_, a), (_, b)) = crate::dxr_frame::pair();
-                        let at = match (slot == victory_shader::emit::SLOT_DXR_TLAS_B, a, b) {
-                            (true, _, b) if b != 0 => b,
-                            (_, 0, _) => crate::dxr_build::published(),
-                            (_, a, _) => a,
+                        let (_, c) = crate::dxr_frame::third();
+                        let at = match (slot, a) {
+                            (s, _) if s == victory_shader::emit::SLOT_DXR_TLAS_B && b != 0 => b,
+                            (s, _) if s == victory_shader::emit::SLOT_DXR_TLAS_C && c != 0 => c,
+                            (_, 0) => crate::dxr_build::published(),
+                            (_, a) => a,
                         };
                         crate::dxr::spliced_bind(at != 0);
                         if !self.same_root(compute, param, GivenRoot::View(1, at)) {

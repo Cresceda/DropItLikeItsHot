@@ -92,11 +92,12 @@ void main(uint i : SV_DispatchThreadID) {
 const MOST: u32 = 1 << 14;
 /// Pages of descriptions the kernel reads (8 of 64 KiB: some 8000 instances).
 const PAGES: usize = 8;
-/// Top levels in the ring: only big builds take one (two a frame, run D15), so a slot is
-/// reused some eight frames later, after the title's frames in flight.
-const RING: usize = 16;
-/// Smallest title build that gets one (the scene's, not the title's one-instance builds).
-const SMALLEST: u32 = 256;
+/// Top levels in the ring: three a frame (run D52: ~3800 and ~1300 instances, and a near field of
+/// 40-80), so a slot is reused some eight frames later, after the title's frames in flight.
+const RING: usize = 24;
+/// Smallest title build that gets one (not the title's one-instance builds; the near field the
+/// checkerboard shadows walk is 40-80 instances, run D52).
+const SMALLEST: u32 = 16;
 
 struct Slot {
     descs: ID3D12Resource,
@@ -116,10 +117,10 @@ static FRAME: Mutex<Option<Result<Frame, String>>> = Mutex::new(None);
 /// The table of built bottom levels the builder publishes: buffer and entries.
 static TABLE: Mutex<Option<(ID3D12Resource, u32)>> = Mutex::new(None);
 
-/// (#127) The frame's two biggest title top levels the host made its own of: (title base, host
+/// (#127) The frame's three biggest title top levels the host made its own of: (title base, host
 /// address, instances) each, biggest first; and the frame they are of. A spliced trace takes
-/// the one its walk's descriptor names ([`pair`]).
-static PAIR: Mutex<(u64, [(u64, u64, u32); 2])> = Mutex::new((0, [(0, 0, 0); 2]));
+/// the one its walk's descriptor names ([`pair`], [`third`]).
+static PAIR: Mutex<(u64, [(u64, u64, u32); 3])> = Mutex::new((0, [(0, 0, 0); 3]));
 
 /// The frame's two biggest: ((title base, host address) of the first, of the second); the
 /// second (0, 0) when the frame had one. The last frame's until this one has made one.
@@ -128,28 +129,36 @@ pub(crate) fn pair() -> ((u64, u64), (u64, u64)) {
     ((p[0].0, p[0].1), (p[1].0, p[1].1))
 }
 
+/// The frame's third biggest (title base, host address): (0, 0) when it had fewer.
+pub(crate) fn third() -> (u64, u64) {
+    let p = PAIR.lock().unwrap_or_else(|e| e.into_inner()).1;
+    (p[2].0, p[2].1)
+}
+
 /// Notes a host top level of `count` instances over the title's at `base` for the frame.
 fn paired(base: u64, host: u64, count: u32) {
     let frame = crate::frame::current();
     pair_with(&mut PAIR.lock().unwrap_or_else(|e| e.into_inner()), frame, base, host, count);
 }
 
-/// [`paired`] on a pair of its own (`p`).
-fn pair_with(p: &mut (u64, [(u64, u64, u32); 2]), frame: u64, base: u64, host: u64, count: u32) {
+/// [`paired`] on slots of its own (`p`): the frame's three biggest, biggest first.
+fn pair_with(p: &mut (u64, [(u64, u64, u32); 3]), frame: u64, base: u64, host: u64, count: u32) {
     if p.0 != frame {
-        // A new frame: its first build replaces the last frame's pair (the second until a
-        // second build).
-        *p = (frame, [(base, host, count), (0, 0, 0)]);
+        // A new frame: its first build replaces the last frame's (the rest until more builds).
+        *p = (frame, [(base, host, count), (0, 0, 0), (0, 0, 0)]);
         return;
     }
     let slots = &mut p.1;
     if let Some(s) = slots.iter_mut().find(|s| s.0 == base) {
+        // A rebuild keeps its place.
         *s = (base, host, count);
-    } else if count > slots[0].2 {
-        slots[1] = slots[0];
-        slots[0] = (base, host, count);
-    } else if count > slots[1].2 {
-        slots[1] = (base, host, count);
+        return;
+    }
+    if let Some(at) = slots.iter().position(|s| count > s.2) {
+        for k in (at + 1..slots.len()).rev() {
+            slots[k] = slots[k - 1];
+        }
+        slots[at] = (base, host, count);
     }
 }
 /// Since the last line: host top levels recorded, left out (no host copy of the descriptions in
@@ -159,6 +168,30 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (recorded, no copy, no table, too many) since the last call.
 pub(crate) fn counts() -> [u64; 4] {
     std::array::from_fn(|k| COUNTS[k].swap(0, Ordering::Relaxed))
+}
+
+/// (#127) Every title top-level build of a frame (base, instances), the host's or not: this
+/// frame's so far, and the last whole frame's (for the dxr lines: which the pair leaves out).
+static BUILDS: Mutex<(u64, Vec<(u64, u32)>, Vec<(u64, u32)>)> = Mutex::new((0, Vec::new(), Vec::new()));
+
+fn note_build(base: u64, count: u32) {
+    let frame = crate::frame::current();
+    let mut b = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    if b.0 != frame {
+        let done = std::mem::take(&mut b.1);
+        if !done.is_empty() {
+            b.2 = done;
+        }
+        b.0 = frame;
+    }
+    if b.1.len() < 64 {
+        b.1.push((base, count));
+    }
+}
+
+/// The last whole frame's title top-level builds (base, instances), in order.
+pub(crate) fn last_builds() -> Vec<(u64, u32)> {
+    BUILDS.lock().unwrap_or_else(|e| e.into_inner()).2.clone()
 }
 
 /// The builder's table of built bottom levels: (title address, host address, first triangle in
@@ -250,6 +283,7 @@ fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RE
 /// recorded in `list`: the host's top level of the same descriptions. Whether it recorded
 /// anything (the caller then sets its own root signature and pipeline again).
 pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, count: u32, leaves: u64, budget: u32) -> bool {
+    note_build(base, count);
     if count < SMALLEST {
         return false;
     }
@@ -333,17 +367,19 @@ mod tests {
 
     #[test]
     fn a_frame_keeps_its_two_biggest_top_levels_biggest_first() {
-        let mut p = (0, [(0, 0, 0); 2]);
+        let mut p = (0, [(0, 0, 0); 3]);
         pair_with(&mut p, 1, 0xA00, 0x1, 1246);
         pair_with(&mut p, 1, 0xB00, 0x2, 3542);
-        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x1, 1246)]);
-        // A rebuild of one keeps its place; a smaller third is left out.
+        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x1, 1246), (0, 0, 0)]);
+        // A rebuild of one keeps its place; a smaller third takes the third slot, a fourth smaller
+        // still is left out.
         pair_with(&mut p, 1, 0xA00, 0x3, 1250);
-        pair_with(&mut p, 1, 0xC00, 0x4, 300);
-        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x3, 1250)]);
+        pair_with(&mut p, 1, 0xC00, 0x4, 60);
+        pair_with(&mut p, 1, 0xD00, 0x6, 20);
+        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x3, 1250), (0xC00, 0x4, 60)]);
         // The next frame starts again.
         pair_with(&mut p, 2, 0xB00, 0x5, 3500);
-        assert_eq!(p, (2, [(0xB00, 0x5, 3500), (0, 0, 0)]));
+        assert_eq!(p, (2, [(0xB00, 0x5, 3500), (0, 0, 0), (0, 0, 0)]));
     }
 
     #[test]

@@ -673,6 +673,7 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_DXR_TLAS
                             || slot == victory_shader::emit::SLOT_DXR_TRIS
                             || slot == victory_shader::emit::SLOT_DXR_TLAS_B
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_C
                             || slot == victory_shader::emit::SLOT_DXR_NODES
                             || slot == victory_shader::emit::SLOT_DXR_MAP
                             || slot == victory_shader::emit::SLOT_DXR_MAP_B

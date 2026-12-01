@@ -878,6 +878,15 @@ impl Mirror {
                 crate::dxr_build::published()
             );
         }
+        let builds = crate::dxr_frame::last_builds();
+        if !builds.is_empty() {
+            let ((a, _), (b, _)) = crate::dxr_frame::pair();
+            let text: Vec<String> = builds
+                .iter()
+                .map(|&(base, n)| format!("{base:#x}:{n}{}", if base == a { "=A" } else if base == b && b != 0 { "=B" } else { "" }))
+                .collect();
+            tracing::info!("dxr: the last whole frame's title top-level builds (base:instances, the pair marked): {} (VICTORY_DXR_SPLICE=1)", text.join(" "));
+        }
         let [made, no_copy, no_table, too_many] = crate::dxr_frame::counts();
         if made + no_copy + no_table + too_many > 0 {
             tracing::info!(

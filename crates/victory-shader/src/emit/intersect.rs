@@ -885,10 +885,11 @@ impl<'a> Lower<'a> {
     /// branches (a handle is not picked by a select); the block both go on to, where the loop's
     /// head is to be (the block they leave from is kept in `spliced_from`, for the head's phis).
     fn spliced_start(&mut self, query: V, ray: [V; 10]) -> usize {
-        use crate::emit::{SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, USER_DXR_BASES};
+        use crate::emit::{SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, USER_DXR_BASES};
         let void = self.s.t.void;
         let a = self.s.root_srv_handle(SLOT_DXR_TLAS);
         let b = self.s.root_srv_handle(SLOT_DXR_TLAS_B);
+        let third = self.s.root_srv_handle(SLOT_DXR_TLAS_C);
         let c = self.cur;
         let (base_lo, base_hi) = self.spliced_base.take().unwrap_or((self.s.m.i32(0), self.s.m.i32(0)));
         let b_lo = self.host_word(RootType::Other(USER_DXR_BASES), 0, 2);
@@ -904,9 +905,19 @@ impl<'a> Lower<'a> {
         let nonzero = self.s.m.cmp(c, pred::NE, b_lo, z);
         let second = self.s.m.bin(c, Bin::And, same_lo, same_hi);
         let second = self.s.m.bin(c, Bin::And, second, nonzero);
-        let (on_a, on_b, head) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(second, on_b, on_a));
-        for (block, handle) in [(on_a, a), (on_b, b)] {
+        // The third (the near field): its address in dwords 5 and 6.
+        let c_lo = self.host_word(RootType::Other(USER_DXR_BASES), 0, 5);
+        let c_hi = self.host_word(RootType::Other(USER_DXR_BASES), 0, 6);
+        let third_lo = self.s.m.cmp(c, pred::EQ, base_lo, c_lo);
+        let third_hi = self.s.m.cmp(c, pred::EQ, base_hi, c_hi);
+        let third_set = self.s.m.cmp(c, pred::NE, c_lo, z);
+        let is_third = self.s.m.bin(c, Bin::And, third_lo, third_hi);
+        let is_third = self.s.m.bin(c, Bin::And, is_third, third_set);
+        let (on_a, on_b, on_c, not_b, head) =
+            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(second, on_b, not_b));
+        self.s.m.terminate(not_b, Term::CondBr(is_third, on_c, on_a));
+        for (block, handle) in [(on_a, a), (on_b, b), (on_c, third)] {
             let mut args = vec![query, handle];
             args.extend(ray);
             self.s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);

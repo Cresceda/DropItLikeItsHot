@@ -145,11 +145,15 @@ pub const SLOT_DXR_NODES: u8 = 246;
 pub const SLOT_DXR_MAP: u8 = 245;
 /// (#127, candidate stream) As [`SLOT_DXR_MAP`], for the second ([`SLOT_DXR_TLAS_B`]'s).
 pub const SLOT_DXR_MAP_B: u8 = 244;
+/// (#127) The root SRV `t<SLOT_DXR_TLAS_C>` in [`ROOT_CBV_SPACE`]: the host's top level of the
+/// frame's third biggest title top level (the near field, run D52), picked as [`SLOT_DXR_TLAS_B`].
+pub const SLOT_DXR_TLAS_C: u8 = 243;
 /// Instances a map of [`SLOT_DXR_MAP`] holds: a spliced trace reads no further.
 pub const DXR_MAP_INSTANCES: u32 = 1 << 14;
-/// (#127) User data of five dwords: the title addresses (low, high) of the frame's two big top
-/// levels the host has its own of ([`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s), and 1 if the
-/// host has a top level bound at all (else no spliced trace traces).
+/// (#127) User data of seven dwords: the title addresses (low, high) of the frame's two big top
+/// levels the host has its own of ([`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s), 1 if the host
+/// has a top level bound at all (else no spliced trace traces), then the third's
+/// ([`SLOT_DXR_TLAS_C`]'s) address (low, high).
 pub const USER_DXR_BASES: u32 = 0x10A;
 /// (#127) Triangles the host's triangle buffer ([`SLOT_DXR_TRIS`]) holds, 8 bytes each: a spliced
 /// trace reads no further (a root view bounds nothing).
