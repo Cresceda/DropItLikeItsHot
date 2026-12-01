@@ -172,6 +172,9 @@ $set = [ordered]@{
     VICTORY_WINDOW_KB            = '1024'
     VICTORY_WINDOW_TAILS         = '1'
     VICTORY_WINDOW_COVERED       = '1'
+    # (test build v3.2) Variable rate shading by need: full rate while the CPU is the limit, coarser on the HDR
+    # lighting and forward passes only while the card is. VICTORY_VRS=0 in Further switches turns it off.
+    VICTORY_VRS                  = 'auto'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'
@@ -348,7 +351,7 @@ if (-not $NoPrewarm) {
     # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
     $notOfShaders = 'VICTORY_GAME_DIR', 'VICTORY_LOG', 'VICTORY_FRAME_INTERVAL_MS', 'VICTORY_AUTO_A', 'VICTORY_DLSS',
         'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_FRAMES', 'VICTORY_FSR_FRAMEGEN',
-        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_ALPHA', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
+        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_ALPHA', 'VICTORY_VRS', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
         'VICTORY_AMBIENT_SPECULAR', 'VICTORY_LEVELS_ON_DEMAND', 'VICTORY_DATA_DIR'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
