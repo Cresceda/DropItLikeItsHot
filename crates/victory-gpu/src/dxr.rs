@@ -884,6 +884,12 @@ impl Mirror {
                 "dxr: same-frame top levels since the last line: {made} built on the title's queue; left out: {no_copy} with                  no host copy of the descriptions in one piece, {no_table} before the builder's table, {too_many} too big                  (VICTORY_DXR_SPLICE=1)"
             );
         }
+        let [noted, asked, idle, unpaired, unmapped, mapped] = crate::dxr_leaves::why();
+        if noted + asked > 0 {
+            tracing::info!(
+                "dxr: leaf maps since the start: {noted} top levels noted; {asked} asked before spliced dispatches, {idle} with none                  waiting this frame; {unpaired} not of the frame's pair, {unmapped} with leaves not in one run of host pages, {mapped}                  mapped (VICTORY_DXR_SPLICE=1)"
+            );
+        }
         let [leaves, indexed, flags] = crate::dxr_leaves::counts();
         if leaves > 0 {
             tracing::info!(

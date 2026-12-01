@@ -6469,6 +6469,16 @@ impl State {
             ));
             return false;
         }
+        // (#127, `VICTORY_DXR_SPLICE`) As in `dispatch`: the frame's leaf maps before a spliced
+        // program's first indirect dispatch (the ray-binned passes run so).
+        if kind == DISPATCH
+            && victory_shader::native::dxr_splice_on()
+            && p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_DXR_TLAS))
+            && crate::dxr_leaves::record(&list.list)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");

@@ -112,6 +112,20 @@ struct Kernel {
 }
 
 static WAITING: Mutex<Vec<Top>> = Mutex::new(Vec::new());
+
+/// Since the start: top levels noted, records asked, of them with nothing waiting this frame;
+/// top levels not of the frame's pair, whose leaves have no host copy in one run of pages, and
+/// mapped.
+static WHY: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// See [`WHY`].
+pub(crate) fn why() -> [u64; 6] {
+    WHY.each_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn tally(k: usize) {
+    WHY[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 static KERNEL: Mutex<Option<Result<Kernel, String>>> = Mutex::new(None);
 
 /// (#127) The host built a top level of the title's at `base` this frame: its leaves start at
@@ -121,6 +135,7 @@ pub(crate) fn noted(base: u64, leaves: u64, budget: u32, descs: u64, count: u32)
     if leaves <= base || !(leaves - base).is_multiple_of(64) {
         return;
     }
+    tally(0);
     let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     let frame = crate::frame::current();
     w.retain(|t| t.frame == frame && t.base != base);
@@ -131,6 +146,7 @@ pub(crate) fn noted(base: u64, leaves: u64, budget: u32, descs: u64, count: u32)
 /// recorded in `list`. Whether it recorded anything (the caller then sets its own root
 /// signature and pipeline again).
 pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
+    tally(1);
     let frame = crate::frame::current();
     let tops: Vec<Top> = {
         let mut w = WAITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,6 +155,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         tops
     };
     if tops.is_empty() {
+        tally(2);
         return false;
     }
     let ((a, _), (b, _)) = crate::dxr_frame::pair();
@@ -159,15 +176,22 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         let which = match t.base {
             x if x == a => 0,
             x if x == b && b != 0 => 1,
-            _ => continue,
+            _ => {
+                tally(3);
+                continue;
+            }
         };
         let budget = t.budget.min(PAGES as u32 * 512 - 1).max(t.count.min(MOST));
-        let Some((pages, first)) = crate::memory::pages_at(t.leaves, u64::from(budget) * 128, PAGES) else { continue };
+        let Some((pages, first)) = crate::memory::pages_at(t.leaves, u64::from(budget) * 128, PAGES) else {
+            tally(4);
+            continue;
+        };
         let (Ok(first), Ok(place)) = (u32::try_from(first), u32::try_from((t.leaves - t.base) / 64)) else { continue };
         // SAFETY: an open list; the pages, the host's descriptions (a ring slot, reused builds
         // later) and our buffers outlive it.
         unsafe { k.record_with(list, which, &pages, [budget, first, t.count.min(MOST), place], t.descs) };
         recorded = true;
+        tally(5);
     }
     recorded
 }
