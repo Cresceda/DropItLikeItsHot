@@ -2101,6 +2101,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        vrs_apply(list, &formats);
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -7255,5 +7256,85 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// (`VICTORY_VRS=1`, off by default; it changes the picture) Coarse shading
+/// (2x2) on the colour passes it costs least in, 1x1 everywhere else: the
+/// lit scene into its HDR target with its R32_UINT mask (two targets,
+/// RGBA16F and R32_UINT; ~1.9 ms of the card's time at 2x2 in the VRS study,
+/// RTX 5080, Series X native 1440p) and forward/transparent colour into the
+/// HDR target alone with depth (~0.4 ms). The G-buffer (normals, materials,
+/// motion vectors), post-processing, the interface and our composite stay
+/// 1x1. The title's own shading-rate calls (list slot 0x3f0, always 1x1 with
+/// passthrough) are ignored, so nothing undoes this. Needs VRS tier 1.
+fn vrs_rate(formats: &[u32; 9]) -> D3D12_SHADING_RATE {
+    const RGBA16F: u32 = 10;
+    const R32_UINT: u32 = 42;
+    let colour: Vec<u32> = formats[..8].iter().copied().filter(|&f| f != 0).collect();
+    let depth = formats[8] != 0;
+    match colour.as_slice() {
+        [RGBA16F, R32_UINT] => D3D12_SHADING_RATE_2X2,
+        [RGBA16F] if depth => D3D12_SHADING_RATE_2X2,
+        _ => D3D12_SHADING_RATE_1X1,
+    }
+}
+
+/// Whether coarse shading is asked for and the card has it (tier 1 or more).
+fn vrs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_VRS").is_none_or(|v| v != "1") {
+            return false;
+        }
+        let Some(host) = crate::host::host() else { return false };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: a query into our own structure of its size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32)
+        }
+        .is_ok();
+        let tier = if ok { o.VariableShadingRateTier.0 } else { 0 };
+        tracing::info!(tier, tile = o.ShadingRateImageTileSize, "VICTORY_VRS=1: 2x2 on the HDR lighting and forward passes, 1x1 elsewhere");
+        tier >= 1
+    })
+}
+
+/// [`vrs_rate`] set on the list for the targets just bound.
+fn vrs_apply(list: &HostList, formats: &[u32; 9]) {
+    if !vrs_on() {
+        return;
+    }
+    let rate = vrs_rate(formats);
+    if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
+        // SAFETY: an open list; no combiners (passthrough: the rate as set).
+        unsafe { l5.RSSetShadingRate(rate, None) };
+        if rate == D3D12_SHADING_RATE_2X2 {
+            VRS_COARSE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Target bindings shaded 2x2 since the start ([`vrs_apply`]).
+pub(crate) static VRS_COARSE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod vrs_tests {
+    use super::*;
+
+    #[test]
+    fn coarse_shading_only_on_the_hdr_lighting_and_forward_passes() {
+        let f = |c: &[u32], depth: bool| {
+            let mut a = [0u32; 9];
+            a[..c.len()].copy_from_slice(c);
+            a[8] = if depth { 45 } else { 0 };
+            vrs_rate(&a)
+        };
+        assert_eq!(f(&[10, 42], true), D3D12_SHADING_RATE_2X2);
+        assert_eq!(f(&[10], true), D3D12_SHADING_RATE_2X2);
+        // The G-buffer (5 x RGBA8 + R16G16F), a full-screen pass, HDR without depth.
+        assert_eq!(f(&[28, 28, 28, 28, 28, 34], true), D3D12_SHADING_RATE_1X1);
+        assert_eq!(f(&[24], false), D3D12_SHADING_RATE_1X1);
+        assert_eq!(f(&[10], false), D3D12_SHADING_RATE_1X1);
     }
 }
