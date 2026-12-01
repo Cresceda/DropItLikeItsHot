@@ -268,6 +268,8 @@ pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize,
                 leaves,
                 count: constants[6],
                 descs,
+                list: constants.get(4).zip(constants.get(5)).map_or(0, |(&lo, &hi)| u64::from(lo) | u64::from(hi) << 32),
+                list_n: constants.get(7).copied().unwrap_or(0).min(1 << 16),
                 all: Arc::new(all),
                 ids: Arc::new(ids),
             });
@@ -332,6 +334,10 @@ pub(crate) struct TopProbe {
     /// The descriptions' address: fetched in the same copy as the leaves (the CPU's view of
     /// them at the build may be older than what the card read).
     descs: u64,
+    /// The build's other buffer (`ComputeInstanceBounds` dwords 4-5) and its count (dword 7):
+    /// perhaps the sorted list the leaves were made in.
+    list: u64,
+    list_n: u32,
     /// Every description's bottom level, in order, and its dwords 12-13 (id and mask,
     /// contribution and flags).
     all: Arc<Vec<u64>>,
@@ -619,6 +625,7 @@ pub(crate) struct Mirror {
     /// card's copy gave them, until both are in.
     top_leaves: Option<(u64, Vec<u8>)>,
     top_descs: Option<Vec<u8>>,
+    top_list: Option<Vec<u8>>,
     /// (#127) A builder run between lines ([`Self::run`]): no top level of the builder's own.
     between: bool,
 }
@@ -633,6 +640,9 @@ impl Mirror {
         let (Some((p, _)), Some((from, leaves)), Some(descs)) = (self.top_probe.as_ref(), self.top_leaves.as_ref(), self.top_descs.as_ref()) else {
             return;
         };
+        if p.list != 0 && p.list != p.descs && self.top_list.is_none() {
+            return;
+        }
         let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
         let n = descs.len() / 64;
         let desc_blas = |i: usize| word(descs, 64 * i + 56).zip(word(descs, 64 * i + 60)).map(|(lo, hi)| u64::from(lo) | u64::from(hi) << 32);
@@ -676,8 +686,34 @@ impl Mirror {
             seen.iter().filter(|&&c| c == 0).count(),
             n.min(p.all.len())
         ));
+        // The other buffer: its first words, and whether its entries (4 or 8 bytes) name, for a
+        // leaf by its place or by its index (+112), a description of the leaf's bottom level.
+        if let Some(list) = self.top_list.as_ref() {
+            let dw: Vec<String> = (0..32).filter_map(|k| word(list, 4 * k)).map(|w| format!("{w:08x}")).collect();
+            let mut tests = Vec::new();
+            for (size, what) in [(4usize, "4-byte"), (8, "8-byte")] {
+                let entry = |k: usize| word(list, size * k).map(|w| w as usize);
+                let (mut by_place, mut by_index) = (0usize, 0usize);
+                for s in first..slots {
+                    let at = 128 * s;
+                    let leaf_blas = word(leaves, at + 60).map(|w| u64::from(w) << 8);
+                    let matches = |i: Option<usize>| i.filter(|&i| i < n).and_then(desc_blas).map(|b| b & !0xFF) == leaf_blas && leaf_blas.is_some();
+                    by_place += usize::from(matches(entry(s - first)));
+                    by_index += usize::from(matches(word(leaves, at + 112).and_then(|i| entry(i as usize))));
+                }
+                tests.push(format!("{what} entries name the leaf's bottom level's description by its place {by_place}, by its index {by_index}"));
+            }
+            self.dumps.push(format!(
+                "tlas build list {:#x} ({} entries, dword 7): {}; first words {}",
+                p.list,
+                p.list_n,
+                tests.join("; "),
+                dw.join(" ")
+            ));
+        }
         self.top_leaves = None;
         self.top_descs = None;
+        self.top_list = None;
     }
 }
 
@@ -911,6 +947,14 @@ impl Mirror {
                 self.top_descs = Some(bytes);
                 continue;
             }
+            if let Some((p, _)) = self.top_probe.as_ref()
+                && address == p.list
+                && p.list != p.descs
+                && probed.is_some_and(|(b, f)| address != b && address != f)
+            {
+                self.top_list = Some(bytes);
+                continue;
+            }
             if let Some((base, from)) = probed
                 && (address == base || address == from)
             {
@@ -1130,7 +1174,7 @@ impl Mirror {
             && bytes < FETCH
         {
             let back = (p.leaves - p.base).min(512 * 128);
-            for (start, len) in [(p.base, 256), (p.leaves - back, back + u64::from(p.count) * 128), (p.descs, u64::from(p.count) * 64)] {
+            for (start, len) in [(p.base, 256), (p.leaves - back, back + u64::from(p.count) * 128), (p.descs, u64::from(p.count) * 64), (p.list, u64::from(p.list_n.max(p.count)) * 8)] {
                 let ps = pieces(start, len, &locate);
                 if !ps.is_empty() {
                     bytes += ps.iter().map(|p| p.2).sum::<u64>();
