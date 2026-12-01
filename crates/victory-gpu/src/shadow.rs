@@ -3632,7 +3632,10 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+        // (`VICTORY_TILED_WC_KEEP=1`) A use of the tiled image is in the card's memory too, as
+        // a card copy is.
+        let on_card = self.card.is_some() || self.tiled.is_some() && crate::tiled::wc_keep();
+        if (on_card && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);

@@ -124,9 +124,31 @@ fn budget() -> usize {
 /// (`VICTORY_TILED_ORDER=1`; off by default, as in the source): an upload of the title's
 /// changes then never lands while a flight still running reads or writes the same bytes.
 /// Costs a gap on the card between submissions; the CPU does not wait either way.
+///
+/// With `VICTORY_TILED_VIEWS` on it is on too unless `VICTORY_TILED_ORDER=0`: the title's
+/// 174 MB graphics heap (its ring of constants) is then on the image, and an upload of the
+/// next frame's constants that lands under a submission still to run gave characters frames
+/// in their bind pose (arms out) and grey hair (runs TV1, OA-TV1-wckeep). The image's bytes
+/// were right when checked (`VICTORY_TILED_VERIFY`, run OA-TV1-verify: no stale chunk in
+/// play), and with the order no such frame was seen (run OA-TV1-order).
 fn ordered() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TILED_ORDER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_TILED_ORDER").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => views_mode() > 0,
+    })
+}
+
+/// Whether what shaders write in write-combined title memory on the image stays on the card,
+/// as `VICTORY_WC_NO_BACK` leaves it for card copies (`VICTORY_TILED_WC_KEEP=1`; off by
+/// default; only with `VICTORY_WC_NO_BACK=1`, from `VICTORY_WC_NO_BACK_MIN_KB` up). The title's
+/// 174 MB graphics heap (its ring of constants, and the skinning passes' output) is such memory:
+/// on the image with `VICTORY_TILED_VIEWS` its declared writes were compared and merged back,
+/// and every CPU step that read the heap behind them waited for the flights (run TV1).
+pub(crate) fn wc_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILED_WC_KEEP").is_some_and(|v| v == "1"))
 }
 
 /// The most bytes of declared shader-written ranges compared on the card per submission
@@ -2119,6 +2141,10 @@ pub(crate) fn before_execute(
         }
         s.waited = s.value;
     }
+    #[cfg(feature = "diagnostics")]
+    if verify::on() {
+        verify::step(s, uses);
+    }
     let lists = if writes.is_empty() { None } else { s.make_check(writes) };
     s.say();
     lists
@@ -2176,4 +2202,337 @@ pub(crate) fn hand_back() {
         s.land_merge(&pending);
     }
     add(at::LAND_US, started.elapsed().as_micros() as u64);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostics: is the image what the title holds?
+
+/// (Diagnostics, `VICTORY_TILED_VERIFY=1`; off by default) A check of the image against title
+/// memory. At most every 100 ms, right after a submission's uploads were queued, up to
+/// [`verify::MOST`] tiles that the submission uses are copied off the card on the image's queue
+/// (behind those uploads), and title memory there is read at the same time. When the copy is
+/// done, every 64-byte chunk of the used bytes is compared, and a chunk that differs is told by
+/// what the image last sent there (the chunk's hash in `TileEntry::sent`):
+/// - missed: the card holds what was sent, the title holds something else (a write the scan
+///   has not sent: a missed write, or one that came after the scan);
+/// - card: the title holds what was sent, the card something else (a shader write not merged
+///   yet, or an upload that did not land);
+/// - both: neither holds what was sent.
+///
+/// A missed chunk is looked at again at the next check of its tile: if the title's bytes are the
+/// same and the card still differs, it is *stale* (nothing that would have sent it was seen),
+/// and logged with its address, whether it is view memory, in the runtime's books alone
+/// (`VICTORY_SOFT_VIEWS`), shown at several addresses, and what the journal knew. Tiles a use
+/// covers that have no video memory under them (the card reads zeros there) while title memory
+/// holds bytes are counted and logged too.
+#[cfg(feature = "diagnostics")]
+mod verify {
+    use super::*;
+
+    pub(super) const MOST: usize = 64;
+    const RB_BYTES: usize = MOST * TILE;
+    const SAMPLES: u64 = 80;
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TILED_VERIFY").is_some_and(|v| v == "1"))
+    }
+
+    struct Tile {
+        t: usize,
+        off: usize,
+        /// the used bytes of the tile (offsets in it)
+        lo: usize,
+        hi: usize,
+        view: bool,
+        title: Vec<u8>,
+        /// bit `k`: page `k` was read
+        ok: u16,
+        sent: Vec<Option<[u64; CHUNKS]>>,
+        seen: u64,
+    }
+
+    struct Verify {
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        rb: ID3D12Resource,
+        ptr: *mut u8,
+        pending: Option<(u64, Vec<Tile>)>,
+        cursor: usize,
+        last_ms: u64,
+        line_ms: u64,
+        /// missed chunks of the last check: address -> the title's chunk hash then
+        suspects: FxHashMap<usize, u64>,
+    }
+
+    // SAFETY: used only under `V`'s lock; D3D12 objects are free-threaded.
+    unsafe impl Send for Verify {}
+
+    static V: Mutex<Option<Verify>> = Mutex::new(None);
+
+    // counters, each [write-watched memory, view memory]
+    const TILES: usize = 0;
+    const CHUNKS_CMP: usize = 1;
+    const MISSED: usize = 2;
+    const STALE: usize = 3;
+    const CARD: usize = 4;
+    const BOTH: usize = 5;
+    const UNMAPPED_DATA: usize = 6;
+    const STALE_SOFT: usize = 7;
+    const STALE_ALIASED: usize = 8;
+    const STALE_JOURNAL_KNEW: usize = 9;
+    const N: usize = 10;
+    static C: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] }; N];
+    static SAID: AtomicU64 = AtomicU64::new(0);
+
+    fn count(i: usize, view: bool, n: u64) {
+        C[i][usize::from(view)].fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn make(s: &State) -> Option<Verify> {
+        // SAFETY: plain creation of our own objects.
+        let (alloc, list) = unsafe {
+            let alloc: ID3D12CommandAllocator = s.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+            let list: ID3D12GraphicsCommandList = s.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None).ok()?;
+            list.Close().ok()?;
+            (alloc, list)
+        };
+        let (rb, ptr) = s.upload_buffer(RB_BYTES, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        Some(Verify {
+            alloc,
+            list,
+            rb,
+            ptr,
+            pending: None,
+            cursor: 0,
+            last_ms: 0,
+            line_ms: crate::host::now_ms(),
+            suspects: FxHashMap::default(),
+        })
+    }
+
+    fn region(a: usize) -> String {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: a query of address-space metadata into a local structure.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe { VirtualQuery(a as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 {
+            return "unknown".into();
+        }
+        format!("state {:#x} type {:#x} protect {:#x}", mbi.State, mbi.Type, mbi.Protect)
+    }
+
+    /// Called under the image's lock right after a submission's uploads were queued.
+    pub(super) fn step(s: &mut State, uses: &[(usize, usize)]) {
+        let mut g = V.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = make(s);
+        }
+        let Some(v) = g.as_mut() else { return };
+        // SAFETY: a plain query.
+        let completed = unsafe { s.fence.GetCompletedValue() };
+        if v.pending.as_ref().is_some_and(|p| p.0 <= completed)
+            && let Some((_, tiles)) = v.pending.take()
+        {
+            compare(v, &tiles);
+        }
+        line(v);
+        let now = crate::host::now_ms();
+        if v.pending.is_some() || now < v.last_ms + 100 || uses.is_empty() {
+            return;
+        }
+        v.last_ms = now;
+        // The tiles of the uses, with their used bytes: (tile, from, to, view memory).
+        let mut cands: Vec<(usize, usize, usize, bool)> = Vec::new();
+        for &(a, e) in uses {
+            let mut t = a & !(TILE - 1);
+            while t < e {
+                if let Some((b, _, _)) = s.stretch_of(t) {
+                    let view = s.stretches.get(&b).is_some_and(|st| st.view);
+                    let (lo, hi) = (a.max(t) - t, e.min(t + TILE) - t);
+                    match cands.last_mut() {
+                        Some(last) if last.0 == t => {
+                            last.1 = last.1.min(lo);
+                            last.2 = last.2.max(hi);
+                        }
+                        _ => cands.push((t, lo, hi, view)),
+                    }
+                }
+                t += TILE;
+            }
+        }
+        if cands.is_empty() {
+            return;
+        }
+        // Tiles with suspects first, then view memory and the rest, each from a moving start.
+        let suspect_tiles: std::collections::BTreeSet<usize> = v.suspects.keys().map(|&a| a & !(TILE - 1)).collect();
+        let mut picked: Vec<(usize, usize, usize, bool)> =
+            cands.iter().copied().filter(|c| suspect_tiles.contains(&c.0)).take(MOST / 2).collect();
+        let views: Vec<_> = cands.iter().copied().filter(|c| c.3 && !suspect_tiles.contains(&c.0)).collect();
+        let others: Vec<_> = cands.iter().copied().filter(|c| !c.3 && !suspect_tiles.contains(&c.0)).collect();
+        v.cursor = v.cursor.wrapping_add(1);
+        let view_room = (MOST - picked.len()) * 3 / 4;
+        for (list, share) in [(&views, view_room), (&others, MOST)] {
+            if list.is_empty() {
+                continue;
+            }
+            let start = v.cursor.wrapping_mul(37) % list.len();
+            let room = share.min(MOST - picked.len()).min(list.len());
+            picked.extend((0..room).map(|i| list[(start + i) % list.len()]));
+        }
+        // SAFETY: the list's last work has finished (no check is pending).
+        unsafe {
+            let _ = v.alloc.Reset();
+            let _ = v.list.Reset(&v.alloc, None);
+        }
+        let mut tiles: Vec<Tile> = Vec::new();
+        for (t, lo, hi, view) in picked {
+            let Some((b, _, res)) = s.stretch_of(t) else { continue };
+            let res = res.clone();
+            let Some(entry) = s.mapped.get(&t) else {
+                // No video memory under it: the card reads zeros.
+                let mut page = [0u8; PAGE];
+                let mut data = false;
+                for k in (lo / PAGE)..hi.div_ceil(PAGE) {
+                    if crate::host::read_into((t + k * PAGE) as *const u8, &mut page) && page.iter().any(|&x| x != 0) {
+                        data = true;
+                        break;
+                    }
+                }
+                if data {
+                    count(UNMAPPED_DATA, view, 1);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < SAMPLES {
+                        tracing::warn!(
+                            tile = format_args!("{t:#x}"),
+                            view,
+                            soft = crate::watch::soft_any(t, TILE),
+                            shown = crate::inplace::pages_of(t).len(),
+                            region = region(t),
+                            holes = format_args!("{:#06x}", query_tile_holes(t)),
+                            pending_map = s.pending_maps.iter().any(|p| p.0 == t),
+                            "VICTORY_TILED_VERIFY: a used tile with no video memory under it holds title bytes (the card reads zeros)"
+                        );
+                    }
+                }
+                continue;
+            };
+            let off = tiles.len() * TILE;
+            // SAFETY: an open list of ours; live buffers; inside both.
+            unsafe { v.list.CopyBufferRegion(&v.rb, off as u64, &res, (t - b) as u64, TILE as u64) };
+            let mut title = vec![0u8; TILE];
+            let mut ok = 0u16;
+            for k in 0..PAGES_PER_TILE {
+                if crate::host::read_into((t + k * PAGE) as *const u8, &mut title[k * PAGE..(k + 1) * PAGE]) {
+                    ok |= 1 << k;
+                }
+            }
+            let sent = entry.sent.iter().map(|x| x.as_deref().copied()).collect();
+            tiles.push(Tile { t, off, lo, hi, view, title, ok, sent, seen: entry.seen });
+        }
+        // SAFETY: our queue; a list of ours, recorded.
+        unsafe {
+            if v.list.Close().is_ok()
+                && let Ok(l) = v.list.cast::<ID3D12CommandList>()
+            {
+                s.queue.ExecuteCommandLists(&[Some(l)]);
+            }
+        }
+        s.signal();
+        v.pending = Some((s.value, tiles));
+    }
+
+    fn compare(v: &mut Verify, tiles: &[Tile]) {
+        let mut suspects: FxHashMap<usize, u64> = FxHashMap::default();
+        for tile in tiles {
+            count(TILES, tile.view, 1);
+            // SAFETY: inside the read-back buffer's mapping; the copy has landed.
+            let card = unsafe { std::slice::from_raw_parts(v.ptr.add(tile.off), TILE) };
+            for c in (tile.lo / CHUNK)..tile.hi.div_ceil(CHUNK) {
+                let k = c * CHUNK / PAGE;
+                if tile.ok & (1 << k) == 0 {
+                    continue;
+                }
+                count(CHUNKS_CMP, tile.view, 1);
+                let (a, b) = (c * CHUNK, (c + 1) * CHUNK);
+                let (gc, tc) = (&card[a..b], &tile.title[a..b]);
+                if gc == tc {
+                    continue;
+                }
+                let sent = tile.sent[k].map_or(ZERO_HASH, |h| h[c % CHUNKS]);
+                let (hg, ht) = (chunk_hash(gc), chunk_hash(tc));
+                let addr = tile.t + a;
+                if hg == sent && ht != sent {
+                    count(MISSED, tile.view, 1);
+                    if v.suspects.get(&addr) == Some(&ht) {
+                        count(STALE, tile.view, 1);
+                        let soft = crate::watch::soft_any(addr, CHUNK);
+                        let shown = crate::inplace::pages_of(tile.t).len();
+                        let noted = crate::watch::last_noted(tile.t / TILE, tile.t / TILE + 1);
+                        if soft {
+                            count(STALE_SOFT, tile.view, 1);
+                        }
+                        if shown > 1 {
+                            count(STALE_ALIASED, tile.view, 1);
+                        }
+                        if noted > tile.seen {
+                            count(STALE_JOURNAL_KNEW, tile.view, 1);
+                        }
+                        if SAID.fetch_add(1, Ordering::Relaxed) < SAMPLES {
+                            tracing::warn!(
+                                chunk = format_args!("{addr:#x}"),
+                                view = tile.view,
+                                soft,
+                                shown,
+                                seen = tile.seen,
+                                noted,
+                                region = region(addr),
+                                card = format_args!("{:02x?}", &gc[..16]),
+                                title = format_args!("{:02x?}", &tc[..16]),
+                                "VICTORY_TILED_VERIFY: a stale chunk (the title's bytes stood since the last check, the card still holds older ones)"
+                            );
+                        }
+                    }
+                    suspects.insert(addr, ht);
+                } else if hg != sent && ht == sent {
+                    count(CARD, tile.view, 1);
+                } else {
+                    count(BOTH, tile.view, 1);
+                }
+            }
+        }
+        // Suspects of tiles not checked this time stay.
+        let checked: std::collections::BTreeSet<usize> = tiles.iter().map(|t| t.t).collect();
+        v.suspects.retain(|a, _| !checked.contains(&(a & !(TILE - 1))));
+        v.suspects.extend(suspects);
+        if v.suspects.len() > 1 << 16 {
+            v.suspects.clear();
+        }
+    }
+
+    fn line(v: &mut Verify) {
+        let now = crate::host::now_ms();
+        if now < v.line_ms + 10_000 {
+            return;
+        }
+        v.line_ms = now;
+        let g = |i: usize, view: usize| C[i][view].load(Ordering::Relaxed);
+        for (view, name) in [(1usize, "view memory"), (0, "write-watched memory")] {
+            tracing::info!(
+                "VICTORY_TILED_VERIFY ({name}), in all: {} tiles checked, {} chunks compared; differing: {} missed (title changed, card as sent), \
+                 {} of them stale (still so at the next check: soft {}, shown at several addresses {}, journal knew {}), {} card changed (title as sent), \
+                 {} both; {} used tiles with no video memory holding title bytes; {} suspects",
+                g(TILES, view),
+                g(CHUNKS_CMP, view),
+                g(MISSED, view),
+                g(STALE, view),
+                g(STALE_SOFT, view),
+                g(STALE_ALIASED, view),
+                g(STALE_JOURNAL_KNEW, view),
+                g(CARD, view),
+                g(BOTH, view),
+                g(UNMAPPED_DATA, view),
+                v.suspects.len(),
+            );
+        }
+    }
 }
