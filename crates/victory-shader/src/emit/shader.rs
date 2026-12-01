@@ -126,6 +126,11 @@ pub const SLOT_NAN: u8 = 250;
 /// title's, which a spliced traversal ([`crate::native::dxr_splice`]) traces with one hardware
 /// ray query. Address 0 when the host has none: every ray misses.
 pub const SLOT_DXR_TLAS: u8 = 249;
+/// (#127, hit identity) The root SRV `t<SLOT_DXR_TRIS>` in [`ROOT_CBV_SPACE`]: per triangle of the
+/// host's bottom levels, 8 bytes (the title's triangle node's dword at byte 48, the triangle's
+/// primitive index), a bottom level's from the first its instances name as their id. A spliced
+/// trace in mode 1 or 2 reads its hit triangle's there.
+pub const SLOT_DXR_TRIS: u8 = 248;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named

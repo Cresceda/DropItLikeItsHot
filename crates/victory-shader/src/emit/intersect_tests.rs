@@ -758,3 +758,17 @@ fn a_spliced_trace_in_the_32_bit_form_validates() {
     let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
     assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
 }
+
+#[test]
+fn spliced_traces_of_modes_1_and_2_validate_and_read_the_triangles() {
+    // (#127, hit identity) `dim` 1: hit, distance, object index, instance index; 2: primitive
+    // index, barycentrics, hit. Both read the host's triangles beside its top level.
+    for mode in [1u32, 2] {
+        let mut words = program(true, WHOLE);
+        let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+        words[at] = 0xF19C_8F07 | mode << 3;
+        let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    }
+}

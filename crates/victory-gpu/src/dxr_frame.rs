@@ -24,7 +24,7 @@ use windows::core::Interface;
 /// holding it; unordered-access views, as the title's shaders use those copies: a read view
 /// would promote a copy in the common state to a read state for the rest of the list, and the
 /// title's later writes to it, its skinning's in run D27, would go wrong), t0 the table of
-/// built bottom levels (title address, host address: 4 words each, sorted by title address), u8
+/// built bottom levels (title address, host address, first triangle: 8 words each, sorted by title address), u8
 /// the host's descriptions, b0 (count, byte of the first description in the first page,
 /// entries in t0).
 const SOURCE: &str = r#"
@@ -67,16 +67,18 @@ void main(uint i : SV_DispatchThreadID) {
     // The bottom level's address (dwords 14-15) in the table, by halving.
     uint lo = 0, hi = entries;
     uint2 found = uint2(0, 0);
+    uint base = 0;
     while (lo < hi) {
         uint mid = (lo + hi) / 2;
-        uint4 e = built.Load4(mid * 16);
+        uint4 e = built.Load4(mid * 32);
         bool less = e.y < t3.w || (e.y == t3.w && e.x < t3.z);
-        if (e.x == t3.z && e.y == t3.w) { found = e.zw; break; }
+        if (e.x == t3.z && e.y == t3.w) { found = e.zw; base = built.Load(mid * 32 + 16); break; }
         if (less) lo = mid + 1; else hi = mid;
     }
     bool ready = found.x != 0 || found.y != 0;
-    // Id 0 (ours, unread on this path), the title's mask where built, else none.
-    t3.x = ready ? (t3.x & 0xFF000000u) : 0u;
+    // Id: the bottom level's first triangle in the triangle buffer (ours: the title's id is not
+    // read on this path), the title's mask where built, else none.
+    t3.x = ready ? ((t3.x & 0xFF000000u) | (base & 0xFFFFFFu)) : 0u;
     t3.zw = found;
     uint dst = i * 64;
     host.Store4(dst, t0);
@@ -129,12 +131,14 @@ pub(crate) fn counts() -> [u64; 4] {
     std::array::from_fn(|k| COUNTS[k].swap(0, Ordering::Relaxed))
 }
 
-/// The builder's table of built bottom levels: (title address, host address), any order.
-/// Returns the buffer it replaces (kept by the caller until title work in flight is done).
-pub(crate) fn publish(device: &ID3D12Device5, built: &[(u64, u64)]) -> Option<ID3D12Resource> {
-    let mut entries: Vec<(u64, u64)> = built.to_vec();
+/// The builder's table of built bottom levels: (title address, host address, first triangle in
+/// the triangle buffer), any order. Returns the buffer it replaces (kept by the caller until
+/// title work in flight is done).
+pub(crate) fn publish(device: &ID3D12Device5, built: &[(u64, u64, u32)]) -> Option<ID3D12Resource> {
+    let mut entries: Vec<(u64, u64, u32)> = built.to_vec();
     entries.sort_unstable();
-    let words: Vec<u32> = entries.iter().flat_map(|&(t, h)| [t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32]).collect();
+    let words: Vec<u32> =
+        entries.iter().flat_map(|&(t, h, b)| [t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, b, 0, 0, 0]).collect();
     let buffer = crate::dxr_build::upload(device, &words).ok()?;
     TABLE.lock().unwrap_or_else(|e| e.into_inner()).replace((buffer, entries.len() as u32)).map(|(b, _)| b)
 }
@@ -340,7 +344,7 @@ mod tests {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             let list: ID3D12GraphicsCommandList4 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
             let (blas, _b) = build_blas(&device, &list, &square).unwrap().unwrap();
-            let table_words = [known as u32, (known >> 32) as u32, blas.address as u32, (blas.address >> 32) as u32];
+            let table_words = [known as u32, (known >> 32) as u32, blas.address as u32, (blas.address >> 32) as u32, 0, 0, 0, 0];
             let table = upload(&device, &table_words).unwrap();
             // The title's descriptions in a buffer the kernel reads as the host copy's one page.
             let staging = upload(&device, &words).unwrap();

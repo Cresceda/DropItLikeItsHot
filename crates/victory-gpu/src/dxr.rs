@@ -1062,7 +1062,11 @@ impl Mirror {
             }
             false
         });
-        let ready = self.lists.iter().filter(|(_, l)| !l.vertices.is_empty()).map(|(&a, l)| (a, &l.vertices[..]));
+        let ready = self
+            .lists
+            .iter()
+            .filter(|(_, l)| !l.vertices.is_empty())
+            .map(|(&a, l)| (a, &l.vertices[..], &l.objects[..], &l.prims[..]));
         let rays = aim(&self.last, &self.samples, AIMED);
         if !self.last.is_empty() {
             let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
@@ -1096,7 +1100,11 @@ impl Mirror {
             self.built += built;
             self.failed += failed;
             // Failed ones are not tried again; their count says so.
-            self.lists.values_mut().for_each(|l| l.vertices = Vec::new());
+            self.lists.values_mut().for_each(|l| {
+                l.vertices = Vec::new();
+                l.objects = Vec::new();
+                l.prims = Vec::new();
+            });
         }
     }
 }

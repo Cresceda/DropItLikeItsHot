@@ -77,6 +77,7 @@ impl<'a> Lower<'a> {
             tfe,
             lwe,
             unorm,
+            dim,
             ..
         } = &inst.fields
         else {
@@ -112,7 +113,7 @@ impl<'a> Lower<'a> {
                 let v = self.i32_of(v)?;
                 f.push(self.as_float(v));
             }
-            return self.bvh_spliced_trace(inst, dst, &f, guard);
+            return self.bvh_spliced_trace(inst, dst, &f, guard, *dim);
         }
         let site = (b, i);
         let nodes = self
@@ -288,9 +289,20 @@ impl<'a> Lower<'a> {
     /// largest distance), origin, direction, then its smallest distance (where the inverse
     /// direction's first dword was). One ray query against the host's top level (root SRV
     /// [`SLOT_DXR_TLAS`](crate::emit::SLOT_DXR_TLAS)) that takes the first triangle hit (a
-    /// shadow's question); dword 0 of the result is 1 for a hit, 0 for none; dword 1 the hit's
-    /// distance (the extent for none); the others 0.
-    fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
+    /// shadow's question). The instruction's `dim` (which the node test does not read) says what
+    /// the four result dwords are:
+    /// - 0: a hit (1, else 0), its distance (the extent for none), 0, 0;
+    /// - 1: a hit, its distance, the hit object's index as the title's programs make it (the
+    ///   instance's contribution, low 24 bits, plus its triangle's node dword at byte 48 shifted
+    ///   down 8, from [`SLOT_DXR_TRIS`](crate::emit::SLOT_DXR_TRIS)), the instance's index;
+    /// - 2: the triangle's primitive index, its barycentrics, a hit.
+    ///
+    /// Modes 1 and 2 need the host's top level of the same frame (instance ids naming each
+    /// bottom level's triangles there); every value but the hit is 0 for none.
+    fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>, mode: u8) -> Result<(), Why> {
+        if mode > 2 {
+            return Err("a spliced trace of an unknown mode");
+        }
         let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
             return Err("a spliced trace's operands");
         };
@@ -330,11 +342,52 @@ impl<'a> Lower<'a> {
         let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query]);
         let t = self.s.m.select(done, hit, t, extent);
         let t = self.as_int(t);
-        let results = self.end_guarded(gate, &[(answer, zero), (t, extent_bits)]);
-        self.write(inst, Reg::V(dst), results[0], guard);
-        self.write(inst, Reg::V(dst + 1), results[1], guard);
-        for k in 2..4u8 {
-            self.write(inst, Reg::V(dst + k), zero, guard);
+        let inside: [V; 4] = match mode {
+            0 => [answer, t, zero, zero],
+            _ => {
+                // The hit's instance and triangle (meaningless for none: 0 then).
+                let scalar = |l: &mut Self, op: u32| l.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query]);
+                let index = scalar(self, 207);
+                let first = scalar(self, 208);
+                let prim = scalar(self, 210);
+                let contribution = scalar(self, 215);
+                let low24 = self.s.m.i32(0xFF_FFFF);
+                let first = self.s.m.bin(done, Bin::And, first, low24);
+                let at = self.s.m.bin(done, Bin::Add, first, prim);
+                let k3 = self.s.m.i32(3);
+                let byte = self.s.m.bin(done, Bin::Shl, at, k3);
+                let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
+                let res = self.s.t.res_ret;
+                let (iu, both, align) = (self.s.m.undef(i32t), self.s.m.i8(3), self.s.m.i32(4));
+                let pair = self.s.op(done, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, byte, iu, both, align]);
+                let (object, title_prim) = (self.s.m.extract(done, pair, 0), self.s.m.extract(done, pair, 1));
+                let (object, title_prim) = (self.as_int(object), self.as_int(title_prim));
+                let pick = |l: &mut Self, v: V| l.s.m.select(done, hit, v, zero);
+                if mode == 1 {
+                    let k8 = self.s.m.i32(8);
+                    let object = self.s.m.bin(done, Bin::LShr, object, k8);
+                    let contribution = self.s.m.bin(done, Bin::And, contribution, low24);
+                    let object_index = self.s.m.bin(done, Bin::Add, contribution, object);
+                    [answer, t, pick(self, object_index), pick(self, index)]
+                } else {
+                    let bary = |l: &mut Self, c: u8| {
+                        let c = l.s.m.i8(c);
+                        let b = l.s.op(done, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, c]);
+                        l.as_int(b)
+                    };
+                    let (u, v) = (bary(self, 0), bary(self, 1));
+                    [pick(self, title_prim), pick(self, u), pick(self, v), answer]
+                }
+            }
+        };
+        let outside = match mode {
+            0 | 1 => [zero, extent_bits, zero, zero],
+            _ => [zero, zero, zero, zero],
+        };
+        let pairs: Vec<(V, V)> = inside.into_iter().zip(outside).collect();
+        let results = self.end_guarded(gate, &pairs);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
     }
