@@ -608,6 +608,8 @@ pub(crate) struct Mirror {
     /// (#127, hit identity) The top level being probed and its fetch's mark; done once dumped.
     top_probe: Option<(TopProbe, Option<u64>)>,
     top_probed: bool,
+    /// (#127) A builder run between lines ([`Self::run`]): no top level of the builder's own.
+    between: bool,
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -697,7 +699,11 @@ impl Mirror {
     /// A builder run between lines (`VICTORY_DXR_SPLICE`: each frame): the bottom levels listed
     /// since, and a top level over the last instances read (`locate`: see [`Self::report`]).
     pub(crate) fn run(&mut self, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
+        // (#127) Bottom levels only: the same frame's top level is what spliced traces read,
+        // and the builder's own (for the self-check) waits for the line.
+        self.between = true;
         self.build(locate);
+        self.between = false;
     }
 
     pub(crate) fn report(&mut self, frames: f64, frame: u64, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
@@ -1067,7 +1073,8 @@ impl Mirror {
             .iter()
             .filter(|(_, l)| !l.vertices.is_empty())
             .map(|(&a, l)| (a, &l.vertices[..], &l.objects[..], &l.prims[..]));
-        let rays = aim(&self.last, &self.samples, AIMED);
+        let top = !self.between;
+        let rays = if top { aim(&self.last, &self.samples, AIMED) } else { Vec::new() };
         if !self.last.is_empty() {
             let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
             self.top_from = (self.last.len() as u64, with as u64);
@@ -1095,8 +1102,10 @@ impl Mirror {
                 ));
             }
         }
-        if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch) {
-            self.last.clear();
+        if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch, top) {
+            if top {
+                self.last.clear();
+            }
             self.built += built;
             self.failed += failed;
             // Failed ones are not tried again; their count says so.

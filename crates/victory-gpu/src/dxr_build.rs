@@ -411,6 +411,7 @@ impl Builder {
         instances: &[crate::dxr::Instance],
         rays: &[(u64, crate::dxr_trace::Ray)],
         fetch: Vec<(u64, Vec<Piece>)>,
+        top: bool,
     ) -> Option<(u64, u64)> {
         // SAFETY: a live fence.
         if unsafe { self.fence.GetCompletedValue() } < self.signalled {
@@ -481,9 +482,15 @@ impl Builder {
             self.sizes = Sizes::record(&self.device, &self.list, new).ok();
         }
         // After the bottom levels' barriers, so it reads them built.
-        let descs: Vec<[u64; 8]> = instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect();
+        // (#127) Without `top` (a run between the mirror's lines while the same-frame top level
+        // is what traces read) no top level: the last one stays.
+        let descs: Vec<[u64; 8]> = if top {
+            instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect()
+        } else {
+            Vec::new()
+        };
         let mut top_ok = true;
-        match build_tlas(&self.device, &self.list, &descs) {
+        match if top { build_tlas(&self.device, &self.list, &descs) } else { Ok(None) } {
             Ok(Some((top, pending))) => {
                 let aimed: Vec<_> = rays.iter().filter(|(b, _)| self.built.contains_key(b)).map(|&(_, r)| r).collect();
                 if let (Ok(q), false) = (&self.query, aimed.is_empty()) {
@@ -495,7 +502,7 @@ impl Builder {
                 self.pending.push(pending);
             }
             // The last top level may name results retired in this run.
-            Ok(None) => top_ok = self.retired.is_empty(),
+            Ok(None) => top_ok = !top || self.retired.is_empty(),
             Err(_) => top_ok = false,
         }
         if !fetch.is_empty() {
@@ -644,7 +651,7 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one, &[][..], &[][..]), (0x1_0000_0100, &[][..], &[][..], &[][..])], &[], &[], Vec::new()), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one, &[][..], &[][..]), (0x1_0000_0100, &[][..], &[][..], &[][..])], &[], &[], Vec::new(), true), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         assert!(b.top.is_none());
@@ -655,7 +662,7 @@ mod tests {
         // Self-check rays: one down onto the triangle, one beside it, one for a bottom level not built (left out).
         let ray = |x: f32, bottom| (bottom, crate::dxr_trace::Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 2.0 });
         let rays = [ray(0.25, 0x1_0000_0000), ray(5.0, 0x1_0000_0200), ray(0.25, 0x1_0000_0100)];
-        assert_eq!(b.build([(0x1_0000_0200, one, &[][..], &[][..])], &named, &rays, Vec::new()), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0200, one, &[][..], &[][..])], &named, &rays, Vec::new(), true), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         let top = b.top.as_ref().unwrap();
         assert_eq!(top.instances, 2);
@@ -668,7 +675,7 @@ mod tests {
         let whole = b.bytes() + b.compacted.1;
         // The next call reads the self-check (where the kernel compiled).
         assert_eq!(b.checked, None);
-        assert_eq!(b.build([], &[], &[], Vec::new()), Some((0, 0)));
+        assert_eq!(b.build([], &[], &[], Vec::new(), true), Some((0, 0)));
         if b.query.is_ok() {
             assert_eq!(b.checked, Some((1, 2)));
         }
@@ -678,7 +685,7 @@ mod tests {
         assert_eq!(b.bytes() + b.compacted.1, whole);
         assert_eq!(b.top.is_none(), b.compacted.0 > 0);
         // A top level over the compacted ones.
-        assert_eq!(b.build([], &named, &[], Vec::new()), Some((0, 0)));
+        assert_eq!(b.build([], &named, &[], Vec::new(), true), Some((0, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.top.as_ref().map(|t| t.instances), Some(2));
@@ -693,7 +700,7 @@ mod tests {
         let (one, two) = (upload(&b.device, &bytes).unwrap(), upload(&b.device, &bytes).unwrap());
         assert_eq!(b.fetched(), Some(Vec::new()));
         let fetch = vec![(0x1_0000_0000, vec![(one, 4, 8), (two, 60, 4)])];
-        assert_eq!(b.build([], &[], &[], fetch), Some((0, 0)));
+        assert_eq!(b.build([], &[], &[], fetch, true), Some((0, 0)));
         assert!(b.fetching());
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();

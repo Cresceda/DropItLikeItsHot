@@ -5286,7 +5286,11 @@ impl State {
         crate::dxr::top_build_dispatch(&name, &constants, &views, groups);
         // (Run D16: ComputeInstanceBounds' constant dwords 2-3 name the instance descriptions,
         // dword 6 counts them.)
+        // (#127) With the same-frame top level on the title's queue, the mirror reads them only
+        // to find bottom levels to list: every 8th frame is enough.
+        let seldom = victory_shader::native::dxr_splice_on() && !crate::frame::current().is_multiple_of(8);
         if name.contains("ComputeInstanceBounds")
+            && !seldom
             && let (Some(&lo), Some(&hi), Some(&count)) = (constants.get(2), constants.get(3), constants.get(6))
         {
             crate::memory::note_top_instances(u64::from(lo) | u64::from(hi) << 32, count);
