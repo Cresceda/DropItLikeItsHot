@@ -22,10 +22,10 @@ use windows::core::Interface;
 
 /// Root: u0-u15 the leaves page by page (each 64 KiB page's start in the host copy holding it),
 /// t0 the host's copy of the frame's descriptions (dword 13 the title's), u16 the map, u17 the
-/// counts, b0 (leaves, byte of the first in the first page, instances, the first leaf's place
-/// from the base in 64-byte units).
+/// counts, u18 the roots table, b0 (leaves, byte of the first in the first page, instances, the
+/// first leaf's place from the base in 64-byte units, the frame).
 const SOURCE: &str = r#"
-#define RS "UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9), UAV(u10), UAV(u11), UAV(u12), UAV(u13), UAV(u14), UAV(u15), SRV(t0), UAV(u16), UAV(u17), RootConstants(num32BitConstants=4, b0)"
+#define RS "UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9), UAV(u10), UAV(u11), UAV(u12), UAV(u13), UAV(u14), UAV(u15), SRV(t0), UAV(u16), UAV(u17), UAV(u18), RootConstants(num32BitConstants=5, b0)"
 RWByteAddressBuffer q0 : register(u0);
 RWByteAddressBuffer q1 : register(u1);
 RWByteAddressBuffer q2 : register(u2);
@@ -45,7 +45,10 @@ RWByteAddressBuffer q15 : register(u15);
 ByteAddressBuffer descs : register(t0);
 RWByteAddressBuffer map : register(u16);
 RWByteAddressBuffer counts : register(u17);
-cbuffer C : register(b0) { uint leaves; uint first; uint instances; uint place; };
+// (Coverage) Bottom levels the host has none for and their roots: (+60, +56's low 30 bits, the
+// frame), 16 bytes a slot, the slot by a hash of +60 (a later leaf's overwrites: read whole).
+RWByteAddressBuffer roots : register(u18);
+cbuffer C : register(b0) { uint leaves; uint first; uint instances; uint place; uint frame; };
 // The dword at byte `at` of the leaves: page at >> 16 (each page's own view).
 uint leaf(uint at) {
     uint o = at & 0xFFFF;
@@ -98,7 +101,13 @@ void main(uint i : SV_DispatchThreadID) {
         uint2 host = descs.Load2(index * 64 + 56);
         if ((host.x | host.y) == 0) {
             counts.InterlockedAdd(20, 1, ignored);
-            if ((leaf(at + 56) & 0x3FFFFFFFu) == 0x3FFFFFFFu) counts.InterlockedAdd(24, 1, ignored);
+            uint root = leaf(at + 56) & 0x3FFFFFFFu;
+            if (root == 0x3FFFFFFFu) {
+                counts.InterlockedAdd(24, 1, ignored);
+            } else {
+                uint blas = leaf(at + 60);
+                roots.Store4(((blas * 2654435761u) >> 20) * 16, uint4(blas, root, frame, 0));
+            }
         }
     }
 }
@@ -108,6 +117,8 @@ void main(uint i : SV_DispatchThreadID) {
 const PAGES: usize = 16;
 /// Instances a map holds ([`crate::dxr_frame`]'s most).
 const MOST: u32 = 1 << 14;
+/// Slots of the roots table (12 bits of hash), 16 bytes each.
+const ROOT_SLOTS: u64 = 1 << 12;
 
 /// A top level recorded this frame, waiting for its map.
 #[derive(Clone, Copy)]
@@ -129,6 +140,9 @@ struct Kernel {
     maps: [ID3D12Resource; 2],
     counts: ID3D12Resource,
     back: ID3D12Resource,
+    /// The roots table and its copy back.
+    roots: ID3D12Resource,
+    roots_back: ID3D12Resource,
 }
 
 static WAITING: Mutex<Vec<Top>> = Mutex::new(Vec::new());
@@ -209,7 +223,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
         let (Ok(first), Ok(place)) = (u32::try_from(first), u32::try_from((t.leaves - t.base) / 64)) else { continue };
         // SAFETY: an open list; the pages, the host's descriptions (a ring slot, reused builds
         // later) and our buffers outlive it.
-        unsafe { k.record_with(list, which, &pages, [budget, first, t.count.min(MOST), place], t.descs) };
+        // (The frame's low 32 bits: the roots' stamp.)
+        unsafe { k.record_with(list, which, &pages, [budget, first, t.count.min(MOST), place, frame as u32], t.descs) };
         recorded = true;
         tally(5);
     }
@@ -236,6 +251,33 @@ pub(crate) fn counts() -> [u32; 7] {
         k.back.Unmap(0, None);
         out
     }
+}
+
+/// (#127, coverage) Bottom levels whose leaves name a root while the host has no bottom level for
+/// them: (address, root), from the roots table's copy back, stamped within `fresh` frames of
+/// `now` (older slots may be memory used again since).
+pub(crate) fn roots(now: u64, fresh: u64) -> Vec<(u64, u32)> {
+    let kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Ok(k)) = kernel.as_ref() else { return Vec::new() };
+    let mut data = std::ptr::null_mut();
+    let n = (ROOT_SLOTS * 16) as usize;
+    let range = D3D12_RANGE { Begin: 0, End: n };
+    let mut out = Vec::new();
+    // SAFETY: a read-back buffer of ROOT_SLOTS * 16 bytes; a copy in flight leaves older slots.
+    unsafe {
+        if k.roots_back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            return out;
+        }
+        let w = std::slice::from_raw_parts(data.cast::<u32>(), n / 4);
+        for s in w.chunks_exact(4) {
+            let (blas, root, stamp) = (s[0], s[1], s[2]);
+            if blas != 0 && root != 0x3FFF_FFFF && (now as u32).wrapping_sub(stamp) <= fresh as u32 {
+                out.push((u64::from(blas) << 8, root));
+            }
+        }
+        k.roots_back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+    }
+    out
 }
 
 /// (#127) The map of the frame's biggest top level (`second`: its second's), for a spliced walk
@@ -274,15 +316,17 @@ impl Kernel {
             maps: [map()?, map()?],
             counts: buffer(device, D3D12_HEAP_TYPE_DEFAULT, 32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?,
             back: buffer(device, D3D12_HEAP_TYPE_READBACK, 32, D3D12_RESOURCE_STATE_COPY_DEST).map_err(e)?,
+            roots: buffer(device, D3D12_HEAP_TYPE_DEFAULT, ROOT_SLOTS * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).map_err(e)?,
+            roots_back: buffer(device, D3D12_HEAP_TYPE_READBACK, ROOT_SLOTS * 16, D3D12_RESOURCE_STATE_COPY_DEST).map_err(e)?,
         })
     }
 
     /// Records the kernel over the leaves in `pages` (constants: leaves, first byte, instances,
-    /// first leaf's place) into map `which`, then the counts' copy back.
+    /// first leaf's place, frame) into map `which`, then the counts' and roots' copies back.
     ///
     /// # Safety
     /// An open list; the pages, `descs` and our buffers stay alive until the list has run.
-    unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList, which: usize, pages: &[u64], constants: [u32; 4], descs: u64) {
+    unsafe fn record_with(&self, list: &ID3D12GraphicsCommandList, which: usize, pages: &[u64], constants: [u32; 5], descs: u64) {
         // SAFETY: as the caller promises.
         unsafe {
             let map = &self.maps[which];
@@ -294,12 +338,20 @@ impl Kernel {
             list.SetComputeRootShaderResourceView(PAGES as u32, descs);
             list.SetComputeRootUnorderedAccessView(PAGES as u32 + 1, map.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(PAGES as u32 + 2, self.counts.GetGPUVirtualAddress());
-            list.SetComputeRoot32BitConstants(PAGES as u32 + 3, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(PAGES as u32 + 3, self.roots.GetGPUVirtualAddress());
+            list.SetComputeRoot32BitConstants(PAGES as u32 + 4, 5, constants.as_ptr().cast(), 0);
             list.Dispatch(constants[0].div_ceil(64), 1, 1);
-            list.ResourceBarrier(&[uav(map), uav(&self.counts)]);
-            list.ResourceBarrier(&[transition(&self.counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.ResourceBarrier(&[uav(map), uav(&self.counts), uav(&self.roots)]);
+            list.ResourceBarrier(&[
+                transition(&self.counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&self.roots, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
             list.CopyBufferRegion(&self.back, 0, &self.counts, 0, 32);
-            list.ResourceBarrier(&[transition(&self.counts, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.CopyBufferRegion(&self.roots_back, 0, &self.roots, 0, ROOT_SLOTS * 16);
+            list.ResourceBarrier(&[
+                transition(&self.counts, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&self.roots, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
         }
     }
 }

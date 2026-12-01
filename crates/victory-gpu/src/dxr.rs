@@ -631,6 +631,10 @@ pub(crate) struct Mirror {
     next_probe: u64,
     /// Bottom levels asked of the card again once a leaf gave their root (since the start).
     roots_asked: u64,
+    /// (#127, coverage) Roots the leaf-map kernel gave (since the start), and the frame it is
+    /// read again.
+    roots_kernel: u64,
+    next_kernel_roots: u64,
     top_descs: Option<Vec<u8>>,
     top_list: Option<Vec<u8>>,
     /// (#127) A builder run between lines ([`Self::run`]): no top level of the builder's own.
@@ -733,14 +737,73 @@ impl Mirror {
 /// address holds node or vertex data, no header (the title's walk enters them by +56, run D57).
 fn list(address: u64, root: Option<u32>, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -> Option<TriangleList> {
     let header = read(address)?;
-    let root = if header[0] & 0xFFFF != 6 || (header[0] >> 16) & 0x8100 != 0x8000 {
-        root?
-    } else {
-        header[12]
-    };
+    let headed = header[0] & 0xFFFF == 6 && (header[0] >> 16) & 0x8100 == 0x8000;
+    let root = if headed { header[12] } else { root? };
     // A node of zeros is memory nothing wrote (or the card wrote, unseen here).
     read(address.wrapping_add(node_address(0, 0, root.into()))).filter(|w| w.iter().any(|&x| x != 0))?;
-    Some(triangle_list(address, root, NODES, read))
+    let mut l = triangle_list(address, root, NODES, read);
+    let bad = l.vertices.iter().filter(|t| exploded(std::slice::from_ref(t))).count();
+    if bad > 0 {
+        let at = exploded_at(&l.vertices).unwrap_or(0);
+        let all = bad == l.vertices.len();
+        EXPLODED[usize::from(!headed) + if all { 0 } else { 2 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        EXPLODED[4].fetch_add(bad as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut sample = EXPLODED_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = if headed { "header" } else { "root" };
+        if sample.len() < 6 && sample.iter().filter(|s| s.starts_with(kind)).count() < 3 {
+            sample.push(format!(
+                "{kind} {address:#x} root {root:#x}: {} triangles, {bad} exploded; triangle {at}: {:?}",
+                l.vertices.len(),
+                l.vertices[at]
+            ));
+        }
+        if all {
+            return None;
+        }
+        drop_exploded(&mut l);
+    }
+    Some(l)
+}
+
+/// (#127, coverage) `l` without its exploded triangles (the per-triangle lists kept in step).
+fn drop_exploded(l: &mut TriangleList) {
+    let keep: Vec<bool> = l.vertices.iter().map(|t| !exploded(std::slice::from_ref(t))).collect();
+    let mut k = keep.iter();
+    l.vertices.retain(|_| *k.next().unwrap_or(&true));
+    let mut k = keep.iter();
+    l.ids.retain(|_| *k.next().unwrap_or(&true));
+    let mut k = keep.iter();
+    l.objects.retain(|_| *k.next().unwrap_or(&true));
+    let mut k = keep.iter();
+    l.prims.retain(|_| *k.next().unwrap_or(&true));
+}
+
+/// Lists [`list`] found exploded triangles in (since the start): dropped whole (all exploded)
+/// with a header, from a leaf's root; kept without them, with a header, from a leaf's root; and
+/// the exploded triangles dropped.
+static EXPLODED: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// The first exploded lists, for the line.
+static EXPLODED_SAMPLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// (#127, coverage) Whether triangles look read from something that is not a bottom level (a
+/// wrong root, memory used again): a coordinate not finite or past 100 km from the object's
+/// origin, or an edge longer than 5 km. Rays would meet such triangles as spikes across the
+/// scene ("vertex explosions"); the object is left out instead.
+fn exploded(vertices: &[[[f32; 3]; 3]]) -> bool {
+    exploded_at(vertices).is_some()
+}
+
+/// The first triangle [`exploded`] tells by.
+fn exploded_at(vertices: &[[[f32; 3]; 3]]) -> Option<usize> {
+    const FAR: f32 = 1.0e5;
+    const EDGE: f32 = 5.0e3;
+    vertices.iter().position(|t| {
+        t.iter().flatten().any(|c| !c.is_finite() || c.abs() > FAR)
+            || (0..3).any(|i| {
+                let d = sub(t[i], t[(i + 1) % 3]);
+                d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > EDGE * EDGE
+            })
+    })
 }
 
 /// Why [`list`] gave nothing for the structure at `address`, as an index
@@ -766,6 +829,29 @@ fn unlisted_why(address: u64, read: &mut impl FnMut(u64) -> Option<[u32; 28]>) -
 const WHY: [&str; 6] = ["no header", "not version 6", "still packed", "not a bottom level", "root empty", "not in the card's copy"];
 
 impl Mirror {
+    /// (#127, coverage) Every 8 frames, the roots the leaf-map kernel found for bottom levels the
+    /// host has none for (from every spliced top level of the last frames, not only the probed
+    /// one): kept, and those named and never listed asked of the card again with one.
+    fn kernel_roots(&mut self) {
+        let now = crate::frame::current();
+        if now < self.next_kernel_roots {
+            return;
+        }
+        self.next_kernel_roots = now + 8;
+        for (address, root) in crate::dxr_leaves::roots(now, 8) {
+            if self.roots.len() >= 1 << 16 {
+                break;
+            }
+            if self.roots.insert(address, root) != Some(root) {
+                self.roots_kernel += 1;
+                if self.bottoms.contains_key(&address) && !self.lists.contains_key(&address) {
+                    self.card.push((address, None));
+                    self.roots_asked += 1;
+                }
+            }
+        }
+    }
+
     /// The instances in upload memory a dispatch named, in `frame`.
     /// `read`: the first 28 dwords at a byte address of title memory, `None`
     /// where it is not mapped.
@@ -888,7 +974,7 @@ impl Mirror {
                 }
             }
             tracing::info!(
-                "dxr: bottom levels named but not built: {} never listed, {} listed with no triangle, {} listed with triangles; of those named in the last 600 frames: {}, {}, {}; roots known from the title's leaves {}, bottom levels asked again with one {} (VICTORY_DXR=1)",
+                "dxr: bottom levels named but not built: {} never listed, {} listed with no triangle, {} listed with triangles; of those named in the last 600 frames: {}, {}, {}; roots known from the title's leaves {} ({} from the leaf-map kernel), bottom levels asked again with one {}; exploded triangles (a coordinate not finite or past 100 km, an edge past 5 km): lists all exploded, left out: {} with a header, {} from a leaf's root; lists kept without them: {}, {}; {} triangles dropped; first ones: {} (VICTORY_DXR=1)",
                 why[0][0],
                 why[0][1],
                 why[0][2],
@@ -896,7 +982,14 @@ impl Mirror {
                 why[1][1],
                 why[1][2],
                 self.roots.len(),
-                self.roots_asked
+                self.roots_kernel,
+                self.roots_asked,
+                EXPLODED[0].load(std::sync::atomic::Ordering::Relaxed),
+                EXPLODED[1].load(std::sync::atomic::Ordering::Relaxed),
+                EXPLODED[2].load(std::sync::atomic::Ordering::Relaxed),
+                EXPLODED[3].load(std::sync::atomic::Ordering::Relaxed),
+                EXPLODED[4].load(std::sync::atomic::Ordering::Relaxed),
+                EXPLODED_SAMPLES.lock().unwrap_or_else(|e| e.into_inner()).join(" | ")
             );
         }
         let (named, counts) = REHYDRATED
@@ -989,6 +1082,7 @@ impl Mirror {
     /// copied from the card, and copies the next ones (`locate`: see
     /// [`Mirror::report`]).
     fn build(&mut self, locate: impl Fn(u64) -> Option<crate::dxr_build::Piece>) {
+        self.kernel_roots();
         let fetching = self.builder.iter().flatten().any(|b| b.fetching() || b.lost > 0);
         if self.last.is_empty() && self.card.is_empty() && !fetching && self.lists.values().all(|l| l.vertices.is_empty()) {
             return;
@@ -1340,6 +1434,35 @@ impl Mirror {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exploded_triangles_are_dropped_in_step() {
+        let fine = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        let wild = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0e26]];
+        let mut l = victory_shader::bvh::TriangleList {
+            vertices: vec![fine, wild, fine],
+            ids: vec![(1, 0), (2, 0), (3, 0)],
+            objects: vec![10, 20, 30],
+            prims: vec![100, 200, 300],
+            skipped: 0,
+            truncated: false,
+        };
+        super::drop_exploded(&mut l);
+        assert_eq!(l.vertices.len(), 2);
+        assert_eq!(l.ids, vec![(1, 0), (3, 0)]);
+        assert_eq!(l.objects, vec![10, 30]);
+        assert_eq!(l.prims, vec![100, 300]);
+    }
+
+    #[test]
+    fn exploded_triangles_are_told() {
+        let fine = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        assert!(!super::exploded(&[fine]));
+        assert!(super::exploded(&[fine, [[0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]]]));
+        assert!(super::exploded(&[[[0.0, 0.0, 0.0], [2.0e5, 0.0, 0.0], [0.0, 1.0, 0.0]]]));
+        assert!(super::exploded(&[[[0.0, 0.0, 0.0], [6.0e3, 0.0, 0.0], [0.0, 1.0, 0.0]]]));
+        assert!(!super::exploded(&[[[-900.0, 50.0, 3.0], [900.0, 50.0, 3.0], [0.0, 60.0, 3.0]]]));
+    }
+
     use super::*;
 
     fn code(words: &[u32]) -> Vec<u8> {
