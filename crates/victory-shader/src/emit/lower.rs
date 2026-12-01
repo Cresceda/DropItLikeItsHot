@@ -541,6 +541,10 @@ struct Lower<'a> {
     /// primitive index, barycentrics, hit kind; nearest "bit 9" distance, its material, nearest
     /// transparent distance, 0.
     spliced_more: Option<[V; 8]>,
+    /// (#127) The title top level's descriptor base a spliced trace was over (set by the node
+    /// test, taken by [`Self::spliced_start`]), and the block its traces left from.
+    spliced_base: Option<(V, V)>,
+    spliced_from: Option<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// The paired form ([`with_paired_lanes`]): what the lowering keeps per lane for the other
@@ -1781,6 +1785,8 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             spliced_more: None,
+            spliced_base: None,
+            spliced_from: None,
             abort: None,
             twin: paired.then(Box::default),
             upper: false,

@@ -1336,7 +1336,7 @@ const SHADOWS_CHECKERBOARD: Splice = Splice {
 /// f22a76fcb967ee59): its first walk (code 0x7BC up to the code after its hit is read, 0x147C),
 /// a closest-hit walk with the title's material rules, then what reads the hit. Replaced by the
 /// spliced walk (modes 3, 4, 5: the material table's descriptor s[16:19] in the pointer
-/// operands) and the registers the code at 0x147C reads, as the walk and its reading left them:
+/// operands, the walk's top level's s[20:23] as their resource) and the registers the code at 0x147C reads, as the walk and its reading left them:
 ///
 /// | | hit | none |
 /// |---|---|---|
@@ -1370,10 +1370,11 @@ const PROBES_FIRST: Splice = Splice {
         0x7E54_02FF, 0x461C_4000, // v_mov_b32 v42, 10000.0
         0x7E56_0280, // v_mov_b32 v43, 0
         // image_bvh64_intersect_ray v[44:47] (mode 3), v[48:51] (4), v[52:55] (5),
-        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v43, v43], s[16:19]
-        0xF19C_8F1F, 0x0004_2C28, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
-        0xF19C_8F27, 0x0004_3028, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
-        0xF19C_8F2F, 0x0004_3428, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        // [v40, v41, v42, v15, v18, v19, v7, v8, v9, v43, v43, v43], s[20:23] (the walk's top
+        // level's descriptor: which host top level the trace takes)
+        0xF19C_8F1F, 0x0005_2C28, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        0xF19C_8F27, 0x0005_3028, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
+        0xF19C_8F2F, 0x0005_3428, 0x120F_2A29, 0x0908_0713, 0x002B_2B2B,
         0x7D8A_5880, // v_cmp_ne_u32 vcc, 0, v44 (a hit)
         0x024E_5CC1, // v_cndmask_b32 v39, -1, v46
         0x0224_6EC1, // v_cndmask_b32 v18, -1, v55

@@ -116,15 +116,45 @@ static FRAME: Mutex<Option<Result<Frame, String>>> = Mutex::new(None);
 /// The table of built bottom levels the builder publishes: buffer and entries.
 static TABLE: Mutex<Option<(ID3D12Resource, u32)>> = Mutex::new(None);
 
-/// The last host top level recorded (its address), and since the last line: recorded, left
-/// out (no host copy of the descriptions in one piece, no table yet, too many).
-static CURRENT: AtomicU64 = AtomicU64::new(0);
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (#127) The frame's two biggest title top levels the host made its own of: (title base, host
+/// address, instances) each, biggest first; and the frame they are of. A spliced trace takes
+/// the one its walk's descriptor names ([`pair`]).
+static PAIR: Mutex<(u64, [(u64, u64, u32); 2])> = Mutex::new((0, [(0, 0, 0); 2]));
 
-/// See [`CURRENT`]; 0 before the first.
-pub(crate) fn current() -> u64 {
-    CURRENT.load(Ordering::Acquire)
+/// The frame's two biggest: ((title base, host address) of the first, of the second); the
+/// second (0, 0) when the frame had one. The last frame's until this one has made one.
+pub(crate) fn pair() -> ((u64, u64), (u64, u64)) {
+    let p = PAIR.lock().unwrap_or_else(|e| e.into_inner()).1;
+    ((p[0].0, p[0].1), (p[1].0, p[1].1))
 }
+
+/// Notes a host top level of `count` instances over the title's at `base` for the frame.
+fn paired(base: u64, host: u64, count: u32) {
+    let frame = crate::frame::current();
+    pair_with(&mut PAIR.lock().unwrap_or_else(|e| e.into_inner()), frame, base, host, count);
+}
+
+/// [`paired`] on a pair of its own (`p`).
+fn pair_with(p: &mut (u64, [(u64, u64, u32); 2]), frame: u64, base: u64, host: u64, count: u32) {
+    if p.0 != frame {
+        // A new frame: its first build replaces the last frame's pair (the second until a
+        // second build).
+        *p = (frame, [(base, host, count), (0, 0, 0)]);
+        return;
+    }
+    let slots = &mut p.1;
+    if let Some(s) = slots.iter_mut().find(|s| s.0 == base) {
+        *s = (base, host, count);
+    } else if count > slots[0].2 {
+        slots[1] = slots[0];
+        slots[0] = (base, host, count);
+    } else if count > slots[1].2 {
+        slots[1] = (base, host, count);
+    }
+}
+/// Since the last line: host top levels recorded, left out (no host copy of the descriptions in
+/// one piece, no table yet, too many).
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// (recorded, no copy, no table, too many) since the last call.
 pub(crate) fn counts() -> [u64; 4] {
@@ -215,10 +245,11 @@ fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RE
     }
 }
 
-/// After the title's top-level step over `count` descriptions at title address `descs`,
+/// After the title's top-level step over `count` descriptions at title address `descs` (into the
+/// title top level at `base`),
 /// recorded in `list`: the host's top level of the same descriptions. Whether it recorded
 /// anything (the caller then sets its own root signature and pipeline again).
-pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -> bool {
+pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, count: u32) -> bool {
     if count < SMALLEST {
         return false;
     }
@@ -251,7 +282,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, descs: u64, count: u32) -
     // SAFETY: the copy and the table outlive the run (the table's old buffers wait out the
     // builder's grace).
     let tlas = unsafe { f.record_with(&list4, &pages, first, count, table.GetGPUVirtualAddress(), entries) };
-    CURRENT.store(tlas, Ordering::Release);
+    paired(base, tlas, count);
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -298,6 +329,21 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_keeps_its_two_biggest_top_levels_biggest_first() {
+        let mut p = (0, [(0, 0, 0); 2]);
+        pair_with(&mut p, 1, 0xA00, 0x1, 1246);
+        pair_with(&mut p, 1, 0xB00, 0x2, 3542);
+        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x1, 1246)]);
+        // A rebuild of one keeps its place; a smaller third is left out.
+        pair_with(&mut p, 1, 0xA00, 0x3, 1250);
+        pair_with(&mut p, 1, 0xC00, 0x4, 300);
+        assert_eq!(p.1, [(0xB00, 0x2, 3542), (0xA00, 0x3, 1250)]);
+        // The next frame starts again.
+        pair_with(&mut p, 2, 0xB00, 0x5, 3500);
+        assert_eq!(p, (2, [(0xB00, 0x5, 3500), (0, 0, 0)]));
+    }
 
     #[test]
     fn the_kernel_compiles() {

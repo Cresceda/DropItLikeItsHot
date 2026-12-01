@@ -2242,6 +2242,13 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        // (#127, `VICTORY_DXR_SPLICE`) The title addresses of the frame's two big top levels the
+        // host has its own of (low, high; the first's, then the second's).
+        if kind == victory_shader::emit::USER_DXR_BASES {
+            let ((a, _), (b, _)) = crate::dxr_frame::pair();
+            let at = if dword < 2 { a } else { b };
+            return if dword.is_multiple_of(2) { at as u32 } else { (at >> 32) as u32 };
+        }
         // (Fox T, `VICTORY_PROBE_RAYS`) The structures are empty: never built.
         if kind == victory_shader::emit::USER_BVH_EMPTY {
             let empty = !crate::pipeline::builder_runs();
@@ -2678,7 +2685,7 @@ impl State {
     /// for the indirect light, or are the structure builder's; nor when the
     /// host list does not hold this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
-        use victory_shader::emit::{SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+        use victory_shader::emit::{SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
             return None;
         }
@@ -2693,7 +2700,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let h = &t.host;
-            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS)
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B)
                 || h.root_uavs.contains(&SLOT_WALK)
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
@@ -2949,11 +2956,14 @@ impl State {
                 for &(slot, param) in views {
                     // (#127, `VICTORY_DXR_SPLICE`) Ours: the host's last finished top level, for a
                     // spliced traversal's ray query (0 before the first: every ray misses).
-                    if srv && slot == victory_shader::emit::SLOT_DXR_TLAS {
-                        // The same frame's when there is one, else the builder's last.
-                        let at = match crate::dxr_frame::current() {
-                            0 => crate::dxr_build::published(),
-                            at => at,
+                    if srv && (slot == victory_shader::emit::SLOT_DXR_TLAS || slot == victory_shader::emit::SLOT_DXR_TLAS_B) {
+                        // The frame's biggest title top level's (B: its second's, else the
+                        // biggest's again), else the builder's last.
+                        let ((_, a), (_, b)) = crate::dxr_frame::pair();
+                        let at = match (slot == victory_shader::emit::SLOT_DXR_TLAS_B, a, b) {
+                            (true, _, b) if b != 0 => b,
+                            (_, 0, _) => crate::dxr_build::published(),
+                            (_, a, _) => a,
                         };
                         crate::dxr::spliced_bind(at != 0);
                         if !self.same_root(compute, param, GivenRoot::View(1, at)) {
@@ -5292,8 +5302,10 @@ impl State {
             return false;
         }
         let Some(c) = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c) } else { None }) else { return false };
-        let (Some(&lo), Some(&hi), Some(&count)) = (c.get(2), c.get(3), c.get(6)) else { return false };
-        crate::dxr_frame::record(&list.list, u64::from(lo) | u64::from(hi) << 32, count)
+        let (Some(&b0), Some(&b1), Some(&lo), Some(&hi), Some(&count)) = (c.first(), c.get(1), c.get(2), c.get(3), c.get(6)) else {
+            return false;
+        };
+        crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {

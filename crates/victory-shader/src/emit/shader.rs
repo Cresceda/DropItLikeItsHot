@@ -131,6 +131,13 @@ pub const SLOT_DXR_TLAS: u8 = 249;
 /// primitive index), a bottom level's from the first its instances name as their id. A spliced
 /// trace in mode 1 or 2 reads its hit triangle's there.
 pub const SLOT_DXR_TRIS: u8 = 248;
+/// (#127) The root SRV `t<SLOT_DXR_TLAS_B>` in [`ROOT_CBV_SPACE`]: the host's top level of the
+/// frame's second big title top level ([`SLOT_DXR_TLAS`] the first's). A spliced trace picks
+/// one by its own descriptor's base ([`USER_DXR_BASES`]).
+pub const SLOT_DXR_TLAS_B: u8 = 247;
+/// (#127) User data of four dwords: the title addresses (low, high) of the frame's two big top
+/// levels the host has its own of: [`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s.
+pub const USER_DXR_BASES: u32 = 0x10A;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
@@ -434,7 +441,7 @@ impl Shader {
             &[bind, r, f],
         );
         // (#127) Ours, the host's top level: an acceleration structure (kind 16), not a raw buffer.
-        let h = if slot == SLOT_DXR_TLAS {
+        let h = if slot == SLOT_DXR_TLAS || slot == SLOT_DXR_TLAS_B {
             self.flags |= flags::RAYTRACING_1_1;
             self.annotate(block, h, 16, 0)
         } else {
@@ -705,7 +712,7 @@ impl Shader {
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
                     // (#127) The host's top level: an acceleration structure (kind 16, its
                     // extended properties as DXC writes them: element type 4).
-                    let tlas = slot == SLOT_DXR_TLAS;
+                    let tlas = slot == SLOT_DXR_TLAS || slot == SLOT_DXR_TLAS_B;
                     let (u, kind, extra) = if tlas {
                         let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
                         let p = self.m.ptr(ty);

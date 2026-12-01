@@ -106,6 +106,17 @@ impl<'a> Lower<'a> {
         // console's node test never has): one hardware ray query, below.
         if !*unorm {
             let guard = self.guard(b, i)?;
+            // The title top level the walk was over: its descriptor's base (words 0, 1).
+            let Operand::Scalar { code, .. } = *rsrc else {
+                return Err("a spliced trace's descriptor not in SGPRs");
+            };
+            let mut base = [None, None];
+            for (k, w) in base.iter_mut().enumerate() {
+                let v = inst.read(Reg::S(code + k as u8)).ok_or("an unread operand")?;
+                *w = Some(self.i32_of(v)?);
+            }
+            let (Some(base_lo), Some(base_hi)) = (base[0], base[1]) else { unreachable!() };
+            self.spliced_base = Some((base_lo, base_hi));
             let mut f = Vec::with_capacity(10);
             // After the node pointer (two dwords in the 64-bit form).
             for &r in &regs[1 + usize::from(wide)..] {
@@ -320,24 +331,16 @@ impl<'a> Lower<'a> {
         // (Before the guarded part: the value lanes outside it keep.)
         let extent_bits = self.as_int(extent);
         let gate = self.begin_guarded(guard);
-        let tlas = self.s.root_srv_handle(crate::emit::SLOT_DXR_TLAS);
         let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
         let c = self.cur;
         // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES.
         let flags = self.s.m.i32(0x204);
         let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let (none, mask) = (self.s.m.i32(0), self.s.m.i32(0xFF));
-        self.s.op(
-            c,
-            "rayQuery_TraceRayInline",
-            Attr::NoUnwind,
-            void,
-            179,
-            &[query, tlas, none, mask, ox, oy, oz, tmin, dx, dy, dz, extent],
-        );
+        let ray = [none, mask, ox, oy, oz, tmin, dx, dy, dz, extent];
+        let head = self.spliced_start(query, ray);
         // A non-opaque instance's triangles come as candidates: they block too.
-        let (head, body, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::Br(head));
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
         let more = self.s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
         self.s.m.terminate(head, Term::CondBr(more, body, done));
         self.s.op(body, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
@@ -438,7 +441,6 @@ impl<'a> Lower<'a> {
         let extent_bits = self.as_int(extent);
         let (none_material, none_kind) = (k(self, 31), k(self, 0));
         let gate = self.begin_guarded(guard);
-        let tlas = self.s.root_srv_handle(crate::emit::SLOT_DXR_TLAS);
         let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
         let c = self.cur;
         // The table's base and stride from its descriptor's first two words.
@@ -450,9 +452,9 @@ impl<'a> Lower<'a> {
         let flags = k(self, 0x202);
         let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = k(self, 0xFF);
-        self.s.op(c, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &[query, tlas, zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
-        let (head, body, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::Br(head));
+        let head = self.spliced_start(query, [zero, mask, ox, oy, oz, tmin, dx, dy, dz, extent]);
+        let c = self.spliced_from.take().unwrap_or(c);
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
         // Carried round the loop: nearest bit-9 distance, its material, nearest transparent distance.
         let near = self.s.m.phi(head, f32t);
         let material = self.s.m.phi(head, i32t);
@@ -588,6 +590,48 @@ impl<'a> Lower<'a> {
         }
         self.spliced_more = Some(std::array::from_fn(|k| results[4 + k]));
         Ok(())
+    }
+
+    /// (#127) Starts a spliced trace's ray query (`ray`: flags, mask, origin, smallest distance,
+    /// direction, extent) against the host's top level of the title one the walk was over
+    /// (`spliced_base`, its descriptor's base): the second ([`SLOT_DXR_TLAS_B`]) where that base
+    /// is the frame's second big one's ([`USER_DXR_BASES`]), else the first. Two traces in two
+    /// branches (a handle is not picked by a select); the block both go on to, where the loop's
+    /// head is to be (the block they leave from is kept in `spliced_from`, for the head's phis).
+    fn spliced_start(&mut self, query: V, ray: [V; 10]) -> usize {
+        use crate::emit::{SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, USER_DXR_BASES};
+        let void = self.s.t.void;
+        let a = self.s.root_srv_handle(SLOT_DXR_TLAS);
+        let b = self.s.root_srv_handle(SLOT_DXR_TLAS_B);
+        let c = self.cur;
+        let (base_lo, base_hi) = self.spliced_base.take().unwrap_or((self.s.m.i32(0), self.s.m.i32(0)));
+        let b_lo = self.host_word(RootType::Other(USER_DXR_BASES), 0, 2);
+        let b_hi = self.host_word(RootType::Other(USER_DXR_BASES), 0, 3);
+        // The title's descriptor: base bits 32-39 in word 1's low byte (the rest stride and flags).
+        let kff = self.s.m.i32(0xFF);
+        let base_hi = self.s.m.bin(c, Bin::And, base_hi, kff);
+        let low_bits = self.s.m.i32(!0xFF);
+        let base_lo = self.s.m.bin(c, Bin::And, base_lo, low_bits);
+        let same_lo = self.s.m.cmp(c, pred::EQ, base_lo, b_lo);
+        let same_hi = self.s.m.cmp(c, pred::EQ, base_hi, b_hi);
+        let z = self.s.m.i32(0);
+        let nonzero = self.s.m.cmp(c, pred::NE, b_lo, z);
+        let second = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+        let second = self.s.m.bin(c, Bin::And, second, nonzero);
+        let (on_a, on_b, head) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::CondBr(second, on_b, on_a));
+        for (block, handle) in [(on_a, a), (on_b, b)] {
+            let mut args = vec![query, handle];
+            args.extend(ray);
+            self.s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+            self.s.m.terminate(block, Term::Br(head));
+        }
+        // The loop's head comes after both: one block between, the head's predecessor for its phis.
+        let entry = self.s.m.new_block();
+        self.s.m.terminate(head, Term::Br(entry));
+        self.spliced_from = Some(head);
+        self.cur = entry;
+        entry
     }
 
     fn bvh_walk_count(&mut self, is_box: V, is_triangle: V) {
