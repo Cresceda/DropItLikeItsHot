@@ -537,6 +537,10 @@ struct Lower<'a> {
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
+    /// (#127) What a spliced trace in mode 3 left for the markers after it (modes 4 and 5):
+    /// primitive index, barycentrics, hit kind; nearest "bit 9" distance, its material, nearest
+    /// transparent distance, 0.
+    spliced_more: Option<[V; 8]>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// The paired form ([`with_paired_lanes`]): what the lowering keeps per lane for the other
@@ -1776,6 +1780,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
+            spliced_more: None,
             abort: None,
             twin: paired.then(Box::default),
             upper: false,

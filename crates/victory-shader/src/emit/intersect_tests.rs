@@ -772,3 +772,24 @@ fn spliced_traces_of_modes_1_and_2_validate_and_read_the_triangles() {
         assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
     }
 }
+
+#[test]
+fn a_spliced_walk_with_material_rules_and_its_followers_validate() {
+    // (#127, probes) Mode 3 (the title's material rules, its table's descriptor words in the
+    // pointer operands) then modes 4 and 5 reading what it left: one traversal for all three.
+    let mut words = program(true, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    let test: Vec<u32> = words[at..at + 5].to_vec();
+    words[at] = 0xF19C_8F07 | 3 << 3;
+    let mut after = Vec::new();
+    for mode in [4u32, 5] {
+        let mut t = test.clone();
+        t[0] = 0xF19C_8F07 | mode << 3;
+        after.extend(t);
+    }
+    words.splice(at + 5..at + 5, after);
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    assert!(shader.root_srvs.contains(&super::SLOT_MEMORY), "the material table through title memory");
+}
