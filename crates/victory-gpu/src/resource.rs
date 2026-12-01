@@ -4260,6 +4260,42 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// (Render-target aliasing, step 1: measure) Placed textures made over
+/// memory another placed texture already shows: starting at the same
+/// address with another description, or inside an earlier one (a view of
+/// its later levels, another format of the same memory); and their bytes.
+/// Each is a host texture of its own today. Counted at each making; a line
+/// at powers of two.
+#[cfg(windows)]
+static PLACED_OVERLAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn note_placed_overlap(map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>, address: u64, desc: &[u32; 14]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = map.range((address, [0; 14])..=(address, [u32::MAX; 14])).any(|(k, _)| &k.1 != desc);
+    let inside = !same
+        && map
+            .range(..(address, [0; 14]))
+            .rev()
+            .take(64)
+            .any(|((at, d), _)| placed_bytes(d).is_some_and(|len| at + len > address));
+    if !same && !inside {
+        return;
+    }
+    let bytes = placed_bytes(desc).unwrap_or(0);
+    PLACED_OVERLAPS[if same { 0 } else { 1 }].fetch_add(1, Relaxed);
+    let mb = PLACED_OVERLAPS[2].fetch_add(bytes, Relaxed) + bytes;
+    let n = PLACED_OVERLAPS[0].load(Relaxed) + PLACED_OVERLAPS[1].load(Relaxed);
+    if n.is_power_of_two() {
+        tracing::info!(
+            same_start = PLACED_OVERLAPS[0].load(Relaxed),
+            inside_another = PLACED_OVERLAPS[1].load(Relaxed),
+            mb = mb >> 20,
+            "placed textures made over memory another placed texture shows, since the start (render-target aliasing candidates: each its own host texture)"
+        );
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -4316,6 +4352,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
+    note_placed_overlap(&map, address, desc);
     map.insert((address, *desc), out as usize);
     // (Fox port C2, F11) A description seen at another address: a level change moved it.
     #[cfg(feature = "diagnostics")]
