@@ -193,8 +193,8 @@ pub(crate) fn counts() -> [u32; 3] {
 }
 
 /// (#127) The map of the frame's biggest top level (`second`: its second's), for a spliced walk
-/// that names the title's instance node: a buffer of [`MOST`] node pointers by instance index.
-#[allow(dead_code)]
+/// that names the title's instance node: a buffer of [`MOST`] node pointers by instance index
+/// (0 before it is made).
 pub(crate) fn map_at(second: bool) -> u64 {
     let kernel = KERNEL.lock().unwrap_or_else(|e| e.into_inner());
     match kernel.as_ref() {

@@ -1208,7 +1208,7 @@ impl Mirror {
             .lists
             .iter()
             .filter(|(_, l)| !l.vertices.is_empty())
-            .map(|(&a, l)| (a, &l.vertices[..], &l.objects[..], &l.prims[..]));
+            .map(|(&a, l)| (a, &l.vertices[..], &l.objects[..], &l.prims[..], &l.ids[..]));
         let top = !self.between;
         let rays = if top { aim(&self.last, &self.samples, AIMED) } else { Vec::new() };
         if !self.last.is_empty() {

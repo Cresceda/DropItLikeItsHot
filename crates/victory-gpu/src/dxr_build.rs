@@ -109,6 +109,25 @@ const TRIS: u32 = victory_shader::emit::DXR_TRIS;
 /// triangle's object word and primitive index from (`victory_shader::emit::SLOT_DXR_TRIS`).
 static TRIS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// (#127, candidate stream, `VICTORY_DXR_STREAM`) The buffer of title triangle node pointers,
+/// one per triangle of the triangle buffer (same places), once made (0 before).
+static NODES_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the builder keeps each triangle's title node pointer (`VICTORY_DXR_STREAM=1`): a
+/// candidate stream names the hit triangle to the title's own code by it (32 MiB of VRAM).
+fn stream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DXR_STREAM"))
+}
+
+/// See [`NODES_AT`]; the triangle buffer's small stand-in before it is made.
+pub(crate) fn nodes_at() -> u64 {
+    match NODES_AT.load(std::sync::atomic::Ordering::Acquire) {
+        0 => tris_at(),
+        at => at,
+    }
+}
+
 /// See [`TRIS_AT`]; before the builder has made it, a small zeroed buffer of its own (no ray hits
 /// then, and a miss reads triangle 0): a root view at address 0 would be read anyway (run D32:
 /// the device was removed during loading).
@@ -374,6 +393,8 @@ pub(crate) struct Builder {
     /// at byte 48, its primitive index), in one buffer: the buffer and triangles in it; and each
     /// bottom level's first triangle there, by title address.
     tris: Option<(ID3D12Resource, u32)>,
+    /// (`VICTORY_DXR_STREAM`) Each triangle's title node pointer, at the triangle buffer's places.
+    nodes: Option<ID3D12Resource>,
     bases: std::collections::HashMap<u64, u32>,
     /// The compacted sizes of the last run's new bottom levels.
     sizes: Option<Sizes>,
@@ -409,7 +430,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, tris: None, bases: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, tris: None, nodes: None, bases: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -424,7 +445,7 @@ impl Builder {
     /// still on the card (try again later); else `(built, failed)`.
     pub(crate) fn build<'a>(
         &mut self,
-        lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]], &'a [u32], &'a [u32])>,
+        lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]], &'a [u32], &'a [u32], &'a [(u32, u8)])>,
         instances: &[crate::dxr::Instance],
         rays: &[(u64, crate::dxr_trace::Ray)],
         fetch: Vec<(u64, Vec<Piece>)>,
@@ -477,7 +498,7 @@ impl Builder {
             }
         }
         let mut new = Vec::new();
-        for (address, vertices, objects, prims) in lists {
+        for (address, vertices, objects, prims, ids) in lists {
             match build_blas(&self.device, &self.list, vertices) {
                 Ok(Some((blas, pending))) => {
                     new.push((address, blas.address));
@@ -486,7 +507,7 @@ impl Builder {
                     }
                     self.pending.push(pending);
                     built += 1;
-                    if let Some(base) = self.add_tris(vertices.len(), objects, prims) {
+                    if let Some(base) = self.add_tris(vertices.len(), objects, prims, ids) {
                         self.bases.insert(address, base);
                     }
                     self.table_stale = true;
@@ -553,7 +574,7 @@ impl Builder {
 
     /// (#127, hit identity) Appends `n` triangles' (node dword at byte 48, primitive index) to
     /// the triangle buffer by a copy in this run: where the first lies, `None` once full.
-    fn add_tris(&mut self, n: usize, objects: &[u32], prims: &[u32]) -> Option<u32> {
+    fn add_tris(&mut self, n: usize, objects: &[u32], prims: &[u32], ids: &[(u32, u8)]) -> Option<u32> {
         if self.tris.is_none() {
             let made = buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 8, D3D12_RESOURCE_STATE_COMMON).ok()?;
             // SAFETY: a live buffer.
@@ -569,6 +590,21 @@ impl Builder {
         unsafe { self.list.CopyBufferRegion(&*buf, u64::from(base) * 8, &up, 0, u64::from(n32) * 8) };
         *used += n32;
         self.retired.push(up);
+        // (#127, candidate stream) Their title node pointers at the same places.
+        if stream_on() {
+            if self.nodes.is_none() {
+                let made = buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 4, D3D12_RESOURCE_STATE_COMMON).ok()?;
+                // SAFETY: a live buffer.
+                NODES_AT.store(unsafe { made.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
+                self.nodes = Some(made);
+            }
+            let words: Vec<u32> = (0..n).map(|k| ids.get(k).map_or(0, |i| i.0)).collect();
+            if let (Some(nodes), Ok(up)) = (self.nodes.as_ref(), upload(&self.device, &words)) {
+                // SAFETY: an open list; the upload buffer waits out the grace in `retired`.
+                unsafe { self.list.CopyBufferRegion(nodes, u64::from(base) * 4, &up, 0, u64::from(n32) * 4) };
+                self.retired.push(up);
+            }
+        }
         Some(base)
     }
 
@@ -668,7 +704,7 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one, &[][..], &[][..]), (0x1_0000_0100, &[][..], &[][..], &[][..])], &[], &[], Vec::new(), true), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one, &[][..], &[][..], &[][..]), (0x1_0000_0100, &[][..], &[][..], &[][..], &[][..])], &[], &[], Vec::new(), true), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         assert!(b.top.is_none());
@@ -679,7 +715,7 @@ mod tests {
         // Self-check rays: one down onto the triangle, one beside it, one for a bottom level not built (left out).
         let ray = |x: f32, bottom| (bottom, crate::dxr_trace::Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 2.0 });
         let rays = [ray(0.25, 0x1_0000_0000), ray(5.0, 0x1_0000_0200), ray(0.25, 0x1_0000_0100)];
-        assert_eq!(b.build([(0x1_0000_0200, one, &[][..], &[][..])], &named, &rays, Vec::new(), true), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0200, one, &[][..], &[][..], &[][..])], &named, &rays, Vec::new(), true), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         let top = b.top.as_ref().unwrap();
         assert_eq!(top.instances, 2);

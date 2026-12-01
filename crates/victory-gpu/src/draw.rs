@@ -2689,7 +2689,7 @@ impl State {
     /// for the indirect light, or are the structure builder's; nor when the
     /// host list does not hold this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
-        use victory_shader::emit::{SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+        use victory_shader::emit::{SLOT_DXR_MAP, SLOT_DXR_MAP_B, SLOT_DXR_NODES, SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
             return None;
         }
@@ -2704,7 +2704,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let h = &t.host;
-            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B)
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B || s == SLOT_DXR_NODES || s == SLOT_DXR_MAP || s == SLOT_DXR_MAP_B)
                 || h.root_uavs.contains(&SLOT_WALK)
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
@@ -2983,9 +2983,18 @@ impl State {
                         }
                         continue;
                     }
-                    // (#127, hit identity) Ours: the host bottom levels' triangles (0 before any).
-                    if srv && slot == victory_shader::emit::SLOT_DXR_TRIS {
-                        let at = crate::dxr_build::tris_at();
+                    // (#127, hit identity) Ours: the host bottom levels' triangles (0 before any), their
+                    // title nodes, and the frame's maps from instance index to the title's leaf node.
+                    let ours = match slot {
+                        s if s == victory_shader::emit::SLOT_DXR_TRIS => Some(crate::dxr_build::tris_at()),
+                        s if s == victory_shader::emit::SLOT_DXR_NODES => Some(crate::dxr_build::nodes_at()),
+                        s if s == victory_shader::emit::SLOT_DXR_MAP => Some(crate::dxr_leaves::map_at(false)),
+                        s if s == victory_shader::emit::SLOT_DXR_MAP_B => Some(crate::dxr_leaves::map_at(true)),
+                        _ => None,
+                    };
+                    if srv && let Some(at) = ours {
+                        // (A map before ours is made: the small zeroed buffer, every node 0.)
+                        let at = if at == 0 { crate::dxr_build::tris_at() } else { at };
                         if !self.same_root(compute, param, GivenRoot::View(1, at)) {
                             // SAFETY: an open list; the buffer lives as long as the builder.
                             unsafe {

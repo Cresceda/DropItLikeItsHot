@@ -773,6 +773,9 @@ impl<'a> Lower<'a> {
         let flags = self.s.m.i32(0x202);
         let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         self.spliced_query = Some(query);
+        // (Before the guard, as the query: the loop's next markers pick the map by it.)
+        let base = self.spliced_base.unwrap_or((zero, zero));
+        self.spliced_second = Some(self.spliced_is_second(base));
         let guard = self.spliced_ready(guard);
         let gate = self.begin_guarded(guard);
         let mask = self.s.m.i32(0xFF);
@@ -785,8 +788,11 @@ impl<'a> Lower<'a> {
 
     /// (#127, `VICTORY_DXR_SPLICE`) Mode 2 with glc: a candidate stream's next candidate (the
     /// stream begun by a mode 1 with glc before it): whether there is one, its distance, its
-    /// instance index (the title's: the host's top level keeps its order), its primitive index
-    /// (0 for none).
+    /// instance's node in the title's top level ([`SLOT_DXR_MAP`](crate::emit::SLOT_DXR_MAP) or
+    /// its B by the top level traced), its triangle's title node pointer
+    /// ([`SLOT_DXR_NODES`](crate::emit::SLOT_DXR_NODES)); a mode 4 after it gives its
+    /// barycentrics, its kind (0xFE front, 0xFF back) and its instance index (the title's: the
+    /// host's top level keeps its order). 0 for none.
     fn bvh_spliced_next(&mut self, inst: &Inst, dst: u8, guard: Option<V>) -> Result<(), Why> {
         let Some(query) = self.spliced_query else {
             return Err("a candidate stream's next marker without its begin");
@@ -802,14 +808,74 @@ impl<'a> Lower<'a> {
         let t = self.as_int(t);
         let scalar = |l: &mut Self, op: u32| l.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query]);
         let index = scalar(self, 201);
+        let first = scalar(self, 202);
         let prim = scalar(self, 204);
+        // The instance's leaf node, from the map of the top level traced (both read: a handle is
+        // not picked by a select), its index kept inside the map.
+        let res = self.s.t.res_ret;
+        let (iu, one_word, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let last = self.s.m.i32(crate::emit::DXR_MAP_INSTANCES - 1);
+        let k = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let k2 = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, k, k2);
+        let mut nodes = Vec::with_capacity(2);
+        for slot in [crate::emit::SLOT_DXR_MAP, crate::emit::SLOT_DXR_MAP_B] {
+            let map = self.s.root_srv_handle(slot);
+            let w = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[map, byte, iu, one_word, align]);
+            let w = self.s.m.extract(c, w, 0);
+            nodes.push(self.as_int(w));
+        }
+        let second = self.spliced_second.unwrap_or_else(|| self.s.m.bool(false));
+        let instance_node = self.s.m.select(c, second, nodes[1], nodes[0]);
+        // The triangle's title node pointer, at its place in the triangle buffer.
+        let low24 = self.s.m.i32(0xFF_FFFF);
+        let first = self.s.m.bin(c, Bin::And, first, low24);
+        let at = self.s.m.bin(c, Bin::Add, first, prim);
+        let at = self.tris_index(c, at, Some(more));
+        let byte = self.s.m.bin(c, Bin::Shl, at, k2);
+        let table = self.s.root_srv_handle(crate::emit::SLOT_DXR_NODES);
+        let w = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, byte, iu, one_word, align]);
+        let w = self.s.m.extract(c, w, 0);
+        let triangle_node = self.as_int(w);
+        let bary = |l: &mut Self, comp: u8| {
+            let comp = l.s.m.i8(comp);
+            let b = l.s.op(c, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[query, comp]);
+            l.as_int(b)
+        };
+        let (u, v) = (bary(self, 0), bary(self, 1));
+        let front = self.s.op(c, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[query]);
+        let (kfe, kff) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+        let kind = self.s.m.select(c, front, kfe, kff);
         let pick = |l: &mut Self, v: V| l.s.m.select(c, more, v, zero);
-        let pairs = [(answer, zero), (pick(self, t), zero), (pick(self, index), zero), (pick(self, prim), zero)];
+        let inside = [answer, t, instance_node, triangle_node, u, v, kind, index];
+        let pairs: Vec<(V, V)> = inside.into_iter().map(|v| (pick(self, v), zero)).collect();
         let results = self.end_guarded(gate, &pairs);
-        for (k, &r) in results.iter().enumerate() {
+        for (k, &r) in results[..4].iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
+        let mut more_page = [zero; 12];
+        more_page[..4].copy_from_slice(&results[4..8]);
+        self.spliced_more = Some(more_page);
         Ok(())
+    }
+
+    /// (#127) Whether the title top level at `base` (its descriptor's words 0 and 1) is the frame's
+    /// second big one the host has its own of ([`USER_DXR_BASES`](crate::emit::USER_DXR_BASES)).
+    fn spliced_is_second(&mut self, base: (V, V)) -> V {
+        use crate::emit::USER_DXR_BASES;
+        let c = self.cur;
+        let b_lo = self.host_word(RootType::Other(USER_DXR_BASES), 0, 2);
+        let b_hi = self.host_word(RootType::Other(USER_DXR_BASES), 0, 3);
+        let kff = self.s.m.i32(0xFF);
+        let base_hi = self.s.m.bin(c, Bin::And, base.1, kff);
+        let low_bits = self.s.m.i32(!0xFF);
+        let base_lo = self.s.m.bin(c, Bin::And, base.0, low_bits);
+        let same_lo = self.s.m.cmp(c, pred::EQ, base_lo, b_lo);
+        let same_hi = self.s.m.cmp(c, pred::EQ, base_hi, b_hi);
+        let z = self.s.m.i32(0);
+        let nonzero = self.s.m.cmp(c, pred::NE, b_lo, z);
+        let second = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+        self.s.m.bin(c, Bin::And, second, nonzero)
     }
 
     /// (#127) Starts a spliced trace's ray query (`ray`: flags, mask, origin, smallest distance,

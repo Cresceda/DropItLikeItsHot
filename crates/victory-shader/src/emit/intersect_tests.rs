@@ -857,7 +857,11 @@ fn a_candidate_stream_validates_across_a_loop() {
     next[0] = 0xF19C_AF17; // mode 2, glc
     let mut body = vec![0x7E24_0280]; // v_mov_b32 v18, 0
     let head = body.len();
-    body.extend(next);
+    body.extend(next.clone());
+    // Mode 4 after it: barycentrics, kind, instance index.
+    let mut follower = next;
+    follower[0] = 0xF19C_8F27;
+    body.extend(follower);
     body.extend([
         0x0624_2512, // v_add_f32 v18, v18, v18 (keeps it live; the sum's value is not checked)
         0x7D8A_1A80, // v_cmp_ne_u32 vcc, 0, v13
@@ -868,4 +872,7 @@ fn a_candidate_stream_validates_across_a_loop() {
     words.splice(at + 5..at + 5, body);
     let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
     assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+    for slot in [super::SLOT_DXR_NODES, super::SLOT_DXR_MAP, super::SLOT_DXR_MAP_B] {
+        assert!(shader.root_srvs.contains(&slot), "{slot}");
+    }
 }

@@ -544,6 +544,9 @@ struct Lower<'a> {
     /// (#127) A candidate stream's ray query (mode 1 with glc began it), for the stream's next
     /// markers (mode 2 with glc) in the loop after it.
     spliced_query: Option<V>,
+    /// (#127) Whether that stream's trace took the frame's second big top level (its map then
+    /// names its instances' leaves).
+    spliced_second: Option<V>,
     /// (#127) The title top level's descriptor base a spliced trace was over (set by the node
     /// test, taken by [`Self::spliced_start`]), and the block its traces left from.
     spliced_base: Option<(V, V)>,
@@ -1789,6 +1792,7 @@ impl<'a> Lower<'a> {
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             spliced_more: None,
             spliced_query: None,
+            spliced_second: None,
             spliced_base: None,
             spliced_from: None,
             abort: None,

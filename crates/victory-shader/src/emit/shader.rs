@@ -135,6 +135,18 @@ pub const SLOT_DXR_TRIS: u8 = 248;
 /// frame's second big title top level ([`SLOT_DXR_TLAS`] the first's). A spliced trace picks
 /// one by its own descriptor's base ([`USER_DXR_BASES`]).
 pub const SLOT_DXR_TLAS_B: u8 = 247;
+/// (#127, candidate stream) The root SRV `t<SLOT_DXR_NODES>` in [`ROOT_CBV_SPACE`]: per triangle
+/// of [`SLOT_DXR_TRIS`] (same places), the title's node pointer of it, as its walk names a hit
+/// triangle (`VICTORY_DXR_STREAM`; zeros without).
+pub const SLOT_DXR_NODES: u8 = 246;
+/// (#127, candidate stream) The root SRV `t<SLOT_DXR_MAP>` in [`ROOT_CBV_SPACE`]: per instance
+/// index of the frame's first big title top level ([`SLOT_DXR_TLAS`]'s), its leaf's node pointer
+/// in the title's top level, as its walk names an instance.
+pub const SLOT_DXR_MAP: u8 = 245;
+/// (#127, candidate stream) As [`SLOT_DXR_MAP`], for the second ([`SLOT_DXR_TLAS_B`]'s).
+pub const SLOT_DXR_MAP_B: u8 = 244;
+/// Instances a map of [`SLOT_DXR_MAP`] holds: a spliced trace reads no further.
+pub const DXR_MAP_INSTANCES: u32 = 1 << 14;
 /// (#127) User data of five dwords: the title addresses (low, high) of the frame's two big top
 /// levels the host has its own of ([`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s), and 1 if the
 /// host has a top level bound at all (else no spliced trace traces).
