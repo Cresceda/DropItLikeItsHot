@@ -89,7 +89,7 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 }
 
 /// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
+pub(crate) fn is_miss(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_RayMiss_";
     container.windows(NAME.len() + 9).any(|w| {
         w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
