@@ -4449,6 +4449,7 @@ impl State {
         }
         crate::pipeline::note_trace(self.pipeline as This);
         self.note_rehydration();
+        self.note_top_build(Some([x, y, z]));
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5216,6 +5217,20 @@ impl State {
         // constants: its first two root views, which name one buffer, rewritten in place.)
         let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
         crate::dxr::rehydration_constants(name.contains("LeafRehydration"), &constants, &views);
+    }
+
+    /// (#127, `VICTORY_DXR`) A dispatch of the builder's top-level steps (ComputeInstanceBounds,
+    /// SplitInstances): its constants, views and groups (`None`: indirect), for the
+    /// instance count the mirror reads the instance block by.
+    fn note_top_build(&self, groups: Option<[u32; 3]>) {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return };
+        if !(name.contains("ComputeInstanceBounds") || name.contains("SplitInstances")) {
+            return;
+        }
+        let views: Vec<(usize, u64)> =
+            self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
+        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
+        crate::dxr::top_build_dispatch(&name, &constants, &views, groups);
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6291,6 +6306,7 @@ impl State {
         }
         crate::pipeline::note_trace(self.pipeline as This);
         self.note_rehydration();
+        self.note_top_build(None);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }

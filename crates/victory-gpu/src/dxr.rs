@@ -171,6 +171,21 @@ pub(crate) fn builder_views(name: &str, views: &[(usize, u64)]) {
         _ => "?".to_owned(),
     };
     let kernel: Arc<str> = kernel.into();
+    // A compaction: its first root view the copy it writes, its second the structure it
+    // copies (run D14: instances name the first, which does not list; the second lists).
+    if &*kernel == "CopyAndCompactBVH" {
+        let at = |s: usize| views.iter().find(|v| v.0 == s).map(|v| v.1);
+        if let (Some(to), Some(from)) = (at(0), at(1))
+            && to != from
+        {
+            let mut c = COMPACTED.lock().unwrap_or_else(|e| e.into_inner());
+            let c = c.get_or_insert_with(HashMap::new);
+            if c.len() > 1 << 16 {
+                c.clear();
+            }
+            c.insert(to, from);
+        }
+    }
     let mut m = BUILDER_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     if m.len() > 1 << 20 {
         m.clear();
@@ -178,6 +193,15 @@ pub(crate) fn builder_views(name: &str, views: &[(usize, u64)]) {
     for &(slot, v) in views {
         m.insert(v, (kernel.clone(), slot));
     }
+}
+
+/// (#127) Compacted bottom levels: the copy's address -> the structure it was copied from.
+static COMPACTED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The structure the compacted bottom level at `address` was copied from, if a compaction
+/// wrote it.
+fn compaction_source(address: u64) -> Option<u64> {
+    COMPACTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&address).copied()
 }
 
 /// The builder view at or nearest below `address` within 16 MiB: "Kernel/slot+distance", or "-".
@@ -188,6 +212,50 @@ fn builder_near(address: u64) -> String {
         let near = if d == 0 { "+0".to_owned() } else if d <= 0x100 { format!("+{d:#x}") } else { format!("+{}K", d >> 10) };
         format!("{k}/{s}{near}")
     })
+}
+
+/// (#127) The first dispatches of the builder's top-level steps, said (up to four of each):
+/// constants, views (those in an upload block marked "upload": an instance block, with the
+/// descriptions the block holds from there to its end), groups.
+pub(crate) fn top_build_dispatch(name: &str, constants: &[u32], views: &[(usize, u64)], groups: Option<[u32; 3]>) {
+    static SAID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+    let which = usize::from(name.contains("SplitInstances"));
+    if SAID[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4 {
+        return;
+    }
+    let views: Vec<String> = views
+        .iter()
+        .map(|&(s, v)| match crate::upload::block(v as usize) {
+            Some((from, len)) => format!("{s}:{v:#x} upload ({} descriptions to the block's end)", (from + len).saturating_sub(v as usize) / 64),
+            None => format!("{s}:{v:#x}"),
+        })
+        .collect();
+    tracing::info!(
+        "dxr: {name}: constants {}; views {}; groups {groups:?} (VICTORY_DXR=1)",
+        constants.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "),
+        views.join(" ")
+    );
+    // (Run D15: ComputeInstanceBounds' groups x 32 threads cover dword 6 (3542 in one), and
+    // dwords 0-1 and 2-3 are addresses: one should hold the title's instance descriptions.)
+    // The first two descriptions at each, from the CPU's view.
+    let pair = |i: usize| constants.get(i).zip(constants.get(i + 1)).map(|(&lo, &hi)| u64::from(lo) | u64::from(hi) << 32);
+    for (what, at) in [("dwords 0-1", pair(0)), ("dwords 2-3", pair(2))] {
+        let Some(at) = at.filter(|&a| (1 << 32..1 << 40).contains(&a)) else { continue };
+        let mut w = [0u64; 16];
+        let readable = crate::texture::committed(at as *const u8, 128);
+        if readable {
+            crate::host::copy_mapped(w.as_mut_ptr().cast(), at as *const u8, 128, false);
+        }
+        let found = instances(&w);
+        tracing::info!(
+            "dxr: {name}: at {what} {at:#x}: {}; as instance descriptions {} of 2, bottom levels {:x?}; last words {:#x} {:#x} (VICTORY_DXR=1)",
+            if readable { "readable" } else { "not in the CPU's view" },
+            found.len(),
+            found.iter().map(|i| i.bottom).collect::<Vec<_>>(),
+            w[7],
+            w[15]
+        );
+    }
 }
 
 /// (#127) The first rehydration dispatches' root constants, said once each (up to six of each
@@ -453,6 +521,11 @@ pub(crate) struct Mirror {
     retry: Vec<(u64, u64)>,
     retried: std::collections::HashSet<u64>,
     retry_counts: [u64; 3],
+    /// (#127) Compacted bottom levels waiting on the structure they were copied from (its
+    /// address -> theirs), and since the last line: given their source's triangles at once,
+    /// sources asked for, given them once the source listed.
+    compacted_waiting: HashMap<u64, Vec<u64>>,
+    compacted_counts: [u64; 3],
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -598,6 +671,11 @@ impl Mirror {
             counts[0],
             counts[1]
         );
+        let [at_once, asked, later] = std::mem::take(&mut self.compacted_counts);
+        tracing::info!(
+            "dxr: compacted bottom levels since the last line: {at_once} given their source's triangles at once, {asked}              sources asked for, {later} given them once the source listed; {} waiting (VICTORY_DXR=1)",
+            self.compacted_waiting.values().map(Vec::len).sum::<usize>()
+        );
         let [now_listed, still_named, still_gone] = std::mem::take(&mut self.retry_counts);
         tracing::info!(
             "dxr: unreadable bottom levels asked again 60 frames on, since the last line: {now_listed} listed now,              {still_named} still unreadable while instances name them, {still_gone} still unreadable and no longer named;              {} waiting (VICTORY_DXR=1)",
@@ -645,6 +723,14 @@ impl Mirror {
             match list(address, &mut |a| words(&bytes, a.wrapping_sub(address))) {
                 Some(l) => {
                     self.card_listed += 1;
+                    // Compacted copies of this one take its triangles too.
+                    for to in self.compacted_waiting.remove(&address).unwrap_or_default() {
+                        self.compacted_counts[2] += 1;
+                        if let Some(t) = sample(&l.vertices) {
+                            self.samples.insert(to, t);
+                        }
+                        self.lists.insert(to, l.clone());
+                    }
                     if self.retried.remove(&address) {
                         self.retry_counts[0] += 1;
                     }
@@ -656,6 +742,27 @@ impl Mirror {
                         self.samples.insert(address, t);
                     }
                     self.lists.insert(address, l);
+                }
+                None if compaction_source(address).is_some() => {
+                    let Some(from) = compaction_source(address) else { continue };
+                    // (#127) A compacted copy (its layout is not one `list` reads): the same
+                    // triangles as the structure it was copied from.
+                    // shortcut: the triangles' ids are the source's node pointers; a compacted
+                    // copy's may differ (shadows do not need them; hit shading will).
+                    if let Some(l) = self.lists.get(&from).cloned() {
+                        self.compacted_counts[0] += 1;
+                        if let Some(t) = sample(&l.vertices) {
+                            self.samples.insert(address, t);
+                        }
+                        self.lists.insert(address, l);
+                    } else {
+                        self.compacted_counts[1] += 1;
+                        let waiting = self.compacted_waiting.entry(from).or_default();
+                        if waiting.is_empty() {
+                            self.card.push((from, None));
+                        }
+                        waiting.push(address);
+                    }
                 }
                 None => {
                     self.card_unreadable += 1;
@@ -1032,5 +1139,15 @@ mod tests {
         assert_eq!(pieces(0x1080, 0x100, locate), vec![(7, 0x10080, 0x80), (9, 0x11000, 0x80)]);
         assert_eq!(pieces(0x1080, 0x1000, locate), vec![(7, 0x10080, 0x80), (9, 0x11000, 0x100)]);
         assert!(pieces(0x1200, 0x10, locate).is_empty());
+    }
+
+    #[test]
+    fn a_compaction_names_its_copy_and_source() {
+        builder_views("builder CopyAndCompactBVH b0fc38d36f25b863", &[(0, 0x7_0000_2000), (1, 0x7_0000_1000), (2, 0x7_0000_3000)]);
+        assert_eq!(compaction_source(0x7_0000_2000), Some(0x7_0000_1000));
+        assert_eq!(compaction_source(0x7_0000_1000), None);
+        // Another kernel's views name no compaction.
+        builder_views("builder ConstructBVH4 5552dac6a2b7a1fd", &[(0, 0x7_0000_5000), (1, 0x7_0000_4000)]);
+        assert_eq!(compaction_source(0x7_0000_5000), None);
     }
 }
