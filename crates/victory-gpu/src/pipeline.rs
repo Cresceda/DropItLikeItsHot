@@ -311,7 +311,8 @@ fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
     // (#127) The structure builder's programs are counted too, by hash: whether the ones that
     // rehydrate the title's compressed bottom levels (LeafRehydration, DecompressHeader) run.
     if of_builder(shaders) {
-        return Some(Arc::from(format!("builder {}", shader.hash)));
+        let name = make::program_name(&shader.container).or_else(|| builder_kernel(&shader.container).map(str::to_owned));
+        return Some(Arc::from(format!("builder {} {}", name.as_deref().unwrap_or("?"), shader.hash)));
     }
     let c = Container::parse(&shader.container).ok()?;
     let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
@@ -325,6 +326,40 @@ fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
         p.used
     );
     Some(name)
+}
+
+/// (#127) The structure builder's kernel a container is, by the entry names its bitcode keeps
+/// (the builder's own names, as `XboxBvhBuilder` carries them), longest first so a name is
+/// not taken for one it contains.
+#[cfg(windows)]
+fn builder_kernel(container: &[u8]) -> Option<&'static str> {
+    const KERNELS: [&str; 24] = [
+        "ValidateRehydrateAccelerationStructureBuildDesc",
+        "InitPartitionedHeaders",
+        "ComputeInstanceBounds",
+        "BuildNodeGraphLBVH",
+        "RearrangeTriangles",
+        "BuildApexPointMap",
+        "PT_WriteInstances",
+        "CopyAndCompactBVH",
+        "PT_ConstructBVH4",
+        "PT_LoadInstances",
+        "CopyForBVHUpdate",
+        "DecompressHeader",
+        "BuildBVHSplits64",
+        "LeafRehydration",
+        "ReloadTriangles",
+        "SplitInstances",
+        "BuildBVHSplits",
+        "ConstructBVH4",
+        "LoadInstances",
+        "LoadTriangles",
+        "RearrangeBVHs",
+        "InitHeaders",
+        "RefitBVH4",
+        "BuildKDOP",
+    ];
+    KERNELS.iter().copied().find(|k| container.windows(k.len()).any(|w| w == k.as_bytes()))
 }
 
 /// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
