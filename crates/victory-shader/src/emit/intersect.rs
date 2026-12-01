@@ -330,6 +330,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         // (Before the guarded part: the value lanes outside it keep.)
         let extent_bits = self.as_int(extent);
+        let guard = self.spliced_ready(guard);
         let gate = self.begin_guarded(guard);
         let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
         let c = self.cur;
@@ -441,6 +442,7 @@ impl<'a> Lower<'a> {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let extent_bits = self.as_int(extent);
         let (none_material, none_kind) = (k(self, 31), k(self, 0));
+        let guard = self.spliced_ready(guard);
         let gate = self.begin_guarded(guard);
         let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
         let c = self.cur;
@@ -635,6 +637,21 @@ impl<'a> Lower<'a> {
         self.spliced_from = Some(head);
         self.cur = entry;
         entry
+    }
+
+    /// (#127) `guard` and whether the host has a top level bound for spliced traces
+    /// ([`USER_DXR_BASES`](crate::emit::USER_DXR_BASES) dword 4): without one no lane traces
+    /// (a ray query over a root view at address 0 removed the device: runs D32, D33) and every
+    /// lane takes what a miss gives.
+    fn spliced_ready(&mut self, guard: Option<V>) -> Option<V> {
+        let ready = self.host_word(RootType::Other(crate::emit::USER_DXR_BASES), 0, 4);
+        let zero = self.s.m.i32(0);
+        let c = self.cur;
+        let ready = self.s.m.cmp(c, pred::NE, ready, zero);
+        Some(match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, g, ready),
+            None => ready,
+        })
     }
 
     /// (#127) A triangle's place in [`SLOT_DXR_TRIS`](crate::emit::SLOT_DXR_TRIS), made safe to

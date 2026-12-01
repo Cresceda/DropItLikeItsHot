@@ -135,8 +135,9 @@ pub const SLOT_DXR_TRIS: u8 = 248;
 /// frame's second big title top level ([`SLOT_DXR_TLAS`] the first's). A spliced trace picks
 /// one by its own descriptor's base ([`USER_DXR_BASES`]).
 pub const SLOT_DXR_TLAS_B: u8 = 247;
-/// (#127) User data of four dwords: the title addresses (low, high) of the frame's two big top
-/// levels the host has its own of: [`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s.
+/// (#127) User data of five dwords: the title addresses (low, high) of the frame's two big top
+/// levels the host has its own of ([`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s), and 1 if the
+/// host has a top level bound at all (else no spliced trace traces).
 pub const USER_DXR_BASES: u32 = 0x10A;
 /// (#127) Triangles the host's triangle buffer ([`SLOT_DXR_TRIS`]) holds, 8 bytes each: a spliced
 /// trace reads no further (a root view bounds nothing).

@@ -2245,7 +2245,11 @@ impl State {
         // (#127, `VICTORY_DXR_SPLICE`) The title addresses of the frame's two big top levels the
         // host has its own of (low, high; the first's, then the second's).
         if kind == victory_shader::emit::USER_DXR_BASES {
-            let ((a, _), (b, _)) = crate::dxr_frame::pair();
+            let ((a, a_host), (b, _)) = crate::dxr_frame::pair();
+            // Dword 4: a top level is bound (the slots' fallback is the builder's last).
+            if dword == 4 {
+                return u32::from(a_host != 0 || crate::dxr_build::published() != 0);
+            }
             let at = if dword < 2 { a } else { b };
             return if dword.is_multiple_of(2) { at as u32 } else { (at >> 32) as u32 };
         }
