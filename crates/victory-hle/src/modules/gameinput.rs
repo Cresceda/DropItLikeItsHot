@@ -1163,6 +1163,8 @@ impl Hub {
             let (keys, mouse) = (source.keys(), source.mouse());
             (pads, keys, mouse, source.look())
         };
+        // (`VICTORY_INPUT_RECORD` / `VICTORY_INPUT_PLAY`) Recorded, or replaced by a recording.
+        let (pads, look) = replay::apply(pads, &keys, look);
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
@@ -2189,6 +2191,230 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+/// (`VICTORY_INPUT_RECORD=<file>` / `VICTORY_INPUT_PLAY=<file>`, after vesper's
+/// `VESPER_INPUT_RECORD` / `VESPER_INPUT_PLAY`, monte-alt/vesper a8fd1d4, GPL-3.0) The pad the
+/// title sees, written to a file as it changes or read back from one in its place, so that
+/// test runs follow the same route. Times are milliseconds since the process started for the
+/// menus (`menu`), and since the gameplay clock started (`play`,
+/// `victory_gpu::frame::gameplay_ms`) for the world: a replay follows the scene, not the frame
+/// rate. A line: `menu|play <ms> <buttons hex> <left trigger> <right trigger> <left x> <left y>
+/// <right x> <right y>`. While a recording plays, the PC's own pads and mouse look are left
+/// out; past its last line (and 3 s) nothing is held.
+mod replay {
+    use super::{PadState, fallback, merged};
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Phase {
+        Menu,
+        Play,
+    }
+
+    impl Phase {
+        fn word(self) -> &'static str {
+            match self {
+                Phase::Menu => "menu",
+                Phase::Play => "play",
+            }
+        }
+    }
+
+    /// Axes to three decimals: a stick at rest jitters below that.
+    fn rounded(p: PadState) -> PadState {
+        let r = |v: f32| (v * 1000.0).round() / 1000.0;
+        PadState {
+            buttons: p.buttons,
+            left_trigger: r(p.left_trigger),
+            right_trigger: r(p.right_trigger),
+            left_x: r(p.left_x),
+            left_y: r(p.left_y),
+            right_x: r(p.right_x),
+            right_y: r(p.right_y),
+        }
+    }
+
+    pub(super) fn line(phase: Phase, ms: u64, p: PadState) -> String {
+        format!(
+            "{} {ms} {:x} {} {} {} {} {} {}",
+            phase.word(),
+            p.buttons,
+            p.left_trigger,
+            p.right_trigger,
+            p.left_x,
+            p.left_y,
+            p.right_x,
+            p.right_y
+        )
+    }
+
+    pub(super) fn parse(text: &str) -> Result<Vec<(Phase, u64, PadState)>, String> {
+        let mut events = Vec::new();
+        for (n, l) in text.lines().enumerate() {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let bad = || format!("line {}: {l:?}", n + 1);
+            if w.len() != 9 {
+                return Err(bad());
+            }
+            let phase = match w[0] {
+                "menu" => Phase::Menu,
+                "play" => Phase::Play,
+                _ => return Err(bad()),
+            };
+            let ms = w[1].parse().map_err(|_| bad())?;
+            let buttons = u32::from_str_radix(w[2], 16).map_err(|_| bad())?;
+            let f = |i: usize| w[i].parse::<f32>().map_err(|_| bad());
+            let p = PadState {
+                buttons,
+                left_trigger: f(3)?,
+                right_trigger: f(4)?,
+                left_x: f(5)?,
+                left_y: f(6)?,
+                right_x: f(7)?,
+                right_y: f(8)?,
+            };
+            events.push((phase, ms, p));
+        }
+        Ok(events)
+    }
+
+    /// The pad a recording holds at `ms` of `phase` (its events in order), and whether it has
+    /// ended there (3 s past its last line of that phase; at once if it has none).
+    pub(super) fn sample(events: &[(Phase, u64, PadState)], phase: Phase, ms: u64) -> (PadState, bool) {
+        let mut held = PadState::default();
+        let mut last = None;
+        for &(_, at, pad) in events.iter().filter(|e| e.0 == phase) {
+            last = Some(at);
+            if at > ms {
+                break;
+            }
+            held = pad;
+        }
+        match last {
+            None => (PadState::default(), true),
+            Some(at) if ms > at + 3000 => (PadState::default(), true),
+            _ => (held, false),
+        }
+    }
+
+    enum Mode {
+        Record { file: std::io::BufWriter<std::fs::File>, last: Option<PadState>, flushed: Instant },
+        Play { events: Vec<(Phase, u64, PadState)>, ended: bool },
+    }
+
+    struct Script {
+        start: Instant,
+        mode: Mode,
+    }
+
+    fn script() -> Option<&'static Mutex<Script>> {
+        static SCRIPT: OnceLock<Option<Mutex<Script>>> = OnceLock::new();
+        SCRIPT
+            .get_or_init(|| {
+                let start = Instant::now();
+                if let Some(path) = std::env::var_os("VICTORY_INPUT_PLAY") {
+                    let read = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&t));
+                    return match read {
+                        Ok(events) => {
+                            tracing::info!(path = ?path, events = events.len(), "replaying the pad (VICTORY_INPUT_PLAY)");
+                            Some(Mutex::new(Script { start, mode: Mode::Play { events, ended: false } }))
+                        }
+                        Err(e) => {
+                            tracing::error!(path = ?path, error = %e, "VICTORY_INPUT_PLAY: not read; the pad is the PC's own");
+                            None
+                        }
+                    };
+                }
+                let path = std::env::var_os("VICTORY_INPUT_RECORD")?;
+                match std::fs::File::create(&path) {
+                    Ok(f) => {
+                        tracing::info!(path = ?path, "recording the pad (VICTORY_INPUT_RECORD)");
+                        let mut file = std::io::BufWriter::new(f);
+                        let _ = writeln!(file, "# victory input v1: menu|play ms buttons lt rt lx ly rx ry");
+                        Some(Mutex::new(Script { start, mode: Mode::Record { file, last: None, flushed: start } }))
+                    }
+                    Err(e) => {
+                        tracing::error!(path = ?path, error = %e, "VICTORY_INPUT_RECORD: no file made");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// The pads and the mouse look the title is given: as read, noted when recording; a
+    /// recording's in their place when one plays.
+    pub(super) fn apply(
+        pads: [Option<PadState>; super::PADS],
+        keys: &[super::KeyState],
+        look: PadState,
+    ) -> ([Option<PadState>; super::PADS], PadState) {
+        let Some(script) = script() else {
+            return (pads, look);
+        };
+        let mut s = script.lock().unwrap_or_else(|e| e.into_inner());
+        let start = s.start;
+        let (phase, ms) = match victory_gpu::frame::gameplay_ms() {
+            Some(ms) => (Phase::Play, ms),
+            None => (Phase::Menu, start.elapsed().as_millis() as u64),
+        };
+        match &mut s.mode {
+            Mode::Play { events, ended } => {
+                let (pad, done) = sample(events, phase, ms);
+                if done && !*ended && phase == Phase::Play {
+                    *ended = true;
+                    tracing::info!(ms, "VICTORY_INPUT_PLAY: the recording has ended");
+                }
+                let mut out = [None; super::PADS];
+                out[0] = Some(pad);
+                (out, PadState::default())
+            }
+            Mode::Record { file, last, flushed } => {
+                let seen = rounded(pads.iter().flatten().fold(merged(fallback(keys), look), |a, &b| merged(a, b)));
+                if *last != Some(seen) {
+                    *last = Some(seen);
+                    let _ = writeln!(file, "{}", line(phase, ms, seen));
+                }
+                if flushed.elapsed().as_millis() >= 500 {
+                    let _ = file.flush();
+                    *flushed = Instant::now();
+                }
+                (pads, look)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::PadState;
+    use super::replay::{Phase, line, parse, sample};
+
+    #[test]
+    fn lines_round_trip_and_sample_by_phase() {
+        let a = PadState { buttons: 0x10, left_y: 1.0, ..Default::default() };
+        let b = PadState { buttons: 0, right_x: -0.5, left_trigger: 0.25, ..Default::default() };
+        let text = [line(Phase::Menu, 100, a), line(Phase::Play, 0, b), line(Phase::Play, 2000, a)].join("\n");
+        let events = parse(&format!("# header\n{text}\n")).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1], (Phase::Play, 0, b));
+        // Menus: nothing before the first line, then it.
+        assert_eq!(sample(&events, Phase::Menu, 50), (PadState::default(), false));
+        assert_eq!(sample(&events, Phase::Menu, 150), (a, false));
+        // The world: by the gameplay clock.
+        assert_eq!(sample(&events, Phase::Play, 1999), (b, false));
+        assert_eq!(sample(&events, Phase::Play, 2500), (a, false));
+        // 3 s past the last line: released, ended.
+        assert_eq!(sample(&events, Phase::Play, 5001), (PadState::default(), true));
+        assert!(parse("play x 0 0 0 0 0 0 0").is_err());
     }
 }
 

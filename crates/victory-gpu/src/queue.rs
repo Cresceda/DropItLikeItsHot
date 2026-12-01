@@ -990,6 +990,9 @@ extern "system" fn present(
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
     }
+    // (`VICTORY_INPUT_PLAY` / `VICTORY_INPUT_RECORD`) The gameplay clock: from the first frame
+    // of 500 draws or more.
+    crate::frame::gameplay_drew(crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());

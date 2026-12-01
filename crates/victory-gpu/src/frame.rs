@@ -115,6 +115,28 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// When the first frame of 500 draws or more was presented: the gameplay clock's zero
+/// ([`gameplay_ms`]).
+static GAMEPLAY_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// At a present: the draws run on the host so far ([`gameplay_ms`]).
+pub(crate) fn gameplay_drew(drawn: u64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before = LAST.swap(drawn, Ordering::Relaxed);
+    if GAMEPLAY_START.get().is_none() && drawn.saturating_sub(before) >= 500 {
+        let _ = GAMEPLAY_START.set(std::time::Instant::now());
+        tracing::info!(frame = current(), "gameplay clock started (the first frame of 500 draws or more)");
+    }
+}
+
+/// (After vesper's `gameplay_elapsed_ms`, monte-alt/vesper a8fd1d4, GPL-3.0) Milliseconds since
+/// the first frame of 500 draws or more, `None` before it: what `VICTORY_INPUT_RECORD` and
+/// `VICTORY_INPUT_PLAY` time the world's inputs by, so a replay follows the scene, not the
+/// frame rate.
+pub fn gameplay_ms() -> Option<u64> {
+    GAMEPLAY_START.get().map(|t| t.elapsed().as_millis() as u64)
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {
