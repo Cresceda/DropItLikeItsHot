@@ -666,6 +666,9 @@ namespace Dilih
             if (rt == "native")
             {
                 env["VICTORY_DXR_SPLICE"] = "1";
+                // Bottom levels decoded and built on the card at the title's builder call: coverage
+                // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
+                env["VICTORY_DXR_DECODE"] = "1";
                 if (s.Get("rt_reflections", "native") == "native") env["VICTORY_DXR_STREAM"] = "1";
                 foreach (string[] e in new string[][] {
                     new string[] { "rt_gi", "VICTORY_RT_PROBES" }, new string[] { "rt_reflections", "VICTORY_RT_REFLECTIONS" },
