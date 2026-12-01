@@ -202,6 +202,48 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     Ok(Some((name, display, blobs)))
 }
 
+/// Removes a leftover (an unfinished or an older version). What will not go stays for the next
+/// time: removing it must never make the container unreadable or unsavable, which loses the
+/// save (and with it the profile's accepted terms, so the first-boot screens come back). Before
+/// this, a leftover that would not go failed the whole look at its container (`current`) or the
+/// whole save (`commit`). One try, no sleeping; a leftover that stayed is left alone for the
+/// rest of the run. After UranusT's `discard` (GPL-3.0, `URANUST_SAVE_NO_WAIT`).
+fn discard(path: &Path) {
+    static STAYED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let stayed = || STAYED.lock().unwrap_or_else(|e| e.into_inner());
+    if stayed().iter().any(|p| p == path) {
+        return;
+    }
+    match remove_plainly(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::debug!(path = %path.display(), %e, "game save: leftover not removed yet");
+            stayed().push(path.to_path_buf());
+        }
+    }
+}
+
+/// `remove_dir_all`, and where that fails, the folder's files one by one and then the folder by
+/// its path. UranusT measured `remove_dir_all` removing the files and then failing on the folder
+/// itself with a sharing violation every time under the user's profile, also for an empty
+/// folder hours old, while `remove_dir` removed it at once.
+fn remove_plainly(path: &Path) -> std::io::Result<()> {
+    let Err(first) = std::fs::remove_dir_all(path) else {
+        return Ok(());
+    };
+    if first.kind() == std::io::ErrorKind::NotFound {
+        return Err(first);
+    }
+    // Version folders hold files only; anything else stays, and the folder with it.
+    for entry in std::fs::read_dir(path)?.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    std::fs::remove_dir(path)
+}
+
 /// The container's newest readable committed version, if any. Removes what
 /// a crash left: unfinished versions, and versions older than that one.
 /// An unreadable newer folder (a stray, or a broken manifest) is neither
@@ -213,7 +255,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            discard(&entry.path());
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -231,7 +273,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         };
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            discard(&dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: version,
@@ -280,7 +322,7 @@ fn commit(
 ) -> std::io::Result<()> {
     let staged = dir.join(format!("v{number}.new"));
     if staged.exists() {
-        std::fs::remove_dir_all(&staged)?;
+        discard(&staged);
     }
     std::fs::create_dir_all(&staged)?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
