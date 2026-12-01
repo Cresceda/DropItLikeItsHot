@@ -92,6 +92,19 @@ pub(crate) struct Tlas {
     pub(crate) instances: u32,
 }
 
+/// (#127, `VICTORY_DXR_SPLICE`) The address of the last top level whose run is known finished, for
+/// title programs a splice traces through (`victory_shader::emit::SLOT_DXR_TLAS`); 0 for none.
+static PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`PUBLISHED`].
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Builder runs a replaced result is kept for (see `Builder::graveyard`): runs come with the
+/// mirror's lines, seconds apart, far more than the title's frames in flight.
+const GRACE: usize = 8;
+
 /// Records the build of a top level from instance descriptions (64 bytes
 /// each, bottom levels already the host's addresses), then a UAV barrier.
 /// None: `Ok(None)`.
@@ -320,6 +333,10 @@ pub(crate) struct Builder {
     pending: Vec<Pending>,
     /// Results replaced in the last run (compacted or rebuilt), kept until it is done.
     retired: Vec<ID3D12Resource>,
+    /// (#127, `VICTORY_DXR_SPLICE`) Results replaced in the last [`GRACE`] runs (bottom levels and
+    /// top levels): a published top level ([`published`]) may still be traced by title work in
+    /// flight on another queue, naming them.
+    graveyard: std::collections::VecDeque<Vec<ID3D12Resource>>,
     /// The compacted sizes of the last run's new bottom levels.
     sizes: Option<Sizes>,
     /// Bottom levels compacted, and the bytes that saved, in all.
@@ -354,7 +371,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -383,7 +400,13 @@ impl Builder {
         }
         let sizes = self.sizes.take().and_then(|s| s.read().ok()).unwrap_or_default();
         self.pending.clear();
-        self.retired.clear();
+        // (#127) The last run is done: its top level is whole, and title work may trace it from
+        // now on; what it replaced waits out the grace.
+        PUBLISHED.store(self.top.as_ref().map_or(0, |t| t.address), std::sync::atomic::Ordering::Release);
+        self.graveyard.push_back(std::mem::take(&mut self.retired));
+        while self.graveyard.len() > GRACE {
+            self.graveyard.pop_front();
+        }
         let (mut built, mut failed) = (0, 0);
         // SAFETY: the last run is done (fence above), so its allocator and list are free.
         let ok = unsafe { self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)) };
@@ -429,7 +452,9 @@ impl Builder {
                 if let (Ok(q), false) = (&self.query, aimed.is_empty()) {
                     self.check = q.check(&self.device, &self.list, top.address, &aimed).ok();
                 }
-                self.top = Some(top);
+                if let Some(old) = self.top.replace(top) {
+                    self.retired.push(old.result);
+                }
                 self.pending.push(pending);
             }
             // The last top level may name results retired in this run.
@@ -457,7 +482,9 @@ impl Builder {
             self.lost += self.fetch.take().map_or(0, |f| f.of.len() as u64);
         }
         if !top_ok {
-            self.top = None;
+            if let Some(old) = self.top.take() {
+                self.retired.push(old.result);
+            }
             self.check = None;
         }
         Some((built, failed))

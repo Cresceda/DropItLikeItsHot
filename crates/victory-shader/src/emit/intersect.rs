@@ -76,6 +76,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            unorm,
             ..
         } = &inst.fields
         else {
@@ -100,6 +101,21 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg: dst, .. } = *data else {
             return Err("a ray-tracing node test's result");
         };
+        // (#127, `VICTORY_DXR_SPLICE`) A whole traversal spliced in (`unorm` clear, which the
+        // console's node test never has): one hardware ray query, below.
+        if !*unorm {
+            if !wide {
+                return Err("a spliced trace in the 32-bit form");
+            }
+            let guard = self.guard(b, i)?;
+            let mut f = Vec::with_capacity(10);
+            for &r in &regs[2..] {
+                let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
+                let v = self.i32_of(v)?;
+                f.push(self.as_float(v));
+            }
+            return self.bvh_spliced_trace(inst, dst, &f, guard);
+        }
         let site = (b, i);
         let nodes = self
             .x
@@ -268,6 +284,54 @@ impl<'a> Lower<'a> {
 
     /// (Fox T, `VICTORY_BVH_WALK=1`) This thread's node test counted in its dword of the
     /// [`crate::emit::SLOT_WALK`] buffer: 1 for a box node, 0x10000 for a triangle.
+    /// (#127, `VICTORY_DXR_SPLICE`) A traversal spliced into a title's program
+    /// ([`crate::native::dxr_splice`]): its node test, marked by `unorm` clear, stands for the
+    /// whole walk. `f`: the operands after the node pointer, as floats: the ray's extent (its
+    /// largest distance), origin, direction, then its smallest distance (where the inverse
+    /// direction's first dword was). One ray query against the host's top level (root SRV
+    /// [`SLOT_DXR_TLAS`](crate::emit::SLOT_DXR_TLAS)) that takes the first triangle hit (a
+    /// shadow's question); dword 0 of the result is 1 for a hit, 0 for none, the others 0.
+    fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
+        let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
+            return Err("a spliced trace's operands");
+        };
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let tlas = self.s.root_srv_handle(crate::emit::SLOT_DXR_TLAS);
+        let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
+        let c = self.cur;
+        // RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES.
+        let flags = self.s.m.i32(0x204);
+        let query = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let (none, mask) = (self.s.m.i32(0), self.s.m.i32(0xFF));
+        self.s.op(
+            c,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[query, tlas, none, mask, ox, oy, oz, tmin, dx, dy, dz, extent],
+        );
+        // A non-opaque instance's triangles come as candidates: they block too.
+        let (head, body, done) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::Br(head));
+        let more = self.s.op(head, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[query]);
+        self.s.m.terminate(head, Term::CondBr(more, body, done));
+        self.s.op(body, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+        self.s.m.terminate(body, Term::Br(head));
+        self.cur = done;
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query]);
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(done, pred::EQ, status, one);
+        let answer = self.s.m.select(done, hit, one, zero);
+        let results = self.end_guarded(gate, &[(answer, zero)]);
+        self.write(inst, Reg::V(dst), results[0], guard);
+        for k in 1..4u8 {
+            self.write(inst, Reg::V(dst + k), zero, guard);
+        }
+        Ok(())
+    }
+
     fn bvh_walk_count(&mut self, is_box: V, is_triangle: V) {
         let c = self.cur;
         let (entry, i32t) = (self.s.entry, self.s.t.i32);

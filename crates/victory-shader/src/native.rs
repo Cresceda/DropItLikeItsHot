@@ -182,6 +182,7 @@ impl NativeProgram {
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        dxr_splice(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -1250,5 +1251,117 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+}
+
+/// (#127) `VICTORY_DXR_SPLICE=1` (default off): the title's sun-shadow traversal is replaced by
+/// one hardware ray query against the host's top level (`emit::SLOT_DXR_TLAS`). Part of the
+/// translation: the shader cache keys on it.
+pub fn dxr_splice_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DXR_SPLICE").is_some_and(|v| v == "1"))
+}
+
+/// One traversal to splice: the program (its code's tag, `emit::code_tag`), the byte its
+/// loop's set-up starts at with the words found there (checked: another build of the program
+/// is left alone), and the words put there up to the loop's head.
+struct Splice {
+    tag: u64,
+    at: usize,
+    found: &'static [u32],
+    words: &'static [u32],
+}
+
+/// `CS_RaytraceShadows_Mixed_22f3acbc` (host hash 0873f80dd84a3c5c): its first traversal
+/// (the sun's ray against the top level its descriptor at table byte 0x80 names; code 0x62C up
+/// to the loop's head at 0x6D8). The words put there: the descriptor's load, the LDS stack's
+/// pointer v13 and the saved EXEC s9 that the code after the loop reads, then the node test
+/// with `unorm` clear (the spliced trace: extent v8, origin v4-v6, direction v9-v11, smallest
+/// distance v7 where the inverse direction's first dword goes), its hit into v15 (the loop's
+/// result: nonzero a hit, kind 1), a branch past the loop (0xDE0), no-ops to the head.
+/// Misses still walk the second top level the title's way (the loop at 0x1658).
+const SHADOWS_SUN: Splice = Splice {
+    tag: 0x0022_57ff_1290_96eb,
+    at: 0x62C,
+    found: &[0xF408_0005, 0xFA00_0080, 0xD765_000D, 0x0001_00C1, 0x7E48_02C1],
+    words: &[
+        0xF408_0005, 0xFA00_0080, // s_load_dwordx4 s[0:3], s[10:11], 0x80
+        0xD765_000D, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v13, -1, 0
+        0x341A_1A82, // v_lshlrev_b32 v13, 2, v13
+        0xBE89_037E, // s_mov_b32 s9, exec_lo
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        // image_bvh64_intersect_ray v[39:42], [v39, v40, v8, v4, v5, v6, v9, v10, v11, v7,
+        // v10, v11], s[0:3] (unorm clear: the spliced trace)
+        0xF19C_8F07, 0x0000_2727, 0x0504_0828, 0x0B0A_0906, 0x000B_0A07,
+        0x7E1E_0327, // v_mov_b32 v15, v39
+        0xBF82_01DF, // s_branch 0xDE0
+    ],
+};
+
+/// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
+fn dxr_splice(code: &mut [u8]) {
+    if !dxr_splice_on() {
+        return;
+    }
+    let tag = crate::emit::code_tag(code);
+    for s in [&SHADOWS_SUN] {
+        if s.tag != tag {
+            continue;
+        }
+        let word = |code: &[u8], k: usize| code.get(s.at + 4 * k..s.at + 4 * k + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if s.found.iter().enumerate().any(|(k, &w)| word(code, k) != Some(w)) {
+            continue;
+        }
+        // The branch's offset is from the word after it: its own place is fixed by the list.
+        for (k, &w) in s.words.iter().enumerate() {
+            code[s.at + 4 * k..s.at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        // No-ops up to the loop's head (0x6D8), which nothing reaches now.
+        let mut at = s.at + 4 * s.words.len();
+        while at < 0x6D8 {
+            code[at..at + 4].copy_from_slice(&0xBF80_0000u32.to_le_bytes());
+            at += 4;
+        }
+    }
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::*;
+
+    #[test]
+    fn the_sun_splice_branches_past_the_loop() {
+        // The branch's place: its offset counts words from the one after it.
+        let branch = SHADOWS_SUN.at + 4 * (SHADOWS_SUN.words.len() - 1);
+        let target = branch + 4 + 4 * (SHADOWS_SUN.words[SHADOWS_SUN.words.len() - 1] & 0xFFFF) as usize;
+        assert_eq!(target, 0xDE0);
+        assert!(SHADOWS_SUN.at + 4 * SHADOWS_SUN.words.len() <= 0x6D8);
+    }
+
+    #[test]
+    fn the_spliced_node_test_decodes_with_unorm_clear() {
+        let words = &SHADOWS_SUN.words[7..12];
+        // (Then s_endpgm: the decoder reads to a program's end.)
+        let bytes: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(insts[0].name(), Some("image_bvh64_intersect_ray"));
+        let crate::gfx10::Fields::Image { unorm, addr, .. } = insts[0].fields(false) else { panic!() };
+        assert!(!unorm);
+        let regs: Vec<u8> = addr
+            .iter()
+            .flat_map(|a| match *a {
+                crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(regs, [39, 40, 8, 4, 5, 6, 9, 10, 11, 7, 10, 11]);
+    }
+
+    #[test]
+    fn other_programs_are_left_alone() {
+        let mut code = vec![0u8; 0x800];
+        let before = code.clone();
+        dxr_splice(&mut code);
+        assert_eq!(code, before);
     }
 }

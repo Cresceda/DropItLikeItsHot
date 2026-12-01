@@ -214,6 +214,15 @@ fn builder_near(address: u64) -> String {
     })
 }
 
+/// (#127, `VICTORY_DXR_SPLICE`) Since the last line: binds of a spliced program (its top level
+/// published, none yet).
+static SPLICED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A spliced program bound, with a published top level or none.
+pub(crate) fn spliced_bind(published: bool) {
+    SPLICED[usize::from(!published)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// (#127) The first dispatches of the builder's top-level steps, said (up to four of each):
 /// constants, views (those in an upload block marked "upload": an instance block, with the
 /// descriptions the block holds from there to its end), groups.
@@ -671,6 +680,14 @@ impl Mirror {
             counts[0],
             counts[1]
         );
+        let take = |i: usize| SPLICED[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+        let (with, without) = (take(0), take(1));
+        if with + without > 0 {
+            tracing::info!(
+                "dxr: spliced traversals since the last line: {with} binds with the host's top level ({:#x}), {without} before                  one was ready (VICTORY_DXR_SPLICE=1)",
+                crate::dxr_build::published()
+            );
+        }
         let [at_once, asked, later] = std::mem::take(&mut self.compacted_counts);
         tracing::info!(
             "dxr: compacted bottom levels since the last line: {at_once} given their source's triangles at once, {asked}              sources asked for, {later} given them once the source listed; {} waiting (VICTORY_DXR=1)",

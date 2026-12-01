@@ -738,3 +738,14 @@ fn page_reuse_off_translates_as_before() {
     crate::emit::TEST_BVH_PAGE_REUSE.set(was);
     assert_ne!(off, on, "the switch changes nothing");
 }
+
+#[test]
+fn a_spliced_trace_lowers_to_one_ray_query_and_validates() {
+    // (#127, `VICTORY_DXR_SPLICE`) The node test with `unorm` clear: the whole traversal as one
+    // hardware ray query against the host's top level, not a node read.
+    let mut words = program(true, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    words[at] = 0xF19C_8F07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}

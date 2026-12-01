@@ -2678,7 +2678,7 @@ impl State {
     /// for the indirect light, or are the structure builder's; nor when the
     /// host list does not hold this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
-        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+        use victory_shader::emit::{SLOT_DXR_TLAS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
             return None;
         }
@@ -2693,7 +2693,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let h = &t.host;
-            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES)
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS)
                 || h.root_uavs.contains(&SLOT_WALK)
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
@@ -2947,6 +2947,24 @@ impl State {
             let step = LayerStep::begin(list, "root views (buffers brought up to date)");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    // (#127, `VICTORY_DXR_SPLICE`) Ours: the host's last finished top level, for a
+                    // spliced traversal's ray query (0 before the first: every ray misses).
+                    if srv && slot == victory_shader::emit::SLOT_DXR_TLAS {
+                        let at = crate::dxr_build::published();
+                        crate::dxr::spliced_bind(at != 0);
+                        if !self.same_root(compute, param, GivenRoot::View(1, at)) {
+                            // SAFETY: an open list; the top level outlives the title's frames in
+                            // flight (the builder's grace).
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, at);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, at);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {

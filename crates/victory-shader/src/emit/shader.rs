@@ -121,6 +121,11 @@ pub const USER_BVH_EMPTY: u32 = 0x108;
 /// infinities exported to float colour targets. Counted where they are made,
 /// before any guard.
 pub const SLOT_NAN: u8 = 250;
+/// (#127, `VICTORY_DXR_SPLICE=1`) The root SRV `t<SLOT_DXR_TLAS>` in [`ROOT_CBV_SPACE`]: the
+/// host's top-level acceleration structure (a `RaytracingAccelerationStructure`) mirroring the
+/// title's, which a spliced traversal ([`crate::native::dxr_splice`]) traces with one hardware
+/// ray query. Address 0 when the host has none: every ray misses.
+pub const SLOT_DXR_TLAS: u8 = 249;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
@@ -147,6 +152,8 @@ pub(crate) mod flags {
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
+    /// Ray queries (`SFI0` raytracing tier 1.1).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
@@ -421,8 +428,14 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11, 0);
-        self.flags |= flags::RAW_BUFFERS;
+        // (#127) Ours, the host's top level: an acceleration structure (kind 16), not a raw buffer.
+        let h = if slot == SLOT_DXR_TLAS {
+            self.flags |= flags::RAYTRACING_1_1;
+            self.annotate(block, h, 16, 0)
+        } else {
+            self.flags |= flags::RAW_BUFFERS;
+            self.annotate(block, h, 11, 0)
+        };
         self.root_srvs.push((slot, h));
         h
     }
@@ -685,6 +698,17 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // (#127) The host's top level: an acceleration structure (kind 16, its
+                    // extended properties as DXC writes them: element type 4).
+                    let tlas = slot == SLOT_DXR_TLAS;
+                    let (u, kind, extra) = if tlas {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let props = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(props)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -692,16 +716,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, kind)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: kind,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -949,6 +973,9 @@ impl Shader {
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
+        }
+        if self.flags & flags::RAYTRACING_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::SAMPLER_HEAP != 0 {
             features |= 0x400_0000;
