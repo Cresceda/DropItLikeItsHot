@@ -1419,13 +1419,127 @@ const PROBES_FIRST: Splice = Splice {
     past: 0x147C,
 };
 
+/// (#127) The screen probes' second and third walks (same program as [`PROBES_FIRST`]): the
+/// near field over the top level at table + 0x60 from the probe ray's start; where it misses, to
+/// the edge of a sphere of radius s34 about the origin (where s34 > 0) and the far field over
+/// the main top level (s20 s21) for what is left of the ray; then what the title's code after
+/// both (to 0x2EF0) leaves: v15 v17 (near field: bit-9 material, transparent identity), v18 v19
+/// v20-v27 v29 v39 (hit: object part, instance index, barycentrics, far flag, primitive, distance
+/// from the probe, front face, hit, 0x800 material + 1; 0x1000 flag; object index). Its walk
+/// budget (s32) is never spent: a hardware trace has none.
+const PROBES_NEAR: Splice = Splice {
+    tag: 0xead3_8add_9ea8_5e08,
+    at: 0x1620,
+    found: &[0xF408_060E, 0xFA00_0060, 0x7E24_030A],
+    words: &[
+        // The near field's top level (the title's own load) and the material table's words 0, 1
+        0xF408_060E, 0xFA00_0060, // s_load_dwordx4 s[24:27], s[28:29], 0x60
+        0xF404_0582, 0xFA00_0260, // s_load_dwordx2 s[22:23], s[4:5], 0x260
+        0x7E24_030A, // v_mov_b32 v18, v10 (the origin, 1e-4 along the ray)
+        0x7E26_030C, // v_mov_b32 v19, v12
+        0x7E28_030D, // v_mov_b32 v20, v13
+        0x5624_0EFF, 0x38D1_B717, // v_fmac_f32 v18, 0x38d1b717, v7 (1e-4)
+        0x5626_10FF, 0x38D1_B717, // v_fmac_f32 v19, 0x38d1b717, v8
+        0x5628_12FF, 0x38D1_B717, // v_fmac_f32 v20, 0x38d1b717, v9
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E50_0216, // v_mov_b32 v40, s22 (the table)
+        0x7E52_0217, // v_mov_b32 v41, s23
+        0x7E54_031C, // v_mov_b32 v42, v28 (the extent: the probe ray's length)
+        0x7E56_0280, // v_mov_b32 v43, 0
+        0x7E70_0218, // v_mov_b32 v56, s24 (the top level's base words, as data)
+        0x7E72_0219, // v_mov_b32 v57, s25
+        // s[24:27] as the walk makes its node tests' descriptor (numbers)
+        0xBE98_0380, // s_mov_b32 s24, 0
+        0xBE99_0B81, // s_brev_b32 s25, 1
+        0xBE9A_03C1, // s_mov_b32 s26, -1
+        0xBE9B_03FF, 0x8900_03FF, // s_mov_b32 s27, 0x890003ff
+        // mode 6 (near walk) v[44:47], 4 v[48:51], 5 v[52:55], 4+glc v[58:61];
+        // [v40, v41, v42, v18, v19, v20, v7, v8, v9, v43, v56, v57], s[24:27]
+        0xF19C_8F37, 0x0006_2C28, 0x1312_2A29, 0x0908_0714, 0x0039_382B, // image_bvh64_intersect_ray v[44:47] (mode 6)
+        0xF19C_8F27, 0x0006_3028, 0x1312_2A29, 0x0908_0714, 0x0039_382B, // image_bvh64_intersect_ray v[48:51] (mode 4)
+        0xF19C_8F2F, 0x0006_3428, 0x1312_2A29, 0x0908_0714, 0x0039_382B, // image_bvh64_intersect_ray v[52:55] (mode 5)
+        0xF19C_AF27, 0x0006_3A28, 0x1312_2A29, 0x0908_0714, 0x0039_382B, // image_bvh64_intersect_ray v[58:61] (mode 4 glc)
+        0x7C02_5B36, // v_cmp_lt_f32 vcc, v54, v45 (the nearest transparent before the hit)
+        0x0222_7A80, // v_cndmask_b32 v17, 0, v61 (its identity)
+        0x7C06_5B34, // v_cmp_le_f32 vcc, v52, v45 (the nearest bit-9 at or before the hit)
+        0x021E_6A9F, // v_cndmask_b32 v15, 31, v53
+        0x7E4C_0280, // v_mov_b32 v38, 0 (the far field's start along the ray)
+        0x7E4A_0280, // v_mov_b32 v37, 0 (the far-field flag)
+        // Lanes the near field missed: to the sphere's edge (radius s34)
+        0x7D84_5880, // v_cmp_eq_u32 vcc, 0, v44
+        0xBEA9_3C6A, // s_and_saveexec_b32 s41, vcc
+        0x0E4E_2713, // v_mul_legacy_f32 v39, v19, v19
+        0x0E3A_1113, // v_mul_legacy_f32 v29, v19, v8
+        0x564E_2512, // v_fmac_f32 v39, v18, v18
+        0x563A_0F12, // v_fmac_f32 v29, v18, v7
+        0x564E_2914, // v_fmac_f32 v39, v20, v20
+        0x563A_1314, // v_fmac_f32 v29, v20, v9
+        0xD54B_001A, 0x849C_4422, // v_fma_f32 v26, s34, s34, -v39
+        0x5634_3B1D, // v_fmac_f32 v26, v29, v29
+        0x7E34_671A, // v_sqrt_f32 v26, v26
+        0x084C_3B1A, // v_sub_f32 v38, v26, v29
+        0xD404_006A, 0x0001_0022, // v_cmp_gt_f32 vcc, s34, 0 (a sphere)
+        0x024C_4C80, // v_cndmask_b32 v38, 0, v38
+        0x087C_4D1C, // v_sub_f32 v62, v28, v38 (what is left of the ray)
+        0x7C02_7C80, // v_cmp_lt_f32 vcc, 0, v62
+        0xBEAA_3C6A, // s_and_saveexec_b32 s42, vcc
+        // The far field over the main top level (s20 s21) from there
+        0x7E42_0312, // v_mov_b32 v33, v18
+        0x7E44_0313, // v_mov_b32 v34, v19
+        0x7E46_0314, // v_mov_b32 v35, v20
+        0x5642_0F26, // v_fmac_f32 v33, v38, v7
+        0x5644_1126, // v_fmac_f32 v34, v38, v8
+        0x5646_1326, // v_fmac_f32 v35, v38, v9
+        0x7E70_0214, // v_mov_b32 v56, s20
+        0x7E72_0215, // v_mov_b32 v57, s21
+        0x7E4A_0281, // v_mov_b32 v37, 1
+        // mode 7 (far walk) v[44:47], 4 v[48:51], 5 v[52:55], 4+glc v[28:31];
+        // [v40, v41, v62, v33, v34, v35, v7, v8, v9, v43, v56, v57], s[24:27]
+        0xF19C_8F3F, 0x0006_2C28, 0x2221_3E29, 0x0908_0723, 0x0039_382B, // image_bvh64_intersect_ray v[44:47] (mode 7)
+        0xF19C_8F27, 0x0006_3028, 0x2221_3E29, 0x0908_0723, 0x0039_382B, // image_bvh64_intersect_ray v[48:51] (mode 4)
+        0xF19C_8F2F, 0x0006_3428, 0x2221_3E29, 0x0908_0723, 0x0039_382B, // image_bvh64_intersect_ray v[52:55] (mode 5)
+        0xF19C_AF27, 0x0006_1C28, 0x2221_3E29, 0x0908_0723, 0x0039_382B, // image_bvh64_intersect_ray v[28:31] (mode 4 glc)
+        // Its kept distances after the near field's (the title keeps them across both)
+        0x1E74_393A, // v_min_f32 v58, v58, v28
+        0x7C02_771D, // v_cmp_lt_f32 vcc, v29, v59
+        0x0276_3B3B, // v_cndmask_b32 v59, v59, v29
+        0x0278_3D3C, // v_cndmask_b32 v60, v60, v30
+        0xBEFE_0329, // s_mov_b32 exec_lo, s41
+        // What the title's code after both leaves
+        0x7C06_5B3A, // v_cmp_le_f32 vcc, v58, v45 (the nearest 0x1000 at or before the hit)
+        0xD501_001D, 0x01A9_0280, // v_cndmask_b32 v29, 0, 1, vcc
+        0x7C06_5B3B, // v_cmp_le_f32 vcc, v59, v45 (the nearest 0x800 at or before the hit)
+        0x0236_7880, // v_cndmask_b32 v27, 0, v60 (its material + 1)
+        0x063C_4CFF, 0x38D1_B717, // v_add_f32 v30, 0x38d1b717, v38
+        0x063C_5B1E, // v_add_f32 v30, v30, v45 (the hit's distance from the probe)
+        0x365E_5EFF, 0x0000_FFFF, // v_and_b32 v47, 0xffff, v47
+        0x7D84_66FF, 0x0000_00FE, // v_cmp_eq_u32 vcc, 0xfe, v51 (front face)
+        0xD501_0018, 0x01A9_0280, // v_cndmask_b32 v24, 0, 1, vcc
+        0x7D8A_5880, // v_cmp_ne_u32 vcc, 0, v44 (a hit)
+        0x024E_5CC1, // v_cndmask_b32 v39, -1, v46
+        0x0224_6EC1, // v_cndmask_b32 v18, -1, v55
+        0x0226_5EC1, // v_cndmask_b32 v19, -1, v47
+        0x022C_60C1, // v_cndmask_b32 v22, -1, v48
+        0x022E_3CF3, // v_cndmask_b32 v23, -1.0, v30
+        0x0232_6280, // v_cndmask_b32 v25, 0, v49
+        0x0228_6480, // v_cndmask_b32 v20, 0, v50
+        0x022A_4A80, // v_cndmask_b32 v21, 0, v37
+        0x0230_3080, // v_cndmask_b32 v24, 0, v24
+        0x0236_3680, // v_cndmask_b32 v27, 0, v27
+        0x7E34_032C, // v_mov_b32 v26, v44
+        0xBF82_05B1, // s_branch 0x2ef0
+    ],
+    head: 0x2EF0,
+    past: 0x2EF0,
+};
+
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
 fn dxr_splice(code: &mut [u8]) {
     if !dxr_splice_on() {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR] {
         if s.tag != tag {
             continue;
         }
@@ -1458,7 +1572,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -1466,6 +1580,50 @@ mod splice_tests {
             assert_eq!(branch + 4 + 4 * (last & 0xFFFF) as usize, s.past);
             assert!(s.at + 4 * s.words.len() <= s.head);
         }
+    }
+
+    #[test]
+    fn the_near_and_far_splice_decodes_as_meant() {
+        let s = &PROBES_NEAR;
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(insts.iter().map(|i| 4 * i.words.len()).sum::<usize>(), bytes.len(), "every word decodes");
+        // -1.0 (inline 0xF3) only as the hit distance's default; -1 (0xC1) everywhere else.
+        let floats: Vec<String> = insts.iter().map(|i| i.text(false)).filter(|t| t.contains("-1.0")).collect();
+        assert_eq!(floats, ["v_cndmask_b32 v23, -1.0, v30, vcc_lo"]);
+        let mut walks = Vec::new();
+        for i in &insts {
+            if let crate::gfx10::Fields::Image { unorm, dim, addr, cache, .. } = i.fields(false) {
+                assert!(!unorm);
+                let regs: Vec<u8> = addr
+                    .iter()
+                    .flat_map(|a| match *a {
+                        crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                walks.push((dim, cache.glc, regs));
+            }
+        }
+        let near = vec![40, 41, 42, 18, 19, 20, 7, 8, 9, 43, 56, 57];
+        let far = vec![40, 41, 62, 33, 34, 35, 7, 8, 9, 43, 56, 57];
+        assert_eq!(
+            walks,
+            [
+                (6, false, near.clone()),
+                (4, false, near.clone()),
+                (5, false, near.clone()),
+                (4, true, near),
+                (7, false, far.clone()),
+                (4, false, far.clone()),
+                (5, false, far.clone()),
+                (4, true, far),
+            ]
+        );
+        let names: Vec<_> = insts.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert!(!names.contains(&"?"), "{names:?}");
+        assert_eq!(names.iter().filter(|n| **n == "s_and_saveexec_b32").count(), 2);
     }
 
     #[test]

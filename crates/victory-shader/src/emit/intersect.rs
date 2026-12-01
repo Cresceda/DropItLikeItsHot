@@ -428,8 +428,8 @@ impl<'a> Lower<'a> {
     /// after it: primitive index, barycentrics, hit kind (0xFE front, 0xFF back); with `glc`:
     /// nearest 0x1000 distance, nearest 0x800 distance, its material + 1, the transparent
     /// identity. Mode 5: nearest bit-9 distance, its material (31 for none), nearest transparent
-    /// distance, the hit triangle's node word at byte 48 shifted down 8. Distances kept are the
-    /// extent for none, the others 0.
+    /// distance, the hit triangle's node word at byte 48 shifted down 8. A distance kept is the
+    /// extent for none after mode 3, 10000 after modes 6 and 7; the others 0.
     // shortcut: the instance's opacity override bits (the title's walk reads them beside the
     // triangle's bit 0) are not known to the host's top level: the triangle's bit decides.
     #[allow(clippy::too_many_arguments)]
@@ -456,6 +456,10 @@ impl<'a> Lower<'a> {
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let extent_bits = self.as_int(extent);
         let (none_material, none_kind) = (k(self, 31), k(self, 0));
+        // A kept distance with none: the extent in the first walk, 10000 in the near and far ones
+        // (what the title starts them at: the far walk's are kept with the near one's after it).
+        let none_far = if mode == 3 { extent } else { self.s.m.f32(0x461C_4000) };
+        let none_far_bits = self.as_int(none_far);
         let guard = self.spliced_ready(guard);
         let gate = self.begin_guarded(guard);
         let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
@@ -601,11 +605,11 @@ impl<'a> Lower<'a> {
         self.s.op(committing, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
         self.s.m.terminate(committing, Term::Br(latch));
         self.s.m.terminate(latch, Term::Br(head));
-        self.s.m.set_phi(near, vec![(extent, c), (near2, latch)]);
+        self.s.m.set_phi(near, vec![(none_far, c), (near2, latch)]);
         self.s.m.set_phi(material, vec![(none_material, c), (material2, latch)]);
-        self.s.m.set_phi(clear, vec![(extent, c), (clear2, latch)]);
-        self.s.m.set_phi(k1000, vec![(extent, c), (k1000_2, latch)]);
-        self.s.m.set_phi(k800, vec![(extent, c), (k800_2, latch)]);
+        self.s.m.set_phi(clear, vec![(none_far, c), (clear2, latch)]);
+        self.s.m.set_phi(k1000, vec![(none_far, c), (k1000_2, latch)]);
+        self.s.m.set_phi(k800, vec![(none_far, c), (k800_2, latch)]);
         self.s.m.set_phi(k800_mat, vec![(zero, c), (k800_mat2, latch)]);
         self.s.m.set_phi(packed, vec![(zero, c), (packed2, latch)]);
         self.cur = done;
@@ -671,12 +675,12 @@ impl<'a> Lower<'a> {
             zero,
             zero,
             none_kind,
-            extent_bits,
+            none_far_bits,
             none_material,
-            extent_bits,
+            none_far_bits,
             zero,
-            extent_bits,
-            extent_bits,
+            none_far_bits,
+            none_far_bits,
             zero,
             zero,
         ];
