@@ -471,15 +471,71 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    let big_room = card_big_room();
+    let most_here = if big_room > 0 && size >= BIG_COPY { most + big_room } else { most };
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most_here {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        // Said (this refusal was silent): it is what kept UranusT's upscaler network in the
+        // PC's memory. The first 64, then every 32nd.
+        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 64 || n.is_multiple_of(32) {
+            tracing::info!(
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB (big copies' room {} MB, \
+                 VICTORY_CARD_BIG_ROOM); {} buffers turned down so far, frame {}",
+                size >> 10,
+                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                most_here >> 20,
+                big_room >> 20,
+                n,
+                crate::frame::current()
+            );
+        }
         return None;
+    }
+    if most_here > most && CARD_BYTES[0].load(Ordering::Relaxed) > most {
+        tracing::info!(
+            "card copy of a big title buffer made past the copies' cap (VICTORY_CARD_BIG_ROOM): {} MB, copies now {} MB of {} MB \
+             + {} MB for big ones, frame {}",
+            size >> 20,
+            CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+            most >> 20,
+            big_room >> 20,
+            crate::frame::current()
+        );
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Title buffers of this size or more may use [`card_big_room`].
+const BIG_COPY: u64 = 16 << 20;
+
+/// (`VICTORY_CARD_BIG_ROOM=<MB>`, `1`: 256; default 0, off. After UranusT's
+/// `URANUST_CARD_BIG_ROOM`, GPL-3.0, on by default there since its 0.5.0) Bytes of card copies
+/// past [`card_limits`]' cap that only title buffers of 16 MiB or more may take.
+///
+/// Copies are made first come, first served. With small copies allowed
+/// (`VICTORY_CARD_BUFFERS_MIN_KB=64`) UranusT's world load made 891 copies that took the
+/// 512 MB cap (our default on cards of 12 GB or less) before the upscaler's buffers were made,
+/// and its 24 MB network stayed in the PC's memory: three convolutions read it over the bus,
+/// 31-41 ms each against 0.2-0.9 ms in the card's memory (RTX 3060). A copy made through this
+/// room is an ordinary card copy, and the budget rule above (four fifths of the card) holds.
+fn card_big_room() -> u64 {
+    static ROOM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let mb = match std::env::var("VICTORY_CARD_BIG_ROOM").ok().as_deref().map(str::trim) {
+            None | Some("" | "0") => 0,
+            Some("1") => 256,
+            Some(s) => s.parse::<u64>().unwrap_or(0).min(4096),
+        };
+        if mb > 0 {
+            tracing::info!(big_room_mb = mb, least_mb = BIG_COPY >> 20, "room for big card copies past the cap (VICTORY_CARD_BIG_ROOM)");
+        }
+        mb << 20
+    })
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
