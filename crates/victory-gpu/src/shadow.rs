@@ -4529,7 +4529,8 @@ impl Shadow {
         same
     }
 
-    /// (Diagnostics, `VICTORY_CLEAN_STAMP=verify`) Every 8th stamped answer: whether the copy's
+    /// (Diagnostics, `VICTORY_CLEAN_STAMP=verify`) Every stamped answer the look disagreed with,
+    /// and every 8th of the others: whether the copy's
     /// CPU side holds what title memory holds over `[from, to)` (its first 256 KiB), counted by
     /// whether the look agreed (`look`). A stamp is sound if it finds bytes that differ no more
     /// often where the look disagreed than where it agreed: a look can say "ask" for want of a
@@ -4537,7 +4538,8 @@ impl Shadow {
     #[cfg(feature = "diagnostics")]
     fn stamp_bytes_check(&self, from: usize, to: usize, look: bool) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8) || self.data.is_null() || !crate::safecopy::on() {
+        // (Every answer the look disagreed with; every 8th of the others.)
+        if (look && !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8)) || self.data.is_null() || !crate::safecopy::on() {
             return;
         }
         let start = self.start as usize;
