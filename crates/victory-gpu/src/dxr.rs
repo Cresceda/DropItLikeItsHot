@@ -143,22 +143,32 @@ pub(crate) fn traces(code: &[u8]) -> bool {
 
 /// (#127) The root view addresses the builder's rehydration dispatches named (LeafRehydration,
 /// DecompressHeader), with the frame of the last; and since the last line: dispatches of each.
-static REHYDRATED: Mutex<Option<(HashMap<u64, u64>, [u64; 2])>> = Mutex::new(None);
+static REHYDRATED: Mutex<Option<(std::collections::BTreeMap<u64, u64>, [u64; 2])>> = Mutex::new(None);
 
 /// A rehydration dispatch (`leaf`: LeafRehydration, else DecompressHeader) with root `views`.
 pub(crate) fn rehydrated(leaf: bool, views: &[u64]) {
     let frame = crate::frame::current();
     let mut r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
-    let (map, counts) = r.get_or_insert_with(|| (HashMap::new(), [0, 0]));
+    let (map, counts) = r.get_or_insert_with(|| (std::collections::BTreeMap::new(), [0, 0]));
     counts[usize::from(!leaf)] += 1;
     for &v in views {
         map.insert(v, frame);
     }
 }
 
-/// The frame a rehydration last named `address` as a root view, if any did.
-fn rehydrated_at(address: u64) -> Option<u64> {
-    REHYDRATED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(m, _)| m.get(&address).copied())
+/// The nearest root view a rehydration named at or below `address`, within 256 MiB (a view
+/// may be the start of a buffer holding many bottom levels): its address and frame.
+fn rehydrated_at(address: u64) -> Option<(u64, u64)> {
+    let r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
+    let (m, _) = r.as_ref()?;
+    m.range(..=address).next_back().filter(|(v, _)| address - **v < 256 << 20).map(|(v, f)| (*v, *f))
+}
+
+/// The nearest view a rehydration named above `address` (its distance), for the line.
+fn rehydrated_above(address: u64) -> Option<u64> {
+    let r = REHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
+    let (m, _) = r.as_ref()?;
+    m.range(address + 1..).next().map(|(v, _)| v - address)
 }
 
 /// Dispatches of trace programs since the last line, by program.
@@ -582,10 +592,22 @@ impl Mirror {
                     self.card_unreadable += 1;
                     let why = unlisted_why(address, &mut |a| words(&bytes, a.wrapping_sub(address)));
                     self.card_why[why] += 1;
-                    if let Some(at) = rehydrated_at(address) {
+                    if let Some((view, at)) = rehydrated_at(address) {
                         self.rehydrated_unread[0] += 1;
                         // (The copy was asked for at least a line ago: within 2 frames is "after".)
                         self.rehydrated_unread[if at + 2 < crate::frame::current() { 1 } else { 2 }] += 1;
+                        if self.dumps.iter().filter(|d| d.starts_with("inside")).count() < 4 {
+                            self.dumps.push(format!(
+                                "inside {address:#x}: {} bytes past a rehydration's view {view:#x} (frame {at}, now {})",
+                                address - view,
+                                crate::frame::current()
+                            ));
+                        }
+                    } else if self.dumps.iter().filter(|d| d.starts_with("outside")).count() < 4 {
+                        self.dumps.push(format!(
+                            "outside {address:#x}: no rehydration view within 256 MiB below; nearest above {}",
+                            rehydrated_above(address).map_or("none".to_owned(), |d| format!("{d} bytes on"))
+                        ));
                     }
                     if why == 1
                         && let Some(h) = words(&bytes, 0)
