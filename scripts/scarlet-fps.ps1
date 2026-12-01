@@ -166,13 +166,8 @@ $set = [ordered]@{
     # shade outdoors and a black patch on the cell wall in 3 of 7 runs - and with renderer port #1 off it is not
     # needed for speed (64 KiB, port off: 36.6-37.6 fps, no patch in 5 of 5 runs).
     VICTORY_CARD_BUFFERS_MIN_KB  = '64'
-    # With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or less) before
-    # the upscaler's 24 MB network is made, which then runs from PC memory (UranusT: 31-41 ms a pass on an RTX 3060
-    # against 0.2-0.9). 256 MB past the cap for buffers of 16 MiB or more; the budget rule still holds.
-    VICTORY_CARD_BIG_ROOM        = '256'
-    # One 128 MiB send buffer made at the first send (boot), so bursts in the world reuse it instead of making an
-    # upload buffer on the submitting thread (vesper: an 863 ms stall became 2 ms).
-    VICTORY_SEND_WARM_MB         = '128'
+    # (VICTORY_CARD_BIG_ROOM is set on cards under 12 GB only, below. VICTORY_SEND_WARM_MB stays off: with both on
+    # an RTX 5080 ran the open world at 23.0-25.7 fps against 26.1-28.0 with both off, runs W1 and W2.)
     # Windows of title memory cut on a 1 MiB grid instead of 4 MiB, longer tails taking over shorter ones, and
     # windows wholly inside a live one let go: RTX 5080, Series X native 1440p, cell: windows 3,548 -> 2,906 MB,
     # card memory in use 12,050 -> 11,427 MB, 35.3-36.7 fps (32.1-35.9 with 4 MiB).
@@ -251,6 +246,10 @@ if ($cardMB -ge 12000) { $set.VICTORY_WINDOWS_BAR_MB = '4096' }
 # The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on Series S
 # (VIctory-NVIDIA docs/windows-memory.md): on cards under 12 GB 768 MB, the rest to textures.
 if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768' }
+# With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or less) before the
+# upscaler's 24 MB network is made, which then runs from PC memory (UranusT: 31-41 ms a pass on an RTX 3060 against
+# 0.2-0.9). 256 MB past the cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.VICTORY_CARD_BIG_ROOM = '256' }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
     # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
