@@ -323,6 +323,9 @@ pub(crate) struct Mirror {
     /// card with [`BACK`] bytes before them; the starts of those copies asked for.
     probes: Vec<(u64, Option<u64>)>,
     probe_starts: std::collections::HashSet<u64>,
+    /// (#127) Of the last top level's instances: a ray can see them (mask set), of those with a
+    /// sample triangle, of those with a built bottom level; and the rays aimed (`aim`).
+    aim_from: [u64; 4],
 }
 
 /// The triangles of the bottom level at `address`, if `read` (the first 28
@@ -455,6 +458,11 @@ impl Mirror {
                 self.versions.iter().map(|(v, n)| format!("{v:#010x} x{n}")).collect::<Vec<_>>().join(", ")
             },
         );
+        let [seen, sampled, ready, aimed] = self.aim_from;
+        tracing::info!(
+            "dxr: self-check aim: of the last top level's {} instances {seen} visible to rays (mask set), {sampled} of those with a              sample triangle, {ready} of those built; {aimed} rays aimed (VICTORY_DXR=1)",
+            self.top_from.0
+        );
         tracing::info!("dxr: trace dispatches per frame: {} (VICTORY_DXR=1)", dispatches(frames));
         (self.tops, self.instances, self.named, self.new) = (0, 0, 0, 0);
         (self.listed, self.triangles, self.skipped, self.truncated, self.unreadable, self.micros) = (0, 0, 0, 0, 0, 0);
@@ -568,6 +576,10 @@ impl Mirror {
         if !self.last.is_empty() {
             let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
             self.top_from = (self.last.len() as u64, with as u64);
+            let seen: Vec<&Instance> = self.last.iter().filter(|i| i.mask != 0).collect();
+            let sampled: Vec<&&Instance> = seen.iter().filter(|i| self.samples.contains_key(&i.bottom)).collect();
+            let ready = sampled.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
+            self.aim_from = [seen.len() as u64, sampled.len() as u64, ready as u64, rays.len() as u64];
         }
         if let Some((built, failed)) = builder.build(ready, &self.last, &rays, fetch) {
             self.last.clear();
