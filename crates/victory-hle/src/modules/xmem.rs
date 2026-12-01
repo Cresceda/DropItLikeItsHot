@@ -220,6 +220,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if base.is_null() && !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         victory_gpu::tiled::reserved(at as usize, size);
     }
+    // (VICTORY_TILED_VIEWS, ported from neptune-fps) A placeholder for physical-page views: a
+    // stretch of the tiled image too.
+    if base.is_null() && !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        victory_gpu::tiled::view_reserved(at as usize, size);
+    }
     if lazy && !at.is_null() {
         victory_gpu::lazy::reserve(at as usize, size, protect);
     }

@@ -168,7 +168,11 @@ mod at {
     pub const UP_US: usize = 22;
     pub const CARD_CHUNKS: usize = 23;
     pub const OVERFLOWS: usize = 24;
-    // 25-28: the source's view-memory counters (`VICTORY_TILED_VIEWS`, not ported)
+    // (VICTORY_TILED_VIEWS, ported from neptune-fps) view-memory uses placed, and refused:
+    // a page not mapped, a page shown at too many addresses
+    pub const VIEW_PLACED: usize = 25;
+    pub const VIEW_UNMAPPED: usize = 26;
+    pub const VIEW_ALIASED: usize = 27;
     pub const LAND_LOCK_US: usize = 29;
     pub const LAND_TAKE_US: usize = 30;
     pub const WRITE_US: usize = 31;
@@ -185,19 +189,62 @@ fn add(i: usize, n: u64) {
 // ---------------------------------------------------------------------------------------------
 // Reservations (known before the device exists).
 
-/// `XMemVirtualAlloc` reservations with write watching: base → bytes (64 KiB multiple).
-static RESERVED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// `XMemVirtualAlloc` reservations with write watching: base → (bytes (64 KiB multiple),
+/// whether it is a placeholder for physical-page views (`VICTORY_TILED_VIEWS`)).
+static RESERVED: Mutex<BTreeMap<usize, (usize, bool)>> = Mutex::new(BTreeMap::new());
+
+/// (Ported from clankenjoyer/neptune-fps, GPL-3.0-or-later) Whether page-pool view memory
+/// (the title's physical pages, shown through placeholders) is on the image too
+/// (`VICTORY_TILED_VIEWS`): 0 (default) no; 1, pages the title shows at one address only;
+/// 2, also pages it shows at several (those are hashed whole at every submission that uses
+/// them, and a merge into one tells the others). View memory is not write-watched: its
+/// writes are known from the guards, as for its host copies.
+fn views_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_u64("VICTORY_TILED_VIEWS", 0).min(2) as u8)
+}
+
+/// 64 KiB pages of title view memory that are (or were) shown at more than one address,
+/// by address.
+static ALIASED: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// The runtime reserved `[base, base + len)` for physical-page views (a placeholder,
+/// `victory-hle` xmem `XMemVirtualAlloc`).
+pub fn view_reserved(base: usize, len: usize) {
+    if on() && views_mode() > 0 {
+        reserve(base, len, true);
+    }
+}
+
+/// The 64 KiB pages at `addresses` show one physical page.
+pub(crate) fn view_aliased(addresses: &[usize]) {
+    if !on() || views_mode() == 0 {
+        return;
+    }
+    let mut a = ALIASED.lock().unwrap_or_else(|e| e.into_inner());
+    a.extend(addresses.iter().map(|&x| x & !(TILE - 1)));
+}
+
+/// The most other addresses of a page whose writes are asked about one by one; a page shown
+/// at more is hashed whole at every use, and is not placed on the image at all past
+/// [`ALIASES_PLACED`].
+const ALIASES_ASKED: usize = 8;
+const ALIASES_PLACED: usize = 64;
+
+fn is_aliased(t: usize) -> bool {
+    views_mode() > 0 && ALIASED.lock().unwrap_or_else(|e| e.into_inner()).contains(&t)
+}
 
 /// The runtime reserved `[base, base + len)` for the title, with write watching
 /// (`victory-hle` xmem `XMemVirtualAlloc`). A reservation that overlaps older ones replaces
 /// them (the title freed those without telling us).
 pub fn reserved(base: usize, len: usize) {
     if on() {
-        reserve(base, len);
+        reserve(base, len, false);
     }
 }
 
-fn reserve(base: usize, len: usize) {
+fn reserve(base: usize, len: usize, view: bool) {
     if len < min_bytes() || !base.is_multiple_of(TILE) {
         return;
     }
@@ -205,11 +252,11 @@ fn reserve(base: usize, len: usize) {
     let end = base.saturating_add(len);
     let gone: Vec<(usize, usize)> = {
         let mut r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-        let gone: Vec<(usize, usize)> = r.range(..end).filter(|&(&b, &l)| b + l > base).map(|(&b, &l)| (b, l)).collect();
+        let gone: Vec<(usize, usize)> = r.range(..end).filter(|&(&b, &(l, _))| b + l > base).map(|(&b, &(l, _))| (b, l)).collect();
         for (b, _) in &gone {
             r.remove(b);
         }
-        r.insert(base, len);
+        r.insert(base, (len, view));
         gone
     };
     if !gone.is_empty() {
@@ -222,11 +269,11 @@ fn reserve(base: usize, len: usize) {
     }
 }
 
-/// The reservation holding `[start, end)`, as (base, bytes).
-fn reservation(start: usize, end: usize) -> Option<(usize, usize)> {
+/// The reservation holding `[start, end)`, as (base, bytes, view memory).
+fn reservation(start: usize, end: usize) -> Option<(usize, usize, bool)> {
     let r = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    let (&b, &l) = r.range(..=start).next_back()?;
-    (end <= b + l).then_some((b, l))
+    let (&b, &(l, view)) = r.range(..=start).next_back()?;
+    (end <= b + l).then_some((b, l, view))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -453,6 +500,8 @@ struct Stretch {
     gpu: u64,
     /// the lowest and highest title address any use placed here covers (for the line)
     used: (usize, usize),
+    /// page-pool view memory, not write-watched (`VICTORY_TILED_VIEWS`)
+    view: bool,
 }
 
 struct UploadSlot {
@@ -721,10 +770,30 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<Placed> {
         return None;
     }
     let (start, end) = (start as usize, (start + len.max(1)) as usize);
-    let Some((rb, rl)) = reservation(start, end) else {
+    let Some((rb, rl, view)) = reservation(start, end) else {
         add(at::NOT_COVERED, 1);
         return None;
     };
+    // (VICTORY_TILED_VIEWS) Page-pool view memory only where every 64 KiB page shows a
+    // physical page, and (`VICTORY_TILED_VIEWS=1`) shows it at this address alone.
+    if view {
+        let mut t = start & !(TILE - 1);
+        while t < end {
+            let shown = crate::inplace::pages_of(t);
+            if shown.is_empty() {
+                add(at::VIEW_UNMAPPED, 1);
+                return None;
+            }
+            if shown.len() > 1 {
+                if views_mode() < 2 || shown.len() > ALIASES_PLACED {
+                    add(at::VIEW_ALIASED, 1);
+                    return None;
+                }
+                view_aliased(&shown);
+            }
+            t += TILE;
+        }
+    }
     let max = stretch_max();
     let k = (start - rb) / max;
     let (pb, pl) = (rb + k * max, max.min(rl - k * max));
@@ -773,12 +842,15 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<Placed> {
         // SAFETY: a live buffer.
         let gpu = unsafe { res.GetGPUVirtualAddress() };
         tracing::info!(base = format_args!("{pb:#x}"), bytes = pl, "VICTORY_TILED: a stretch of the image");
-        s.stretches.insert(pb, Stretch { len: pl, res, gpu, used: (usize::MAX, 0) });
+        s.stretches.insert(pb, Stretch { len: pl, res, gpu, used: (usize::MAX, 0), view });
     }
     s.ensure_mapped(start, end - start, true);
     let stretch = s.stretches.get_mut(&pb)?;
     stretch.used = (stretch.used.0.min(start & !(TILE - 1)), stretch.used.1.max(end.next_multiple_of(TILE).min(pb + pl)));
     add(at::PLACED, 1);
+    if view {
+        add(at::VIEW_PLACED, 1);
+    }
     Some(Placed {
         buffer: stretch.res.clone(),
         gpu: stretch.gpu + (start - pb) as u64,
@@ -1193,9 +1265,11 @@ impl State {
             while cur < e {
                 let Some((b, len, _)) = self.stretch_of(cur) else { break };
                 let to = e.min(b + len);
+                // (VICTORY_TILED_VIEWS) View memory is asked only where it is all views.
+                let near = if self.stretches.get(&b).is_some_and(|s| s.view) { 0 } else { 1 << 20 };
                 match spans.last_mut() {
                     // Near enough in the same piece: one asking.
-                    Some(last) if last.1 + (1 << 20) >= cur && last.1 > b => last.1 = to,
+                    Some(last) if last.1 + near >= cur && last.1 > b => last.1 = to,
                     _ => spans.push((cur, to)),
                 }
                 cur = to;
@@ -1208,14 +1282,28 @@ impl State {
         //
         // (port) The spans are asked about together first (spans a few MiB apart are one
         // kernel call), and each span's answer then comes from the journal.
+        let is_view = |me: &Self, lo: usize| me.stretch_of(lo).is_some_and(|(b, _, _)| me.stretches.get(&b).is_some_and(|s| s.view));
         let asking = std::time::Instant::now();
-        crate::watch::ask_ahead(&spans);
+        // (View memory is not write-watched: the kernel has nothing to say about it.)
+        let watched: Vec<(usize, usize)> = spans.iter().copied().filter(|&(lo, _)| !is_view(self, lo)).collect();
+        crate::watch::ask_ahead(&watched);
         add(at::ASK_US, asking.elapsed().as_micros() as u64);
         // (tile, page, the asking the tile was scanned after before this one)
         let mut stale: Vec<(usize, usize, u64)> = Vec::new();
+        // (VICTORY_TILED_VIEWS) Pages of tiles shown at several addresses, to hash whole.
+        let mut aliased_pages: Vec<usize> = Vec::new();
         for (lo, hi) in spans {
+            let view = is_view(self, lo);
+            // The aliased tiles of the span, with what they had seen before this asking.
+            let alias_old: Vec<(usize, u64)> = if view {
+                let aliased: Vec<usize> = ALIASED.lock().unwrap_or_else(|e| e.into_inner()).range(lo & !(TILE - 1)..hi).copied().collect();
+                aliased.into_iter().filter_map(|t| self.mapped.get(&t).map(|e| (t, e.seen))).collect()
+            } else {
+                Vec::new()
+            };
             let asking = std::time::Instant::now();
-            let found = crate::watch::writes(lo, hi, false);
+            // View memory is asked as its copies are (the guards).
+            let found = crate::watch::writes(lo, hi, view);
             add(at::ASK_US, asking.elapsed().as_micros() as u64);
             let Some((now, written)) = found else {
                 add(at::UNWATCHED, 1);
@@ -1237,6 +1325,32 @@ impl State {
                 stale.push((t, p, entry.seen));
                 entry.seen = now.max(asking);
             }
+            // (VICTORY_TILED_VIEWS) A page shown at several addresses may be written through
+            // another: each of them is asked too (with the tile's `seen` from before this
+            // asking), and the tile is hashed whole if any was written since; past
+            // [`ALIASES_ASKED`] addresses, always.
+            for (t, old) in alias_old {
+                let shown = crate::inplace::pages_of(t);
+                let mut whole = shown.len() > ALIASES_ASKED;
+                let mut latest = now;
+                if !whole {
+                    for alias in shown.into_iter().filter(|&a| a != t) {
+                        match crate::watch::writes(alias, alias + TILE, true) {
+                            Some((n, w)) => {
+                                latest = latest.max(n);
+                                whole |= w.iter().any(|&(p, asking)| p * TILE == alias && asking > old);
+                            }
+                            None => whole = true,
+                        }
+                    }
+                }
+                let Some(entry) = self.mapped.get_mut(&t) else { continue };
+                entry.seen = entry.seen.max(latest);
+                if whole {
+                    add(at::VIEW_ALIASED, 1);
+                    aliased_pages.extend((0..PAGES_PER_TILE).map(|k| t + k * PAGE));
+                }
+            }
         }
         crate::watch::ask_ahead_done();
         // (port) Of each stale 64 KiB page, the 4 KiB pages the journal says were written
@@ -1250,6 +1364,7 @@ impl State {
             let mask = if seen == 0 { 0xFFFF } else { parts.next().filter(|&m| m != 0).unwrap_or(0xFFFF) };
             pages.extend((0..PAGES_PER_TILE).filter(|k| mask & (1 << k) != 0).map(|k| t + k * PAGE));
         }
+        pages.extend(aliased_pages);
         pages.sort_unstable();
         pages.dedup();
         pages
@@ -1748,6 +1863,15 @@ impl State {
             let last = &group[group.len() - 1];
             let hi = last.0 + last.3.last().map_or(0, |r| r.0 + r.1);
             crate::watch::landing(lo, hi - lo);
+            // (VICTORY_TILED_VIEWS) The same bytes are at every other address that shows the
+            // page: written there as far as anyone watching them knows.
+            if is_aliased(block) {
+                for alias in crate::inplace::pages_of(block) {
+                    if alias != block {
+                        crate::watch::landing(alias + (lo - block), hi - lo);
+                    }
+                }
+            }
             for (pg, was, cpu, runs) in group {
                 for &(off, n) in runs {
                     let dst = (pg + off) as *mut u8;
@@ -1774,13 +1898,13 @@ impl State {
         let frames = frame.saturating_sub(self.line.0).max(1) as f64;
         let s: [u64; N_STATS] = std::array::from_fn(|i| STATS[i].load(Ordering::Relaxed));
         let d: [u64; N_STATS] = std::array::from_fn(|i| s[i].saturating_sub(self.line.2[i]));
-        let reserved_mb = RESERVED.lock().unwrap_or_else(|e| e.into_inner()).values().sum::<usize>() >> 20;
+        let reserved_mb = RESERVED.lock().unwrap_or_else(|e| e.into_inner()).values().map(|&(l, _)| l).sum::<usize>() >> 20;
         let used_mb = self.stretches.values().map(|s| s.used.1.saturating_sub(s.used.0)).sum::<usize>() >> 20;
         tracing::info!(
             "tiled image (VICTORY_TILED): {} MB covered in {} stretches ({} MB reserved by the title), {} tiles mapped ({} MB of video memory in {} heaps, {} mapping calls in all); \
              per frame: {:.2} MB uploaded in {:.0} chunks, {:.1} ms scanning, {:.1} compares over {:.1} MB, {:.1} pages read back ({:.2} MB merged, {:.1} MB read back whole), \
              {:.0} chunks the CPU had changed under shader writes; uses on the image {} in all; fell back to copies: {} outside covered memory, {} across a stretch's end, \
-             {} over VICTORY_TILED_MB, {} no device or reserved buffer; {} spans not write-watched; {} tiles leaked; per frame: {:.1} ms asking the journal, {:.0} pages hashed, {:.1} ms mapping tiles, {:.1} ms sending up, {:.1} ms landing; {:.0} chunks the card changed handed back, {:.2} compares past their room; {:.0} chunks of copies at their place not sent up; landing: {:.1} ms for the lock, {:.1} ms merging, of which {:.1} ms writing",
+             {} over VICTORY_TILED_MB, {} no device or reserved buffer; {} spans not write-watched; {} tiles leaked; per frame: {:.1} ms asking the journal, {:.0} pages hashed, {:.1} ms mapping tiles, {:.1} ms sending up, {:.1} ms landing; {:.0} chunks the card changed handed back, {:.2} compares past their room; {:.0} chunks of copies at their place not sent up; landing: {:.1} ms for the lock, {:.1} ms merging, of which {:.1} ms writing; view memory (VICTORY_TILED_VIEWS): {} uses placed, {} refused unmapped, {} aliased",
             used_mb,
             self.stretches.len(),
             reserved_mb,
@@ -1815,6 +1939,9 @@ impl State {
             d[at::LAND_LOCK_US] as f64 / frames / 1000.0,
             d[at::LAND_TAKE_US] as f64 / frames / 1000.0,
             d[at::WRITE_US] as f64 / frames / 1000.0,
+            s[at::VIEW_PLACED],
+            s[at::VIEW_UNMAPPED],
+            s[at::VIEW_ALIASED],
         );
         self.line = (frame, now, s);
     }
