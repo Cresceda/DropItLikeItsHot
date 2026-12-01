@@ -2226,6 +2226,35 @@ const REFLECTIONS_SIXTH: Splice = Splice {
     stream: true,
 };
 
+/// (#127) Reflections' seventh walk (loop 0xA330..0xAAB4): the inside-geometry test, as the
+/// screen probes' fourth ([`PROBES_INSIDE`]): from its setup's last word (0xA32C, the branch into
+/// the loop) a back-face walk over the walk's ray (v31 v33 v39 along v30 v32 v38 for v12), then
+/// the walk's state as its exit block (0xAAB8, kept) reads it: v12 the committed distance, v13
+/// the nearest front face, v20 a hit, v52 0 (the walk budget not spent); the lanes in s9.
+const REFLECTIONS_INSIDE: Splice = Splice {
+    tag: 0x819b_5549_368a_f520,
+    at: 0xA32C,
+    found: &[0xBF82_0002, 0x877E_1201],
+    words: &[
+        0x7E70_0280, // v_mov_b32 v56, 0 (no pointer)
+        0x7E72_0280, // v_mov_b32 v57, 0
+        0x7E74_0280, // v_mov_b32 v58, 0 (the smallest distance)
+        0x7E76_0206, // v_mov_b32 v59, s6 (the top level's base, masked as the walk masks it)
+        0x7E78_0203, // v_mov_b32 v60, s3
+        0xBE94_0380, 0xBE95_0B81, 0xBE96_03C1, 0xBE97_03FF, 0x8900_03FF, // s[20:23] as the walk makes its node tests' descriptor (numbers; s16 is live after)
+        // mode 0 + glc (back faces commit) v[61:64], [v56, v57, v12, v31, v33, v39, v30, v32, v38, v58, v59, v60], s[20:23]
+        0xF19C_AF07, 0x0005_3D38, 0x211F_0C39, 0x2620_1E27, 0x003C_3B3A, // image_bvh64_intersect_ray v[61:64] (mode 0 glc)
+        0x7E18_033E, // v_mov_b32 v12, v62 (the nearest back face: the walk's extent)
+        0x7E1A_033F, // v_mov_b32 v13, v63 (the nearest front face)
+        0x7E28_033D, // v_mov_b32 v20, v61 (a hit)
+        0x7E68_0280, // v_mov_b32 v52, 0 (the walk budget not spent)
+        0xBF82_01CF, // s_branch 0xaab8 (the title's exit block)
+    ],
+    head: 0xAAB8,
+    past: 0xAAB8,
+    stream: false,
+};
+
 /// Whether candidate-stream splices apply too (`VICTORY_DXR_STREAM=1`, with
 /// `VICTORY_DXR_SPLICE`).
 pub fn dxr_stream_on() -> bool {
@@ -2239,7 +2268,7 @@ fn dxr_splice(code: &mut [u8]) {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE] {
         if s.tag != tag || (s.stream && !dxr_stream_on()) {
             continue;
         }
@@ -2272,7 +2301,7 @@ mod splice_tests {
 
     #[test]
     fn each_splice_branches_past_its_loop() {
-        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH] {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD, &PROBES_FIRST, &PROBES_NEAR, &PROBES_INSIDE, &PROBES_OUTSIDE, &SHADOWS_SECOND, &SHADOWS_THIRD, &IRRADIANCE_NEAR, &IRRADIANCE_FAR, &REFLECTIONS_FIRST, &REFLECTIONS_SECOND, &REFLECTIONS_THIRD, &REFLECTIONS_FOURTH, &REFLECTIONS_FIFTH, &REFLECTIONS_SIXTH, &REFLECTIONS_INSIDE] {
             // The branch's place: its offset counts words from the one after it.
             let last = *s.words.last().unwrap();
             assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
@@ -2428,6 +2457,24 @@ mod splice_tests {
             assert_eq!(s.words[2], 0xBE90_0380);
             assert!(s.stream);
         }
+    }
+
+    #[test]
+    fn the_reflection_inside_splice_decodes_as_meant() {
+        let s = &REFLECTIONS_INSIDE;
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        let walks: Vec<_> = insts
+            .iter()
+            .filter_map(|i| match i.fields(false) {
+                crate::gfx10::Fields::Image { unorm, dim, cache, rsrc, .. } => Some((unorm, dim, cache.glc, rsrc)),
+                _ => None,
+            })
+            .collect();
+        // The back-face walk, its descriptor in s[20:23] (s16 is live after the walk).
+        assert_eq!(walks, [(false, 0, true, crate::gfx10::Operand::Scalar { code: 20, dwords: 4 })]);
+        assert!(!s.stream);
     }
 
     #[test]
