@@ -241,6 +241,9 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // (#127, `VICTORY_DXR_DECODE`) The title's calls of its ray-tracing structure builder go
+    // through ours, which builds the host's bottom levels beside the builder's.
+    let interposed = BuilderWatch(&interposed);
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
@@ -399,6 +402,28 @@ fn poke(base: usize, size: usize) {
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// (#127, `VICTORY_DXR_DECODE`; after Prometheus 0.6) Binds the title's imports of its
+/// acceleration-structure builder's batched build and prebuild query to ours
+/// (`victory_hle::dxr_decode::hook`) where that path is on; everything else as resolved.
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found { address, provenance: Provenance::Title } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = victory_hle::dxr_decode::hook(name, address)
+        {
+            return Resolution::Found { address: wrapper, provenance: Provenance::Title };
+        }
+        found
+    }
 }
 
 /// The DLLs among `imported` (the main image's static imports) that must

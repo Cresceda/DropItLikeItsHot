@@ -198,7 +198,38 @@ pub(crate) fn last_builds() -> Vec<(u64, u32)> {
 /// the triangle buffer), any order. Returns the buffer it replaces (kept by the caller until
 /// title work in flight is done).
 pub(crate) fn publish(device: &ID3D12Device5, built: &[(u64, u64, u32)]) -> Option<ID3D12Resource> {
-    let mut entries: Vec<(u64, u64, u32)> = built.to_vec();
+    built.clone_into(&mut *BUILDER_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let decoded = crate::dxr_decode::entries(true).unwrap_or_default();
+    put_table(device, built, &decoded)
+}
+
+/// The builder's own entries of the table, kept to merge with the decode path's.
+static BUILDER_ENTRIES: Mutex<Vec<(u64, u64, u32)>> = Mutex::new(Vec::new());
+/// Tables the decode path's changes replaced, with the frame (title work in flight may read them).
+static OLD_TABLES: Mutex<std::collections::VecDeque<(u64, ID3D12Resource)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// (#127, `VICTORY_DXR_DECODE`) The table again where the decode path's bottom levels changed:
+/// before a top level is built from it.
+fn republish() {
+    let Some(decoded) = crate::dxr_decode::entries(false) else { return };
+    let Some(device) = crate::host::host().and_then(|h| windows::core::Interface::cast::<ID3D12Device5>(&h.device).ok()) else { return };
+    let built = BUILDER_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(old) = put_table(&device, &built, &decoded) {
+        let frame = crate::frame::current();
+        let mut olds = OLD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        olds.push_back((frame, old));
+        while olds.front().is_some_and(|(f, _)| frame.saturating_sub(*f) > 32) {
+            olds.pop_front();
+        }
+    }
+}
+
+/// The table of `built` and `decoded` (a decoded one replacing the builder's of the same title
+/// address); the buffer it replaces.
+fn put_table(device: &ID3D12Device5, built: &[(u64, u64, u32)], decoded: &[(u64, u64, u32)]) -> Option<ID3D12Resource> {
+    let mut by: std::collections::HashMap<u64, (u64, u32)> = built.iter().map(|&(t, h, b)| (t, (h, b))).collect();
+    by.extend(decoded.iter().map(|&(t, h, b)| (t, (h, b))));
+    let mut entries: Vec<(u64, u64, u32)> = by.into_iter().map(|(t, (h, b))| (t, h, b)).collect();
     entries.sort_unstable();
     let words: Vec<u32> =
         entries.iter().flat_map(|&(t, h, b)| [t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, b, 0, 0, 0]).collect();
@@ -295,6 +326,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, co
         COUNTS[1].fetch_add(1, Ordering::Relaxed);
         return false;
     };
+    if crate::dxr_decode::on() {
+        republish();
+    }
     let Some((table, entries)) = TABLE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return false;

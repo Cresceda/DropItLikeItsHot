@@ -867,7 +867,8 @@ impl Mirror {
         self.instances += found.len() as u64;
         let mut named = std::collections::HashSet::new();
         for i in &found {
-            if named.insert(i.bottom) && self.bottoms.insert(i.bottom, frame).is_none() {
+            // (#127, `VICTORY_DXR_DECODE`) One the decode path built on the card is left alone.
+            if named.insert(i.bottom) && !crate::dxr_decode::has(i.bottom) && self.bottoms.insert(i.bottom, frame).is_none() {
                 self.new += 1;
                 // shortcut: listed on the submitting thread, once per address
                 // and at most NODES nodes; move to a worker if the line's
@@ -1026,6 +1027,13 @@ impl Mirror {
         if made + no_copy + no_table + too_many > 0 {
             tracing::info!(
                 "dxr: same-frame top levels since the last line: {made} built on the title's queue; left out: {no_copy} with                  no host copy of the descriptions in one piece, {no_table} before the builder's table, {too_many} too big                  (VICTORY_DXR_SPLICE=1)"
+            );
+        }
+        if crate::dxr_decode::on() {
+            let (c, held, mb) = crate::dxr_decode::counts();
+            tracing::info!(
+                "dxr decode: bottom levels decoded and built on the card at the title's builder call {} ({} into buffers they had), {} held, {} MB; left to the CPU mirror: {} batched calls unread, {} sizes not known, {} with no title list, {} past 8 copies of title memory, {} over the budget, {} no identity room, {} failed; copies sharing a host build {}; written by the native build in place of the title's builder {} (VICTORY_DXR_NATIVE_BUILD=1), left to the builder {}, native writes failed {} (VICTORY_DXR_DECODE=1)",
+                c[0], c[1], held, mb, c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[12], c[9], c[10], c[11]
             );
         }
         let [noted, asked, idle, unpaired, unmapped, mapped] = crate::dxr_leaves::why();
@@ -1390,11 +1398,11 @@ impl Mirror {
         let top = !self.between;
         let rays = if top { aim(&self.last, &self.samples, AIMED) } else { Vec::new() };
         if !self.last.is_empty() {
-            let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
+            let with = self.last.iter().filter(|i| builder.built.contains_key(&i.bottom) || crate::dxr_decode::has(i.bottom)).count();
             self.top_from = (self.last.len() as u64, with as u64);
             let seen: Vec<&Instance> = self.last.iter().filter(|i| i.mask != 0).collect();
             let sampled: Vec<&&Instance> = seen.iter().filter(|i| self.samples.contains_key(&i.bottom)).collect();
-            let ready = sampled.iter().filter(|i| builder.built.contains_key(&i.bottom)).count();
+            let ready = sampled.iter().filter(|i| builder.built.contains_key(&i.bottom) || crate::dxr_decode::has(i.bottom)).count();
             self.aim_from = [seen.len() as u64, sampled.len() as u64, ready as u64, rays.len() as u64];
             // (#127) The instances' bottom levels, by the rehydration view at or just below each.
             // (With the positions in the block they hold: instances read past the title's count,

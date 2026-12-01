@@ -966,6 +966,66 @@ pub(crate) fn pages_at(address: u64, len: u64, most: usize) -> Option<(Vec<u64>,
     Some((pages, address % PAGE))
 }
 
+/// (#127, `VICTORY_DXR_NATIVE_BUILD`; Prometheus 0.6's `memory::take`) Title memory
+/// `[start, start + len)` that a pass of ours writes as a structure on the card in `list`, where
+/// the title's builder no longer does: its pages get places in the arenas, as a builder dispatch's
+/// written views do, and the copies are brought up to date when `list` is submitted (once a list).
+pub(crate) fn take(list: &HostList, start: u64, len: u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else { return };
+    if crate::shadow::in_buffer(start, 1).is_none() && m.possible(start / PAGE) {
+        m.ready(start, len);
+    }
+    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+        m.bring_up(list);
+    }
+}
+
+/// (#127, `VICTORY_DXR_DECODE`; after Prometheus 0.6's `memory::on_card`) Where the card's shaders
+/// read title memory `[address, address + len)`: the GPU addresses of the host copies holding it
+/// (at most `most`, each named once), and per 64 KiB page from the first a table entry of 8 bytes
+/// (the copy's slot among those, the page's byte offset in that copy; slot 0xff where the page has
+/// no copy), and the pages without one. `None` past the memory's pages or past `most` copies.
+pub(crate) fn on_card(address: u64, len: u64, most: usize) -> Option<(Vec<u64>, Vec<u8>, u32)> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.as_ref()?;
+    let directory = m.directory.0;
+    let (first, last) = (address / PAGE, (address + len.max(1) - 1) / PAGE);
+    if last >= u64::from(MEMORY_PAGES) {
+        return None;
+    }
+    let (mut copies, mut slots, mut table, mut missing) = (Vec::new(), Vec::<usize>::new(), Vec::new(), 0u32);
+    for page in first..=last {
+        // SAFETY: an entry of the directory, under the mutex.
+        let (n, offset) = unsafe {
+            let e = directory.add(page as usize * 2);
+            (e.read() & !MEMORY_READ_ONLY, e.add(1).read())
+        };
+        let slot = match (n as usize).checked_sub(1).filter(|&k| k < m.copies.len()) {
+            Some(k) => match slots.iter().position(|&s| s == k) {
+                Some(at) => at as u32,
+                None if slots.len() < most => {
+                    slots.push(k);
+                    // SAFETY: a live buffer.
+                    copies.push(unsafe { m.copies[k].buffer.GetGPUVirtualAddress() });
+                    (slots.len() - 1) as u32
+                }
+                None => return None,
+            },
+            None => {
+                missing += 1;
+                0xff
+            }
+        };
+        table.extend(slot.to_le_bytes());
+        table.extend(offset.to_le_bytes());
+    }
+    Some((copies, table, missing))
+}
+
 /// (#127, `VICTORY_DXR`) A top-level build of the title's (its ComputeInstanceBounds step)
 /// over `count` instance descriptions at `address` (run D16: its constant dwords 2-3 and 6):
 /// they are read whole, from the CPU's view, for the mirror.

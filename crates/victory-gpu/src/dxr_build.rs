@@ -120,6 +120,84 @@ fn stream_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_DXR_STREAM"))
 }
 
+/// (#127, hit identity) The triangle buffer and the node pointers' buffer (made once asked),
+/// shared by the builder's bottom levels, placed from the start up ([`Builder`]), and the
+/// decode pass's ([`crate::dxr_decode`]), placed from the end down: triangles used at each end.
+struct Identity {
+    tris: ID3D12Resource,
+    nodes: Option<ID3D12Resource>,
+    low: u32,
+    high: u32,
+    /// (The end's ranges given back: free (first, triangles), and waiting out the grace with the
+    /// frame they were given back in: title work in flight may still read them.)
+    free: Vec<(u32, u32)>,
+    waiting: std::collections::VecDeque<(u64, u32, u32)>,
+}
+
+/// Gives the end's range `[first, first + n)` back ([`identity_room`] places there again once
+/// [`GRACE`] frames have passed).
+pub(crate) fn identity_free(first: u32, n: u32) {
+    if let Some(id) = IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        id.waiting.push_back((crate::frame::current(), first, n));
+    }
+}
+
+static IDENTITY: std::sync::Mutex<Option<Identity>> = std::sync::Mutex::new(None);
+
+/// The identity buffers (made at the first call; the node pointers' too where `nodes`), and
+/// room for `n` triangles from the start (`high`: from the end): their first triangle, `None`
+/// when made but full, or not made.
+pub(crate) fn identity_room(device: &ID3D12Device5, n: u32, nodes: bool, high: bool) -> Option<(ID3D12Resource, Option<ID3D12Resource>, u32)> {
+    let mut g = IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let tris = buffer(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 8, D3D12_RESOURCE_STATE_COMMON).ok()?;
+        // SAFETY: a live buffer.
+        TRIS_AT.store(unsafe { tris.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
+        *g = Some(Identity { tris, nodes: None, low: 0, high: TRIS, free: Vec::new(), waiting: Default::default() });
+    }
+    let id = g.as_mut()?;
+    if nodes && id.nodes.is_none() {
+        let made = buffer(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 4, D3D12_RESOURCE_STATE_COMMON).ok()?;
+        // SAFETY: a live buffer.
+        NODES_AT.store(unsafe { made.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
+        id.nodes = Some(made);
+    }
+    if n == 0 {
+        return None;
+    }
+    if high {
+        let now = crate::frame::current();
+        while id.waiting.front().is_some_and(|w| now.saturating_sub(w.0) > GRACE as u64) {
+            let (_, f, k) = id.waiting.pop_front().expect("just looked");
+            id.free.push((f, k));
+        }
+        // The smallest free range that fits, the rest of it kept free.
+        if let Some(at) = id.free.iter().enumerate().filter(|(_, r)| r.1 >= n).min_by_key(|(_, r)| r.1).map(|(k, _)| k) {
+            let (f, k) = id.free.swap_remove(at);
+            if k > n {
+                id.free.push((f + n, k - n));
+            }
+            return Some((id.tris.clone(), id.nodes.clone(), f));
+        }
+    }
+    if id.high - id.low < n {
+        return None;
+    }
+    let first = if high {
+        id.high -= n;
+        id.high
+    } else {
+        id.low += n;
+        id.low - n
+    };
+    Some((id.tris.clone(), id.nodes.clone(), first))
+}
+
+/// The identity buffers once made: the triangle buffer and the node pointers' (if made).
+pub(crate) fn identity_buffers() -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
+    IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| (i.tris.clone(), i.nodes.clone()))
+}
+
 /// See [`NODES_AT`]; the triangle buffer's small stand-in before it is made.
 pub(crate) fn nodes_at() -> u64 {
     match NODES_AT.load(std::sync::atomic::Ordering::Acquire) {
@@ -389,12 +467,9 @@ pub(crate) struct Builder {
     /// (#127) The table of built bottom levels changed (a new one, a compaction): published at
     /// the start of the next run, once what it names is whole.
     table_stale: bool,
-    /// (#127, hit identity) Each built bottom level's triangles, 8 bytes each (its node's dword
-    /// at byte 48, its primitive index), in one buffer: the buffer and triangles in it; and each
-    /// bottom level's first triangle there, by title address.
-    tris: Option<(ID3D12Resource, u32)>,
-    /// (`VICTORY_DXR_STREAM`) Each triangle's title node pointer, at the triangle buffer's places.
-    nodes: Option<ID3D12Resource>,
+    /// (#127, hit identity) Each built bottom level's first triangle in the identity buffers
+    /// ([`identity_room`]: 8 bytes a triangle, its node's dword at byte 48 and its primitive
+    /// index; with `VICTORY_DXR_STREAM` its title node pointer too), by title address.
     bases: std::collections::HashMap<u64, u32>,
     /// The compacted sizes of the last run's new bottom levels.
     sizes: Option<Sizes>,
@@ -430,7 +505,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, tris: None, nodes: None, bases: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, bases: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -575,33 +650,19 @@ impl Builder {
     /// (#127, hit identity) Appends `n` triangles' (node dword at byte 48, primitive index) to
     /// the triangle buffer by a copy in this run: where the first lies, `None` once full.
     fn add_tris(&mut self, n: usize, objects: &[u32], prims: &[u32], ids: &[(u32, u8)]) -> Option<u32> {
-        if self.tris.is_none() {
-            let made = buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 8, D3D12_RESOURCE_STATE_COMMON).ok()?;
-            // SAFETY: a live buffer.
-            TRIS_AT.store(unsafe { made.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
-            self.tris = Some((made, 0));
-        }
-        let (buf, used) = self.tris.as_mut()?;
-        let n32 = u32::try_from(n).ok().filter(|&k| k > 0 && u64::from(*used) + u64::from(k) <= u64::from(TRIS))?;
+        let n32 = u32::try_from(n).ok().filter(|&k| k > 0)?;
+        let (tris, nodes, base) = identity_room(&self.device, n32, stream_on(), false)?;
         let words: Vec<u32> = (0..n).flat_map(|k| [objects.get(k).copied().unwrap_or(0), prims.get(k).copied().unwrap_or(0)]).collect();
         let up = upload(&self.device, &words).ok()?;
-        let base = *used;
         // SAFETY: an open list; the upload buffer waits out the grace in `retired`.
-        unsafe { self.list.CopyBufferRegion(&*buf, u64::from(base) * 8, &up, 0, u64::from(n32) * 8) };
-        *used += n32;
+        unsafe { self.list.CopyBufferRegion(&tris, u64::from(base) * 8, &up, 0, u64::from(n32) * 8) };
         self.retired.push(up);
         // (#127, candidate stream) Their title node pointers at the same places.
-        if stream_on() {
-            if self.nodes.is_none() {
-                let made = buffer(&self.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 4, D3D12_RESOURCE_STATE_COMMON).ok()?;
-                // SAFETY: a live buffer.
-                NODES_AT.store(unsafe { made.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
-                self.nodes = Some(made);
-            }
+        if let Some(nodes) = nodes {
             let words: Vec<u32> = (0..n).map(|k| ids.get(k).map_or(0, |i| i.0)).collect();
-            if let (Some(nodes), Ok(up)) = (self.nodes.as_ref(), upload(&self.device, &words)) {
+            if let Ok(up) = upload(&self.device, &words) {
                 // SAFETY: an open list; the upload buffer waits out the grace in `retired`.
-                unsafe { self.list.CopyBufferRegion(nodes, u64::from(base) * 4, &up, 0, u64::from(n32) * 4) };
+                unsafe { self.list.CopyBufferRegion(&nodes, u64::from(base) * 4, &up, 0, u64::from(n32) * 4) };
                 self.retired.push(up);
             }
         }

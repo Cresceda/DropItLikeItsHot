@@ -97,6 +97,10 @@ mod dxr;
 #[allow(dead_code)] // (#127) nothing calls the build from the game path yet
 mod dxr_build;
 #[cfg(windows)]
+pub mod dxr_decode; // (#127) bottom levels decoded and built on the card at the title's builder call (VICTORY_DXR_DECODE; ported from Prometheus 0.6)
+#[cfg(windows)]
+mod dxr_load; // (#127) the title's bottom levels written from their inputs in place of its builder (VICTORY_DXR_NATIVE_BUILD; ported from Prometheus 0.6)
+#[cfg(windows)]
 mod dxr_frame;
 mod dxr_leaves;
 #[cfg(windows)]
