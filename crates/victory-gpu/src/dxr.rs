@@ -236,6 +236,39 @@ fn probe_report(start: u64, node: u64, bytes: &[u8]) -> String {
     format!("probe node {:#x}: no header within {} KiB before; node: {at_node}", start + node, BACK >> 10)
 }
 
+/// (#127, root scan) For a structure whose header is not the version-6 layout: its first 56
+/// dwords tried as the root node pointer, as given (a box kind), and as a 64-byte offset with
+/// either box kind; the three that list the most triangles with finite vertices, with the
+/// dword they came from. (The trace programs take the root from the top level's instance
+/// node, not from this header, so it may lie anywhere in it.)
+fn root_scan(address: u64, bytes: &[u8]) -> String {
+    let mut found: Vec<(usize, String, u32)> = Vec::new();
+    for half in [0u64, 112] {
+        let Some(h) = words(bytes, half) else { continue };
+        for (k, &w) in h.iter().enumerate() {
+            let i = half as usize / 4 + k;
+            let mut tries: Vec<(String, u32)> = Vec::new();
+            if (4..=5).contains(&(w & 7)) {
+                tries.push((format!("d{i} as pointer"), w));
+            }
+            if w != 0 && w < (bytes.len() as u32 >> 6) {
+                tries.push((format!("d{i} x64 box32"), (w << 3) | 5));
+                tries.push((format!("d{i} x64 box16"), (w << 3) | 4));
+            }
+            for (label, root) in tries {
+                let l = triangle_list(address, root, NODES, |a| words(bytes, a.wrapping_sub(address)));
+                let good = l.vertices.iter().filter(|t| t.iter().flatten().all(|c| c.is_finite() && c.abs() < 1.0e6)).count();
+                if good > 0 {
+                    found.push((good, label, root));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let best: Vec<String> = found.iter().take(3).map(|(n, l, r)| format!("{l} (root {r:#x}): {n}")).collect();
+    format!("roots {address:#x}: {}", if best.is_empty() { "none listed any triangles".to_owned() } else { best.join(", ") })
+}
+
 /// The first 28 dwords at byte `at` of `bytes`, if all are there.
 fn words(bytes: &[u8], at: u64) -> Option<[u32; 28]> {
     let at = usize::try_from(at).ok()?;
@@ -522,6 +555,9 @@ impl Mirror {
                             if self.probes.len() < 8 && !self.probes.iter().any(|p| p.0 == address) {
                                 self.probes.push((address, None));
                             }
+                        } else if self.dumps.iter().filter(|d| d.starts_with("roots")).count() < 6 {
+                            // (Root scan first: what decides the reader.)
+                            self.dumps.push(root_scan(address, &bytes));
                         } else if self.dumps.iter().filter(|d| d.starts_with("other")).count() < 4 {
                             // Another header version: twice the words, for its layout.
                             let more = words(&bytes, 112).map(|w| w.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap_or_default();

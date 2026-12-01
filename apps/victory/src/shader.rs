@@ -71,7 +71,7 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, only: &[String]) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
     for root in &paths {
@@ -99,6 +99,13 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
+                // (`--only`) The shaders named, by the hash a run's log names them by.
+                if !only.is_empty() {
+                    let hash = blake3::hash(&bytes).to_hex();
+                    if !only.iter().any(|h| h.trim().eq_ignore_ascii_case(&hash[..16])) {
+                        continue;
+                    }
+                }
                 found_here += 1;
                 t.containers += 1;
                 let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));

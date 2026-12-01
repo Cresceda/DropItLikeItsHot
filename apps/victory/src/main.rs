@@ -70,6 +70,10 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Only the shaders with these hashes (the 16 hex digits a run's log names a shader
+        /// by), comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -191,7 +195,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            only,
+        } => shader::run(paths, verbose || disasm, disasm, &only),
         Command::Translate {
             paths,
             validate,
