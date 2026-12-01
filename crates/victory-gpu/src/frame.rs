@@ -115,6 +115,50 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// (`VICTORY_HOLD_FOR_PIPELINES=1`, after UranusT's `URANUST_HOLD_FOR_PIPELINES`, GPL-3.0; off
+/// by default) At the first frame wait after the gameplay clock started ([`gameplay_ms`]), the
+/// title's thread is held, once, until no host pipeline has been waiting to be made for 1 s, at
+/// most `VICTORY_HOLD_FOR_PIPELINES_S` seconds (180 unless given). The title builds its world's
+/// pipelines while it loads, and UranusT found 200-1,000 still queued when the world appeared:
+/// their draws were dropped (black and broken) for the first 30-60 s. Held, the screen stays on
+/// that first frame, and the world shows with its pipelines made. (Pipelines that are never
+/// made, "0 being made" on the frame-rate line, are another matter.)
+fn hold_at_first_world_frame() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !*ON.get_or_init(|| std::env::var("VICTORY_HOLD_FOR_PIPELINES").is_ok_and(|v| v.trim() == "1"))
+        || gameplay_ms().is_none()
+        || HELD.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let cap = std::env::var("VICTORY_HOLD_FOR_PIPELINES_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(180.0);
+    let started = std::time::Instant::now();
+    let first = crate::pipeline::making();
+    tracing::info!(waiting = first, at_most_s = cap, "holding the title at its first world frame until the pipeline queue is empty (VICTORY_HOLD_FOR_PIPELINES)");
+    let mut empty_since: Option<std::time::Instant> = None;
+    loop {
+        let waiting = crate::pipeline::making();
+        if waiting == 0 {
+            if empty_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64() >= 1.0 {
+                break;
+            }
+        } else {
+            empty_since = None;
+        }
+        if started.elapsed().as_secs_f64() >= cap {
+            tracing::warn!(waiting, "VICTORY_HOLD_FOR_PIPELINES: the pipeline queue did not empty in time; the title goes on");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!(
+        held_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+        waiting_at_start = first,
+        "released the title: the world's pipelines are made (VICTORY_HOLD_FOR_PIPELINES)"
+    );
+}
+
 /// When the first frame of 500 draws or more was presented: the gameplay clock's zero
 /// ([`gameplay_ms`]).
 static GAMEPLAY_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -190,6 +234,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // (`VICTORY_HOLD_FOR_PIPELINES=1`) Once, at the first world frame, until its pipelines are made.
+    if origin {
+        hold_at_first_world_frame();
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
