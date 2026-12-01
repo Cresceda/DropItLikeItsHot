@@ -22,6 +22,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+mod gpu_detile; // detiling on the card (VICTORY_GPU_DETILE, step 1: the shader)
 pub mod lazy; // VICTORY_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
