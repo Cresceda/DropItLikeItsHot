@@ -2305,6 +2305,12 @@ mod replay {
         }
     }
 
+    /// `VICTORY_INPUT_PLAY_MENUS=1`: a recording's menu lines are played too.
+    fn play_menus() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_INPUT_PLAY_MENUS").is_ok_and(|v| v.trim() == "1"))
+    }
+
     enum Mode {
         Record { file: std::io::BufWriter<std::fs::File>, last: Option<PadState>, flushed: Instant },
         Play { events: Vec<(Phase, u64, PadState)>, ended: bool },
@@ -2367,6 +2373,10 @@ mod replay {
             None => (Phase::Menu, start.elapsed().as_millis() as u64),
         };
         match &mut s.mode {
+            // The menus are left to the PC's own inputs (a boot's timing varies with what is
+            // cached) unless `VICTORY_INPUT_PLAY_MENUS=1`: the world, timed by the gameplay
+            // clock, is what repeats.
+            Mode::Play { .. } if phase == Phase::Menu && !play_menus() => (pads, look),
             Mode::Play { events, ended } => {
                 let (pad, done) = sample(events, phase, ms);
                 if done && !*ended && phase == Phase::Play {
