@@ -104,12 +104,10 @@ impl<'a> Lower<'a> {
         // (#127, `VICTORY_DXR_SPLICE`) A whole traversal spliced in (`unorm` clear, which the
         // console's node test never has): one hardware ray query, below.
         if !*unorm {
-            if !wide {
-                return Err("a spliced trace in the 32-bit form");
-            }
             let guard = self.guard(b, i)?;
             let mut f = Vec::with_capacity(10);
-            for &r in &regs[2..] {
+            // After the node pointer (two dwords in the 64-bit form).
+            for &r in &regs[1 + usize::from(wide)..] {
                 let v = inst.read(Reg::V(r)).ok_or("an unread operand")?;
                 let v = self.i32_of(v)?;
                 f.push(self.as_float(v));
@@ -290,12 +288,15 @@ impl<'a> Lower<'a> {
     /// largest distance), origin, direction, then its smallest distance (where the inverse
     /// direction's first dword was). One ray query against the host's top level (root SRV
     /// [`SLOT_DXR_TLAS`](crate::emit::SLOT_DXR_TLAS)) that takes the first triangle hit (a
-    /// shadow's question); dword 0 of the result is 1 for a hit, 0 for none, the others 0.
+    /// shadow's question); dword 0 of the result is 1 for a hit, 0 for none; dword 1 the hit's
+    /// distance (the extent for none); the others 0.
     fn bvh_spliced_trace(&mut self, inst: &Inst, dst: u8, f: &[V], guard: Option<V>) -> Result<(), Why> {
         let &[extent, ox, oy, oz, dx, dy, dz, tmin, ..] = f else {
             return Err("a spliced trace's operands");
         };
         let zero = self.s.m.i32(0);
+        // (Before the guarded part: the value lanes outside it keep.)
+        let extent_bits = self.as_int(extent);
         let gate = self.begin_guarded(guard);
         let tlas = self.s.root_srv_handle(crate::emit::SLOT_DXR_TLAS);
         let (i32t, i1t, void) = (self.s.t.i32, self.s.t.i1, self.s.t.void);
@@ -324,9 +325,15 @@ impl<'a> Lower<'a> {
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
         let answer = self.s.m.select(done, hit, one, zero);
-        let results = self.end_guarded(gate, &[(answer, zero)]);
+        // RayQuery_CommittedRayT: the hit's distance, in the ray's (unnormalised) direction's units.
+        let f32t = self.s.t.f32;
+        let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query]);
+        let t = self.s.m.select(done, hit, t, extent);
+        let t = self.as_int(t);
+        let results = self.end_guarded(gate, &[(answer, zero), (t, extent_bits)]);
         self.write(inst, Reg::V(dst), results[0], guard);
-        for k in 1..4u8 {
+        self.write(inst, Reg::V(dst + 1), results[1], guard);
+        for k in 2..4u8 {
             self.write(inst, Reg::V(dst + k), zero, guard);
         }
         Ok(())

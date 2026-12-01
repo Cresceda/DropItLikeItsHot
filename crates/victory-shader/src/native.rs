@@ -1270,6 +1270,10 @@ struct Splice {
     at: usize,
     found: &'static [u32],
     words: &'static [u32],
+    /// The loop's head: no-ops from the words' end up to it (nothing reaches it now).
+    head: usize,
+    /// Where the words' last one (a branch) goes: past the loop.
+    past: usize,
 }
 
 /// `CS_RaytraceShadows_Mixed_22f3acbc` (host hash 0873f80dd84a3c5c): its first traversal
@@ -1296,6 +1300,36 @@ const SHADOWS_SUN: Splice = Splice {
         0x7E1E_0327, // v_mov_b32 v15, v39
         0xBF82_01DF, // s_branch 0xDE0
     ],
+    head: 0x6D8,
+    past: 0xDE0,
+};
+
+/// `CS_TraceShadowRays_Checkerboard_c568be8a` (host hash 559d9f0184e15fe3): the sun's shadow
+/// rays in daylight scenes (run D17: once a frame). A wave walks one node stream for its lanes
+/// with rays (`s22`): the loop 0x14A8..0x20A8 over the top level (its descriptor at table byte
+/// 0x60), the bottom levels' loop inside it. Spliced at 0x1464, after the check that some lane
+/// has a ray: the walk for the lanes of `s22` only (EXEC saved in s2), the node test with
+/// `unorm` clear (32-bit form: extent v15, origin v11 v14 v13, direction v18 v19 v53, smallest
+/// distance v17, 0 here), its hit into v17 (nonzero a hit, kind 1) and its distance into v15
+/// (what the code after the loop takes as the occluder's), EXEC back, the step count v24 0 (no
+/// overflow), a branch to the code after the loop (0x20B8).
+const SHADOWS_CHECKERBOARD: Splice = Splice {
+    tag: 0x8cf4_fea5_e616_778d,
+    at: 0x1464,
+    found: &[0xD54A_0011, 0x0201_00FF, 0xFFFF_FF80, 0x7E36_0280, 0x7E2A_5535],
+    words: &[
+        0xBE82_3C16, // s_and_saveexec_b32 s2, s22
+        // image_bvh_intersect_ray v[31:34], [v31, v15, v11, v14, v13, v18, v19, v53, v17, v17,
+        // v17], s[4:7] (unorm clear: the spliced trace)
+        0xF198_8F07, 0x0001_1F1F, 0x0D0E_0B0F, 0x1135_1312, 0x0000_1111,
+        0x7E22_031F, // v_mov_b32 v17, v31
+        0x7E1E_0320, // v_mov_b32 v15, v32
+        0xBEFE_0302, // s_mov_b32 exec_lo, s2
+        0x7E30_0280, // v_mov_b32 v24, 0
+        0xBF82_030A, // s_branch 0x20B8
+    ],
+    head: 0x14A8,
+    past: 0x20B8,
 };
 
 /// Applies the splices `VICTORY_DXR_SPLICE` asks for to `code` (a program's native code).
@@ -1304,7 +1338,7 @@ fn dxr_splice(code: &mut [u8]) {
         return;
     }
     let tag = crate::emit::code_tag(code);
-    for s in [&SHADOWS_SUN] {
+    for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD] {
         if s.tag != tag {
             continue;
         }
@@ -1312,13 +1346,19 @@ fn dxr_splice(code: &mut [u8]) {
         if s.found.iter().enumerate().any(|(k, &w)| word(code, k) != Some(w)) {
             continue;
         }
+        // The last word branches past the loop (its offset in words from the word after it).
+        let branch = s.at + 4 * (s.words.len() - 1);
+        let last = s.words[s.words.len() - 1];
+        if last >> 16 != 0xBF82 || branch + 4 + 4 * (last & 0xFFFF) as usize != s.past || s.past > code.len() {
+            continue;
+        }
         // The branch's offset is from the word after it: its own place is fixed by the list.
         for (k, &w) in s.words.iter().enumerate() {
             code[s.at + 4 * k..s.at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
         }
-        // No-ops up to the loop's head (0x6D8), which nothing reaches now.
+        // No-ops up to the loop's head, which nothing reaches now.
         let mut at = s.at + 4 * s.words.len();
-        while at < 0x6D8 {
+        while at < s.head {
             code[at..at + 4].copy_from_slice(&0xBF80_0000u32.to_le_bytes());
             at += 4;
         }
@@ -1330,12 +1370,39 @@ mod splice_tests {
     use super::*;
 
     #[test]
-    fn the_sun_splice_branches_past_the_loop() {
-        // The branch's place: its offset counts words from the one after it.
-        let branch = SHADOWS_SUN.at + 4 * (SHADOWS_SUN.words.len() - 1);
-        let target = branch + 4 + 4 * (SHADOWS_SUN.words[SHADOWS_SUN.words.len() - 1] & 0xFFFF) as usize;
-        assert_eq!(target, 0xDE0);
-        assert!(SHADOWS_SUN.at + 4 * SHADOWS_SUN.words.len() <= 0x6D8);
+    fn each_splice_branches_past_its_loop() {
+        for s in [&SHADOWS_SUN, &SHADOWS_CHECKERBOARD] {
+            // The branch's place: its offset counts words from the one after it.
+            let last = *s.words.last().unwrap();
+            assert_eq!(last >> 16, 0xBF82, "ends with s_branch");
+            let branch = s.at + 4 * (s.words.len() - 1);
+            assert_eq!(branch + 4 + 4 * (last & 0xFFFF) as usize, s.past);
+            assert!(s.at + 4 * s.words.len() <= s.head);
+        }
+    }
+
+    #[test]
+    fn the_checkerboard_splice_decodes_as_meant() {
+        let s = &SHADOWS_CHECKERBOARD;
+        // (Without the branch, whose target lies outside these words: see the test above.)
+        let body = &s.words[..s.words.len() - 1];
+        let bytes: Vec<u8> = body.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        let insts = crate::gfx10::decode(&bytes).unwrap();
+        let names: Vec<_> = insts.iter().map(|i| i.name().unwrap_or("?")).collect();
+        assert_eq!(
+            names,
+            ["s_and_saveexec_b32", "image_bvh_intersect_ray", "v_mov_b32", "v_mov_b32", "s_mov_b32", "v_mov_b32", "s_endpgm"]
+        );
+        let crate::gfx10::Fields::Image { unorm, addr, .. } = insts[1].fields(false) else { panic!() };
+        assert!(!unorm);
+        let regs: Vec<u8> = addr
+            .iter()
+            .flat_map(|a| match *a {
+                crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).map(|k| reg + k).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect();
+        assert_eq!(regs, [31, 15, 11, 14, 13, 18, 19, 53, 17, 17, 17]);
     }
 
     #[test]

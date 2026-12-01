@@ -749,3 +749,12 @@ fn a_spliced_trace_lowers_to_one_ray_query_and_validates() {
     let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
     assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
 }
+
+#[test]
+fn a_spliced_trace_in_the_32_bit_form_validates() {
+    let mut words = program(false, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF198_9F07).expect("the node test");
+    words[at] = 0xF198_8F07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}
