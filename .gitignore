@@ -13,7 +13,7 @@
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
-/victory.toml
+/dilih.toml
 
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
@@ -47,7 +47,7 @@
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
 # The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/victory-formats/src/bcpack-tables.bin
+!/crates/dilih-formats/src/bcpack-tables.bin
 *.dat
 *.pak
 *.rpf

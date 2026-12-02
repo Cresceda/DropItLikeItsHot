@@ -62,31 +62,31 @@ Add these to the start command.
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 
-Test harnesses: `VICTORY_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
 
-The start command runs the newest of `target\fast\victory.exe` (`cargo build --profile fast -p victory`: slower
-to build, fat LTO) and `target\release\victory.exe`.
+The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
+to build, fat LTO) and `target\release\dilih.exe`.
 
 Options for measuring and A/B tests (all off unless given; they change speed or the log, not the picture):
 
 | Option | What it does |
 |---|---|
 | `-Diag` | Frame-time lines in the log: per frame, and per second for the submitting thread, list translation, draws and dstorage. |
-| `-ViewKnown` | Skips the kernel check on views already known to be guarded (`VICTORY_VIEW_KNOWN`). |
-| `-ArmSpan N` | Joins guard changes over clean gaps of up to N pages (`VICTORY_ARM_SPAN`). |
-| `-ListIdle N` | Frees host command lists idle for N seconds (`VICTORY_LIST_POOL_IDLE_S`). |
-| `-ThinThreads N` | Threads translating command lists (`VICTORY_THIN_THREADS`; the start command's default is 4). |
-| `-SubmitFrames 2` | Lets one more frame queue to be sent (`VICTORY_SUBMIT_FRAMES`): one frame more latency. |
-| `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`VICTORY_WATCH_TITLE_AT`). |
-| `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`VICTORY_DXR`). Costs some card time. |
-| `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`VICTORY_DXR_REPLACE`). Not swapped yet. |
+| `-ViewKnown` | Skips the kernel check on views already known to be guarded (`DILIH_VIEW_KNOWN`). |
+| `-ArmSpan N` | Joins guard changes over clean gaps of up to N pages (`DILIH_ARM_SPAN`). |
+| `-ListIdle N` | Frees host command lists idle for N seconds (`DILIH_LIST_POOL_IDLE_S`). |
+| `-ThinThreads N` | Threads translating command lists (`DILIH_THIN_THREADS`; the start command's default is 4). |
+| `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
+| `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
+| `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`DILIH_DXR`). Costs some card time. |
+| `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 ## Launcher
 
 A settings window that starts the game, ported from readmet3xt-lab/foxhound's launcher:
 
 ```powershell
-cargo build --release -p victory
+cargo build --release -p dilih
 powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> target
 elease\DILIH-Launcher.exe
 ```
@@ -102,12 +102,12 @@ Ported from readmet3xt-lab/foxhound. Nothing changes unless one of these is set:
 
 | Switch | What it does |
 |---|---|
-| `VICTORY_DLSS=1` | NVIDIA DLSS Super Resolution in place of the title's FidelityFX upscaling (the title is patched onto its FidelityFX path; DLSS records the upscale at the same place in its command list). |
-| `VICTORY_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. |
-| `VICTORY_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `VICTORY_ASYNC_SUBMIT=1` (the start command sets it) or `VICTORY_THIN=1`. |
-| `VICTORY_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `victory.exe`. |
-| `VICTORY_NATIVE_1440P=1` | Series X with a native 2560x1440 output instead of 4K. |
-| `VICTORY_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |
+| `DILIH_DLSS=1` | NVIDIA DLSS Super Resolution in place of the title's FidelityFX upscaling (the title is patched onto its FidelityFX path; DLSS records the upscale at the same place in its command list). |
+| `DILIH_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. |
+| `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
+| `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
+| `DILIH_NATIVE_1440P=1` | Series X with a native 2560x1440 output instead of 4K. |
+| `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
 plain present in place, with a warning in the log. Do not combine with outside tools that hook DLSS or the
@@ -116,19 +116,19 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 ## What is different from the 3070 fork
 
 Code:
-- Copy-back limit (`VICTORY_GPU_BACK_MAX_KB`): large buffers the title's shaders write stay on the card.
-- Title writes handled beside the write guards (`VICTORY_COPY_BESIDE`, `VICTORY_STORE_BESIDE`): fewer write faults.
-- The lighting stand-in, reflections stand-in (`VICTORY_AMBIENT_SPECULAR`) and BC7 rotation fix from
+- Copy-back limit (`DILIH_GPU_BACK_MAX_KB`): large buffers the title's shaders write stay on the card.
+- Title writes handled beside the write guards (`DILIH_COPY_BESIDE`, `DILIH_STORE_BESIDE`): fewer write faults.
+- The lighting stand-in, reflections stand-in (`DILIH_AMBIENT_SPECULAR`) and BC7 rotation fix from
   VIctory-NVIDIA.
 - Window title with the shader state.
-- More switches that are off unless set: `VICTORY_TILED`, `VICTORY_ASK_QUIET`, `VICTORY_VIEW_KNOWN`,
-  `VICTORY_ARM_SPAN`, `VICTORY_AMBIENT_ONCE`, `VICTORY_AMBIENT_LEFTOVER`.
+- More switches that are off unless set: `DILIH_TILED`, `DILIH_ASK_QUIET`, `DILIH_VIEW_KNOWN`,
+  `DILIH_ARM_SPAN`, `DILIH_AMBIENT_ONCE`, `DILIH_AMBIENT_LEFTOVER`.
 
 Launcher defaults (`scripts\scarlet-fps.ps1`):
-- `VICTORY_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.
+- `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.
 - The water's two tiled light programs are left out (`5dc3b25986622949`, `6f225b641c5b0708`): on NVIDIA cards
   they leave dark tiles and black foam on open water. The water is a little darker and bluer without them.
-- `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`, `VICTORY_GPU_BACK_MAX_KB=1024`, `VICTORY_AMBIENT_SPECULAR=1`.
+- `DILIH_COPY_BESIDE=1`, `DILIH_STORE_BESIDE=1`, `DILIH_GPU_BACK_MAX_KB=1024`, `DILIH_AMBIENT_SPECULAR=1`.
 
 ## Known limits
 
