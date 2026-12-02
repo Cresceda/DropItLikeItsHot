@@ -46,6 +46,18 @@
 //! with a 64 MB file written past the system's cache, mapped and replaced:
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `DILIH_LIBRARY_HANDLE=0`: closed, as before.
+//!
+//! Saving. The main file is only read while the title plays. Pipelines met
+//! for the first time are stored in a fresh library of their own; while the
+//! title is idle or loading ([`keep_watch`]) and at the run's end, a save
+//! takes that library and writes it as a piece (`host-pipelines-*.add`):
+//! only the new pipelines, on a thread at background priority. Loads look
+//! in the main file, then the pieces, then what this run stored. At a run's
+//! end the main file may be written anew with what that run used ([`tidy`],
+//! when the index beside it shows that next to nothing recent runs used
+//! would be lost): stale pipelines (of earlier translations) go, and the
+//! pieces with them. `DILIH_PSO_SAVE_PLAY=1`: the whole library written
+//! while the title plays, at most every 20 s, as before ([`save_in_play`]).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -72,10 +84,10 @@ pub(super) fn folder() -> Option<PathBuf> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
-/// For the memory lines: the bytes of the library's file, kept in memory
-/// while the library lives, and the bytes the last save wrote (a buffer of
-/// that size is made, filled and written every time pipelines were added,
-/// at most every 20 s).
+/// For the memory lines: the bytes of the library's files (the main file
+/// and the pieces), kept while the library lives, and the bytes the last
+/// save wrote (new pipelines only, or a tidy's main file; with
+/// `DILIH_PSO_SAVE_PLAY=1` the whole library, at most every 20 s).
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
@@ -452,23 +464,131 @@ pub(crate) fn trim() {
     }
 }
 
-struct Library {
+/// A library made from bytes on disk, kept beside those bytes: the host
+/// reads them for as long as the library lives.
+struct Part {
     library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
     _blob: Blob,
-    /// Pipelines stored since the last save.
+}
+
+struct Library {
+    /// For the empty libraries new pipelines go into ([`Library::take_fresh`])
+    /// and the one a tidy writes ([`tidy`]).
+    device: ID3D12Device1,
+    /// The main file's library. With `DILIH_PSO_SAVE_PLAY=1` new pipelines
+    /// are stored in it too, and the whole of it is written at each save.
+    main: Part,
+    /// The host refused the main file (another adapter or driver, damage):
+    /// nothing in it can be used again.
+    main_refused: bool,
+    /// The pieces written after the main file, oldest first: only loaded
+    /// from ([`begin`]).
+    pieces: Vec<Part>,
+    /// Where new pipelines are stored until a save takes it; held for reading
+    /// by each store, so a save takes it only between stores.
+    fresh: RwLock<ID3D12PipelineLibrary1>,
+    /// The fresh libraries saves took in this run: still loaded from.
+    taken: Mutex<Vec<Taken>>,
+    /// Pipelines stored since the last save (in `fresh`; with
+    /// `DILIH_PSO_SAVE_PLAY=1`, in `main`).
     added: AtomicU64,
-    /// Stores share it and a save takes it alone: the size the library
-    /// asks for must still be its size when it is written out.
+    /// (`DILIH_PSO_SAVE_PLAY=1`) Stores share it and a save takes it alone:
+    /// the size the library asks for must still be its size when it is
+    /// written out.
     saving: RwLock<()>,
+}
+
+/// A fresh library a save took ([`Library::take_fresh`]).
+struct Taken {
+    library: ID3D12PipelineLibrary1,
+    /// Written as a piece, or into the main file by a tidy.
+    on_disk: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
 // its own calls (see the module's notes); what it does not, two loads of
 // one name, is serialised by `same_name`.
 unsafe impl Send for Library {}
-// SAFETY: as above; the other fields are an atomic and a lock.
+// SAFETY: as above; the other fields are atomics and locks.
 unsafe impl Sync for Library {}
+
+impl Library {
+    /// The pipeline named `name` from the main file, else from the pieces,
+    /// else from what this run stored; the main file's answer if none has it.
+    fn load(
+        &self,
+        load: &impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+        name: PCWSTR,
+    ) -> windows::core::Result<ID3D12PipelineState> {
+        let refused = match load(&self.main.library, name) {
+            Ok(pso) => return Ok(pso),
+            Err(e) => e,
+        };
+        if save_in_play() {
+            return Err(refused);
+        }
+        for piece in &self.pieces {
+            if let Ok(pso) = load(&piece.library, name) {
+                return Ok(pso);
+            }
+        }
+        let taken: Vec<ID3D12PipelineLibrary1> =
+            lock(&self.taken).iter().map(|t| t.library.clone()).collect();
+        let fresh = self.fresh.read().unwrap_or_else(|e| e.into_inner()).clone();
+        for library in taken.iter().chain([&fresh]) {
+            if let Ok(pso) = load(library, name) {
+                return Ok(pso);
+            }
+        }
+        Err(refused)
+    }
+
+    /// Stores `pso` as `name` where new pipelines go; whether it was taken
+    /// (a name already stored is refused, which leaves the library as it was).
+    fn store(&self, name: PCWSTR, pso: &ID3D12PipelineState) -> bool {
+        if save_in_play() {
+            let _stores = self.saving.read().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: a live pipeline.
+            let stored = unsafe { self.main.library.StorePipeline(name, pso) }.is_ok();
+            if stored {
+                self.added.fetch_add(1, Ordering::Relaxed);
+            }
+            return stored;
+        }
+        let fresh = self.fresh.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: as above.
+        let stored = unsafe { fresh.StorePipeline(name, pso) }.is_ok();
+        if stored {
+            self.added.fetch_add(1, Ordering::Relaxed);
+        }
+        stored
+    }
+
+    /// Takes the fresh library if pipelines were stored in it, leaving an
+    /// empty one in its place: what it holds is a piece to write. Nothing is
+    /// stored in it afterwards, so its size holds while it is written.
+    fn take_fresh(&self) {
+        let mut fresh = self.fresh.write().unwrap_or_else(|e| e.into_inner());
+        if self.added.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Ok(empty) = make_library(&self.device, &[]) else { return };
+        self.added.store(0, Ordering::Relaxed);
+        let full = std::mem::replace(&mut *fresh, empty);
+        lock(&self.taken).push(Taken { library: full, on_disk: false });
+    }
+
+    /// Whether pipelines or lists wait to be written.
+    fn pending(&self) -> bool {
+        self.added.load(Ordering::Relaxed) > 0
+            || USED_CHANGED.load(Ordering::Relaxed)
+            || lock(&self.taken).iter().any(|t| !t.on_disk)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
@@ -497,13 +617,42 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
+/// `DILIH_PSO_SAVE_PLAY=1`: the whole library is written while the title
+/// plays, by the pipeline workers at most every 20 s and at the end, as
+/// before. Off (the default): only new pipelines are written, as pieces of
+/// their own, while the title is idle or loading and at the end
+/// ([`keep_watch`], [`save_at_end`]).
+///
+/// Why: each save wrote every pipeline the library holds. With some 800 MB
+/// of them, a run wrote that every 20 s while new pipelines kept coming
+/// (testers' logs: "host pipeline library saved bytes=796459468" again and
+/// again), some 2.4 GB a minute, and the store lock was held for the
+/// seconds each one took.
+fn save_in_play() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PSO_SAVE_PLAY").is_some_and(|v| v == "1"))
+}
+
+/// A new library from `bytes` (none: an empty one).
+fn make_library(device: &ID3D12Device1, bytes: &[u8]) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    // SAFETY: the bytes outlive the library (kept beside it).
+    unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast() }
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
+            let dir = DIR.get();
+            let blob = dir.map_or(Blob::None, |d| Blob::of(d));
+            let main_there = !blob.bytes().is_empty();
+            let mut library = open(&device, blob);
+            if let (Some(library), Some(dir)) = (library.as_mut(), dir)
+                && !save_in_play()
+            {
+                begin(&device, dir, library, main_there);
+            }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
             }
@@ -515,63 +664,112 @@ fn library() -> Option<&'static Library> {
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
-    let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
-        // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
-    };
-    if !blob.bytes().is_empty() {
-        match make(blob.bytes()) {
-            Ok(library) => {
-                let bytes = blob.bytes().len();
-                BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
-                if let Blob::Mapped(file) = &blob {
-                    VIEW[1].store(file.len, Ordering::Relaxed);
-                    VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
-                    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-                }
-                return Some(Library {
-                    library,
-                    _blob: blob,
-                    added: AtomicU64::new(0),
-                    saving: RwLock::new(()),
-                });
-            }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
-        }
-    } else {
-        tracing::info!("no host pipeline library yet; starting an empty one");
-    }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
-    drop(blob);
-    let library = make(&[]).ok()?;
+    let (main, main_refused) = open_main(device, blob)?;
     Some(Library {
-        library,
-        _blob: Blob::None,
+        device: device.clone(),
+        main,
+        main_refused,
+        pieces: Vec::new(),
+        fresh: RwLock::new(make_library(device, &[]).ok()?),
+        taken: Mutex::new(Vec::new()),
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
 }
 
-/// A pipeline's name in the library: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+/// The main file's library, and whether the host refused it (then empty).
+fn open_main(device: &ID3D12Device1, blob: Blob) -> Option<(Part, bool)> {
+    if blob.bytes().is_empty() {
+        tracing::info!("no host pipeline library yet; starting an empty one");
+        return Some((Part { library: make_library(device, &[]).ok()?, _blob: Blob::None }, false));
     }
-    h.finalize().to_hex()[..32].to_owned()
+    match make_library(device, blob.bytes()) {
+        Ok(library) => {
+            let bytes = blob.bytes().len();
+            BLOB.store(bytes as u64, Ordering::Relaxed);
+            tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+            if let Blob::Mapped(file) = &blob {
+                VIEW[1].store(file.len, Ordering::Relaxed);
+                VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
+                LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            }
+            Some((Part { library, _blob: blob }, false))
+        }
+        Err(e) => {
+            tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
+            // The rejected bytes are let go (a mapped file is unmapped)
+            // before the empty library is made: nothing reads them any more.
+            drop(blob);
+            Some((Part { library: make_library(device, &[]).ok()?, _blob: Blob::None }, true))
+        }
+    }
+}
+
+/// A piece's library; `None` if the file is not there or the host refuses
+/// it.
+fn open_piece(device: &ID3D12Device1, path: &std::path::Path) -> Option<Part> {
+    let blob = if mapped()
+        && let Some(file) = Mapped::open(path)
+    {
+        Blob::Mapped(file)
+    } else {
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+            _ => return None,
+        }
+    };
+    let library = make_library(device, blob.bytes()).ok()?;
+    BLOB.fetch_add(blob.bytes().len() as u64, Ordering::Relaxed);
+    Some(Part { library, _blob: blob })
+}
+
+/// The start of a run that writes pieces: the index read and this run
+/// counted, the pieces a tidy put into the main file removed, the others
+/// loaded, and the watch for quiet moments started.
+fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, main_there: bool) {
+    let on_disk = std::fs::read_to_string(dir.join(INDEX_FILE)).ok().and_then(|t| Index::read(&t));
+    let mut index = Index::begin(on_disk, main_there);
+    if library.main_refused {
+        // Of another adapter or driver: nothing in it is used again.
+        let _ = std::fs::remove_file(dir.join(LIBRARY_FILE));
+        index.forget();
+    }
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    let (to_load, covered) = sort_pieces(names, &index.covers);
+    for name in &covered {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let mut refused = 0;
+    for name in to_load {
+        match open_piece(device, &dir.join(&name)) {
+            Some(part) => library.pieces.push(part),
+            None => {
+                refused += 1;
+                let _ = std::fs::remove_file(dir.join(&name));
+            }
+        }
+    }
+    tracing::info!(
+        pieces = library.pieces.len(),
+        removed_as_in_the_main_file = covered.len(),
+        removed_as_refused = refused,
+        run = index.run,
+        runs_counted = index.runs(),
+        pipelines_listed = index.names.len(),
+        "host pipeline library: new pipelines are written as pieces while the title is idle or loading and at the end, \
+         never during play (DILIH_PSO_SAVE_PLAY=1: the whole library every 20 s, as before)"
+    );
+    *lock(&INDEX) = Some(index);
+    keep_watch();
 }
 
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
@@ -591,7 +789,7 @@ pub(crate) fn pipeline(
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        library.load(&load, PCWSTR(wide.as_ptr()))
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -606,6 +804,7 @@ pub(crate) fn pipeline(
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
             });
+            note_kept(name, &pso);
             return Ok(pso);
         }
         Err(e) => e,
@@ -628,16 +827,497 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    let stored = {
+        let _all = one_call();
+        let _call = call("store", name);
+        library.store(PCWSTR(wide.as_ptr()), &pso)
+    };
+    if stored {
+        note_kept(name, &pso);
     }
     Ok(pso)
 }
+
+/// The host pipelines this run loaded from the library or stored in it, by
+/// name: what a tidy writes ([`tidy`]). They are the host pipelines the
+/// title's pipelines keep for the whole run, so holding them costs nothing.
+static KEPT: Mutex<Option<std::collections::HashMap<String, ID3D12PipelineState>>> = Mutex::new(None);
+
+/// A pipeline named `name` is in the library and this run used it.
+fn note_kept(name: &str, pso: &ID3D12PipelineState) {
+    if save_in_play() || DIR.get().is_none() {
+        return;
+    }
+    {
+        let mut kept = lock(&KEPT);
+        let kept = kept.get_or_insert_with(Default::default);
+        if kept.contains_key(name) {
+            return;
+        }
+        kept.insert(name.to_owned(), pso.clone());
+    }
+    if let Some(index) = lock(&INDEX).as_mut() {
+        index.mark(name);
+    }
+}
+
+fn kept_count() -> usize {
+    lock(&KEPT).as_ref().map_or(0, |k| k.len())
+}
+
+// ---- Pieces, the index and the tidy -------------------------------------
+
+/// A piece: the pipelines one save took from the fresh library, written as
+/// a library of their own; never written again, removed once a tidy has put
+/// what runs still use into the main file. Named by this run's start and a
+/// count, both fixed-width, so names sort as they were written.
+const PIECE_PREFIX: &str = "host-pipelines-";
+const PIECE_SUFFIX: &str = ".add";
+
+fn is_piece(name: &str) -> bool {
+    name.starts_with(PIECE_PREFIX) && name.ends_with(PIECE_SUFFIX)
+}
+
+fn piece_name(stamp: u64, n: u64) -> String {
+    format!("{PIECE_PREFIX}{stamp:012x}-{n:06}{PIECE_SUFFIX}")
+}
+
+/// When this run started, in ms since 1970: the first part of its pieces'
+/// names.
+fn run_stamp() -> u64 {
+    static STAMP: OnceLock<u64> = OnceLock::new();
+    *STAMP.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    })
+}
+
+/// Of the files named `names`, the pieces to load (oldest first) and those
+/// a tidy already put into the main file (named up to `covers`).
+fn sort_pieces(names: Vec<String>, covers: &str) -> (Vec<String>, Vec<String>) {
+    let mut pieces: Vec<String> = names.into_iter().filter(|n| is_piece(n)).collect();
+    pieces.sort();
+    pieces.into_iter().partition(|n| covers.is_empty() || n.as_str() > covers)
+}
+
+/// Which pipelines the files hold and in which run each was last used,
+/// beside the library: what a tidy may leave out. Text, a line each:
+/// `run N`, `first N` (the first run counted), `legacy 0|1` (the main file
+/// holds pipelines written before there was an index), `covers <piece>`
+/// (the last piece a tidy put into the main file), `name <name> <run>`.
+const INDEX_FILE: &str = "host-pipelines.index";
+const INDEX_HEAD: &str = "dilih host pipeline index 1";
+
+static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+
+#[derive(Debug, Default, PartialEq)]
+struct Index {
+    /// This run's number.
+    run: u64,
+    first: u64,
+    legacy: bool,
+    covers: String,
+    names: std::collections::HashMap<String, u64>,
+}
+
+/// A pipeline not used in this many runs is stale: no run asks for it any
+/// more (its translation changed, or the place it was drawn in is gone).
+const KEEP_RUNS: u64 = 5;
+/// Runs the index must have counted before a tidy: before that, which
+/// pipelines the runs use is not known well enough to leave any out.
+const MIN_RUNS: u64 = 3;
+/// Pieces from which a tidy is due.
+const MAX_PIECES: usize = 12;
+
+impl Index {
+    fn read(text: &str) -> Option<Index> {
+        let mut lines = text.lines();
+        if lines.next()?.trim() != INDEX_HEAD {
+            return None;
+        }
+        let mut index = Index::default();
+        for line in lines {
+            let mut words = line.split(' ');
+            match (words.next(), words.next(), words.next()) {
+                (Some("run"), Some(n), None) => index.run = n.parse().unwrap_or(0),
+                (Some("first"), Some(n), None) => index.first = n.parse().unwrap_or(0),
+                (Some("legacy"), Some(v), None) => index.legacy = v == "1",
+                (Some("covers"), Some(piece), None) => index.covers = piece.to_owned(),
+                (Some("name"), Some(name), Some(run)) => {
+                    if let Ok(run) = run.parse() {
+                        index.names.insert(name.to_owned(), run);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(index)
+    }
+
+    fn text(&self) -> String {
+        use std::fmt::Write;
+        let mut text = format!(
+            "{INDEX_HEAD}\nrun {}\nfirst {}\nlegacy {}\ncovers {}\n",
+            self.run,
+            self.first,
+            u8::from(self.legacy),
+            self.covers
+        );
+        let mut names: Vec<(&String, &u64)> = self.names.iter().collect();
+        names.sort();
+        for (name, run) in names {
+            let _ = writeln!(text, "name {name} {run}");
+        }
+        text
+    }
+
+    /// This run's index: the one on disk with this run counted, or a new one
+    /// (`legacy` if a main file is there already).
+    fn begin(on_disk: Option<Index>, main_there: bool) -> Index {
+        match on_disk {
+            Some(mut index) => {
+                index.run += 1;
+                if index.first == 0 || index.first > index.run {
+                    index.first = index.run;
+                }
+                index
+            }
+            None => Index { run: 1, first: 1, legacy: main_there, ..Index::default() },
+        }
+    }
+
+    /// Nothing on disk is usable any more (the host refused the main file).
+    fn forget(&mut self) {
+        self.names.clear();
+        self.legacy = false;
+        self.first = self.run;
+    }
+
+    /// The runs counted, this one with them.
+    fn runs(&self) -> u64 {
+        self.run.saturating_sub(self.first) + 1
+    }
+
+    /// This run used the pipeline named `name`.
+    fn mark(&mut self, name: &str) {
+        match self.names.get_mut(name) {
+            Some(run) => *run = self.run,
+            None => {
+                self.names.insert(name.to_owned(), self.run);
+            }
+        }
+    }
+
+    /// What a tidy at this run's end would leave out, for [`tidy_due`].
+    fn shape(&self, used: usize, pieces: usize) -> Shape {
+        let (mut stale, mut recent_absent) = (0, 0);
+        for &run in self.names.values() {
+            if run + KEEP_RUNS <= self.run {
+                stale += 1;
+            } else if run != self.run {
+                recent_absent += 1;
+            }
+        }
+        Shape { runs: self.runs(), used, recent_absent, stale, listed: self.names.len(), pieces, legacy: self.legacy }
+    }
+
+    /// After a tidy: the files hold what this run used, and nothing else.
+    fn tidied(&mut self, covers: String) {
+        let run = self.run;
+        self.names.retain(|_, r| *r == run);
+        self.legacy = false;
+        if covers > self.covers {
+            self.covers = covers;
+        }
+    }
+}
+
+/// What the files hold against what this run used.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    /// Runs the index counted, this one with them.
+    runs: u64,
+    /// Pipelines this run used ([`KEPT`]).
+    used: usize,
+    /// Pipelines used in one of the last [`KEEP_RUNS`] runs, not in this one:
+    /// what a tidy would lose that a run still wants.
+    recent_absent: usize,
+    /// Pipelines not used in [`KEEP_RUNS`] runs.
+    stale: usize,
+    listed: usize,
+    pieces: usize,
+    legacy: bool,
+}
+
+/// Whether the main file is written anew at this run's end with what this
+/// run used ([`tidy`]): when that loses next to nothing a recent run used
+/// (the early start loads every pipeline earlier runs drew with, so a run
+/// that reached the world uses nearly all of them), and there is something
+/// to gain: pieces piling up, stale pipelines, or a main file of unknown
+/// contents.
+fn tidy_due(s: &Shape) -> bool {
+    if s.runs < MIN_RUNS || s.used == 0 {
+        return false;
+    }
+    if s.recent_absent > (s.used / 50).max(32) {
+        return false;
+    }
+    s.legacy || s.pieces >= MAX_PIECES || s.stale >= (s.listed / 5).max(64)
+}
+
+/// Whether this run's end tidies the library: `DILIH_PSO_TIDY=0` never,
+/// `=1` at every end, unset when [`tidy_due`] says so; never with less free
+/// memory than the library's files and 1 GiB more (the new library is
+/// built in memory).
+fn tidy_wanted(library: &Library) -> bool {
+    let used = kept_count();
+    let pieces = library.pieces.len() + lock(&library.taken).len();
+    let Some(shape) = lock(&INDEX).as_ref().map(|i| i.shape(used, pieces)) else { return false };
+    let switch = std::env::var("DILIH_PSO_TIDY").ok();
+    let due = match switch.as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => used > 0,
+        _ => tidy_due(&shape),
+    };
+    let need = BLOB.load(Ordering::Relaxed) + (1 << 30);
+    let free = crate::host::available_physical_ram();
+    let room = free.is_none_or(|f| f >= need);
+    tracing::info!(
+        ?shape,
+        due,
+        room,
+        free_mb = free.map_or(0, |f| f >> 20),
+        "host pipeline library: tidy at the end (DILIH_PSO_TIDY=0 never, =1 always)"
+    );
+    due && room
+}
+
+/// Writes the main file anew with the pipelines this run used, and nothing
+/// else: pipelines no recent run asked for are left out, and the pieces,
+/// whose pipelines it holds now, are removed at the next start. Whether it
+/// was written.
+fn tidy(dir: &std::path::Path, library: &Library) -> bool {
+    let kept: Vec<(String, ID3D12PipelineState)> = lock(&KEPT)
+        .as_ref()
+        .map(|k| k.iter().map(|(name, pso)| (name.clone(), pso.clone())).collect())
+        .unwrap_or_default();
+    let Ok(whole) = make_library(&library.device, &[]) else { return false };
+    let mut stored = 0usize;
+    for (name, pso) in &kept {
+        let wide = HSTRING::from(name.as_str());
+        // SAFETY: a live pipeline, into a library of ours alone.
+        if unsafe { whole.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok() {
+            stored += 1;
+        }
+    }
+    // SAFETY: a plain query.
+    let size = unsafe { whole.GetSerializedSize() };
+    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    {
+        let _call = call("serialise", "the pipelines this run used");
+        if let Err(e) = serialise(&whole, &tmp, size) {
+            tracing::warn!(error = %e, "host pipeline library not tidied");
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    drop(whole);
+    if let Err(e) = replace_library(dir, &tmp) {
+        tracing::warn!(error = %e, "host pipeline library not tidied");
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if !dir.join(NEXT_FILE).exists() && VIEW[0].load(Ordering::Relaxed) != 0 {
+        REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
+        REPLACED[0].fetch_add(1, Ordering::Relaxed);
+    }
+    // Every piece there now: those of earlier runs, and this run's.
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    let covers = sort_pieces(names, "").0.pop().unwrap_or_default();
+    for taken in lock(&library.taken).iter_mut() {
+        taken.on_disk = true;
+    }
+    if let Some(index) = lock(&INDEX).as_mut() {
+        index.tidied(covers);
+    }
+    SAVED.store(size as u64, Ordering::Relaxed);
+    tracing::info!(
+        bytes = size,
+        pipelines = stored,
+        files_before = BLOB.load(Ordering::Relaxed),
+        "host pipeline library tidied: the main file holds what this run used"
+    );
+    true
+}
+
+/// Writes each fresh library taken and not yet on disk as a piece of its
+/// own; the bytes written.
+fn write_pieces(dir: &std::path::Path, library: &Library) -> u64 {
+    /// Pieces up to this size are written from memory, at the thread's
+    /// (background) I/O priority; larger ones (a first run's) through a
+    /// mapping of the file, not as that much more memory.
+    const IN_MEMORY: usize = 64 << 20;
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    library.take_fresh();
+    let waiting: Vec<(usize, ID3D12PipelineLibrary1)> = lock(&library.taken)
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| !t.on_disk)
+        .map(|(at, t)| (at, t.library.clone()))
+        .collect();
+    let mut bytes = 0;
+    for (at, piece) in waiting {
+        let path = dir.join(piece_name(run_stamp(), COUNT.fetch_add(1, Ordering::Relaxed)));
+        let written = {
+            let _all = one_call();
+            let _call = call("serialise", "new pipelines");
+            // SAFETY: a plain query; nothing is stored in a taken library.
+            let size = unsafe { piece.GetSerializedSize() };
+            let result = if size <= IN_MEMORY || !mapped() {
+                let mut buffer = vec![0u8; size];
+                // SAFETY: a buffer of the size the library asks for.
+                unsafe { piece.Serialize(&mut buffer) }
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|()| write_atomically(&path, &buffer))
+            } else {
+                let tmp = path.with_extension("tmp");
+                let result = serialise(&piece, &tmp, size).and_then(|()| std::fs::rename(&tmp, &path));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                result
+            };
+            result.map(|()| size)
+        };
+        match written {
+            Ok(size) => {
+                if let Some(taken) = lock(&library.taken).get_mut(at) {
+                    taken.on_disk = true;
+                }
+                bytes += size as u64;
+                crate::host::trail(|| format!("pipeline library: a piece of {size} bytes written"));
+            }
+            Err(e) => tracing::warn!(error = %e, "new host pipelines not written (tried again at the next save)"),
+        }
+    }
+    bytes
+}
+
+/// Writes the index, if this run used a pipeline: a run that used none
+/// (one that ended early) is not counted.
+fn write_index(dir: &std::path::Path) {
+    if kept_count() == 0 {
+        return;
+    }
+    let text = lock(&INDEX).as_ref().map(Index::text);
+    if let Some(text) = text
+        && let Err(e) = write_atomically(&dir.join(INDEX_FILE), text.as_bytes())
+    {
+        tracing::warn!(error = %e, "host pipeline index not written");
+    }
+}
+
+/// One writer of the library's files at a time: the save at the end, the
+/// watch's, a worker's (`DILIH_PSO_SAVE_PLAY=1`); they share staging files.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// New pipelines written as pieces, then the index and the lists; with
+/// `tidy_too`, the main file written anew first if [`tidy_wanted`] says so.
+fn save_pieces(tidy_too: bool) {
+    let _one = lock(&WRITING);
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!(error = %e, "host pipeline library not saved");
+        return;
+    }
+    // The fresh library is taken first, so a tidy holds every pipeline
+    // stored until now (as a piece, those stored later).
+    library.take_fresh();
+    let tidied = tidy_too && tidy_wanted(library) && tidy(dir, library);
+    let bytes = write_pieces(dir, library);
+    if bytes > 0 {
+        SAVED.store(bytes, Ordering::Relaxed);
+    }
+    write_index(dir);
+    if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 && !tidied {
+        return;
+    }
+    match write_lists(dir) {
+        Ok(early) => tracing::info!(
+            bytes,
+            tidied,
+            early,
+            made = MADE.load(Ordering::Relaxed),
+            loaded = LOADED.load(Ordering::Relaxed),
+            started_early = EARLY.load(Ordering::Relaxed),
+            "host pipeline library: new pipelines saved"
+        ),
+        Err(e) => tracing::warn!(error = %e, "host pipeline lists not saved"),
+    }
+}
+
+/// The run's end: new pipelines, the index and the lists, and a tidy if
+/// one is due.
+fn save_at_end() {
+    save_pieces(true);
+}
+
+/// Title pipelines created since the start (counted at creation): many in a
+/// second means the title is loading.
+pub(crate) static CREATED: AtomicU64 = AtomicU64::new(0);
+
+/// Presents in a second below which the title is taken to be idle (paused
+/// without drawing, minimised, held up by a load).
+const IDLE_FRAMES: u64 = 2;
+/// Title pipelines created in a second from which it is taken to be loading
+/// (it creates some 84,000 while it loads, few while it plays).
+const LOADING_CREATED: u64 = 200;
+/// Quiet seconds in a row before a save, and the least time between saves.
+const QUIET_SECONDS: u32 = 2;
+const SAVE_GAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether a second with `frames` presents and `created` title pipelines
+/// created is a quiet one: the title idle or loading.
+fn quiet(frames: u64, created: u64) -> bool {
+    frames < IDLE_FRAMES || created >= LOADING_CREATED
+}
+
+/// A thread of its own, at background priority (its disk and memory
+/// requests go behind the title's), that looks once a second whether the
+/// title is idle or loading, and then writes what waits ([`save_pieces`]).
+fn keep_watch() {
+    let watch = || {
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+        let counts = || (crate::queue::presents_so_far(), CREATED.load(Ordering::Relaxed));
+        let mut seen = counts();
+        let (mut calm, mut last) = (0u32, std::time::Instant::now());
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let now = counts();
+            calm = if quiet(now.0.saturating_sub(seen.0), now.1.saturating_sub(seen.1)) { calm + 1 } else { 0 };
+            seen = now;
+            if calm >= QUIET_SECONDS
+                && last.elapsed() >= SAVE_GAP
+                && library().is_some_and(Library::pending)
+            {
+                save_pieces(false);
+                last = std::time::Instant::now();
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("dilih-library-watch".into()).spawn(watch) {
+        tracing::warn!(error = %e, "no watch for quiet moments: new host pipelines are written at the end only");
+    }
+}
+
+// ---- The whole library, saved during play (`DILIH_PSO_SAVE_PLAY=1`) ------
 
 /// When [`save`] last wrote (or looked at writing) the library.
 static LAST_SAVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -645,12 +1325,16 @@ static LAST_SAVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// A save running on [`save_due`]'s thread.
 static SAVING_NOW: AtomicBool = AtomicBool::new(false);
 
-/// Called once a second by the host's sweep: a library with pipelines not yet written is saved on a
+/// (`DILIH_PSO_SAVE_PLAY=1`) Called once a second by the host's sweep: a library with pipelines not yet written is saved on a
 /// thread of its own once that many seconds passed since the last save. Without it a save came only
 /// from a pipeline worker after a make, at most every 20 s, and at a clean exit: pipelines made in
 /// the last 20 s before the watchdog ends a run were never written (run-49: 18 made at 355 s, last
 /// save 341 s, run ended at 360 s; the next run made them again, 3.7 s of waits in one frame).
+/// Without the switch the watch thread saves ([`keep_watch`]).
 pub(crate) fn save_due() {
+    if !save_in_play() {
+        return;
+    }
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let secs = *S.get_or_init(|| {
         let s = std::env::var("DILIH_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u64);
@@ -679,9 +1363,20 @@ pub(crate) fn save_due() {
     }
 }
 
-/// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// A save: `now` at the run's end (and the sweep's, with the switch),
+/// otherwise a pipeline worker's. Without `DILIH_PSO_SAVE_PLAY=1` only the
+/// end's does anything ([`save_at_end`]): during play the watch thread
+/// writes, and only while the title is idle or loading.
+///
+/// With the switch: writes the library and the early list if pipelines
+/// were added since the last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
+    if !save_in_play() {
+        if now {
+            save_at_end();
+        }
+        return;
+    }
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(_), Some(_)) = (DIR.get(), library()) else { return };
     {
@@ -729,12 +1424,11 @@ fn async_save() -> bool {
 /// because one was still writing.
 pub(crate) static ASYNC_SAVES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// [`save`]'s writing, at once.
+/// [`save`]'s writing, at once (`DILIH_PSO_SAVE_PLAY=1`).
 fn write_now() {
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // One writer at a time: the thread of [`async_save`], a worker's, the
     // exit's; they share the staging file.
-    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = lock(&WRITING);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
@@ -757,9 +1451,9 @@ fn write_now() {
             0
         } else {
             // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
+            let size = unsafe { library.main.library.GetSerializedSize() };
             let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
+            if let Err(e) = serialise(&library.main.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
                 return;
@@ -769,11 +1463,11 @@ fn write_now() {
             size
         }
     };
-    // Through `used`: a process that asked for none yet (`dilih shaders`)
-    // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
+        // The index no longer says what the main file holds: the next run
+        // that writes pieces starts a new one.
+        let _ = std::fs::remove_file(dir.join(INDEX_FILE));
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -787,14 +1481,10 @@ fn write_now() {
             )
         });
     }
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    match written {
-        Ok(()) => tracing::info!(
+    match library_written.and_then(|()| write_lists(dir)) {
+        Ok(early) => tracing::info!(
             bytes,
-            early = used.len(),
+            early,
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
@@ -802,6 +1492,17 @@ fn write_now() {
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+}
+
+/// Writes the slow list and the early list; the early list's length.
+fn write_lists(dir: &std::path::Path) -> std::io::Result<usize> {
+    // Through `used`: a process that asked for none yet (`dilih shaders`)
+    // must not write the earlier runs' list over with nothing.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
+    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())?;
+    write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
+    Ok(used.len())
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through
@@ -957,8 +1658,112 @@ mod tests {
         };
         let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { library.main.library.GetSerializedSize() } > 0);
+        assert!(matches!(library.main._blob, Blob::None));
+        assert!(library.main_refused);
+    }
+
+    #[test]
+    fn the_index_reads_back_what_it_wrote() {
+        let mut index = Index::begin(None, true);
+        assert_eq!((index.run, index.first, index.legacy), (1, 1, true));
+        index.mark("aa");
+        index.mark("bb");
+        index.covers = piece_name(0x1234, 7);
+        let text = index.text();
+        assert!(text.starts_with(INDEX_HEAD));
+        assert_eq!(Index::read(&text), Some(index));
+        // Another file, or a damaged head: no index.
+        assert_eq!(Index::read("something else\nrun 3"), None);
+        // Lines it does not know are passed over.
+        let read = Index::read(&format!("{INDEX_HEAD}\nrun 4\nname x\nname y 2\nodd line\n")).unwrap();
+        assert_eq!(read.run, 4);
+        assert_eq!(read.names.len(), 1);
+        assert_eq!(read.names["y"], 2);
+    }
+
+    #[test]
+    fn each_run_is_counted_and_marks_what_it_used() {
+        let mut index = Index::begin(None, false);
+        index.mark("a");
+        index.mark("b");
+        let mut index = Index::begin(Index::read(&index.text()), true);
+        assert_eq!((index.run, index.first, index.legacy), (2, 1, false), "a main file written with an index is not legacy");
+        assert_eq!(index.runs(), 2);
+        index.mark("a");
+        assert_eq!(index.names["a"], 2);
+        assert_eq!(index.names["b"], 1);
+        index.forget();
+        assert!(index.names.is_empty());
+        assert_eq!(index.runs(), 1);
+    }
+
+    #[test]
+    fn the_shape_tells_stale_from_recently_used() {
+        let mut index = Index { run: 10, first: 1, ..Index::default() };
+        for (name, run) in [("now", 10), ("last", 9), ("four_ago", 6), ("five_ago", 5), ("old", 1)] {
+            index.names.insert(name.to_owned(), run);
+        }
+        let s = index.shape(1, 3);
+        assert_eq!((s.runs, s.listed, s.pieces), (10, 5, 3));
+        // Used within the last five runs but not in this one.
+        assert_eq!(s.recent_absent, 2);
+        assert_eq!(s.stale, 2);
+        index.tidied(piece_name(5, 0));
+        assert_eq!(index.names.len(), 1);
+        assert_eq!(index.covers, piece_name(5, 0));
+        // An older piece never moves `covers` back.
+        index.tidied(piece_name(4, 9));
+        assert_eq!(index.covers, piece_name(5, 0));
+    }
+
+    #[test]
+    fn a_tidy_waits_for_enough_runs_and_loses_next_to_nothing() {
+        let shape = Shape { runs: 5, used: 3000, recent_absent: 0, stale: 0, listed: 3000, pieces: 2, legacy: false };
+        assert!(!tidy_due(&shape), "nothing to gain");
+        assert!(tidy_due(&Shape { legacy: true, ..shape }), "a main file of unknown contents");
+        assert!(tidy_due(&Shape { pieces: MAX_PIECES, ..shape }), "pieces piling up");
+        assert!(tidy_due(&Shape { stale: 800, listed: 3800, ..shape }), "a fifth stale");
+        assert!(!tidy_due(&Shape { stale: 63, listed: 100, used: 37, ..shape }), "too few stale to bother");
+        // Too early to know what the runs use.
+        assert!(!tidy_due(&Shape { runs: MIN_RUNS - 1, legacy: true, ..shape }));
+        // A short run (the menus): much a recent run used would be lost.
+        assert!(!tidy_due(&Shape { recent_absent: 900, legacy: true, ..shape }));
+        assert!(tidy_due(&Shape { recent_absent: 60, legacy: true, ..shape }), "2% of 3,000 may go");
+        assert!(!tidy_due(&Shape { used: 0, legacy: true, ..shape }));
+    }
+
+    #[test]
+    fn pieces_sort_as_written_and_covered_ones_are_told_apart() {
+        assert!(is_piece(&piece_name(1, 2)));
+        assert!(!is_piece(LIBRARY_FILE));
+        assert!(!is_piece(&format!("{}.tmp-12-0", piece_name(1, 2))));
+        assert!(!is_piece("host-pipelines.tmp"));
+        assert!(piece_name(0xff, 999_999) < piece_name(0x100, 0));
+        assert!(piece_name(7, 9) < piece_name(7, 10));
+        let names = vec![
+            piece_name(3, 0),
+            "early-pipelines.txt".to_owned(),
+            piece_name(1, 1),
+            piece_name(1, 0),
+            LIBRARY_FILE.to_owned(),
+            piece_name(2, 0),
+        ];
+        let (load, covered) = sort_pieces(names.clone(), "");
+        assert_eq!(load, [piece_name(1, 0), piece_name(1, 1), piece_name(2, 0), piece_name(3, 0)]);
+        assert!(covered.is_empty());
+        let (load, covered) = sort_pieces(names, &piece_name(1, 1));
+        assert_eq!(load, [piece_name(2, 0), piece_name(3, 0)]);
+        assert_eq!(covered, [piece_name(1, 0), piece_name(1, 1)]);
+    }
+
+    #[test]
+    fn idle_or_loading_seconds_are_quiet() {
+        assert!(quiet(0, 0), "nothing presented");
+        assert!(quiet(1, 0));
+        assert!(!quiet(60, 0), "playing");
+        assert!(!quiet(30, 20), "playing, a few new pipelines");
+        assert!(quiet(30, 2_000), "a loading screen creating pipelines");
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

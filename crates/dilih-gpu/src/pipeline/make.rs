@@ -48,6 +48,12 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Left out only for want of ray-tracing structures (one of [`FAMILIES`]:
+    /// a material's `CS_RaytracingResolve`, the probes' ray activation), not
+    /// by `DILIH_LEAVE_OUT`: a request for it is listed as a use all the same
+    /// ([`ready`]), so that `dilih warm --used` makes it and a run with RT v2
+    /// starts it early instead of compiling ~1,000 of them at their first hits.
+    for_rays: bool,
     /// Which of the programs left out by name ([`FAMILIES`]) it is
     /// one of, made or not: for the per-frame counters.
     #[cfg(feature = "diagnostics")]
@@ -105,8 +111,13 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether one of `shaders` is named in `DILIH_LEAVE_OUT`.
+fn listed(shaders: &[Arc<Shader>]) -> bool {
+    !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash))
+}
+
 fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if listed(shaders) {
         return Some("named in DILIH_LEAVE_OUT, left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
@@ -184,6 +195,7 @@ impl Pending {
             || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
+        let for_rays = family.is_some() && left_out.is_some() && !listed(&shaders);
         Pending {
             #[cfg(feature = "diagnostics")]
             family,
@@ -198,6 +210,7 @@ impl Pending {
             screen,
             scene_input,
             left_out,
+            for_rays,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -442,6 +455,11 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
+        // Asked for though left out for want of ray-tracing structures: a
+        // use for the next warm-up and the next run with them ([`Pending::for_rays`]).
+        if p.for_rays && !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+            super::library::note_used(&p.key);
+        }
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -470,6 +488,8 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    // (For the watch over the library's saves: many in a second is loading.)
+    super::library::CREATED.fetch_add(1, Ordering::Relaxed);
     if p.left_out.is_some() {
         return;
     }
@@ -945,7 +965,8 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
-/// the cache saved (at most every 20 s).
+/// the cache saved (at most every 20 s, with `DILIH_PSO_SAVE_PLAY=1`; without
+/// it the library saves only while the title is idle or loading, and at the end).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
@@ -1071,6 +1092,28 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// A program left out only for want of ray-tracing structures is listed
+    /// as used when asked for (the next warm-up makes it); one left out by
+    /// name is not.
+    #[test]
+    fn rays_left_out_pipelines_are_listed_as_used() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "left-out-for-rays-test".to_owned();
+        p.left_out = Some("test");
+        p.for_rays = true;
+        let p = Arc::new(p);
+        assert!(!super::super::library::wanted_early(&p.key));
+        assert!(ready(&p).is_none());
+        assert!(super::super::library::wanted_early(&p.key));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "still never made");
+        let mut q = Pending::new(Vec::new(), None);
+        q.key = "left-out-by-name-test".to_owned();
+        q.left_out = Some("test");
+        let q = Arc::new(q);
+        assert!(ready(&q).is_none());
+        assert!(!super::super::library::wanted_early(&q.key));
     }
 
     #[test]
