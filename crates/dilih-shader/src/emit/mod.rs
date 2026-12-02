@@ -185,7 +185,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
-pub use link::{link_mesh, mesh_fits};
+pub use link::{link_mesh, link_stages, mesh_fits};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
@@ -475,7 +475,13 @@ pub fn shader_opt() -> u32 {
         // (portB) `DILIH_HOIST_LOADS=1`: reads reused across blocks and loop-invariant
         // work before the loop, in modules that write no memory. `DILIH_GUARD_SINK=1`:
         // one select per run of guarded writes (`bitcode::opt::GUARDS`).
-        for (name, bit) in [("DILIH_HOIST_LOADS", bitcode::opt::HOIST), ("DILIH_GUARD_SINK", bitcode::opt::GUARDS)] {
+        // `DILIH_WIDE_LOADS=1`: the dwords of one console load read four at a time
+        // (`bitcode::opt::WIDE`, a lowering choice that no mask of module passes hides).
+        for (name, bit) in [
+            ("DILIH_HOIST_LOADS", bitcode::opt::HOIST),
+            ("DILIH_GUARD_SINK", bitcode::opt::GUARDS),
+            ("DILIH_WIDE_LOADS", bitcode::opt::WIDE),
+        ] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 passes |= bit;
             }
@@ -1930,6 +1936,18 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
 
+    /// The lowering's own choices (`FIRST`, `WIDE`) are no module passes: the module's mask
+    /// leaves them out and the lowering reads them from `shader_opt` itself, so asking for
+    /// one is never masked away; every module pass is in the mask.
+    #[test]
+    fn the_lowering_choices_are_not_masked_as_module_passes() {
+        use super::bitcode::opt::{ALL, DEAD, FACTS, FIRST, FOLD, GUARDS, HOIST, LOADS, MODULE, REUSE, WIDE};
+        assert_eq!(MODULE & (FIRST | WIDE), 0);
+        assert_eq!(MODULE, DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS);
+        assert_eq!(ALL, MODULE | FIRST | WIDE);
+        assert_eq!(parse_shader_opt(Some("127")) & WIDE, WIDE);
+    }
+
     #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
@@ -2699,9 +2717,15 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_after(prim, reach, &[])
+    }
+
+    /// [`triangle_mesh_to`] with the instructions `head` before its own (an output
+    /// allocation request, say).
+    fn triangle_mesh_after(prim: u32, reach: f32, head: &[u32]) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let body = [
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -2739,7 +2763,7 @@ mod tests {
                 topology: 2,
                 lds_bytes: 0,
             }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            code: head.iter().chain(&body).flat_map(|w| w.to_le_bytes()).collect(),
         };
         let position = SigElement {
             name: "SV_Position".into(),
@@ -2866,6 +2890,154 @@ mod tests {
         }
         if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
+    /// `s_movk_i32 m0, counts`: the vertices in bits 0-11, the primitives from bit 12.
+    fn movk_m0(counts: u16) -> u32 {
+        0xB07C_0000 | u32::from(counts)
+    }
+
+    /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`.
+    const ALLOC_REQ: u32 = 0xBF90_0009;
+
+    /// The triangle mesh program after `head`, lowered with `DILIH_MESH_COUNTS` `on`:
+    /// whether it got the counts of its own request, and the program (validated by
+    /// dxil.dll where there is one).
+    fn mesh_with_counts(on: bool, head: &[u32]) -> (bool, HostShader) {
+        let was = super::lower::TEST_MESH_COUNTS.replace(Some(on));
+        super::lower::TEST_MESH_COUNTS_MADE.set(0);
+        let ms = triangle_mesh_after(TRIANGLE, 4.0, head);
+        super::lower::TEST_MESH_COUNTS.set(was);
+        let ms = ms.unwrap_or_else(|e| panic!("{head:x?}: {e}"));
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut ms.dxil.clone()).unwrap_or_else(|e| panic!("{head:x?}: {e}"));
+        }
+        (super::lower::TEST_MESH_COUNTS_MADE.get() > 0, ms)
+    }
+
+    /// `DILIH_MESH_COUNTS`: the counts of the one allocation request, when m0 there is
+    /// arithmetic on constants (and user data and the group id); the declared maxima for a
+    /// value of the wave (s3, its index in the group), for two requests, and with the switch
+    /// off.
+    #[test]
+    fn a_mesh_program_gets_the_counts_it_asks_for() {
+        // 3 vertices, 1 primitive
+        assert!(mesh_with_counts(true, &[movk_m0(0x1003), ALLOC_REQ]).0, "a constant");
+        let made = [
+            0xB000_0001, // s_movk_i32 s0, 1
+            0x8F00_8C00, // s_lshl_b32 s0, s0, 12
+            0x887C_8300, // s_or_b32 m0, s0, 3
+            ALLOC_REQ,
+        ];
+        assert!(mesh_with_counts(true, &made).0, "scalar arithmetic");
+        let group = [
+            0x7E00_0505, // v_readfirstlane_b32 s0, v5 (the group times its size)
+            0x8700_8000, // s_and_b32 s0, s0, 0
+            0x887C_FF00, // s_or_b32 m0, s0, 0x1003
+            0x0000_1003,
+            ALLOC_REQ,
+        ];
+        assert!(mesh_with_counts(true, &group).0, "the group id");
+        assert!(!mesh_with_counts(false, &[movk_m0(0x1003), ALLOC_REQ]).0, "with the switch off");
+        let wave = [0xBEFC_0303, ALLOC_REQ]; // s_mov_b32 m0, s3
+        assert!(!mesh_with_counts(true, &wave).0, "the wave's index");
+        let twice = [movk_m0(0x1003), ALLOC_REQ, movk_m0(0x1003), ALLOC_REQ];
+        assert!(!mesh_with_counts(true, &twice).0, "two requests");
+        assert!(!mesh_with_counts(true, &[]).0, "no request");
+    }
+
+    /// On the host GPU and WARP (where they have mesh shaders): with its own counts the
+    /// program draws triangle (0, 1, 2) when it asks for 3 vertices and 1 primitive, and
+    /// nothing when it asks for no primitive; with the maxima it draws the triangle either
+    /// way (every lane's primitive is written).
+    #[test]
+    #[cfg(windows)]
+    fn a_mesh_program_draws_what_it_asks_for() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            // SAFETY: the query writes the structure of the given size.
+            let queried = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+                eprintln!("no mesh shaders on the {label} device; skipped");
+                continue;
+            }
+            for (on, counts, lit_all) in [(true, 0x1003, true), (true, 0x0003, false), (false, 0x0003, true)] {
+                let (own, ms) = mesh_with_counts(on, &[movk_m0(counts), ALLOC_REQ]);
+                assert_eq!(own, on, "{label}: {counts:#x}");
+                let root = host
+                    .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
+                    .unwrap();
+                let pso = host
+                    .mesh_pipeline_with(&root, &ms.dxil, &ps)
+                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
+                let texels = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![(0, Root::Constants(vec![0]))],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 1,
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                if lit_all {
+                    assert_eq!(lit, 256, "{label}, own counts {on}, {counts:#x}");
+                } else {
+                    assert_eq!(lit, 0, "{label}, own counts {on}, {counts:#x}: no primitive asked for");
+                }
+            }
+            eprintln!("{label}: mesh programs drew what they asked for");
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no device with mesh shaders; skipped");
+        }
+    }
+
+    /// `link_stages` (`DILIH_LINK_STAGES` in `dilih-gpu`) links only a vertex or mesh
+    /// program with a pixel program: any other pair is left as it is before a container is
+    /// read (these are empty). What linking leaves out is tested with `link::with_linked`
+    /// below, for both sides.
+    #[test]
+    fn only_a_vertex_or_mesh_program_and_a_pixel_program_link() {
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let as_stage = |stage| HostShader { stage, ..ms.clone() };
+        for (first, second) in [
+            (HwStage::Cs, HwStage::Ps),
+            (HwStage::Ps, HwStage::Ps),
+            (HwStage::Vs, HwStage::Vs),
+            (HwStage::Ms, HwStage::Cs),
+        ] {
+            let linked = super::link_stages(&[], &as_stage(first), &[], &as_stage(second));
+            assert!(matches!(linked, Ok(None)), "{first:?} with {second:?}");
         }
     }
 

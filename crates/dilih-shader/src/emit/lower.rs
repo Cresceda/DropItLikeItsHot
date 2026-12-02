@@ -531,6 +531,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: the vertex and primitive counts of the program's own allocation request, made
+    /// in the entry block ([`mesh_counts_on`]); `None`: the declared maxima.
+    mesh_counts: Option<(V, V)>,
     /// 64-bit float wave sums made (their two dwords), by the terms' dwords, mask and the
     /// block made in: a section's result asks for each dword on its own.
     sums64: HashMap<(Value, Value, Value, usize), [V; 2]>,
@@ -1170,6 +1173,55 @@ thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// `DILIH_MESH_COUNTS=1`: a mesh program tells the host the counts its own allocation request
+/// asks for (`s_sendmsg` GS_ALLOC_REQ, [`Lower::mesh_alloc`]) instead of its declared maxima,
+/// where those counts are scalar arithmetic on constants, user data and the group id; its
+/// writes past them are left out. Without it (and for any other program) the maxima, as
+/// before: the host then keeps room for every vertex and primitive slot and runs the culled
+/// ones. Off by default until a run has shown it.
+fn mesh_counts_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COUNTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_MESH_COUNTS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`mesh_counts_on`], for its thread only.
+    pub(super) static TEST_MESH_COUNTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Mesh programs lowered on this thread with their own counts ([`mesh_counts_on`]).
+    pub(super) static TEST_MESH_COUNTS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `DILIH_LDS_WAVE_SUB=1`: an LDS subtraction of a value that is no constant (`ds_sub_u32`,
+/// `ds_add_u32` of a negation), which is a compare-exchange loop on the host, runs one loop a
+/// host wave instead of one a lane where the wave's active lanes all name one dword
+/// ([`Lower::lds_sub_by_wave`]): the same old values and end for the lanes, in lane order.
+/// Off by default until a run has shown it.
+fn lds_wave_sub_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_WAVE_SUB.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_LDS_WAVE_SUB").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_wave_sub_on`], for its thread only.
+    pub(super) static TEST_LDS_WAVE_SUB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Mesh programs lowered with the counts of their own allocation request
+/// ([`mesh_counts_on`]), and with their declared maxima while the switch is on, since the
+/// start.
+pub static MESH_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// `DILIH_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
@@ -1848,6 +1900,7 @@ impl<'a> Lower<'a> {
             wide_ids: None,
             wave_base: None,
             flat: None,
+            mesh_counts: None,
             sums64: HashMap::new(),
             no_barrier,
             fence_only,
@@ -5197,12 +5250,14 @@ impl<'a> Lower<'a> {
 
     /// Mesh: the counts and the primitives no lane exports. The console's
     /// counts come from one lane's allocation request, which DXIL cannot
-    /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
+    /// express (one call, dominating every output write). With
+    /// [`mesh_counts_on`] the request's counts are computed again in the entry
+    /// block where that can be done ([`Self::mesh_alloc`]), and writes past
+    /// them are left out.
+    // shortcut: otherwise the counts are the declared maxima and each lane
+    // first culls its primitive (all indices 0, zero area), so primitives past
+    // the program's count are culled and vertices past it unused; this costs
+    // the host the unused vertex and primitive slots.
     fn mesh_prologue(&mut self, mut mesh: super::shader::Mesh) -> Result<(), Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
@@ -5242,12 +5297,43 @@ impl<'a> Lower<'a> {
         }
         let e = self.s.entry;
         let void = self.s.t.void;
-        let (v, p) = (
-            self.s.m.i32(mesh.max_vertices),
-            self.s.m.i32(mesh.max_primitives),
-        );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        let asked = if mesh_counts_on() { self.mesh_alloc() } else { None };
+        if mesh_counts_on() {
+            MESH_COUNTS[usize::from(asked.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let p = match asked {
+            // m0: the vertices in bits 0-11, the primitives from bit 12; never past the
+            // declared maxima (the host's limit for the counts)
+            Some(m0) => {
+                #[cfg(test)]
+                TEST_MESH_COUNTS_MADE.set(TEST_MESH_COUNTS_MADE.get() + 1);
+                let c = self.cur;
+                let (field, k12) = (self.s.m.i32(0xFFF), self.s.m.i32(12));
+                let v = self.s.m.bin(c, Bin::And, m0, field);
+                let hi = self.s.m.bin(c, Bin::LShr, m0, k12);
+                let p = self.s.m.bin(c, Bin::And, hi, field);
+                let at_most = |l: &mut Self, x: V, n: u32| {
+                    let n = l.s.m.i32(n);
+                    let below = l.s.m.cmp(c, pred::IULT, x, n);
+                    l.s.m.select(c, below, x, n)
+                };
+                let v = at_most(self, v, mesh.max_vertices);
+                let p = at_most(self, p, mesh.max_primitives);
+                self.mesh_counts = Some((v, p));
+                self.s
+                    .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                p
+            }
+            None => {
+                let (v, p) = (
+                    self.s.m.i32(mesh.max_vertices),
+                    self.s.m.i32(mesh.max_primitives),
+                );
+                self.s
+                    .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+                p
+            }
+        };
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5263,7 +5349,8 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.i32(pass * threads);
                 self.s.m.bin(self.cur, Bin::Add, flat, past)
             };
-            let guard = ((pass + 1) * threads > mesh.max_primitives)
+            // (the program's own count: every pass asks)
+            let guard = (asked.is_some() || (pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
@@ -5277,6 +5364,152 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh ([`mesh_counts_on`]): m0 of the program's one output allocation request
+    /// (`s_sendmsg` GS_ALLOC_REQ), computed again in the current block. `None` unless the
+    /// program sends exactly one such request and m0 there is scalar arithmetic on constants,
+    /// user data and the group id ([`Self::group_scalar`]): values every lane of the group
+    /// holds alike, as `SetMeshOutputCounts` wants its counts, and known before any output
+    /// is written, where that call must stand.
+    fn mesh_alloc(&mut self) -> Option<V> {
+        let p = self.x.p;
+        let mut requests = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| {
+            i.name() == "s_sendmsg" && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+        });
+        let request = requests.next()?;
+        if requests.next().is_some() {
+            return None;
+        }
+        let m0 = request.read(Reg::S(crate::ir::M0))?;
+        let mut made = HashMap::new();
+        self.group_scalar(m0, &mut made, 0)
+    }
+
+    /// The SSA value `v` made again in the current block from what the group shares, for
+    /// [`Self::mesh_alloc`]: user data, the mesh group id (`v5`, the group times its size),
+    /// constants, and the 32-bit scalar instructions below of such values (also
+    /// `v_readfirstlane_b32` and an unguarded `v_mov_b32` of them). `None` for anything else:
+    /// a load, a lane's own value, a join, the wave's index, SCC.
+    fn group_scalar(&mut self, v: Value, made: &mut HashMap<Value, V>, depth: u32) -> Option<V> {
+        if let Some(&x) = made.get(&v) {
+            return Some(x);
+        }
+        if depth > 48 {
+            return None;
+        }
+        let x = self.group_scalar_new(v, made, depth)?;
+        made.insert(v, x);
+        Some(x)
+    }
+
+    fn group_scalar_new(&mut self, v: Value, made: &mut HashMap<Value, V>, depth: u32) -> Option<V> {
+        if self.params.contains_key(&v) {
+            return match self.get(v) {
+                Ok(Val::I32(x)) => Some(x),
+                _ => None,
+            };
+        }
+        if self.x.io.inputs.iter().any(|&(w, i)| w == v && matches!(i, Input::MeshGroup)) {
+            return match self.vals.get(&v) {
+                Some(&Val::I32(x)) => Some(x),
+                _ => None,
+            };
+        }
+        let b = *self.def_block.get(&v)?;
+        let p = self.x.p;
+        let (at, inst) = p.blocks[b]
+            .insts
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.writes.iter().any(|w| w.1 == v && matches!(w.0, Reg::S(_) | Reg::V(_))))?;
+        let name = inst.name();
+        let (src, imm) = match &inst.fields {
+            Fields::Sop { src, imm, .. } => (src.clone(), *imm),
+            Fields::Valu(f)
+                if matches!(name, "v_readfirstlane_b32" | "v_mov_b32")
+                    && f.dpp.is_none()
+                    && f.sdwa.is_none()
+                    && f.neg == 0
+                    && f.abs == 0
+                    && !f.clamp
+                    && f.omod == 0
+                    // (lanes outside EXEC keep another value)
+                    && !(name == "v_mov_b32" && self.x.st.guards[b][at].is_some()) =>
+            {
+                (f.src.clone(), None)
+            }
+            _ => return None,
+        };
+        let mut ops = Vec::with_capacity(src.len());
+        for op in &src {
+            ops.push(match *op {
+                Operand::Scalar { code: NULL, .. } => self.s.m.i32(0),
+                Operand::Scalar { code, dwords: 1 } => {
+                    let w = inst.read(Reg::S(code))?;
+                    self.group_scalar(w, made, depth + 1)?
+                }
+                Operand::Vector { reg, dwords: 1 } => {
+                    let w = inst.read(Reg::V(reg))?;
+                    self.group_scalar(w, made, depth + 1)?
+                }
+                Operand::Const(k) => self.s.m.i32(crate::resource::inline(k)?),
+                Operand::Literal(k) => self.s.m.i32(k),
+                _ => return None,
+            });
+        }
+        let c = self.cur;
+        let bin = |l: &mut Self, op: Bin, a: V, b: V| l.s.m.bin(c, op, a, b);
+        let shift = |l: &mut Self, op: Bin, a: V, b: V| {
+            let k31 = l.s.m.i32(31);
+            let n = l.s.m.bin(c, Bin::And, b, k31);
+            l.s.m.bin(c, op, a, n)
+        };
+        let pick = |l: &mut Self, pr: u8, a: V, b: V| {
+            let take = l.s.m.cmp(c, pr, a, b);
+            l.s.m.select(c, take, a, b)
+        };
+        Some(match (name, ops.as_slice()) {
+            ("s_mov_b32" | "v_mov_b32" | "v_readfirstlane_b32", &[a]) => a,
+            ("s_movk_i32", &[]) => self.s.m.i32(imm? as i16 as i32 as u32),
+            ("s_add_u32" | "s_add_i32", &[a, b]) => bin(self, Bin::Add, a, b),
+            ("s_sub_u32" | "s_sub_i32", &[a, b]) => bin(self, Bin::Sub, a, b),
+            ("s_mul_i32", &[a, b]) => bin(self, Bin::Mul, a, b),
+            ("s_and_b32", &[a, b]) => bin(self, Bin::And, a, b),
+            ("s_or_b32", &[a, b]) => bin(self, Bin::Or, a, b),
+            ("s_xor_b32", &[a, b]) => bin(self, Bin::Xor, a, b),
+            ("s_lshl_b32", &[a, b]) => shift(self, Bin::Shl, a, b),
+            ("s_lshr_b32", &[a, b]) => shift(self, Bin::LShr, a, b),
+            ("s_min_u32", &[a, b]) => pick(self, pred::IULT, a, b),
+            ("s_max_u32", &[a, b]) => pick(self, pred::IUGT, a, b),
+            ("s_min_i32", &[a, b]) => pick(self, pred::SLT, a, b),
+            ("s_max_i32", &[a, b]) => pick(self, pred::SGT, a, b),
+            ("s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32", &[a, b]) => {
+                let n = self.s.m.i32(u32::from(name.as_bytes()[6] - b'0'));
+                let t = bin(self, Bin::Shl, a, n);
+                bin(self, Bin::Add, t, b)
+            }
+            ("s_pack_ll_b32_b16", &[a, b]) => {
+                let (low, k16) = (self.s.m.i32(0xFFFF), self.s.m.i32(16));
+                let lo = bin(self, Bin::And, a, low);
+                let hi = bin(self, Bin::Shl, b, k16);
+                bin(self, Bin::Or, lo, hi)
+            }
+            // offset in bits 0-4 of the second operand, width in bits 16-22: a constant
+            ("s_bfe_u32", &[a, b]) => {
+                let field = self.s.m.int_value(b)? as u32;
+                let (offset, width) = (field & 31, field >> 16 & 0x7F);
+                if width == 0 {
+                    self.s.m.i32(0)
+                } else {
+                    let o = self.s.m.i32(offset);
+                    let t = bin(self, Bin::LShr, a, o);
+                    let mask = self.s.m.i32(if width >= 32 { u32::MAX } else { (1u32 << width) - 1 });
+                    bin(self, Bin::And, t, mask)
+                }
+            }
+            _ => return None,
+        })
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -5818,6 +6051,13 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let r = match rmw {
+            _ if let Some(x) = take.filter(|_| lds_wave_sub_on()) => {
+                let c = self.cur;
+                let (o, two) = (self.s.m.i32(offset), self.s.m.i32(2));
+                let byte = self.s.m.bin(c, Bin::Add, a, o);
+                let index = self.s.m.bin(c, Bin::LShr, byte, two);
+                self.lds_sub_by_wave(index, p, x)
+            }
             _ if let Some(x) = take => self.lds_rmw_loop(p, |l, old| l.s.m.bin(l.cur, Bin::Sub, old, x)),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
@@ -5846,6 +6086,40 @@ impl<'a> Lower<'a> {
     // flushing them they would order as ±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         self.lds_rmw_loop(p, |l, old| l.lds_float_pick(old, data, max))
+    }
+
+    /// [`lds_wave_sub_on`]: `x` subtracted from the LDS dword at `p` (dword `index`); the old
+    /// value returns. Where every active lane of the host wave names that one dword, the wave
+    /// subtracts once: its first lane takes the wave's total in one compare-exchange loop (so
+    /// one thread a wave contends for the dword, not every one), and lane n gets what that
+    /// loop found less the terms of the lanes below it: the lanes' subtractions as if made one
+    /// after another in lane order, at once, which is one of the orders the console may run
+    /// them in, with the same old values and the same end. Elsewhere each lane runs its own
+    /// loop, as without the switch. Still no `atomicrmw add` of a negation (see the caller).
+    fn lds_sub_by_wave(&mut self, index: V, p: V, x: V) -> V {
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        self.s.flags |= flags::WAVE_OPS;
+        let same = self.s.op(self.cur, "waveActiveAllEqual.i32", Attr::NoUnwind, i1t, 115, &[index]);
+        let undef = self.s.m.undef(i32t);
+        let at = self.begin_guarded(Some(same));
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let c = self.cur;
+        let total = self.s.op(c, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[x, sum, unsigned]);
+        let below = self.s.op(c, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[x, sum, unsigned]);
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let one = self.begin_guarded(Some(first));
+        let found = self.lds_rmw_loop(p, |l, old| l.s.m.bin(l.cur, Bin::Sub, old, total));
+        let found = self.end_guarded(one, &[(found, undef)])[0];
+        let c = self.cur;
+        let base = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[found]);
+        let mine = self.s.m.bin(c, Bin::Sub, base, below);
+        let mine = self.end_guarded(at, &[(mine, undef)])[0];
+        let t = self.s.m.bool(true);
+        let apart = self.s.m.bin(self.cur, Bin::Xor, same, t);
+        let at = self.begin_guarded(Some(apart));
+        let own = self.lds_rmw_loop(p, |l, old| l.s.m.bin(l.cur, Bin::Sub, old, x));
+        let own = self.end_guarded(at, &[(own, undef)])[0];
+        self.s.m.select(self.cur, same, mine, own)
     }
 
     /// A read-modify-write of the LDS dword at `p` as a compare-exchange loop: `new` gives,
@@ -13118,8 +13392,14 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
+            // (the program's own counts, never past the maxima: a write past them is left
+            // out, as the host wants)
+            let own = self.mesh_counts.map(|(v, p)| if primitive { p } else { v });
+            let mesh_guard = if own.is_some() || limit > 0 && threads > limit {
+                let lim = match own {
+                    Some(n) => n,
+                    None => self.s.m.i32(limit),
+                };
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
@@ -13212,8 +13492,12 @@ impl<'a> Lower<'a> {
         let flat = self.mesh_thread();
         let guard = if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            if threads > mesh.max_primitives {
-                let p = self.s.m.i32(mesh.max_primitives);
+            let own = self.mesh_counts.map(|(_, p)| p);
+            if own.is_some() || threads > mesh.max_primitives {
+                let p = match own {
+                    Some(p) => p,
+                    None => self.s.m.i32(mesh.max_primitives),
+                };
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, p);
                 match guard {
                     Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
@@ -13243,6 +13527,11 @@ impl<'a> Lower<'a> {
             let i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
+                let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            }
+            // (and one past the program's own vertex count, which the host has not got)
+            if let Some((n, _)) = self.mesh_counts {
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
