@@ -2449,13 +2449,96 @@ fn send_changed() -> bool {
 
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
-/// held the same, bytes to go up, and the runs they are.
-static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// held the same, bytes to go up, the runs they are, and (`DILIH_SEND_PAGES`)
+/// 4 KiB pages whose runs went up as one.
+static SEND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn send_stats() -> [u64; 4] {
-    [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+pub(crate) fn send_stats() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+}
+
+/// The fewest changed words in a 4 KiB page for its runs to go up as one
+/// (`DILIH_SEND_PAGES=<words>`, `1`: 64; off by default, 0).
+///
+/// A page taken into a copy in the card's memory sends the dwords that
+/// changed ([`send_changed`]), and runs of up to 256 bytes go as pairs of
+/// offset and value, 8 bytes and a store each: a page of scattered changes is
+/// hundreds of pairs. From this many changed words on, the page's runs go as
+/// one, from the first changed dword to the last: the bytes between are the
+/// same in title memory and the CPU's side, and the CPU's side is what the
+/// card's side holds where no shader writes (so not for a copy whose shaders
+/// store what is not declared, [`Shadow::keep_stores`]).
+fn send_pages() -> usize {
+    static WORDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORDS.get_or_init(|| match std::env::var("DILIH_SEND_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => 0,
+        Some(1) => 64,
+        Some(n) => n,
+    })
+}
+
+/// `runs` (offset from `at`, bytes; in order, apart) with those of each 4 KiB
+/// page of title memory that hold at least `least` dwords joined into one,
+/// from the page's first run to its last; and the pages so joined.
+fn by_pages(at: usize, runs: Vec<(usize, usize)>, least: usize) -> (Vec<(usize, usize)>, usize) {
+    const PART: usize = 4096;
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    let mut joined = 0;
+    let mut i = 0;
+    while i < runs.len() {
+        // The runs that begin in this page (a run that crosses into the next
+        // page stays one run, and ends the group).
+        let page = (at + runs[i].0) / PART;
+        let mut k = i + 1;
+        while k < runs.len() && (at + runs[k].0) / PART == page {
+            k += 1;
+        }
+        let words: usize = runs[i..k].iter().map(|r| r.1.div_ceil(4)).sum();
+        if k - i > 1 && words >= least {
+            let (lo, hi) = (runs[i].0, runs[k - 1].0 + runs[k - 1].1);
+            out.push((lo, hi - lo));
+            joined += 1;
+        } else {
+            out.extend_from_slice(&runs[i..k]);
+        }
+        i = k;
+    }
+    (out, joined)
+}
+
+#[cfg(test)]
+mod by_pages_tests {
+    use super::by_pages;
+
+    #[test]
+    fn a_busy_page_goes_as_one_run() {
+        // 40 single dwords in the first page, every 64 bytes; two in the next.
+        let mut runs: Vec<(usize, usize)> = (0..40).map(|k| (k * 64, 4)).collect();
+        runs.push((4096 + 8, 4));
+        runs.push((4096 + 100, 4));
+        let (out, joined) = by_pages(0, runs, 32);
+        assert_eq!(joined, 1);
+        assert_eq!(out, vec![(0, 39 * 64 + 4), (4104, 4), (4196, 4)]);
+    }
+
+    #[test]
+    fn pages_are_of_title_memory() {
+        // From 0x1800: the first 0x800 bytes are the end of a page.
+        let runs = vec![(0, 4), (0x7fc, 4), (0x800, 4), (0x900, 4)];
+        let (out, joined) = by_pages(0x1800, runs, 2);
+        assert_eq!(joined, 2);
+        assert_eq!(out, vec![(0, 0x800), (0x800, 0x104)]);
+    }
+
+    #[test]
+    fn a_quiet_page_keeps_its_runs() {
+        let runs = vec![(0, 4), (512, 8)];
+        let (out, joined) = by_pages(0, runs.clone(), 64);
+        assert_eq!(joined, 0);
+        assert_eq!(out, runs);
+    }
 }
 
 /// Whether what shaders wrote goes into title memory run by run
@@ -5297,6 +5380,9 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        // (`DILIH_SEND_PAGES`) Not where shaders store what is not declared:
+        // there the bytes between changed words may be the card's.
+        let pages = if self.changes_only.load(Ordering::Relaxed) { 0 } else { send_pages() };
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -5313,6 +5399,14 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                // (`DILIH_SEND_PAGES`) A page of many changed words goes up as one run.
+                let runs = if pages != 0 && !whole {
+                    let (runs, joined) = by_pages(at, runs, pages);
+                    SEND[4].fetch_add(joined as u64, Ordering::Relaxed);
+                    runs
+                } else {
+                    runs
+                };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);

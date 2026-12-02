@@ -8831,7 +8831,7 @@ fn split_line(frames: f64) {
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
-         as they were, {:.1} MB to go up in {:.0} runs (DILIH_SEND_CHANGED)",
+         as they were, {:.1} MB to go up in {:.0} runs (DILIH_SEND_CHANGED), {:.0} pages of 4 KiB as one run (DILIH_SEND_PAGES)",
         a[0],
         a[1] / 1024.0,
         a[11] / 1e6,
@@ -8849,6 +8849,7 @@ fn split_line(frames: f64) {
         s[1] / 1048576.0,
         s[2] / 1048576.0,
         s[3],
+        s[4],
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
