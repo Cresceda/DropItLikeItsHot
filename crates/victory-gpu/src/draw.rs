@@ -2368,6 +2368,37 @@ impl State {
         }
     }
 
+    /// (RT v2) The console structure a lifted ray query's table view names, as the host's top
+    /// levels are keyed: [`State::view_address`], or, when no top level was made for that
+    /// address, the location the structure's view holds
+    /// ([`crate::descriptor::host::structure_location`]; a view of placed memory reads as a
+    /// buffer there). `VICTORY_RT_V2_TLAS_LOCATION=0`: the view's address alone.
+    fn structure_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let address = self.view_address(compute, slot, dword);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_RT_V2_TLAS_LOCATION").is_none_or(|v| v != "0"))
+            || crate::hwrt::tlas_known(address)
+        {
+            return address;
+        }
+        let location = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                .and_then(|view| crate::descriptor::host::structure_location(&view)),
+            _ => None,
+        };
+        match location {
+            Some(at) if at != address && crate::hwrt::tlas_known(at) => {
+                once!(
+                    view_address = format_args!("{address:#x}"),
+                    location = format_args!("{at:#x}"),
+                    "RT v2: a ray query's structure found by the location its view holds, not by the view's address (VICTORY_RT_V2_TLAS_LOCATION)"
+                );
+                at
+            }
+            _ => address,
+        }
+    }
+
     /// For a shader that reads title memory by address
     /// ([`crate::memory`]): its directory, fault notes and view slots,
     /// with the pages made ready of the root views the list has set and of
@@ -3049,7 +3080,7 @@ impl State {
                             .tlas_srvs
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
-                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                            .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu == 0 {
                             once!(slot, "a lifted ray query without hardware ray tracing on: the dispatch is dropped");
