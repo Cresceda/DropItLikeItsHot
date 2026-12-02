@@ -2540,8 +2540,8 @@ fn rehash_runs() -> bool {
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, compare passes after the lists, and the pieces those read.
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`DILIH_WIDE_MERGE=1`; off by
@@ -2570,9 +2570,21 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// Chosen by [`partial`] (`DILIH_LAZY_COMPARE`): its compare stores the
+    /// hashes it makes, and what it finds tells `partial` which pieces are
+    /// warm.
+    partial: bool,
 }
 
 impl CardPlan {
+    /// [`partial`] is told which pieces of its ranges the compare found
+    /// written.
+    fn partial_found(&self, differs: &[u32]) {
+        for r in self.ranges.iter().filter(|r| r.partial && r.compared) {
+            partial::seen(&r.shadow, &r.span, |p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+        }
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
@@ -4367,6 +4379,7 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
+mod partial;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
@@ -5154,6 +5167,12 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // (`DILIH_LAZY_COMPARE`) Pieces left out of compares keep their hashes.
+                        let runs = if partial::takes(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            partial::after_send(shadow, runs)
+                        } else {
+                            runs
+                        };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -5196,10 +5215,31 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let part = twin && partial::takes(shadow);
+            let start = shadow.span().0 as usize;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
+                if part {
+                    // (`DILIH_LAZY_COMPARE`) The pieces `partial` takes now; the rest wait.
+                    for span in partial::choose(shadow, &span) {
+                        let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
+                        plan.ranges.push(CardRange {
+                            shadow: shadow.clone(),
+                            declared: (start + span.from as usize, start + span.to as usize),
+                            span,
+                            at,
+                            compared,
+                            picked: false,
+                            partial: true,
+                        });
+                        if compared {
+                            at += span.pieces;
+                        }
+                    }
+                    continue;
+                }
                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
@@ -5208,9 +5248,41 @@ impl Host {
                     at,
                     compared,
                     picked: false,
+                    partial: false,
                 });
                 if compared {
                     at += span.pieces;
+                }
+            }
+        }
+        // (`DILIH_LAZY_COMPARE`) Of the copies declared or sent up here: their
+        // owed pieces and the sweep's next ones.
+        if partial::least().is_some() {
+            let mut copies: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
+                if partial::takes(shadow)
+                    && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
+                {
+                    copies.push(shadow.clone());
+                }
+            }
+            for shadow in copies {
+                let start = shadow.span().0 as usize;
+                for span in partial::catch_up(&shadow) {
+                    let compared = u64::from(at + span.pieces) * 4 <= work.differs.2;
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (start + span.from as usize, start + span.to as usize),
+                        span,
+                        at,
+                        compared,
+                        picked: false,
+                        partial: true,
+                    });
+                    if compared {
+                        at += span.pieces;
+                    }
                 }
             }
         }
@@ -5227,6 +5299,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    partial: false,
                 });
                 at += span.pieces;
             }
@@ -5265,8 +5338,11 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        // (`partial` stores them too: a piece it leaves out keeps its hash, and one
+                        // found only for bytes sent up is not found again.)
+                        card_pass(list, &r.span, size as u32, r.at, if (flown || r.partial) && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        CARD_PASSES[3].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                     }
                     list.Close()?;
                     list.cast()
@@ -5409,6 +5485,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.partial_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -5803,6 +5880,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.partial_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
@@ -10809,6 +10887,7 @@ impl Meter {
         shape::line(frames);
         crate::draw::bind_same_line(frames);
         crate::draw::table_memo_line(frames);
+        crate::draw::quiet_waits_line(frames);
         crate::draw::table_named_only_line(frames);
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
@@ -10877,14 +10956,26 @@ impl Meter {
         #[cfg(not(feature = "diagnostics"))]
         turn_line(frames);
         {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares, compared] =
+                [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            // (Pieces of 64 KiB, in MB.)
+            let compared_mb = compared * 0.065_536;
             if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (DILIH_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
+                     ranges were sent up (DILIH_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes over \
+                     {compared:.0} pieces ({compared_mb:.0} MB compared); \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (DILIH_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            if let Some([warm, owed, swept, left, found, warm_now]) = partial::tally(frames) {
+                tracing::info!(
+                    "big copies compared in part per frame (DILIH_LAZY_COMPARE): pieces compared {warm:.0} as warm, {owed:.0} as \
+                     sent up over since left out, {swept:.0} by the sweep; {left:.0} left out ({:.0} MB not compared); {found:.1} \
+                     found written; {warm_now:.0} pieces warm now",
+                    left * 0.065_536
                 );
             }
         }

@@ -5481,6 +5481,16 @@ impl Shadow {
         self.pieces(at, at + 1).start as u32
     }
 
+    /// How many pieces hold the copy.
+    pub(crate) fn card_pieces(&self) -> u32 {
+        if self.len == 0 { 0 } else { self.pieces(0, self.len as usize).end as u32 }
+    }
+
+    /// The offsets of the copy that its piece `piece` holds.
+    pub(crate) fn card_piece_bounds(&self, piece: u32) -> (usize, usize) {
+        self.piece(piece as usize)
+    }
+
     /// The offsets the compare on the card hashes of a piece: what lies of
     /// it in the card's buffer (which may be longer than the copy), widened
     /// to 16 bytes.
