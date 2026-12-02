@@ -5373,8 +5373,11 @@ impl State {
     /// VIctory-NVIDIA e2d7854, GPL-3.0-or-later.)
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Left out with ray tracing on too (2026-12-02, run FL1): the frosted parquet showed with
+        // the title's structures as well (the title's own walk, LV5): indoor reflection rays its
+        // walk does not resolve reach the miss program and take the sky's light. Without it the
+        // house's floor is plain wood again.
         p.stages.first().is_some_and(|s| s.shader.sky_miss)
-            && !crate::pipeline::builder_runs()
             && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
