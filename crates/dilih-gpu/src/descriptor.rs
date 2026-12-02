@@ -812,6 +812,69 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// A title slot a release pass of the card-memory governor may make null
+/// (`crate::governor`): the title heap it lies in, its index and the record
+/// its host slot was made from.
+#[cfg(windows)]
+pub(crate) struct ReleaseSlot {
+    heap: usize,
+    index: u32,
+    key: u64,
+}
+
+/// For a release pass (`crate::governor`): of the host textures `raws`
+/// (pointers), the title slots showing each that may be released
+/// (`host::HostHeap::slots_showing`), and the host textures some title slot
+/// that may not be released shows: those keep all their slots.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn slots_to_release(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    frames: u64,
+) -> (std::collections::HashMap<usize, Vec<ReleaseSlot>>, std::collections::HashSet<usize>) {
+    let mut slots: std::collections::HashMap<usize, Vec<ReleaseSlot>> = std::collections::HashMap::new();
+    let mut kept = std::collections::HashSet::new();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, under the
+        // lock held here).
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (index, raw, key, old) in host.slots_showing(raws, frame, frames) {
+            if old {
+                slots.entry(raw).or_default().push(ReleaseSlot { heap: at, index, key });
+            } else {
+                kept.insert(raw);
+            }
+        }
+    }
+    (slots, kept)
+}
+
+/// Makes the title slots `list` null where each still shows the host texture
+/// `raw` as it did ([`slots_to_release`]); a slot of a heap gone since, or
+/// changed, is left. Returns how many were made null.
+#[cfg(windows)]
+pub(crate) fn release_slots(list: &[ReleaseSlot], raw: usize, frame: u64, frames: u64) -> u64 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut released = 0;
+    for slot in list {
+        if !heaps.iter().any(|&(_, _, h)| h == slot.heap) {
+            continue;
+        }
+        // SAFETY: registered heaps are live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(slot.heap as *const Heap) }.host.get() else {
+            continue;
+        };
+        if host.release_slot(slot.index, slot.key, raw, frame, frames) {
+            released += 1;
+        }
+    }
+    released
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]

@@ -76,6 +76,12 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+// The card-memory governor (DILIH_VRAM_GOVERNOR=1): parked textures, released slots.
+#[cfg(windows)]
+mod governor;
+// Driver compiles started only while the PC's commit has room (DILIH_COMPILE_ADMIT).
+#[cfg(windows)]
+mod compileadmit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
