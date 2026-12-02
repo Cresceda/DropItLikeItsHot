@@ -199,6 +199,7 @@ $set = [ordered]@{
     VICTORY_SYNC_FINE            = '1'
     VICTORY_HEAP_SYNC_FIRST      = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT  = '1'
+    VICTORY_HEAP_HOOKS           = '1'    # (SandBar 28403581) the title's view-heap stores report their slots: house H1 vs K1 13.4/13.3 fps, guard faults 1500/1738, freezes >200 ms 7/17
     VICTORY_SOFT_VIEWS           = 'copies'
     VICTORY_SAMPLERS_MADE        = '1'   # 0 loads them from the saved library (faster starts) but colour grading comes out posterized: dark, banded light
     VICTORY_TABLE_NAMED_ONLY     = '1'
