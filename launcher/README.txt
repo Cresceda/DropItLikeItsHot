@@ -44,6 +44,13 @@ What it does
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
 - "Recommended settings" checks the card, monitor, RAM and processor and proposes values (rules from
   one test PC, not measurements on yours).
+- First start and new hardware: the recommendations are set by themselves, but only for settings nobody
+  chose. A value a package's Apply-<card>-Settings.cmd wrote into launcher.ini, one picked in the lists, or
+  one an older launcher kept stays (auto_values in launcher.ini lists what the launcher set itself). A file
+  written while the launcher is open is kept too: the launcher puts only its own changes over it.
+- Under the settings a notice says what may hurt on this PC: RTX On's known drops to a few fps (with an
+  RTX Off button), RAM, page file or system drive short. It never blocks Play. To check it without
+  changing the PC: DILIH_TEST_RAM_GB, DILIH_TEST_FREE_RAM_GB, DILIH_TEST_PAGEFILE_GB, DILIH_TEST_SYSTEM_FREE_GB.
 
 Left out because DILIH's layer does not read them: the Display mode, the
 VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download. F1 while
