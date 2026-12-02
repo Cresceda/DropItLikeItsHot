@@ -79,12 +79,13 @@ pub fn requested() -> bool {
     })
 }
 
-/// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled
-/// (on by default when `DILIH_HW_RT=1`; set `DILIH_HW_RT_REFIT=0` to
-/// force full BLAS rebuilds).
+/// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (`DILIH_HW_RT_REFIT=1`).
+/// Off by default (2026-12-02): with refits the picture degraded during a run (drained-looking
+/// sea, blocky glass, dark characters: runs RV1b, LV1, HW8, HW9), while the same build with full
+/// rebuilds (RV4b) stayed right and ran ~2.9 fps faster (less waiting on the card).
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_REFIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_REFIT").is_some_and(|v| v == "1"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
