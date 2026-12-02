@@ -352,6 +352,8 @@ pub(crate) fn placed_keep(address: u64, resource: &[u32; 14], texture: crate::ob
 
 /// The map's answer without counting or checking it (a look that makes
 /// nothing: `super::placed_known`).
+// (Ported with SLOT_FAST; its caller, the card accounting of the fork it came from, is not here.)
+#[allow(dead_code)]
 pub(crate) fn placed_peek(address: u64, resource: &[u32; 14]) -> Option<crate::object::This> {
     PLACED_MAP.with_borrow(|m| m.get(&PlacedKey(address, *resource)).map(|&t| t as crate::object::This))
 }

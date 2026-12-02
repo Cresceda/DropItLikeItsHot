@@ -5540,6 +5540,8 @@ thread_local! {
 /// view of a placed texture, without asking the table of placed textures
 /// (nothing is made, no level is asked for): its last answer, or (with the
 /// switch's part `placed`) one in the thread's map. `None`: not known so.
+// (Ported with SLOT_FAST; its caller, the card accounting of the fork it came from, is not here.)
+#[allow(dead_code)]
 pub(crate) fn placed_known(view: &View) -> Option<crate::object::This> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
