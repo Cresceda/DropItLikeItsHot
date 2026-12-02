@@ -21,6 +21,38 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// AMD's driver keeps a program's compiled pipelines in a small, fixed number
+/// of cache files, one per process that has a device open (ten, as measured
+/// elsewhere on an RX 9070 XT): a process past them reads the cache but keeps
+/// nothing it compiles, while the warm still writes its pipelines down as
+/// made, so no later warm makes them again and the run compiles them at first
+/// use. With the parent's own device, eight children leave one file spare
+/// (for a child that crashed and has not exited yet).
+const AMD_PROCESSES_MOST: usize = 8;
+
+/// The most warm children at once: `DILIH_WARM_JOBS_MOST` (a number; `0`: no
+/// cap), else [`AMD_PROCESSES_MOST`] on an AMD card (`vendor`) and no cap on
+/// any other.
+fn processes_most(vendor: Option<u32>) -> Option<usize> {
+    let asked = std::env::var("DILIH_WARM_JOBS_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    match asked {
+        Some(0) => None,
+        Some(n) => Some(n),
+        None => (vendor == Some(0x1002)).then_some(AMD_PROCESSES_MOST),
+    }
+}
+
+/// How many children a warm runs at once, and the count asked for when the
+/// cap took it lower: `asked` (`--jobs`), else two thirds of the `cores`;
+/// both at most `cap`.
+fn processes(asked: Option<usize>, cores: usize, cap: Option<usize>) -> (usize, Option<usize>) {
+    let wanted = asked.unwrap_or(cores * 2 / 3).max(1);
+    match cap {
+        Some(most) if wanted > most.max(1) => (most.max(1), asked.filter(|&n| n > most.max(1))),
+        _ => (wanted, None),
+    }
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = dilih_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -60,7 +92,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let cap = processes_most(known::host_vendor());
+    let (jobs, asked) = processes(jobs, cores, cap);
+    if let Some(asked) = asked {
+        println!("{asked} processes asked for; {jobs} at once, the most whose work this card's driver keeps (DILIH_WARM_JOBS_MOST)");
+    }
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -219,7 +255,7 @@ fn report_every(total: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::report_every;
+    use super::{processes, report_every};
 
     #[test]
     fn progress_is_reported_about_every_percent_and_at_most_every_thousand() {
@@ -229,5 +265,17 @@ mod tests {
         assert_eq!(report_every(25_000), 250);
         assert_eq!(report_every(83_579), 835);
         assert_eq!(report_every(500_000), 1000);
+    }
+
+    #[test]
+    fn warm_processes_stay_within_the_cap() {
+        // No cap: as before.
+        assert_eq!(processes(None, 24, None), (16, None));
+        assert_eq!(processes(Some(20), 24, None), (20, None));
+        // An AMD card's cap: the default and an explicit count both held to it.
+        assert_eq!(processes(None, 24, Some(8)), (8, None));
+        assert_eq!(processes(Some(12), 24, Some(8)), (8, Some(12)));
+        assert_eq!(processes(Some(4), 24, Some(8)), (4, None));
+        assert_eq!(processes(None, 1, Some(8)), (1, None));
     }
 }

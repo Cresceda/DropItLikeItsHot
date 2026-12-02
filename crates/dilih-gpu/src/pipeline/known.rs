@@ -210,6 +210,11 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The PCI vendor of the host card (0x1002 AMD, 0x10DE NVIDIA), if there is one.
+pub fn host_vendor() -> Option<u32> {
+    crate::host::host().and_then(|h| crate::indirect::vendor(&h.device))
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
