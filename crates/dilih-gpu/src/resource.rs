@@ -2175,6 +2175,23 @@ fn limit_of(budget: u64, margin: Option<u64>, percent: u64) -> u64 {
     }
 }
 
+/// The use of the card up to which [`room`] lets new texture copies be made,
+/// for the room rule of [`let_go_idle`] (`crate::host::vram_keep`), which
+/// then lets none go for room below it: [`room_limit`], or 0 when the making
+/// goes by the copies' bytes (`DILIH_TEXTURE_BUDGET_MB`) and not by the use.
+/// `DILIH_RECLAIM_AT_ADMIT=0`: 0 always, the rule starting at 88 % whatever
+/// the making line is, as before (with the default line of 90 % the copies
+/// between 88 and 90 % were made by the pass and let go by the sweep in turn).
+#[cfg(windows)]
+fn admit_line(budget: u64) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        std::env::var_os("DILIH_RECLAIM_AT_ADMIT").is_none_or(|v| v != "0")
+            && std::env::var("DILIH_TEXTURE_BUDGET_MB").ok().and_then(|mb| mb.trim().parse::<u64>().ok()).is_none()
+    });
+    if on { room_limit(budget) } else { 0 }
+}
+
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2505,7 +2522,7 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            let (idle_ms, most) = crate::host::vram_keep(budget, used);
+            let (idle_ms, most) = crate::host::vram_keep(budget, used, admit_line(budget));
             if most == u64::MAX { raw_guard(budget, raw).unwrap_or((idle_ms, most)) } else { (idle_ms, most) }
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -3212,7 +3229,8 @@ mod exact_tests {
 /// `DILIH_HOUSEKEEPING_LOG=0`: none. In this base: "in use" is the net
 /// use the room rule goes by (`vram_keep`: the system's count less the free
 /// space of our texture blocks, plus room kept for buffer copies and
-/// targets), high / low are its 88 % / 85 % marks, "let go for room" is
+/// targets), high / low are its marks (88 %, or the line new copies are made
+/// up to if that is higher: `crate::host::vram_keep_high`; 85 %), "let go for room" is
 /// every copy the sweep let go (room rule and real unmaps), and there is no
 /// out-of-memory fallback (0; refused allocations are in `residency`).
 #[cfg(windows)]
@@ -3256,7 +3274,7 @@ pub(crate) fn housekeeping() {
         mb(net),
         mb(raw),
         mb(budget),
-        mb(share(88)),
+        mb(crate::host::vram_keep_high(budget, admit_line(budget))),
         mb(share(85)),
         mb(KINDS[1].load(Relaxed)),
         mb(gone_now),

@@ -151,7 +151,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+///
+/// `admit`: the use up to which new copies are still made
+/// (`crate::resource::room`; 0: none known). The rule starts no lower than
+/// that ([`vram_keep_high`]), and its short time no lower either: with the
+/// copies made up to 90 % and let go from 88 %, the band between was made
+/// and let go over and over.
+pub(crate) fn vram_keep(budget: u64, used: u64, admit: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 1_500;
@@ -159,13 +165,22 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
+    let high = vram_keep_high(budget, admit);
+    if used < high {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
+    } else if used < share(95).max(high) {
         (IDLE_MS, used - share(85))
     } else {
         (SHORT_MS, used - share(85))
     }
+}
+
+/// Where [`vram_keep`] starts letting copies go: 88 % of the budget, or the
+/// use up to which new copies are made (`admit`, at most the budget) if that
+/// is higher. Letting go below where making is allowed is looser than the
+/// making rule, and the two then undo each other.
+pub(crate) fn vram_keep_high(budget: u64, admit: u64) -> u64 {
+    (budget / 100 * 88).max(admit.min(budget))
 }
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
@@ -13001,12 +13016,44 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
+        assert_eq!(vram_keep(100 * gib, 87 * gib, 0).0, 600_000);
         // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
+        let (ms, bytes) = vram_keep(100 * gib, 90 * gib, 0);
         assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep(100 * gib, 120 * gib, 0), (1_500, 35 * gib));
+        assert_eq!(vram_keep(0, 7, 0).0, 5_000);
+    }
+
+    /// Copies are never let go for room below the use up to which new ones
+    /// are made: past that line the rule is as before.
+    #[test]
+    fn the_room_rule_never_starts_below_where_copies_are_made() {
+        use super::{vram_keep, vram_keep_high};
+        let gib = 1 << 30;
+        let budget = 100 * gib;
+        // Made up to 90 %: 88 and 89 % keep everything.
+        assert_eq!(vram_keep_high(budget, 90 * gib), 90 * gib);
+        assert_eq!(vram_keep(budget, 88 * gib, 90 * gib).0, 600_000);
+        assert_eq!(vram_keep(budget, 90 * gib - 1, 90 * gib), (600_000, u64::MAX));
+        // At the line: down to 85 %, as before.
+        assert_eq!(vram_keep(budget, 90 * gib, 90 * gib), (5_000, 5 * gib));
+        // A lower or unknown making line leaves 88 %.
+        assert_eq!(vram_keep_high(budget, 50 * gib), 88 * gib);
+        assert_eq!(vram_keep_high(budget, 0), 88 * gib);
+        assert_eq!(vram_keep(budget, 88 * gib, 50 * gib).0, 5_000);
+        // Made up to 97 %: kept to there, then the short time at once.
+        assert_eq!(vram_keep(budget, 96 * gib, 97 * gib).0, 600_000);
+        assert_eq!(vram_keep(budget, 97 * gib, 97 * gib), (1_500, 12 * gib));
+        // Never above the budget.
+        assert_eq!(vram_keep_high(budget, 200 * gib), budget);
+        for used in [0, 50 * gib, 88 * gib, 89 * gib, 90 * gib, 95 * gib, 120 * gib] {
+            for admit in [0, 85 * gib, 90 * gib, 94 * gib, 97 * gib] {
+                // Whatever is still made is never let go for room.
+                if used < admit {
+                    assert_eq!(vram_keep(budget, used, admit).1, u64::MAX, "used {used} admit {admit}");
+                }
+            }
+        }
     }
 
     #[test]
