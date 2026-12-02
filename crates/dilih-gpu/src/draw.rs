@@ -1398,6 +1398,31 @@ fn heap_parts() -> u64 {
     })
 }
 
+/// `DILIH_HEAP_WRITTEN_FIRST` (on unless `0`): with [`heap_spread`], a pass of
+/// the heap's buffer views looks at the slots written since the last pass
+/// first, oldest first, and fills what room [`pass_limit`] leaves with its part
+/// of the others; only those it looks at forget their ranges.
+///
+/// Before, the part came first and the written slots after it, and what went
+/// past the limit was put back sorted by slot number. The part of a heap of
+/// 72,000 buffer views is some 4,500 slots, more than the limit (2,048; the
+/// launcher's 4,096): the written slots then waited pass after pass (the
+/// lowest numbers first), and the part's slots past the limit had forgotten
+/// their ranges, so the buffers they show were not brought up to date for a
+/// frame or more. A slot written that frame (the title writes views of each
+/// frame's data) showed its old buffer, and a part's slot showed bytes the
+/// title had since rewritten: parts of things drawn with them could come and
+/// go from frame to frame (thought to be why a standing car's doors and boot
+/// flickered). `=0`: as before.
+fn written_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HEAP_WRITTEN_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// (`DILIH_HEAP_WRITTEN_FIRST`) Passes whose part of the heap's buffer views
+/// did not fit in the room the written ones left, since the last line.
+pub(crate) static HEAP_PART_CUT: AtomicU64 = AtomicU64::new(0);
+
 fn changed_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -1723,11 +1748,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let spread = heap_spread();
     let parts = heap_parts();
     let changed = host.buffer_changes();
+    let first = written_first();
     let changed = if spread {
         let pending = &mut kept.pending;
-        pending.extend(changed);
-        pending.sort_unstable();
-        pending.dedup();
+        if first {
+            // Oldest first: what earlier passes did not get to, then this
+            // pass's writes that are not among them.
+            let mut known: std::collections::HashSet<u32> = pending.iter().copied().collect();
+            pending.extend(changed.into_iter().filter(|slot| known.insert(*slot)));
+        } else {
+            pending.extend(changed);
+            pending.sort_unstable();
+            pending.dedup();
+        }
         let limit = changed_limit();
         let take = if limit == 0 { pending.len() } else { pending.len().min(limit) };
         pending.drain(..take).collect()
@@ -1739,6 +1772,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
+    } else if spread && first {
+        // (`DILIH_HEAP_WRITTEN_FIRST`) The written ones first, then as much
+        // of this pass's part of the others as the limit leaves room for;
+        // only the slots looked at now forget their ranges.
+        let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
+        let limit = pass_limit();
+        let mut slots = changed;
+        if limit > 0 && slots.len() > limit {
+            let later = slots.split_off(limit);
+            let rest = std::mem::take(pending);
+            pending.extend(later);
+            pending.extend(rest);
+        }
+        let room = if limit == 0 { usize::MAX } else { limit - slots.len() };
+        let mut others = host.buffer_slots_of(part, parts_u32);
+        if others.len() > room {
+            // A part bigger than the room: another stretch of it each round,
+            // the rest keeping the ranges they had until their turn.
+            let start = ((*passes / parts) as usize).wrapping_mul(room.max(1)) % others.len();
+            others.rotate_left(start);
+            others.truncate(room);
+            HEAP_PART_CUT.fetch_add(1, Ordering::Relaxed);
+        }
+        for &slot in &others {
+            ranges.set(slot, None);
+        }
+        slots.extend(others);
+        slots
     } else if spread {
         // The written ones, and this pass's part of the others.
         let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
