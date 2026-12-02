@@ -537,6 +537,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        // (`DILIH_ASK_COST`: every call that answers is timed for the fit.)
+        let timed = crate::askfit::learning().then(std::time::Instant::now);
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -555,6 +557,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        if let Some(timed) = timed {
+            crate::askfit::sample((last - first) as u64, count as u64, timed.elapsed().as_nanos() as u64);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -584,7 +589,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// range).
 ///
 /// `DILIH_AHEAD_GAP_KB` (default 8192, 8 MiB): another fork measured 1 MiB as cheaper (fewer
-/// pages walked between ranges for its extra calls).
+/// pages walked between ranges for its extra calls). With `DILIH_ASK_COST=1` the gap the
+/// calls' fitted cost gives is used instead, once enough calls are in ([`crate::askfit`]).
 fn ahead_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
@@ -620,13 +626,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    // (`DILIH_ASK_COST=1`: the gap the calls' measured cost gives, once fitted.)
+    let gap = crate::askfit::gap(ahead_gap());
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + ahead_gap()
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
