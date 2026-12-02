@@ -7,6 +7,9 @@
 
 #[path = "console_insn_decode.rs"]
 mod decode;
+#[cfg(test)]
+#[path = "console_insn_tests.rs"]
+mod recorded;
 
 use decode::ConsoleOnly;
 use std::cell::Cell;
