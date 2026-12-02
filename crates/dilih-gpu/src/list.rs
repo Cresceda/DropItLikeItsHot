@@ -169,6 +169,15 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     }
 }
 
+/// (`DILIH_QUIET_WAITS`) Title list `this` records something that may write: the next full
+/// wait in it is kept.
+#[cfg(windows)]
+fn wrote_here(this: This) {
+    if crate::draw::quiet_waits() {
+        with_state(this, |_, state| state.wrote());
+    }
+}
+
 /// Work of ours at a place in a title list (DLSS in place of the title's
 /// FidelityFX upscaling, `crate::streamline`): it is given the host list
 /// there and says whether it recorded into it; if it did, what the title set
@@ -208,6 +217,8 @@ fn run_external(this: This, work: External) {
         if work(host) {
             state.replay(host);
         }
+        // (`DILIH_QUIET_WAITS`) It may have written.
+        state.wrote();
     });
 }
 
@@ -938,9 +949,27 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        let on_buffers = barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        });
+        if crate::draw::quiet_waits() {
+            // (`DILIH_QUIET_WAITS`) A wait on every resource the call holds already is that wait
+            // too; else ours is left out when nothing wrote since the last in the list.
+            let everywhere = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+            let mut ours = false;
+            with_state(this, |recording, state| {
+                if everywhere {
+                    state.title_waited(recording, on_buffers);
+                } else if on_buffers {
+                    ours = state.full_wait_kept(recording, false);
+                }
+            });
+            if ours {
+                host.push(UAV_BARRIER);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+        } else if on_buffers {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1025,6 +1054,8 @@ extern "system" fn copy_buffer_region(
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_buffer_region");
     #[cfg(windows)]
+    wrote_here(this);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1058,6 +1089,8 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_resource");
+    #[cfg(windows)]
+    wrote_here(this);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1151,6 +1184,8 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_texture_region");
+    #[cfg(windows)]
+    wrote_here(this);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1439,6 +1474,8 @@ extern "system" fn resolve(
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleResolve, "resolve");
     #[cfg(windows)]
+    wrote_here(this);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -1517,6 +1554,8 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleClear, "clear_rtv");
     #[cfg(windows)]
+    wrote_here(this);
+    #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1569,6 +1608,8 @@ extern "system" fn clear_dsv(
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleClear, "clear_dsv");
     #[cfg(windows)]
+    wrote_here(this);
+    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let Some(list) = host_list(this) else {
@@ -1613,6 +1654,8 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_memory");
+    #[cfg(windows)]
+    wrote_here(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1674,6 +1717,8 @@ extern "system" fn resolve_queries(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleQuery, "resolve_queries");
+    #[cfg(windows)]
+    wrote_here(this);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -1737,9 +1782,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     #[cfg(windows)]
     {
         let mut needed = true;
-        with_state(this, |_, state| {
+        with_state(this, |host, state| {
             state.synced();
-            needed = state.wait_needed();
+            needed = state.full_wait_kept(host, true);
         });
         if let Some(list) = host_list(this).filter(|_| needed) {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -2340,9 +2385,9 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         let mut needed = true;
-        with_state(this, |_, state| {
+        with_state(this, |host, state| {
             state.synced();
-            needed = state.wait_needed();
+            needed = state.full_wait_kept(host, true);
         });
         if !needed {
             return;
