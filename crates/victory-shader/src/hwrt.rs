@@ -988,7 +988,8 @@ impl Census {
             self.narrow_programs,
             self.rewritten,
             self.masked,
-            if not.is_empty() { "none".to_string() } else { not.join(", ") },
+            // (DILIH: the reasons when there are some; Prometheus had the two the wrong way round)
+            if not.is_empty() { not.join(", ") } else { "none".to_string() },
             self.waves,
             self.narrow.values().sum::<u32>(),
             self.narrow.get(&Narrow::Wave).copied().unwrap_or(0),
