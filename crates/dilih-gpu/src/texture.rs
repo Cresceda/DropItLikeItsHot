@@ -649,8 +649,76 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// (`DILIH_PICKED_ALIAS`) Placed textures that shaders pick by index and
+/// that lie in the memory of a texture the host writes ([`alias`],
+/// `crate::resource::alias_of`), with the frame each was last brought up
+/// to date in.
+///
+/// A draw that reads such a view through a table copies the written
+/// texture into it in every list that reads it (`draw.rs` `readable`). The
+/// pass over the textures picked by index did so only when the slot was due,
+/// and a slot is made due by its title memory changing, which the card's
+/// writes never reach: the view kept the texels of its first copy for good,
+/// and a texture the title renders into and its materials pick by index (the
+/// phone's screen in the opening cutscene) showed what the target held then,
+/// nothing. Now each is copied once a frame, in the first list that
+/// passes over the heap's textures (`State::heap_buffers`): a frame late at
+/// most when the target is drawn later in that list.
+static PICKED_ALIASES: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+/// The most textures [`PICKED_ALIASES`] keeps.
+const PICKED_ALIASES_MOST: usize = 512;
+
+/// Since the start: textures noted in [`PICKED_ALIASES`], and copies made
+/// for them by [`picked_aliases_due`].
+pub(crate) static PICKED_ALIAS_COUNTS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `DILIH_PICKED_ALIAS=0`: textures picked by index that lie in the memory of
+/// a texture the host writes are copied only when their slot is due, as
+/// before ([`PICKED_ALIASES`]).
+pub(crate) fn picked_alias_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PICKED_ALIAS").is_none_or(|v| v != "0"))
+}
+
+/// The pass over the textures picked by index met `resource`, a placed
+/// texture in the memory of a texture the host writes.
+pub(crate) fn note_picked_alias(resource: This) {
+    let mut list = PICKED_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if list.len() < PICKED_ALIASES_MOST && !list.iter().any(|&(r, _)| r == resource as usize) {
+        list.push((resource as usize, u64::MAX));
+        PICKED_ALIAS_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Calls `copy` for each texture of [`PICKED_ALIASES`] not yet brought up to
+/// date in `frame`; one it answers false for (no longer in such memory)
+/// leaves the list. Under the list's lock: a texture leaves it in [`forget`]
+/// before it is freed, so none is freed while `copy` runs.
+pub(crate) fn picked_aliases_due(frame: u64, mut copy: impl FnMut(This) -> bool) {
+    let mut list = PICKED_ALIASES.lock().unwrap_or_else(|e| e.into_inner());
+    if list.is_empty() {
+        return;
+    }
+    list.retain_mut(|(resource, last)| {
+        if *last == frame {
+            return true;
+        }
+        *last = frame;
+        let kept = copy(*resource as This);
+        if kept {
+            PICKED_ALIAS_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        kept
+    });
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    // First, and with no other lock held: [`picked_aliases_due`] holds this
+    // one while it takes the others.
+    PICKED_ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(r, _)| r != resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);

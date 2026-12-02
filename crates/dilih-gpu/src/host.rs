@@ -10984,8 +10984,10 @@ impl Meter {
                     u8::from(std::env::var_os("DILIH_MAPPED_CHECK").is_some_and(|v| v == "1"))
                 );
                 tracing::info!(
-                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view from title memory (skipped before); {} pipelines made again for the render target formats bound at their draw (DILIH_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's minimum level (ResourceMinLODClamp)",
+                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view from title memory (skipped before); {} textures picked by index found in the memory of a texture the host writes, {} copies made into them once a frame (DILIH_PICKED_ALIAS=0: only when their slot is due, as before); {} pipelines made again for the render target formats bound at their draw (DILIH_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's minimum level (ResourceMinLODClamp)",
                     crate::texture::ALIAS_AFTER_UPLOAD.load(Ordering::Relaxed),
+                    crate::texture::PICKED_ALIAS_COUNTS[0].load(Ordering::Relaxed),
+                    crate::texture::PICKED_ALIAS_COUNTS[1].load(Ordering::Relaxed),
                     crate::pipeline::variants_made(),
                     crate::tiles::KEPT_MIN_LOD.load(Ordering::Relaxed)
                 );

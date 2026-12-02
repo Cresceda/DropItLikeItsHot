@@ -3515,6 +3515,18 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
+        // (`DILIH_PICKED_ALIAS`) Textures picked by index in the memory of a
+        // texture the host writes: copied from it, once a frame, before this
+        // list's draws pick them (`crate::texture::PICKED_ALIASES`).
+        if crate::texture::picked_alias_on() {
+            crate::texture::picked_aliases_due(crate::frame::current(), |resource| {
+                if crate::resource::alias_of(resource).is_none() {
+                    return false;
+                }
+                readable(list, ResourceType::Srv, &View::Shader(resource as usize, None), 0);
+                true
+            });
+        }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame (2026-11-24, run 11).
@@ -4333,6 +4345,13 @@ impl State {
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
                 continue;
+            }
+            // (`DILIH_PICKED_ALIAS`) One in the memory of a texture the host
+            // writes is copied from it once a frame from now on
+            // (`crate::texture::PICKED_ALIASES`): this slot is due again only
+            // when its title memory changes, which the card's writes never do.
+            if crate::texture::picked_alias_on() && crate::resource::alias_of(resource).is_some() {
+                crate::texture::note_picked_alias(resource);
             }
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
