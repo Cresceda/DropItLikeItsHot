@@ -5,13 +5,11 @@
 //! The console's GPU addresses have 40 bits, and a translated shader that
 //! reads by address has no more (`dilih_shader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
-//! zeros. So this memory is taken in blocks of 64 KiB out of arenas in
-//! [4 GiB, 2^37), as upstream VIctory 0f637570 and 6d021fe3 place it (there
-//! an allocation of its own each). An arena is a title buffer to the host
-//! copies ([`crate::shadow`]) and lives as long as the process: the directory
-//! of memory by address ([`crate::memory`]) keeps the copy it found at an
-//! address for good, so the same addresses must stay the same copy.
-//! `DILIH_UPLOAD_LOW=0`: from the process heap, as before.
+//! zeros. An arena is a title buffer to the host copies ([`crate::shadow`])
+//! and lives as long as the process: the directory of memory by address
+//! ([`crate::memory`]) keeps the copy it found at an address for good, so the
+//! same addresses must stay the same copy. `DILIH_UPLOAD_LOW=0`: from the
+//! process heap, as before.
 
 use std::sync::{Mutex, OnceLock};
 

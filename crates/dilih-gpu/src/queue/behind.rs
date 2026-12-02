@@ -1,15 +1,10 @@
 //! Submissions prepared and sent by a thread of ours, in order, instead of by
 //! the thread of the title that submits them (`DILIH_ASYNC_SUBMIT=1`).
 //!
-//! The idea and the argument are fxceless/victory-fork's, commit f85101b6
-//! (GPL-3.0-or-later, as this): a profile had the title's render thread inside
-//! `queue::execute` for 202 of 292 ms of a frame while its recording threads
-//! and the card stood idle, and the title does nothing with the result of that
-//! work: it only has to be done before the lists run, in order. (Here, at
-//! 77-79 ms a frame: 58 ms of it in the submit calls, the card idle for 37 ms
-//! behind them.) What differs from that commit: one line for all queues, kept
-//! in the order of the title's calls; the present stands in it too; nobody but
-//! our thread runs what is in it.
+//! (Here, at 77-79 ms a frame: 58 ms of it in the submit calls, the card idle
+//! for 37 ms behind them.) What differs from that commit: one line for all
+//! queues, kept in the order of the title's calls; the present stands in it
+//! too; nobody but our thread runs what is in it.
 //!
 //! With the switch a submission's lists are taken from the title's lists (as
 //! they are for every flight, `crate::list::detach`) and put in the [`Lane`],
@@ -1059,11 +1054,10 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// (Ported from Belobug/VIctory-Belobug-AMD 673be0e.) A submission is
-    /// done with the mark taken when it was put in the line, or, behind a
-    /// wait of its queue, at least the one taken when that wait went (what
-    /// is behind a wait may be written only before it is met); one taken
-    /// along with others, the highest of all.
+    /// A submission is done with the mark taken when it was put in the
+    /// line, or, behind a wait of its queue, at least the one taken when
+    /// that wait went (what is behind a wait may be written only before it
+    /// is met); one taken along with others, the highest of all.
     #[test]
     fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
         let lane = Lane::new();

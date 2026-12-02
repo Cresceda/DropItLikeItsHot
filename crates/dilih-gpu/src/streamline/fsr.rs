@@ -1,9 +1,8 @@
 //! AMD FSR 3 frame generation (the FidelityFX API's frame generation and its
-//! frame interpolation swap chain), for cards DLSS Frame Generation does not
-//! run on, and in place of it where asked. Off by default; loaded at run time
-//! from a folder of the user's. Port of VIctory-NVIDIA 29d8dbf7 (trustno1-coder,
-//! GPL-3.0); AMD's FidelityFX SDK is MIT-licensed and its DLLs are never in this
-//! repository.
+//! frame interpolation swap chain), for cards DLSS Frame Generation does not run
+//! on, and in place of it where asked. Off by default; loaded at run time from a
+//! folder of the user's. AMD's FidelityFX SDK is MIT-licensed and its DLLs are
+//! never in this repository.
 //!
 //! - `DILIH_FSR_FRAMEGEN=1`: our swap chain is FidelityFX's frame
 //!   interpolation swap chain, and every present is told the depth and motion

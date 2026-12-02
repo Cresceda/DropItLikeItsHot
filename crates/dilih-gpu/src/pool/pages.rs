@@ -1,4 +1,4 @@
-//! (Fox V; `DILIH_PAGE_POOL=1`, default off; `=verify` counts only) Host
+//! (`DILIH_PAGE_POOL=1`, default off; `=verify` counts only) Host
 //! copies of textures the title fills on shared 64 KiB pages, as the title
 //! keeps its own texture memory: any free page serves any texture, so no hole
 //! is ever too small or in the wrong block (the placed pool: 2.3-4.6 GB of
@@ -663,7 +663,7 @@ fn worker(device: &ID3D12Device) -> Option<&'static Worker> {
             let (send, receive) = std::sync::mpsc::channel::<Job>();
             let signal = fence.clone();
             std::thread::Builder::new()
-                .name("victory texture pages".into())
+                .name("dilih texture pages".into())
                 .spawn(move || map_jobs(&queue, &signal, &receive))
                 .ok()?;
             Some(Worker { send: Mutex::new(send), fence })

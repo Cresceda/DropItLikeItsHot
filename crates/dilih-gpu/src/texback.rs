@@ -7,12 +7,10 @@
 //! nothing had written (run rw1, `DILIH_READ_WATCH=1`: about 30 places in
 //! the title read those two kinds), and boats sank.
 //!
-//! For textures of the kinds in `DILIH_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
-//! the upstream trace; `0`: none), a list in which shaders write one copies it
-//! into a read-back buffer of ours when it closes, and once the list has run
-//! the texels are tiled into the texture's title memory in the console's
-//! layout, as the console's GPU would have left them.
+//! For textures of the kinds in `DILIH_TEXTURE_BACK`, a list in which shaders
+//! write one copies it into a read-back buffer of ours when it closes, and
+//! once the list has run the texels are tiled into the texture's title memory
+//! in the console's layout, as the console's GPU would have left them.
 //!
 //! shortcut: by kind, not by texture: textures of those kinds the title never
 //! reads are copied back too (about a megabyte per such list). The copy shows
@@ -144,13 +142,9 @@ impl Back {
     }
 }
 
-/// (`DILIH_TEXBACK_POOL=1`; after the Kryogenik CPU investigation of 2026-12-01, written from
-/// its description: there destroying these buffers when a list was reset cost 16.5 ms a frame
-/// summed over the resetting threads, 65,863 of 65,954 requests were then served from the pool,
-/// and outdoor frames at 7,500-7,999 draws went from 68.9 to 62.4 ms median) A landed buffer goes
-/// back to a pool when its list is reset, and a later read-back of the same size takes it instead
-/// of making one: exact sizes only (footprints and the copy-destination state stay as made), at
-/// most [`POOL_BYTES`] idle, counted in 64 KiB units.
+/// A landed buffer goes back to a pool when its list is reset, and a later read-back of the same
+/// size takes it instead of making one: exact sizes only (footprints and the copy-destination
+/// state stay as made), at most [`POOL_BYTES`] idle, counted in 64 KiB units.
 fn pool_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DILIH_TEXBACK_POOL"))

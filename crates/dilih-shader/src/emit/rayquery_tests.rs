@@ -1,9 +1,8 @@
-//! (`DILIH_RT_INJECT`, ported from Prometheus 0.6-exp1's `rayquery_tests.rs`, GPL-3.0) The
-//! rewrite of the title's 64-bit walk loops (`lower/rayquery.rs`): synthetic walks in the title's
-//! forms ([`crate::hwrt::tests::walk_program`]) translate with the switch on to DXIL that drives
-//! the walk with an inline ray query over the splices' top levels A and B and passes the validator
-//! (`dxil.dll`, when present); without the switch, or for shapes the recognition refuses, the walk
-//! stays the emulated one.
+//! The rewrite of the title's 64-bit walk loops (`lower/rayquery.rs`): synthetic walks in the
+//! title's forms ([`crate::hwrt::tests::walk_program`]) translate with the switch on to DXIL that
+//! drives the walk with an inline ray query over the splices' top levels A and B and passes the
+//! validator (`dxil.dll`, when present); without the switch, or for shapes the recognition
+//! refuses, the walk stays the emulated one.
 
 use super::lower::rayquery::{EMITTED, take_took};
 use super::{lower, validator};
@@ -63,7 +62,7 @@ fn the_walk_forms_are_driven_by_a_ray_query_over_the_splices_top_levels() {
             assert!(srvs.contains(&slot), "{form:?}: slot {slot} in {srvs:?}");
         }
         // One trace a top level (A, B), the first Proceed on entry, the next at the way out; a
-        // commit where the title narrows its extent; no table reads (Prometheus's v3 leaves).
+        // commit where the title narrows its extent; no table reads.
         assert_eq!((traces, proceeds, checks, leaves), (2, 2, 0, 0), "{form:?}");
         assert_eq!(commits, u32::from(form != Form::Fixed), "{form:?}");
     }

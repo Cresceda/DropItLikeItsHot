@@ -174,18 +174,17 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
-/// Brings `placed`, the texture of a view the title placed in the memory
-/// of `source` in another format (`crate::resource::alias_of`), up to date
-/// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it, or read it itself). Leaves `placed` in the copy destination state,
-/// as [`upload`] does. False if the copy cannot be made: the caller fills
-/// the texture from title memory, as before.
-/// (fxceless 19a45d1) Since the start: copies [`alias`] made into a view the
-/// list had used before (an upload from title memory), which it skipped before.
+/// Brings `placed`, the texture of a view the title placed in the memory of
+/// `source` in another format (`crate::resource::alias_of`), up to date with
+/// what the host wrote to `source`: the texels of every level and layer are
+/// copied as they are, through a buffer (the host copies between two formats of
+/// one texel width in no other way). Recorded the first time the list reads the
+/// view and again whenever the list used `source` in another way since (wrote
+/// it, or read it itself). Leaves `placed` in the copy destination state, as
+/// [`upload`] does. False if the copy cannot be made: the caller fills the
+/// texture from title memory, as before. Since the start: copies [`alias`] made
+/// into a view the list had used before (an upload from title memory), which it
+/// skipped before.
 pub(crate) static ALIAS_AFTER_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
@@ -294,11 +293,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
-    // (fxceless 19a45d1, V1 visual fixes) An upload of this view from title
-    // memory earlier in the list has used its first use already: only a copy
-    // from the same card-written source satisfies this read (before: the
-    // copy was skipped and the shader read the uploaded bytes, zero where the
-    // card wrote packed light). Counted in [`ALIAS_AFTER_UPLOAD`].
+    // An upload of this view from title memory earlier in the list has used
+    // its first use already: only a copy from the same card-written source
+    // satisfies this read (before: the copy was skipped and the shader read
+    // the uploaded bytes, zero where the card wrote packed light). Counted in
+    // [`ALIAS_AFTER_UPLOAD`].
     let new_source = list.alias_source_changed(to, from);
     if new_source && !first {
         ALIAS_AFTER_UPLOAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -772,7 +771,7 @@ pub(crate) struct Digest(u128);
 
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
-/// what lies there is another texture's. (After victory-amd 4436f8f1.)
+/// what lies there is another texture's.
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -1022,17 +1021,16 @@ fn record_upload(
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
-    // (`DILIH_PRELUDE_RECHECK`, ported from HotScarlett v0.2.0, after
-    // VIctory-NVIDIA 3f6ba01, "confetti faces") The title records lists on
-    // several threads: a list that samples a texture can be recorded just
-    // before the list whose copy writes it on the card (the title's bake of a
-    // character's skin into a 1024x1024 BC3 texture) and be submitted after
-    // it. Its upload then copied the title's memory, which the title never
-    // fills (the console's copy does), over the baked contents, and nothing
-    // uploads a host-written texture again: the skin as coloured specks (or
-    // flat colour: the prison guard's forearms) for the whole scene. The
-    // copies are predicated on a slot of the list's, set at submission when
-    // the host wrote the texture since this list was recorded.
+    // The title records lists on several threads: a list that samples a
+    // texture can be recorded just before the list whose copy writes it on
+    // the card (the title's bake of a character's skin into a 1024x1024 BC3
+    // texture) and be submitted after it. Its upload then copied the title's
+    // memory, which the title never fills (the console's copy does), over the
+    // baked contents, and nothing uploads a host-written texture again: the
+    // skin as coloured specks (or flat colour: the prison guard's forearms)
+    // for the whole scene. The copies are predicated on a slot of the list's,
+    // set at submission when the host wrote the texture since this list was
+    // recorded.
     let predicate =
         if prelude_recheck() && std::ptr::eq(source, &staging.buffer) { list.upload_predicate() } else { None };
     if let Some((buffer, offset, at)) = &predicate {
@@ -1746,7 +1744,7 @@ impl Staging {
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
-            // (VIctory 4fc9d70): to the end of the buffer at most, where a
+            // (commit 4fc9d70): to the end of the buffer at most, where a
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
@@ -2030,14 +2028,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     if *BY_VIEWS.get_or_init(|| std::env::var_os("DILIH_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
-        // (Fox port C, `DILIH_MAPPED_CHECK=1`; default 0 = cool_fox's
-        // behaviour, the views' answer alone; A/B candidate) A texture the views show only in part is asked of
-        // the host too, and the larger answer taken: run-100 had 52,004
-        // uploads of textures "not all mapped" and 4,681 "uploaded in
-        // part" at a time, against 72 and 1 in our tree asking the host for
-        // the same game, so the view record may miss memory that is there
-        // (each such texture then went up in part and was looked at again
-        // with back-off). Only partial answers pay for the question.
+        // A texture the views show only in part is asked of the host too, and the larger answer
+        // taken: run-100 had 52,004 uploads of textures "not all mapped" and 4,681 "uploaded in
+        // part" at a time, against 72 and 1 in our tree asking the host for the same game, so the
+        // view record may miss memory that is there (each such texture then went up in part and was
+        // looked at again with back-off). Only partial answers pay for the question.
         if there >= len as u64 || !mapped_check() {
             return there;
         }
@@ -2055,14 +2050,14 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     host_mapped_bytes(at, len)
 }
 
-/// (Fox port C) Whether a partial answer of the views is checked with the
+/// Whether a partial answer of the views is checked with the
 /// host ([`mapped_bytes`], `DILIH_MAPPED_CHECK`).
 fn mapped_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_MAPPED_CHECK").is_some_and(|v| v == "1"))
 }
 
-/// (Fox port C) Since the start: partial answers of the views checked with
+/// Since the start: partial answers of the views checked with
 /// the host; of them, ones the host found more of; and of those, all there.
 pub(crate) static MAPPED_CHECKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 

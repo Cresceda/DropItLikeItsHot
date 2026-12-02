@@ -570,7 +570,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _site = crate::hangwatch::at(&"title call: ExecuteCommandLists (queue::execute)");
-    // (Fox port C) The title's submit calls, for the frame log.
+    // The title's submit calls, for the frame log.
     #[cfg(windows)]
     struct Timed(std::time::Instant);
     #[cfg(windows)]
@@ -830,9 +830,7 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
-    /// The bytes title memory holds at this address then (a buffer copy out of a structure-size
-    /// slot put behind the list, `DILIH_SLOT_COPY_LATE`; after Prometheus 0.6 / Whiplash AMD
-    /// #66, GPL-3.0).
+    /// The bytes title memory holds at this address then.
     From(u64),
 }
 
@@ -941,7 +939,7 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
-    // (Fox port C) The title's present call, for the frame log.
+    // The title's present call, for the frame log.
     struct Presenting(std::time::Instant);
     impl Drop for Presenting {
         fn drop(&mut self) {

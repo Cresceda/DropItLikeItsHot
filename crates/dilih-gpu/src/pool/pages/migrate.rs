@@ -1,4 +1,4 @@
-//! (Fox V; `DILIH_PAGE_MIGRATE=verify|1`, default off; only with
+//! (`DILIH_PAGE_MIGRATE=verify|1`, default off; only with
 //! `DILIH_PAGE_POOL=1`) Pages of copies in sparse page heaps move into
 //! fuller heaps, so that the sparse heaps empty and go back (run-173: 110
 //! heaps, 1.7-1.85 GB free pages spread over them; a heap goes only when
@@ -110,7 +110,7 @@ pub(crate) fn start() {
     }
     STARTED.call_once(|| {
         let Some(device) = crate::host::host().map(|h| h.device.clone()) else { return };
-        let _ = std::thread::Builder::new().name("victory page moves".into()).spawn(move || run(&device));
+        let _ = std::thread::Builder::new().name("dilih page moves".into()).spawn(move || run(&device));
     });
 }
 

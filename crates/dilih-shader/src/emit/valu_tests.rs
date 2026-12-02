@@ -2285,9 +2285,6 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
 /// GPU and WARP.
 #[test]
 fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
-    // (portB) cool_fox's view-kind path: a place only d16 accesses reach would otherwise be a
-    // halves place (`DILIH_HALF_VIEWS`, see the test below), whose FLOAT views the host
-    // shows as their UINT twins, which this test host does not.
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -2544,7 +2541,7 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
 }
 
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0` with `idxen` or `offen` and an immediate
-/// byte offset (soffset: the constant 0). (victory-dev D1)
+/// byte offset (soffset: the constant 0). (dilih-dev D1)
 const fn mubuf_at(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, offen: bool, offset: u32) -> [u32; 2] {
     [
         0x38 << 26 | (op as u32) << 18 | (idxen as u32) << 13 | (offen as u32) << 12 | (offset & 0xFFF),
@@ -2552,12 +2549,10 @@ const fn mubuf_at(op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool, offen: b
     ]
 }
 
-/// (portB; fxceless #927, `DILIH_HALF_VIEWS`) A table place that only d16 accesses reach is
-/// a halves place: named to the host (`half_views`), lowered through an unsigned-integer
-/// handle (no view-kind root SRV asked for), and its 16 bits pass as they are, on the card
-/// and on WARP, through an R16G16B16A16_UINT view (the host shows a FLOAT view there as its
-/// UINT twin). With a whole-dword format load of the same place too it is no halves place,
-/// and cool_fox's view kinds take it (`SLOT_TABLE_STRIDES`).
+/// A table place that only d16 accesses reach is a halves place: named to the host
+/// (`half_views`), lowered through an unsigned-integer handle (no view-kind root SRV asked
+/// for), and its 16 bits pass as they are, on the card and on WARP, through an
+/// R16G16B16A16_UINT view (the host shows a FLOAT view there as its UINT twin).
 #[test]
 fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_UINT;
@@ -2630,12 +2625,12 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
     };
     let (mixed, _) = lowered(program(true));
     assert!(mixed.half_views.is_empty(), "a place read otherwise too is no halves place");
-    assert!(mixed.root_srvs.contains(&super::SLOT_TABLE_STRIDES), "cool_fox's view kinds take it");
+    assert!(mixed.root_srvs.contains(&super::SLOT_TABLE_STRIDES), "the view kinds take it");
     let (l, res) = lowered(program(false));
     assert_eq!(l.half_views, [(0, 0)], "the halves place: table at s4, dword 0");
     assert!(!l.root_srvs.contains(&super::SLOT_TABLE_STRIDES), "no view-kind word needed");
-    // (Fox T, `DILIH_TABLE_NAMED_ONLY`) The table descriptors the code reads: 0 and 1,
-    // each by a four-dword load at a fixed place.
+    // The table descriptors the code reads: 0 and 1, each by a four-dword load at a
+    // fixed place.
     {
         let words = program(false);
         let native = NativeProgram {

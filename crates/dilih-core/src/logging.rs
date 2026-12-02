@@ -34,8 +34,8 @@ pub fn init(default_level: &str) {
         .try_init();
 }
 
-/// Async stderr logging for info and below (Dolberthi 658d561).
-/// Warnings and errors flush synchronously. Set `DILIH_LOG_SYNC=1` to disable.
+/// Async stderr logging for info and below. Warnings and errors flush
+/// synchronously. Set `DILIH_LOG_SYNC=1` to disable.
 struct Lines(Option<std::sync::mpsc::Sender<Vec<u8>>>);
 
 impl Lines {
@@ -45,7 +45,7 @@ impl Lines {
         }
         let (to, from) = std::sync::mpsc::channel::<Vec<u8>>();
         let spawned = std::thread::Builder::new()
-            .name("victory-log".into())
+            .name("dilih-log".into())
             .spawn(move || {
                 use std::io::Write;
                 let mut batch = Vec::with_capacity(64 << 10);

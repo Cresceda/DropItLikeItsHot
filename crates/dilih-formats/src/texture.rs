@@ -206,9 +206,7 @@ pub struct Layout {
 }
 
 /// GFX10.3 pipe and packer rows used by the two Series consoles: Series S
-/// has 8 pipes and 4 packers, Series X 32 and 8. XCL (`gpu/texture.rs`)
-/// found every texel of every mode matches the console's own layout
-/// library with these two.
+/// has 8 pipes and 4 packers, Series X 32 and 8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderPipeConfig {
     Pipes8Packers4,
@@ -1094,8 +1092,7 @@ mod tests {
 
     #[test]
     fn render_xor_water_matches_both_consoles_with_padded_rows() {
-        // Golden FNV-1a digests of every tiled byte from XCL 85e3826's
-        // independent GFX10 tiler. Each texel stores its own linear index.
+        // Each texel stores its own linear index.
         let desc = Desc { dimension: Dimension::Tex2d, width: 256, height: 256,
             depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1,
             swizzle: Swizzle::SW_64KB_R_X };
@@ -1739,7 +1736,7 @@ mod tests {
     /// Detiling a subresource band by band gives the rows the whole
     /// detile gives, whatever the bands: in every mode the layout can
     /// address, every mip and slice, with block compression, 16-byte
-    /// elements and odd sizes (Trexies 58c7bb0, over all modes here).
+    /// elements and odd sizes.
     #[test]
     fn bands_detile_as_the_whole() {
         let modes: Vec<Swizzle> = (0..32).map(Swizzle).filter(|s| s.block_log2().is_some()).collect();

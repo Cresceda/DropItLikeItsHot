@@ -151,10 +151,9 @@ pub(crate) fn clean_stamp() -> u8 {
     })
 }
 
-/// `DILIH_CLEAN_STAMP_JOURNAL=1` (with `DILIH_CLEAN_STAMP`; default off): a range the
-/// journal answered clean is stamped too, not only one its blocks' bits answered, and trusted
-/// again while the submission's asking still covers it and no block of it changed
-/// (`watch::journal_still_clean`, after UranusT's `URANUST_REFRESH_GEN`, GPL-3.0). Write-watched
+/// `DILIH_CLEAN_STAMP_JOURNAL=1` (with `DILIH_CLEAN_STAMP`; default off): a range the journal
+/// answered clean is stamped too, not only one its blocks' bits answered, and trusted again
+/// while the submission's asking still covers it and no block of it changed. Write-watched
 /// copies (the 174 MB constants ring among them) are answered by the journal: 13,592 looks a
 /// frame, 12,358 clean, 6.5-6.8 ms of the submitting thread in the cell (run B2-refreshfront).
 pub(crate) fn clean_stamp_journal() -> bool {
@@ -641,8 +640,8 @@ impl FlushSplit {
 
 // (Coder W, diagnostics) `State::bind` in parts: 0 textures picked by index (`early_textures`),
 // 1 heaps, depth, root signature, 2 pipeline and the stages' root arguments, tables and views.
-// (Fox T) Part 2 split further: 2 pipeline, half places, picks; 3 tables; 4 memory by
-// address and user data; 5 root views; 6 twins written. The count is the last.
+// Part 2 split further: 2 pipeline, half places, picks; 3 tables; 4 memory by address and user
+// data; 5 root views; 6 twins written. The count is the last.
 #[cfg(feature = "diagnostics")]
 const BIND_PARTS: usize = 7;
 #[cfg(feature = "diagnostics")]

@@ -108,8 +108,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (victory-fork f85101b6, its window checker
-        // found 90 of 2^24 vertices in one list).
+        // and charges nothing.
         if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
         }
@@ -435,13 +434,11 @@ fn rest() -> u32 {
     u32::from(std::env::var("DILIH_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
-/// (Ported from Kryogenik 4x, after LloydNicholson/VIctory-Linux b9f8f3a, GPL-3.0-or-later;
-/// also eikkapine victory-amd 803a301c's `MESH_ONE_DIM`) Whether an indirect mesh record runs
-/// as `(x, 1, 1)` whatever its y and z hold, as a direct mesh dispatch does here
-/// (`crate::draw`) and as the console runs them: its mesh dispatches are one-dimensional.
-/// Records the title leaves as `[n, 0, 0]` ran empty under `min(y, 1)` (elsewhere: the near
-/// ground's terrain tiles - grey sand, black ground - and trees and props popping in and out).
-/// On unless `DILIH_MESH_X_ONLY=0`.
+/// Whether an indirect mesh record runs as `(x, 1, 1)` whatever its y and z hold, as a direct
+/// mesh dispatch does here (`crate::draw`) and as the console runs them: its mesh dispatches
+/// are one-dimensional. Records the title leaves as `[n, 0, 0]` ran empty under `min(y, 1)`
+/// (elsewhere: the near ground's terrain tiles - grey sand, black ground - and trees and props
+/// popping in and out). On unless `DILIH_MESH_X_ONLY=0`.
 pub(crate) fn mesh_x() -> u32 {
     u32::from(std::env::var("DILIH_MESH_X_ONLY").map_or(true, |v| v != "0"))
 }

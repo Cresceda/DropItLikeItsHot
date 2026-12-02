@@ -1,6 +1,3 @@
-//! (DILIH: ported from Prometheus 0.6-exp1, GPL-3.0, behind `DILIH_RT_INJECT`; the contexts are
-//! the splices' top levels A and B and their maps, see [`Lower::hwrt_context`].)
-//!
 //! Native hardware ray tracing by candidate injection (design `native-rt.md` sections 5 and 5a,
 //! RT-2), the lowering's part: a 64-bit walk loop ([`crate::hwrt::Walk`]) gets an inline ray
 //! query (DXR 1.1) that picks its nodes, while the title's own code visits them.
@@ -98,8 +95,6 @@ pub(crate) fn walks_nest(p: &crate::ir::Program, walks: &[&Walk]) -> bool {
 }
 /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`: the host structures hold triangles only.
 pub(super) const QUERY_FLAGS: u32 = 0x200;
-/// (DILIH) Prometheus's counter UAV; never bound here ([`super::super::hwrt_count`] is off: its
-/// slot 248 is `SLOT_DXR_TRIS`), kept so the counting code stays as ported.
 const SLOT_HWRT_COUNT: u8 = 0;
 
 /// One walk being rewritten in this lowering.
@@ -589,10 +584,7 @@ impl<'a> Lower<'a> {
         self.as_int(w)
     }
 
-    /// (DILIH) The context of the top level at `base << 8`: whether the host has one of it,
-    /// its index (0: the splices' top level A, 1: B; [`USER_DXR_BASES`](crate::emit::USER_DXR_BASES)
-    /// names their title addresses) and, as Prometheus's table version, the same index. The near
-    /// field's (C) has no instance map, so its walks stay in software.
+    /// The near field's (C) has no instance map, so its walks stay in software.
     pub(super) fn hwrt_context(&mut self, base: V) -> (V, V, V) {
         use super::RootType;
         use crate::emit::USER_DXR_BASES;

@@ -40,7 +40,7 @@ buffers, until it is done.
 
 ## Running it
 
-    victory replay <folder> [--loops 5] [--timing detailed] [experiments]
+    dilih replay <folder> [--loops 5] [--timing detailed] [experiments]
 
 `<folder>` is the one given as `DILIH_RECORD` (its last capture) or a
 capture. Each loop puts back what the one before changed and sends the frame
@@ -84,7 +84,7 @@ same time.
 
 ## What draws a pixel
 
-    victory replay <folder> --pixel 1234,567 [--of 1280x720] [--lists 40..80]
+    dilih replay <folder> --pixel 1234,567 [--of 1280x720] [--lists 40..80]
 
 runs the frame once with copies of the texel under the point after every
 command that can change it, and names each command that did with its pipeline

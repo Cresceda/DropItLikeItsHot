@@ -76,7 +76,7 @@ fn probe() {
     }
 }
 
-/// (Fox T) A tool: `DILIH_INSPECT=<file.cdxil>[;...]` and `--ignored inspect`: what each
+/// A tool: `DILIH_INSPECT=<file.cdxil>[;...]` and `--ignored inspect`: what each
 /// container's program is (wave64, threads, spilled, group barriers, ray-tracing node
 /// tests, loops) and how it translates for a 32-lane host with `DILIH_BVH_COUNT32` off
 /// and on and `DILIH_BVH_PAGE_REUSE` off and on: the wave size, whether it is counted in

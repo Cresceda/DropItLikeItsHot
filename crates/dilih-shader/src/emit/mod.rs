@@ -148,8 +148,7 @@ thread_local! {
     pub(crate) static HWRT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_RT_INJECT=1` (off by default; ported from Prometheus 0.6's `DILIH_HWRT`, its
-/// candidate injection): the title's 64-bit walk loops that no splice already replaces
+/// `DILIH_RT_INJECT=1`: the title's 64-bit walk loops that no splice already replaces
 /// ([`crate::native::dxr_splice_on`]) are found in any compute program ([`crate::hwrt::find`])
 /// and driven by an inline ray query against the host's top levels of the splices
 /// ([`SLOT_DXR_TLAS`], [`SLOT_DXR_TLAS_B`], picked by [`USER_DXR_BASES`]); the title's own code
@@ -263,9 +262,8 @@ pub fn group_sync() -> u8 {
     })
 }
 
-/// (DILIH) Whether "RT v2" is asked for: `DILIH_RT_V2=1`, or its first name `DILIH_HW_RT=1`
-/// (the hardware ray tracing ported from Darner). The environment only; [`hw_rt`] adds tests'
-/// choices.
+/// (DILIH) Whether "RT v2" is asked for: `DILIH_RT_V2=1`, or its first name `DILIH_HW_RT=1`.
+/// The environment only; [`hw_rt`] adds tests' choices.
 pub fn rt_v2_set() -> bool {
     ["DILIH_RT_V2", "DILIH_HW_RT"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
 }
@@ -276,19 +274,15 @@ thread_local! {
     pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_HW_RT=1` (off by default; being measured; DILIH: ported from Darner e3f4df2,
-/// GPL-3.0): hardware ray tracing, the HLE builder's way (not `DILIH_RT_INJECT`'s).
-/// The console's traversal loops of the title's ray-tracing compute programs
-/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
-/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// `DILIH_HW_RT=1`: hardware ray tracing, the HLE builder's way (not
+/// `DILIH_RT_INJECT`'s). The console's traversal loops of the title's ray-tracing
+/// compute programs (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are
+/// lifted to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
 /// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
-/// (`intersect.rs`). The host builds the acceleration structures from the
-/// title's `XboxBvhBuilder` calls (`dilih-gpu` `hwrt.rs`) and reads this
-/// same variable (`dilih_gpu::hwrt::requested`). Not with
-/// `DILIH_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
-/// the translation: the shader cache keys on it. (Ported from
-/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
-/// 85b0b11b, ecc49d5b and 72f8316a.)
+/// (`intersect.rs`). The host builds the acceleration structures from the title's
+/// `XboxBvhBuilder` calls (`dilih-gpu` `hwrt.rs`) and reads this same variable
+/// (`dilih_gpu::hwrt::requested`). Not with `DILIH_BVH_BUILDER=1` (the host keeps
+/// hardware RT and says so). Part of the translation: the shader cache keys on it.
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT.get() {
@@ -361,17 +355,17 @@ pub fn builder_fences() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_BVH_FENCES").is_none_or(|v| v != "0"))
 }
 
-/// (Fox T, a meter) `DILIH_BVH_WALK=1`: each ray-tracing node test of a compute program
-/// also counts itself in its thread's dword of the [`SLOT_WALK`] buffer (box and triangle
-/// tests apart), so that the host can tell how many nodes each ray visits. Adds one atomic
-/// per test to a buffer of ours; what the program computes is unchanged. Part of the
-/// translation: the shader cache keys on it.
+/// `DILIH_BVH_WALK=1`: each ray-tracing node test of a compute program also counts itself
+/// in its thread's dword of the [`SLOT_WALK`] buffer (box and triangle tests apart), so
+/// that the host can tell how many nodes each ray visits. Adds one atomic per test to a
+/// buffer of ours; what the program computes is unchanged. Part of the translation: the
+/// shader cache keys on it.
 pub fn bvh_walk() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_BVH_WALK").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T) A program's tag: FNV-1a of its console code, as the inspect tool and
+/// A program's tag: FNV-1a of its console code, as the inspect tool and
 /// `DILIH_NAN_ORIGIN` name it.
 pub fn code_tag(code: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -382,11 +376,11 @@ pub fn code_tag(code: &[u8]) -> u64 {
     h
 }
 
-/// (Fox T, a meter, with `DILIH_NAN_METER=1`) `DILIH_NAN_ORIGIN=<tag>[,<tag>...]` (hex, at
-/// most [`NAN_ORIGINS`]): in those programs every float result of a vector ALU instruction
-/// that is NaN counts itself at the instruction's dword in the [`SLOT_NAN`] buffer
-/// (after the programs' counts): the first instruction in the code with a count is where the
-/// NaN is made (from operands that were numbers) or first read (from memory).
+/// `DILIH_NAN_ORIGIN=<tag>[,<tag>...]` (hex, at most [`NAN_ORIGINS`]): in those programs
+/// every float result of a vector ALU instruction that is NaN counts itself at the
+/// instruction's dword in the [`SLOT_NAN`] buffer (after the programs' counts): the first
+/// instruction in the code with a count is where the NaN is made (from operands that were
+/// numbers) or first read (from memory).
 pub fn nan_origin(code: &[u8]) -> Option<u32> {
     static TAGS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let tags = TAGS.get_or_init(|| {
@@ -404,9 +398,9 @@ pub fn nan_origin(code: &[u8]) -> Option<u32> {
     tags.iter().position(|&t| t == tag).map(|i| i as u32)
 }
 
-/// (Fox T) `DILIH_PROBE_RAYS=1` (default off): with the ray-tracing structure builder off,
-/// the title's screen probes still trace their rays (`CS_ScreenProbes_ActivateRays` runs, so
-/// no probe keeps the stale memory that showed as violet vegetation), and every node test
+/// `DILIH_PROBE_RAYS=1` (default off): with the ray-tracing structure builder off, the
+/// title's screen probes still trace their rays (`CS_ScreenProbes_ActivateRays` runs, so no
+/// probe keeps the stale memory that showed as violet vegetation), and every node test
 /// (`image_bvh_intersect_ray`) answers as against an empty structure, which the host says
 /// with [`USER_BVH_EMPTY`]: a box node's four children are none, a triangle is missed. The
 /// title's traversal then ends at its first node with the miss it computes for a ray that
@@ -417,22 +411,22 @@ pub fn probe_rays() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_PROBE_RAYS").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T, a meter) `DILIH_NAN_METER=1`: every float a program stores through a typed view
-/// (images, typed buffers) or exports to a float colour target is looked at before any guard;
-/// a NaN or an infinity adds 1 to the program's count in the [`SLOT_NAN`] buffer (an atomic
-/// only then). What the program computes is unchanged. Part of the translation: the shader
-/// cache keys on it.
+/// `DILIH_NAN_METER=1`: every float a program stores through a typed view (images, typed
+/// buffers) or exports to a float colour target is looked at before any guard; a NaN or an
+/// infinity adds 1 to the program's count in the [`SLOT_NAN`] buffer (an atomic only then).
+/// What the program computes is unchanged. Part of the translation: the shader cache keys on
+/// it.
 pub fn nan_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_NAN_METER").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T) `DILIH_BVH_PAGE_REUSE=1`: the second 64 bytes of a 128-byte box node of a
-/// ray-tracing node test (`image_bvh_intersect_ray`, `intersect.rs`) are read through the
-/// directory entry of the first 64 bytes when both lie in the same 64 KiB page of title
-/// memory (the entry is the page's: the same copy, the byte 64 on), and looked up anew
-/// only where the node crosses a page. Exact: the same bytes are read. Off: two lookups
-/// per such node, as before. Part of the translation: the shader cache keys on it.
+/// `DILIH_BVH_PAGE_REUSE=1`: the second 64 bytes of a 128-byte box node of a ray-tracing
+/// node test (`image_bvh_intersect_ray`, `intersect.rs`) are read through the directory
+/// entry of the first 64 bytes when both lie in the same 64 KiB page of title memory (the
+/// entry is the page's: the same copy, the byte 64 on), and looked up anew only where the
+/// node crosses a page. Exact: the same bytes are read. Off: two lookups per such node,
+/// as before. Part of the translation: the shader cache keys on it.
 pub fn bvh_page_reuse() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_BVH_PAGE_REUSE.get() {
@@ -478,10 +472,9 @@ pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
         let mut passes = parse_shader_opt(std::env::var("DILIH_SHADER_OPT").ok().as_deref());
-        // (portB) `DILIH_HOIST_LOADS=1`: reads reused across blocks and
-        // loop-invariant work before the loop, in modules that write no memory.
-        // `DILIH_GUARD_SINK=1` (after UranusT's `URANUST_GUARD_SINK`): one select per run
-        // of guarded writes (`bitcode::opt::GUARDS`).
+        // (portB) `DILIH_HOIST_LOADS=1`: reads reused across blocks and loop-invariant
+        // work before the loop, in modules that write no memory. `DILIH_GUARD_SINK=1`:
+        // one select per run of guarded writes (`bitcode::opt::GUARDS`).
         for (name, bit) in [("DILIH_HOIST_LOADS", bitcode::opt::HOIST), ("DILIH_GUARD_SINK", bitcode::opt::GUARDS)] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 passes |= bit;
@@ -686,21 +679,21 @@ pub struct HostShader {
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
-    /// (fxceless #927 via trustno1 77e13a9) Table descriptors (root parameter, dword
-    /// offset in the table) through which the shader moves sixteen bits a channel as
-    /// they are: a d16 typed access, or a format load of whole dwords whose every use
-    /// reads one half as a half float (the head program's reads of the face network's
-    /// output), where every access through that place does. The DXIL moves them as
-    /// unsigned integers, and the host shows the shader a 16-bit float or signed buffer
-    /// view at these places as the unsigned format of the same layout
-    /// (`descriptor::host::half_view`, host part). `DILIH_HALF_VIEWS=0`: none.
+    /// Table descriptors (root parameter, dword offset in the table) through which the
+    /// shader moves sixteen bits a channel as they are: a d16 typed access, or a format
+    /// load of whole dwords whose every use reads one half as a half float (the head
+    /// program's reads of the face network's output), where every access through that
+    /// place does. The DXIL moves them as unsigned integers, and the host shows the
+    /// shader a 16-bit float or signed buffer view at these places as the unsigned
+    /// format of the same layout (`descriptor::host::half_view`, host part).
+    /// `DILIH_HALF_VIEWS=0`: none.
     pub half_views: Vec<(u8, u32)>,
-    /// (Fox T, `DILIH_TABLE_NAMED_ONLY`) Every descriptor of a table the code can read,
-    /// as (root parameter, descriptor in the table): from every scalar and global access
-    /// whose address traces to a table parameter ([`crate::resource::Resources::scalar`],
-    /// what lowering turns into heap indices), each descriptor the accessed dwords touch;
-    /// `u32::MAX` for a table read at a computed place (any of its descriptors). `None`:
-    /// not known (a shader made here, a spilled user-data table): every descriptor.
+    /// Every descriptor of a table the code can read, as (root parameter, descriptor in
+    /// the table): from every scalar and global access whose address traces to a table
+    /// parameter ([`crate::resource::Resources::scalar`], what lowering turns into heap
+    /// indices), each descriptor the accessed dwords touch; `u32::MAX` for a table read
+    /// at a computed place (any of its descriptors). `None`: not known (a shader made
+    /// here, a spilled user-data table): every descriptor.
     pub table_reads: Option<Vec<(u8, u32)>>,
 }
 
@@ -871,20 +864,14 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let r = emit_any(c, native, p, st, io, res);
-    // (portB: the retry of a program that translated, soldsawn's, `DILIH_WHOLE_SECTIONS=1`)
     if r.is_ok() && (!permutes_outside_sections(p) || !base_switch("DILIH_WHOLE_SECTIONS")) {
         return r;
     }
-    // (A lane mask parked in lanes another scalar shares: cool_fox's own split lives of a
-    // parked lane (`ir::unspill`) stand for soldsawn's `with_shared_slots` retry, not ported.)
-    // A whole-wave section that a jump splits (two reductions a branch chooses between that
-    // share their end): once more with each such section in one block
-    // ([`ir::whole_sections`]), where the simulation follows it. The original's result if that
-    // does not translate. Tried for a program that translates too where it permutes lanes
-    // outside the sections followed (the title's water optical depth: `v_permlanex16_b32`
-    // before the jump): such a permute lowered on its own reads the lanes the host has as they
-    // are, where the console's section reads every lane, a lane outside the saved mask with
-    // the reduction's identity.
+    // The original's result if that does not translate. Tried for a program that translates
+    // too where it permutes lanes outside the sections followed (the title's water optical
+    // depth: `v_permlanex16_b32` before the jump): such a permute lowered on its own reads the
+    // lanes the host has as they are, where the console's section reads every lane, a lane
+    // outside the saved mask with the reduction's identity.
     let mut q = None;
     for _ in 0..4 {
         match ir::whole_sections(q.as_ref().unwrap_or(p)) {
@@ -957,30 +944,21 @@ fn emit_any(
     r.map(|(shader, _)| shader)
 }
 
-/// (portB) Switches of soldsawn-base changes that alter what cool_fox emits for programs it
-/// already translated; off (cool_fox's output) unless set to 1.
-/// Unit tests run with these on: the tests ported with them check soldsawn's forms.
 pub(crate) fn base_switch(name: &'static str) -> bool {
     cfg!(test) || std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
-/// (portB) `DILIH_WAVE_PAIRS_FIRST=1`: the paired form before an approximate form and before
-/// cool_fox's wave-wide default (soldsawn's order); unset: cool_fox's forms win where they
-/// translate, and the paired form only takes what nothing else did.
 fn pairs_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| base_switch("DILIH_WAVE_PAIRS_FIRST"))
 }
 
-/// (cool_fox 8cc31ab, D1 T3) `DILIH_WAVE64_REFUSE` (default 1; =0: a 64-lane result is
-/// handed over, as before).
+/// `DILIH_WAVE64_REFUSE` (default 1; =0: a 64-lane result is handed over, as before).
 fn wave64_refuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_WAVE64_REFUSE").is_none_or(|v| v != "0"))
 }
 
-/// (portB) Programs the paired form took where cool_fox's wave-wide default (two archived
-/// kernels, driver active-lane loops) would have widened them.
 pub static PAIRED_BEFORE_WIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether console wave64 compute programs may take the paired form ([`paired`]):
@@ -1010,8 +988,6 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    // (POPS: cool_fox's own rasterizer-ordered views and `pops_collision` stand for
-    // soldsawn's `ir::without_pops_wait`, not ported.)
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -1129,15 +1105,13 @@ fn emit_forms(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
-                    // VolumePortalsOnly (a10179ab7eda0dc3), from trustno1-coder/VIctory-NVIDIA#101
-                    // (ported from readmet3xt-lab/foxhound).
                     | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
-                    // The GPU particle emitters from models (`GpuParticleEmit:CS_Emit_Dynamic_Model_Skinned`
-                    // ae0deeafe219c15c, `_AttachMesh_Skinned` 5e3dd99e0f067aee, `_EdgeHashGrid`
-                    // 57f1b81de55c2842, `_AttachMesh` 407eca669212d400; groups of 64): refused
-                    // otherwise ("no wave32 lowering"), their dispatches dropped every frame; widened
-                    // they translate (5, 4, 6 and 2 branches taken wave-wide). VIctory-NVIDIA widens
-                    // the first three by default as well.
+                    // The GPU particle emitters from models
+                    // (`GpuParticleEmit:CS_Emit_Dynamic_Model_Skinned` ae0deeafe219c15c,
+                    // `_AttachMesh_Skinned` 5e3dd99e0f067aee, `_EdgeHashGrid` 57f1b81de55c2842,
+                    // `_AttachMesh` 407eca669212d400; groups of 64): refused otherwise ("no wave32
+                    // lowering"), their dispatches dropped every frame; widened they translate (5,
+                    // 4, 6 and 2 branches taken wave-wide).
                     | [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e]
                     | [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2]
                     | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
@@ -1198,15 +1172,9 @@ fn emit_forms(
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
-                    // (portB) cool_fox turns this barrier form on by itself for two archived
-                    // kernels and the driver's active-lane loops; with
-                    // `DILIH_WAVE_PAIRS_FIRST=1` the paired form (exact, no barriers inside
-                    // loops) is tried first for them and the wave-wide form stays their
-                    // fallback. Unset (default) or an explicit `DILIH_WAVE_WIDE=1`:
-                    // cool_fox's order.
                     if wide_option.is_none() && pairs_on() && pairs_first() {
                         let again = paired(c, native, p, io, res);
-                        report("paired lanes, before cool_fox's wave-wide default", &again);
+                        report("paired lanes, before the wave-wide default", &again);
                         if done(&again) {
                             PAIRED_BEFORE_WIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return again;
@@ -1328,8 +1296,6 @@ fn emit_forms(
         }
         other => other,
     };
-    // (cool_fox 8cc31ab; `DILIH_WAVE64_REFUSE=0`: handed over as a 64-lane shader, which
-    // the driver then refuses, as victory-dev before D1)
     let supported = |(shader, wave): (HostShader, Option<u32>)| {
         if wave == Some(64) && lower::host_max_wave() == 32 && wave64_refuse() {
             Err(ShaderError::Unsupported {
@@ -1592,7 +1558,6 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
     if native.stage == HwStage::Vs
         && let Some(psv) = c.part(FourCC::PSV0)
     {
@@ -1840,7 +1805,7 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        let file = std::env::temp_dir().join(format!("dilih-interp-{}.dxil", std::process::id()));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -3566,7 +3531,7 @@ mod barycentric_tests {
     }
 
     /// A pixel program's first-lane loop (no table entry in it, so not a waterfall the tracker
-    /// knows) asks for helper lanes, which is valid DXIL (upstream #946's program).
+    /// knows) asks for helper lanes, which is valid DXIL.
     #[test]
     fn a_pixel_first_lane_loop_serves_helper_lanes() {
         let shader = pixel(

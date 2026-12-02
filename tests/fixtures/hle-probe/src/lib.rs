@@ -12,13 +12,13 @@ unsafe extern "system" {
     fn XGameRuntimeInitialize() -> i32;
 }
 
-#[link(name = "victory-probe-missing", kind = "raw-dylib")]
+#[link(name = "dilih-probe-missing", kind = "raw-dylib")]
 unsafe extern "system" {
     fn VIctoryProbeNotImplemented(x: u64) -> u64;
 }
 
 // A DLL the "title" ships; the test supplies a renamed copy of version.dll.
-#[link(name = "victory-probe-title", kind = "raw-dylib")]
+#[link(name = "dilih-probe-title", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetFileVersionInfoSizeW(path: *const u16, handle: *mut u32) -> u32;
 }

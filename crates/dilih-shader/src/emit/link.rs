@@ -15,7 +15,7 @@
 //! (and its system values), and the pixel program leaves out the inputs it never reads,
 //! which D3D12 would otherwise refuse as inputs the mesh program does not write. The
 //! elements kept keep their rows and columns, each program its code and bindings. Measured
-//! offline (`victory translate` with `DILIH_PAIRS`): the ten pixel programs that read most
+//! offline (`dilih translate` with `DILIH_PAIRS`): the ten pixel programs that read most
 //! for each of the 71, and the three pairs drawn in the runs so far, all link, validate and
 //! get a pipeline on an RTX 5090.
 

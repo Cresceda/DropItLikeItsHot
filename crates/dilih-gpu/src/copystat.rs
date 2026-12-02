@@ -572,7 +572,7 @@ fn log_memory() {
     {
         let [textures, staging] = crate::pool::memory();
         tracing::info!("memory in blocks (DILIH_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
-        // (Fox F, memory audit item 1) What the staging blocks hold.
+        // (memory audit item 1) What the staging blocks hold.
         static GIVEN: AtomicU64 = AtomicU64::new(0);
         let s = crate::pool::staging_blocks();
         let before = GIVEN.swap(s[4], Relaxed);
@@ -590,7 +590,7 @@ fn log_memory() {
             s[5],
             s[6] == 1,
         );
-        // (Fox F, memory audit item 2) Holders no other line meters.
+        // (memory audit item 2) Holders no other line meters.
         let send = crate::host::send_meter();
         tracing::info!(
             "memory, holders: send buffers {} alive {:.0} MB, of them {} spare {:.0} MB (oldest idle {:.1} s; at most {:.0} MB kept, DILIH_SEND_SPARE_MB); our own allocations of 32 MB and more (DirectStorage, audio buffers are heap buffers, in 'our own allocations'): {}",
@@ -630,7 +630,7 @@ fn log_memory() {
         mb(windows[2]),
     );
     {
-        // (Fox F, memory audit item 3) How often windows are made (again).
+        // (memory audit item 3) How often windows are made (again).
         static BEFORE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
         let made = [0, 1].map(|i| crate::shadow::WINDOWS_MADE[i].load(Relaxed));
         let d = [made[0], made[1], windows[0]]

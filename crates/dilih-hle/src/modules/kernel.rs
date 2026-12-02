@@ -356,7 +356,7 @@ fn refuse(file: &str) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
 /// The title's argument list: the program, then what was given after `--`.
-/// The host's own would be ours (`victory run <exe> ...`), and the title
+/// The host's own would be ours (`dilih run <exe> ...`), and the title
 /// looks at fixed places in it (`-skipToIIS` only as the first argument).
 struct TitleArgv {
     count: std::cell::UnsafeCell<i32>,

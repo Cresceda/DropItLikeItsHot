@@ -1,4 +1,4 @@
-//! (Fox F, memory audit item 2) Which of our buffers lies where in the PC's
+//! (memory audit item 2) Which of our buffers lies where in the PC's
 //! memory (`DILIH_HOLDERS=1`, off by default; the launcher's `-Diag` sets it).
 //!
 //! The address-space walk (`copystat::log_memory_map`) groups private and
@@ -185,13 +185,8 @@ fn gone_with(resource: &ID3D12Resource, at: usize) {
 }
 
 /// Every how many memory lines (one each 5 s) the address space is walked
-/// for the memory map line ([`log_memory_map`]): `DILIH_MEMORY_MAP=<n>`,
-/// 6 if unset (every 30 s, as before), `0` leaves the walk out. (In
-/// diagnostics builds with the memory lines; in others with `-Diag`'s frame
-/// log, `crate::memline`.) (C3, from another-victory-fork fb28d49:
-/// the walk asks Windows about every region, ~250,000 of them in a street
-/// (0.9 s), and its questions hold the process's memory map: other threads'
-/// write-watch askings and the title's faults wait meanwhile, 11-17 ms.)
+/// for the memory map line ([`log_memory_map`]): `DILIH_MEMORY_MAP=<n>`, 6
+/// if unset (every 30 s, as before), `0` leaves the walk out.
 fn memory_map() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| match std::env::var("DILIH_MEMORY_MAP") {
@@ -358,7 +353,7 @@ pub(crate) fn log_memory_map() {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
-    // (Fox F, memory audit item 2) With `DILIH_HOLDERS=1` each group also
+    // (memory audit item 2) With `DILIH_HOLDERS=1` each group also
     // names its lowest allocation's address and the buffers of ours mapped in
     // its allocations (none: the driver's or the system's).
     #[derive(Default)]
@@ -430,7 +425,7 @@ pub(crate) fn walk_now_and_then() {
     static WALKING: AtomicBool = AtomicBool::new(false);
     let every = memory_map();
     if every != 0 && LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
+        let walk = std::thread::Builder::new().name("dilih-memory-map".into()).spawn(|| {
             log_memory_map();
             WALKING.store(false, Relaxed);
         });

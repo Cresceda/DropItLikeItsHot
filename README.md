@@ -1,18 +1,10 @@
-# Scarlet-FPS
+# DILIH
 
 **Runs the title in Xbox Series S mode by default and works in Xbox Series X mode too. With a better GPU, use
 Series X (`-Console series-x`) for the better picture.**
 
-A build of the VIctory layer for running your own Xbox Series dump of the title on a Windows PC with an NVIDIA
-card. Its aim is to be the most stable public build with the highest frame rate.
-
-It combines three lines of work:
-
-| Part | From | What it gives |
-|---|---|---|
-| FPS optimisations | this repository | Less CPU time in the copy path and on the submitting thread |
-| The base | [Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070), a fork of [Op-lite/victory-scarlett](https://github.com/Op-lite/victory-scarlett) | The scarlett renderer, tuned for NVIDIA cards |
-| Lighting and texture fixes | [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) | Newer lighting stand-in, reflections stand-in, BC7 texture fix, the open-water fix |
+DILIH runs your own Xbox Series dump of the title on a Windows PC with an NVIDIA card. Its aim is to be the
+most stable build with the highest frame rate.
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. It is not
 affiliated with or endorsed by the title's developer or publisher.
@@ -21,7 +13,7 @@ affiliated with or endorsed by the title's developer or publisher.
 
 Same PC (4 cores / 8 threads, RTX A4500 20 GB), Series S mode, standing at the first spawn, release builds:
 
-| | 3070 fork | Scarlet-FPS |
+| | Earlier build | DILIH |
 |---|---|---|
 | Frame time | 85 ms | 78 ms |
 | Submitting thread, preparing | 64 ms | 58 ms |
@@ -37,11 +29,11 @@ the Visual Studio C++ Build Tools (with the Windows SDK).
 
 1. Build once, from inside this folder:
    ```powershell
-   cargo build --release --bin victory
+   cargo build --release --bin dilih
    ```
 2. Start the game:
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\scarlet-fps.ps1 -Game "C:\path\to\your-game.exe"
+   powershell -ExecutionPolicy Bypass -File .\scripts\dilih.ps1 -Game "C:\path\to\your-game.exe"
    ```
 
 The window title shows `COMPILING SHADERS (n left)` while shaders are being prepared and `WARMED UP` when they
@@ -83,7 +75,7 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 
 ## Launcher
 
-A settings window that starts the game, ported from readmet3xt-lab/foxhound's launcher:
+A settings window that starts the game:
 
 ```powershell
 cargo build --release -p dilih
@@ -91,14 +83,14 @@ powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> targ
 elease\DILIH-Launcher.exe
 ```
 
-It starts the title with this repository's launcher settings (`scripts\scarlet-fps.ps1 -PrintEnv`) plus its own
+It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
 choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
 in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`.
 
 ## DLSS and frame generation (off by default)
 
-Ported from readmet3xt-lab/foxhound. Nothing changes unless one of these is set:
+Nothing changes unless one of these is set:
 
 | Switch | What it does |
 |---|---|
@@ -113,18 +105,17 @@ Anything missing (the folder, a signature, the feature on this card) leaves the 
 plain present in place, with a warning in the log. Do not combine with outside tools that hook DLSS or the
 swap chain (OptiScaler, a Streamline DLL in the game folder).
 
-## What is different from the 3070 fork
+## What is different from earlier builds
 
 Code:
 - Copy-back limit (`DILIH_GPU_BACK_MAX_KB`): large buffers the title's shaders write stay on the card.
 - Title writes handled beside the write guards (`DILIH_COPY_BESIDE`, `DILIH_STORE_BESIDE`): fewer write faults.
-- The lighting stand-in, reflections stand-in (`DILIH_AMBIENT_SPECULAR`) and BC7 rotation fix from
-  VIctory-NVIDIA.
+- The lighting stand-in, reflections stand-in (`DILIH_AMBIENT_SPECULAR`) and BC7 rotation fix.
 - Window title with the shader state.
 - More switches that are off unless set: `DILIH_TILED`, `DILIH_ASK_QUIET`, `DILIH_VIEW_KNOWN`,
   `DILIH_ARM_SPAN`, `DILIH_AMBIENT_ONCE`, `DILIH_AMBIENT_LEFTOVER`.
 
-Launcher defaults (`scripts\scarlet-fps.ps1`):
+Launcher defaults (`scripts\dilih.ps1`):
 - `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.
 - The water's two tiled light programs are left out (`5dc3b25986622949`, `6f225b641c5b0708`): on NVIDIA cards
   they leave dark tiles and black foam on open water. The water is a little darker and bluer without them.
@@ -132,7 +123,7 @@ Launcher defaults (`scripts\scarlet-fps.ps1`):
 
 ## Known limits
 
-- About 1,100 pipelines are rebuilt at every start (as in the 3070 fork and VIctory-NVIDIA): loading them from
+- About 1,100 pipelines are rebuilt at every start: loading them from
   disk can give wrong colour grading on NVIDIA cards. On a slow CPU this takes several minutes.
 - With the default lighting estimate, deep shade and nights are darker than they should be. `-ProbeRays` is the
   fix for now.
@@ -140,11 +131,5 @@ Launcher defaults (`scripts\scarlet-fps.ps1`):
 
 ## Credits and licence
 
-Scarlet-FPS is built on the work of
-[Marvisak/VIctory](https://github.com/Marvisak/VIctory),
-[fxceless/victory-fork](https://github.com/fxceless/victory-fork),
-[Op-lite/victory-scarlett](https://github.com/Op-lite/victory-scarlett),
-[Yaekai/victory-scarlett-3070](https://github.com/Yaekai/victory-scarlett-3070) and
-[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA).
-
-Licensed GPL-3.0-or-later, as they are.
+DILIH is free software under the GNU General Public License, version 3 or later (`LICENSE`). The projects
+whose code it uses, their authors and their licences are listed in `CREDITS.md`.

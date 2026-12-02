@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-// The 1440p output and the title's FidelityFX path DLSS takes over (ported from foxhound).
+// The 1440p output and the title's FidelityFX path DLSS takes over.
 #[cfg(windows)]
 #[path = "native_1440p.rs"]
 mod native_1440p;
@@ -52,7 +52,7 @@ pub fn run(
     use dilih_hle::{HleResolver, HostPolicy};
     use dilih_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    println!("victory        {}", env!("DILIH_COMMIT"));
+    println!("dilih        {}", env!("DILIH_COMMIT"));
     if execute {
         check_cpu_features()?;
     }
@@ -197,7 +197,7 @@ pub fn run(
     let absent = absent_title_dlls(&imported, &mapped, &wanted);
     if !absent.is_empty() {
         let message = format!(
-            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+            "{} not in {}, and neither the host nor DILIH provides {}: the package is \
              incomplete; copy every file of the package next to the executable",
             absent.join(", "),
             title_dir.display(),
@@ -249,10 +249,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { dilih_loader::write_sites::apply_asked(&image_name, image.base(), size) };
-        // (Ported from Kryogenik 7g, after Marvisak/VIctory PR #3817) The title's engine settings
-        // asked for (DILIH_LOD_SCALE, DILIH_SMALL_CULL, DILIH_VEHICLE_LOD_BIAS, DILIH_LOW_SHADOWS,
-        // DILIH_LOW_VOLUMETRIC; each off without it), each site compared byte for
-        // byte first: another build of the title is left alone.
+        // The title's engine settings asked for (DILIH_LOD_SCALE, DILIH_SMALL_CULL,
+        // DILIH_VEHICLE_LOD_BIAS, DILIH_LOW_SHADOWS, DILIH_LOW_VOLUMETRIC; each off without it),
+        // each site compared byte for byte first: another build of the title is left alone.
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { dilih_loader::engine::apply_asked(image.base(), size) };
     }
@@ -324,7 +323,7 @@ pub fn run(
     dilih_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
-    // (Fox port A) The title-code hooks of `DILIH_READBACK_SET`,
+    // The title-code hooks of `DILIH_READBACK_SET`,
     // `DILIH_READBACK_LOCKS`, `DILIH_STREAM_METER`, `DILIH_CHUNK_METER`,
     // `DILIH_CHUNK_COUNT` (all off unless asked for).
     // SAFETY: the mapped title image, none of whose code has run yet.
@@ -392,7 +391,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("VIctory: title+{rva:#x} = {value:#x}");
+                    eprintln!("DILIH: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }
@@ -435,9 +434,9 @@ fn title_dll(host: &dilih_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !dilih_hle::registry().iter().any(|m| m.serves(dll))
 }
 
-/// (#127, `DILIH_DXR_DECODE`; after Prometheus 0.6) Binds the title's imports of its
-/// acceleration-structure builder's batched build and prebuild query to ours
-/// (`dilih_hle::dxr_decode::hook`) where that path is on; everything else as resolved.
+/// Binds the title's imports of its acceleration-structure builder's batched build and
+/// prebuild query to ours (`dilih_hle::dxr_decode::hook`) where that path is on;
+/// everything else as resolved.
 #[cfg(windows)]
 struct BuilderWatch<'a>(&'a dyn dilih_loader::ImportResolver);
 

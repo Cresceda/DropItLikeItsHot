@@ -1,5 +1,3 @@
-//! (`DILIH_HW_RT`) Darner's page map of title memory, as far as `crate::hwrt` names it: DILIH
-//! has none, so it is off and declaring is a no-op.
 
 /// Pages that hold an acceleration structure.
 pub(crate) const ACCEL: u8 = 1;

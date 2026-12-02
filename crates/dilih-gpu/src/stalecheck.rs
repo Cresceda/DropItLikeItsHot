@@ -1,9 +1,8 @@
-//! (Fox T) The verify harness of the stale-page refresh
-//! (`DILIH_REFRESH_STALE=verify`, W's): at each refresh of a copy, today's
-//! look (`Shadow::copy_stale`, which pages of the range it takes) is the
-//! truth; the stale path says which pages it would take
-//! (`Shadow::stale_pages`, W's). W calls [`verify`] from the hook
-//! `crate::copystep::stale_verify`. Counted per frame:
+//! The verify harness of the stale-page refresh (`DILIH_REFRESH_STALE=verify`,
+//! W's): at each refresh of a copy, today's look (`Shadow::copy_stale`, which
+//! pages of the range it takes) is the truth; the stale path says which pages
+//! it would take (`Shadow::stale_pages`, W's). W calls [`verify`] from the
+//! hook `crate::copystep::stale_verify`. Counted per frame:
 //!
 //! - pages today's look takes that the stale set lacks: must be 0. The first
 //!   30 are logged with the copy, the page, the range and whether its bytes in

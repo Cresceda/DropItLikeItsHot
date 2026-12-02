@@ -2,7 +2,7 @@
 //!
 //! Adding an API: write an `extern "system"` function named exactly like
 //! the import, then list it with `hle_export!` in the module's `module()`.
-//! Run `victory census` over your titles to see what is still missing.
+//! Run `dilih census` over your titles to see what is still missing.
 //!
 //! Planned areas (driven by census results, not by completeness):
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
@@ -38,7 +38,7 @@ pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
-pub(crate) mod prefetch; // (UranusT) DILIH_PREFETCH: boot read-ahead
+pub(crate) mod prefetch; // DILIH_PREFETCH: boot read-ahead
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
@@ -49,7 +49,7 @@ pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
 pub mod xsystem;
-/// (`DILIH_HW_RT`, from Darner) The title's `XboxBvhBuilder.dll` as host DXR builds.
+/// The title's `XboxBvhBuilder.dll` as host DXR builds.
 #[cfg(windows)]
 mod xboxbvh;
 pub mod xuser;
@@ -85,7 +85,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // Hardware ray tracing (`DILIH_HW_RT=1`, from Darner): the title's `XboxBvhBuilder.dll` is ours.
+    // Hardware ray tracing: the title's `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
     if dilih_gpu::hwrt::requested() {
         all.push(xboxbvh::module());

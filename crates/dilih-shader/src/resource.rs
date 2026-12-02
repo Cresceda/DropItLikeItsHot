@@ -1129,7 +1129,7 @@ impl<'a> Tracer<'a> {
             .collect::<Option<Vec<_>>>()
             .ok_or("a descriptor not in SGPRs")?;
         // A byte access through a buffer descriptor made raw reads what the
-        // descriptor's view does with a raw host view (VIctory upstream 0b35b7f).
+        // descriptor's view does with a raw host view.
         if !inst.name().contains("format")
             && let Some(raw) = self.made_raw(&words)
         {
@@ -2313,8 +2313,8 @@ pub(crate) enum Moved {
     Value(Value),
 }
 
-/// (cool_fox 8cc31ab; D1's switch) `DILIH_SPILL_STRICT` (default 1; =0: spills followed
-/// through lane moves with modifiers or lanes past the wave too, as before).
+/// `DILIH_SPILL_STRICT` (default 1; =0: spills followed through lane moves with
+/// modifiers or lanes past the wave too, as before).
 fn spill_strict() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_SPILL_STRICT").is_none_or(|v| v != "0"))
@@ -3726,8 +3726,7 @@ pub(crate) mod tests {
     #[test]
     fn a_compare_that_does_not_mask_the_access_is_no_waterfall() {
         // The compares are all there, but their result never narrows EXEC:
-        // every lane samples with the first lane's descriptor (reported by
-        // ifBars on upstream PR #566).
+        // every lane samples with the first lane's descriptor.
         let mut words = WATERFALL_JOINED_WAVE32.to_vec();
         let save = word_at(&words, 0xBE95_3C15);
         words[save] = 0xBE95_037E; // s_mov_b32 s21, exec_lo

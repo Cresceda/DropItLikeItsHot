@@ -1,6 +1,3 @@
-//! (Ported from UranusT, UranusT2026/UranusT-Ginormous-Theif-Ambulances v0.0.1, GPL-3.0,
-//! `URANUST_PREFETCH`; names changed to ours.)
-//!
 //! Boot read-ahead (`DILIH_PREFETCH=1`; off by
 //! default). A boot writes down which parts of which files the title read
 //! (DirectStorage requests and its own `ReadFile` calls), in the order it
@@ -169,7 +166,7 @@ pub(crate) fn title_read(handle: *mut std::ffi::c_void, overlapped: *const u64, 
             let id = final_path(&file)
                 .filter(|p| {
                     let p = p.to_ascii_lowercase();
-                    !p.contains("\\dilih\\data\\") && !p.contains("\\victory\\data\\")
+                    !p.contains("\\dilih\\data\\") && !p.contains("\\dilih\\data\\")
                 })
                 .map(|p| r.id(p));
             r.keys.insert(key, id);

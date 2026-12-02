@@ -1,6 +1,6 @@
-//! (Fox T) Diagnostics meter: how many nodes the title's rays visit
-//! (`DILIH_BVH_WALK=1`). The translator makes every ray-tracing node test of
-//! a compute program add to its thread's dword of a buffer of ours
+//! Diagnostics meter: how many nodes the title's rays visit
+//! (`DILIH_BVH_WALK=1`). The translator makes every ray-tracing node test of a
+//! compute program add to its thread's dword of a buffer of ours
 //! (`dilih_shader::emit::SLOT_WALK`: 1 per box node, 0x10000 per triangle).
 //! After each dispatch of such a program the list copies the buffer to a
 //! read-back buffer of its own and clears it from a buffer of zeros; the copy is

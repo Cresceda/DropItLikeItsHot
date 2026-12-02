@@ -130,7 +130,7 @@ unsafe extern "C" fn hand_over_entered(regs: *mut Regs) {
     let (open, retired) = unsafe { ((*regs).rdx, (*regs).r8) };
     let _ = std::panic::catch_unwind(|| {
         HANDED[0].fetch_add(1, Ordering::Relaxed);
-        // (Fox port C2, `DILIH_CHUNK_FINAL`) The segment is read here too:
+        // (`DILIH_CHUNK_FINAL`) The segment is read here too:
         // the gpu side needs it before the first line of the meter.
         if dilih_gpu::chunks::final_on() {
             dilih_gpu::chunks::segment(global_u64(SEG_BASE), global_u64(SEG_BYTES), global_u64(SEG_CHUNK));
@@ -233,7 +233,7 @@ fn global_u64(rva: usize) -> u64 {
 }
 
 fn line_thread() {
-    let _ = std::thread::Builder::new().name("victory-chunk-meter".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("dilih-chunk-meter".into()).spawn(|| {
         let mut frame = dilih_gpu::frame::current();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -306,7 +306,7 @@ pub unsafe fn install(base: usize) {
         }
     }
     if !meter_on() {
-        // (Fox port C2) `DILIH_CHUNK_FINAL=1` needs the hand-over alone.
+        // `DILIH_CHUNK_FINAL=1` needs the hand-over alone.
         if dilih_gpu::chunks::final_on() {
             // SAFETY: as above.
             match unsafe { callhook::hook_entry(base + HAND_OVER, &HAND_OVER_PROLOGUE, hand_over_entered) } {

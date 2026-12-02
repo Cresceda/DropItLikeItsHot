@@ -112,7 +112,7 @@ fn global_u64(rva: usize) -> u64 {
 }
 
 fn line_thread() {
-    let _ = std::thread::Builder::new().name("victory-lock-meter".into()).spawn(|| {
+    let _ = std::thread::Builder::new().name("dilih-lock-meter".into()).spawn(|| {
         let mut frame = dilih_gpu::frame::current();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));

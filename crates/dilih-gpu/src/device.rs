@@ -413,14 +413,14 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
 /// then pointer/length pairs, some lengths 0x14-0x1d8 bytes in title memory,
 /// some 0x200-0x2c0 bytes at GPU addresses: native code), and a fork that
 /// wrote 0x218 natively had the 3D picture turn grey, while with the method
-/// failing the title made the same compute programs from ordinary containers
-/// (allforks ab665c7). The dropped draws of run-113 ("being made", "a stage
-/// of the ray-tracing structure builder") are not these methods'. `=1`: per
-/// slot, failed calls, and what the same thread did next: a pipeline made by
-/// another method (a fallback; by kind) or another failed call first;
-/// `=dump`: also the first four descriptions of each slot whole (32 words),
-/// the IID, and the first 64 bytes of every pointer/length pair (DXBC or not).
-/// A line every 5 s: "pipeline methods 0x1c8/0x218 ...".
+/// failing the title made the same compute programs from ordinary containers.
+/// The dropped draws of run-113 ("being made", "a stage of the ray-tracing
+/// structure builder") are not these methods'. `=1`: per slot, failed calls,
+/// and what the same thread did next: a pipeline made by another method (a
+/// fallback; by kind) or another failed call first; `=dump`: also the first
+/// four descriptions of each slot whole (32 words), the IID, and the first 64
+/// bytes of every pointer/length pair (DXBC or not). A line every 5 s:
+/// "pipeline methods 0x1c8/0x218...".
 #[cfg(windows)]
 pub(crate) mod methods {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -518,7 +518,7 @@ pub(crate) mod methods {
 }
 
 /// The host device's state: the console's device is removed when the host's is
-/// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
+/// (commit 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = crate::host::host() {

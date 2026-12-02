@@ -1,6 +1,5 @@
-//! (`DILIH_HW_RT`) Darner's card-memory ledger, as far as `crate::hwrt` names it: the kinds it
-//! tags its buffers with. DILIH keeps no such ledger yet, so tagging is a no-op (the buffers are
-//! counted by the residency books as before).
+//! DILIH keeps no such ledger yet, so tagging is a no-op (the buffers are counted by the
+//! residency books as before).
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Resource};
 

@@ -58,8 +58,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
-    /// A thread-private variable (`space` 0, `init` none), internal, starting as this constant
-    /// (Prometheus 0.6's, for the 32-bit wave walks' lane state).
+    /// A thread-private variable (`space` 0, `init` none), internal, starting as this
+    /// constant.
     zero: Option<u32>,
 }
 

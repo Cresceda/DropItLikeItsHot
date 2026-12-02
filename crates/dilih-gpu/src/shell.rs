@@ -254,7 +254,7 @@ pub fn set_icons(hwnd: HWND) {
     }
     let hwnd = hwnd.0 as usize;
     let _ = std::thread::Builder::new()
-        .name("victory-icons".into())
+        .name("dilih-icons".into())
         .spawn(move || {
             if let Err(why) = make_icons(hwnd) {
                 tracing::info!("the window keeps its icon: {why}");

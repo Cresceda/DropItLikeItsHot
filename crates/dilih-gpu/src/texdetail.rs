@@ -1,4 +1,4 @@
-//! Finding F11 (meter only; diagnostics builds; fox port C2 from victory-dev:
+//! Finding F11 (meter only; diagnostics builds;
 //! OFF by default, `DILIH_TEXTURE_DETAIL=16` looks at one frame in 16; with
 //! it on, a bound texture's host copy may be made a moment earlier than its
 //! draw would have, as in the old tree): whether blurry or missing
@@ -26,7 +26,7 @@ fn on() -> bool {
 
 /// (P3, recording cost) One frame in how many is looked at
 /// (`DILIH_TEXTURE_DETAIL`: 0 off, 1 every frame as before, N one in N;
-/// fox port: default 0). Its lock, record reads and staging queries took about 45 % of
+/// default 0). Its lock, record reads and staging queries took about 45 % of
 /// `draw::readable` on the recording threads (run-79 profile); the meter's
 /// counts are shares, which a sample of frames keeps.
 fn every() -> u64 {

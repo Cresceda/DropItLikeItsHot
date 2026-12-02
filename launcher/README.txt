@@ -1,8 +1,8 @@
 DILIH launcher
 ==============
 
-A window for everything set before the title starts, then it starts the title. Ported from
-readmet3xt-lab/foxhound's launcher (GPL-3.0). No game files are included: bring your own copy.
+A window for everything set before the title starts, then it starts the title. No game files are
+included: bring your own copy.
 
 Build and start
 ---------------
@@ -14,11 +14,11 @@ Build and start
    shortcut "DILIH" is made.
 
 -Package on the build script makes target\dilih-windows-x64 (and a .zip) with the launcher,
-dilih.exe, scripts\scarlet-fps.ps1, this file and the licence.
+dilih.exe, scripts\dilih.ps1, this file and the licence.
 
 What it does
 ------------
-- Base switches: the repository launcher's own (scripts\scarlet-fps.ps1 -PrintEnv), so it starts the
+- Base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so it starts the
   title with the same settings as that script and the test harness. The choices below go on top;
   "Further switches" (one NAME=value a line) override everything.
 - Shaders prepared automatically: before the start, behind a loading screen, the title's shaders are
@@ -43,9 +43,9 @@ What it does
 - Texture loading (Auto: full detail from 12 GB of card memory), Water, Dark areas, Frame rate (the
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
 - "Recommended settings" checks the card, monitor, RAM and processor and proposes values (rules from
-  foxhound's one test PC, not measurements on yours).
+  one test PC, not measurements on yours).
 
-Left out from foxhound's launcher because DILIH's layer does not read them: the Display mode, the
+Left out because DILIH's layer does not read them: the Display mode, the
 VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download. F1 while
 playing opens the settings menu only with a layer that reports the key (not DILIH's yet).
 

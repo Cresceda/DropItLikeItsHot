@@ -37,22 +37,22 @@ pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
-// DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling (ported from foxhound)
+// DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling
 #[cfg(windows)]
 mod external;
 pub mod fence;
 pub mod frame;
-pub mod chunks; // (fox port A) F21 arena chunk meter (DILIH_CHUNK_METER)
-#[cfg(windows)] pub mod framelog; // (fox port A) frame log, DILIH_FRAME_LOG
-pub mod hangwatch; // (fox port A) DILIH_HANG_WATCH_S
+pub mod chunks; // F21 arena chunk meter (DILIH_CHUNK_METER)
+#[cfg(windows)] pub mod framelog; // frame log, DILIH_FRAME_LOG
+pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
-pub mod hlehooks; // (fox port A) runtime notes with no fox GPU function yet (title_memory_unmapped)
-#[cfg(windows)] pub mod shell; // (fox port A) caption text and the game's logo icons
+pub mod hlehooks; // runtime notes with no GPU function yet (title_memory_unmapped)
+#[cfg(windows)] pub mod shell; // caption text and the game's logo icons
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
-mod holders; // (fox F) DILIH_HOLDERS: which buffer of ours lies where in the PC's memory
+mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
 mod memline; // (#163) the -Diag memory line, in every build
 #[cfg(windows)]
@@ -100,16 +100,16 @@ mod dxr;
 #[allow(dead_code)] // (#127) nothing calls the build from the game path yet
 mod dxr_build;
 #[cfg(windows)]
-pub mod dxr_decode; // (#127) bottom levels decoded and built on the card at the title's builder call (DILIH_DXR_DECODE; ported from Prometheus 0.6)
+pub mod dxr_decode; // (#127) bottom levels decoded and built on the card at the title's builder call
 #[cfg(windows)]
-mod dxr_load; // (#127) the title's bottom levels written from their inputs in place of its builder (DILIH_DXR_NATIVE_BUILD; ported from Prometheus 0.6)
+mod dxr_load; // (#127) the title's bottom levels written from their inputs in place of its builder
 #[cfg(windows)]
 mod dxr_frame;
 mod dxr_leaves;
 #[cfg(windows)]
 #[allow(dead_code)] // (#127 DXR-3) nothing dispatches the kernel from the game path yet
 mod dxr_trace;
-/// (`DILIH_HW_RT`, ported from Darner) Native BLAS/TLAS from the title's `XboxBvhBuilder` calls.
+/// Native BLAS/TLAS from the title's `XboxBvhBuilder` calls.
 pub mod hwrt;
 mod cardledger;
 mod pagemap;
@@ -117,20 +117,17 @@ mod pagemap;
 mod memory;
 #[cfg(windows)]
 mod shadow;
-// (Fox T) DILIH_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
+// DILIH_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
 mod stalecheck;
-// (Fox T) DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
+// DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
 #[cfg(windows)]
 mod tiles;
-// From Neptune/our fps fork (`DILIH_TILED`): the tiled card image of the title's private
-// graphics memory (pub: `dilih-hle` xmem tells it the reservations).
 #[cfg(windows)]
 pub mod tiled;
 pub mod signature;
-// NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation (ported from foxhound;
-// DILIH_DLSS / DILIH_FRAMEGEN / DILIH_FSR_FRAMEGEN, all off by default)
+// NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
@@ -153,7 +150,7 @@ pub mod loadmeter; // (coder G) DILIH_LOAD_READ_METER
 pub mod pagekinds; // (coder G) DILIH_PAGE_KINDS (F24/F25)
 #[cfg(windows)]
 mod texback;
-// (Fox port C2) F11 texture detail meter (DILIH_TEXTURE_DETAIL, off by default).
+// F11 texture detail meter (DILIH_TEXTURE_DETAIL, off by default).
 #[cfg(all(windows, feature = "diagnostics"))]
 mod texdetail;
 

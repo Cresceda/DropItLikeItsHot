@@ -689,7 +689,7 @@ fn wake_decoder() {
     DECODER
         .get_or_init(|| {
             std::thread::Builder::new()
-                .name("victory XMA decoder".into())
+                .name("dilih XMA decoder".into())
                 .spawn(|| {
                     loop {
                         xma().pump();

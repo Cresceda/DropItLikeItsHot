@@ -1,4 +1,4 @@
-//! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
+//! `dilih warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::HashSet;

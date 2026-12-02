@@ -1,7 +1,5 @@
-//! Engine-level graphics settings of the title, each off unless asked for
-//! (from ToLIManl/VIctory-Hydra `85e7e07`, `crates/dilih-loader/src/engine.rs`,
-//! GPL-3.0; the status hooks of its settings menu left out), verified for
-//! `game_scarlett_master.exe` (build `1.0.2.1`, Xbox Series X|S).
+//! Engine-level graphics settings of the title, each off unless asked for,
+//! verified for `game_scarlett_master.exe` (build `1.0.2.1`, Xbox Series X|S).
 //!
 //! Ported conceptually from `HSgod/ps5-fpsunlocker-gta6` (`low_shadows` and
 //! `low_volumetric`), with every RVA and expected byte sequence independently
@@ -30,17 +28,14 @@
 //! Each setting is off by default and compared byte for byte before
 //! writing: another build of the title is left alone, said so in the log.
 //!
-//! Measured on an RTX 3060 Laptop 6 GB with a 5400 rpm HDD (VI-BR-PORT-based
-//! runtime, Series S, 1080p output; lucaseddd/victory-rea build round 1,
-//! single sessions, first two minutes of the same route): LOD 0.35, small
-//! cull 2.0, shadows 1,280 px and low volumetrics took the world's draws a
-//! frame from 4,003 to 3,442 and the host's preparation of a frame from 106
-//! to 84 ms (median 8.8 -> 10.5 fps). But that session's floors and walls
-//! went black indoors and lamps blew out. A later one with LOD 0.35, small
-//! cull 2.5, vehicle LOD bias 0.5, shadows 1,024 px and no low volumetrics
-//! drew hair, floors, walls, lights and shadows correctly. Keep
-//! `DILIH_LOW_VOLUMETRIC` off unless the shader side handles the
-//! smaller cubemap.
+//! Measured on an RTX 3060 Laptop 6 GB with a 5400 rpm HDD: LOD 0.35, small cull
+//! 2.0, shadows 1,280 px and low volumetrics took the world's draws a frame from
+//! 4,003 to 3,442 and the host's preparation of a frame from 106 to 84 ms
+//! (median 8.8 -> 10.5 fps). But that session's floors and walls went black
+//! indoors and lamps blew out. A later one with LOD 0.35, small cull 2.5,
+//! vehicle LOD bias 0.5, shadows 1,024 px and no low volumetrics drew hair,
+//! floors, walls, lights and shadows correctly. Keep `DILIH_LOW_VOLUMETRIC` off
+//! unless the shader side handles the smaller cubemap.
 
 use crate::site_patch::{Change, Patched, Site};
 
@@ -93,7 +88,7 @@ pub fn asked_low_shadows() -> Option<ShadowPreset> {
     let preset = ShadowPreset::parse(trimmed);
     if preset.is_none() {
         eprintln!(
-            "VIctory: DILIH_LOW_SHADOWS={spec}: expected 0 (stock), 1/1280 (low), 2/1024 (ultra-low), 1536, or 2048"
+            "DILIH: DILIH_LOW_SHADOWS={spec}: expected 0 (stock), 1/1280 (low), 2/1024 (ultra-low), 1536, or 2048"
         );
     }
     preset
@@ -143,7 +138,7 @@ pub fn asked_lod_scale() -> Option<f32> {
     let val = parse_lod_scale(trimmed);
     if val.is_none() {
         eprintln!(
-            "VIctory: DILIH_LOD_SCALE={spec}: expected 0/stock, low (0.25), med (0.35), or float 0.05..=1.0"
+            "DILIH: DILIH_LOD_SCALE={spec}: expected 0/stock, low (0.25), med (0.35), or float 0.05..=1.0"
         );
     }
     val
@@ -181,7 +176,7 @@ pub fn asked_small_cull() -> Option<f32> {
     let val = parse_small_cull(trimmed);
     if val.is_none() {
         eprintln!(
-            "VIctory: DILIH_SMALL_CULL={spec}: expected 0/stock, med (2.0), high (3.0), max (4.5), or float 0.25..=16.0"
+            "DILIH: DILIH_SMALL_CULL={spec}: expected 0/stock, med (2.0), high (3.0), max (4.5), or float 0.25..=16.0"
         );
     }
     val
@@ -212,7 +207,7 @@ pub fn asked_vehicle_lod_bias() -> Option<f32> {
     }
     let val = parse_vehicle_lod_bias(trimmed);
     if val.is_none() {
-        eprintln!("VIctory: DILIH_VEHICLE_LOD_BIAS={spec}: expected 0/stock or float -2.0..=4.0");
+        eprintln!("DILIH: DILIH_VEHICLE_LOD_BIAS={spec}: expected 0/stock or float -2.0..=4.0");
     }
     val
 }

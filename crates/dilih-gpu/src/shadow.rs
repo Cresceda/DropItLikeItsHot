@@ -114,9 +114,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
-    /// From Neptune/our fps fork (`DILIH_TILED`): not a copy either. `buffer` is a stretch
-    /// of the tiled image (`crate::tiled`) and this is `start`'s offset in it; uploads,
-    /// compares and read-backs are the image's.
+    /// `buffer` is a stretch of the tiled image (`crate::tiled`) and this is `start`'s
+    /// offset in it; uploads, compares and read-backs are the image's.
     tiled: Option<u64>,
 }
 
@@ -243,11 +242,10 @@ fn card_limits() -> (u64, u64) {
             env_mb("DILIH_CARD_BUFFERS_MIN_MB"),
             env_mb("DILIH_CARD_BUFFERS_MB"),
         );
-        // `DILIH_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
-        // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
+        // `DILIH_CARD_BUFFERS_MIN_KB` says the least size in KiB, so that it
+        // can go under 1 MiB: 64 is every title buffer. Copies under 1 MiB
+        // are nearly all there are and few bytes; in the PC's memory every
+        // load, store and atomic a shader does on them crosses the bus.
         if let Some(kib) = std::env::var("DILIH_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
             && kib > 0
         {
@@ -531,8 +529,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     let most_here = if big_room > 0 && size >= BIG_COPY { most + big_room } else { most };
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most_here {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        // Said (this refusal was silent): it is what kept UranusT's upscaler network in the
-        // PC's memory. The first 64, then every 32nd.
+        // The first 64, then every 32nd.
         let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
@@ -569,16 +566,11 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 /// Title buffers of this size or more may use [`card_big_room`].
 const BIG_COPY: u64 = 16 << 20;
 
-/// (`DILIH_CARD_BIG_ROOM=<MB>`, `1`: 256; default 0, off. After UranusT's
-/// `URANUST_CARD_BIG_ROOM`, GPL-3.0, on by default there since its 0.5.0) Bytes of card copies
-/// past [`card_limits`]' cap that only title buffers of 16 MiB or more may take.
+/// Bytes of card copies past [`card_limits`]' cap that only title buffers of 16 MiB or more
+/// may take.
 ///
-/// Copies are made first come, first served. With small copies allowed
-/// (`DILIH_CARD_BUFFERS_MIN_KB=64`) UranusT's world load made 891 copies that took the
-/// 512 MB cap (our default on cards of 12 GB or less) before the upscaler's buffers were made,
-/// and its 24 MB network stayed in the PC's memory: three convolutions read it over the bus,
-/// 31-41 ms each against 0.2-0.9 ms in the card's memory (RTX 3060). A copy made through this
-/// room is an ordinary card copy, and the budget rule above (four fifths of the card) holds.
+/// Copies are made first come, first served. A copy made through this room is an ordinary card
+/// copy, and the budget rule above (four fifths of the card) holds.
 fn card_big_room() -> u64 {
     static ROOM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *ROOM.get_or_init(|| {
@@ -870,7 +862,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
-    // (Fox port C, F21 chunk meter, `DILIH_CHUNK_METER`) What our
+    // (F21 chunk meter, `DILIH_CHUNK_METER`) What our
     // refreshes take from the title's chunk segment.
     for &(src, _, len) in &copies {
         crate::chunks::refreshed(src, src + len);
@@ -1709,8 +1701,8 @@ fn workers() -> &'static Workers {
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
-            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
-                crate::cores::keep_helper_on_fast_cores("victory-wide");
+            let _ = std::thread::Builder::new().name(format!("dilih-wide-{i}")).spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("dilih-wide");
                 let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
@@ -2114,8 +2106,7 @@ mod wide_tests {
 /// `runs` takes the runs of the stretch (offsets into `title`, lengths)
 /// whose bytes are the GPU's and differ from the title's as read: only
 /// those are to be written, so a title write that lands between the read
-/// and the write elsewhere in the stretch stays (upstream VIctory #2009).
-/// `mask` is scratch.
+/// and the write elsewhere in the stretch stays. `mask` is scratch.
 fn back_piece(
     host: &mut [u8],
     old: &[u8],
@@ -2138,16 +2129,13 @@ fn back_piece(
         return None;
     }
     // Title memory with the GPU's bytes put in; the copy takes the title's
-    // bytes in turn.
-    // Without a branch, so the loop runs many bytes at a time: the GPU's
-    // byte where the copy's byte is not what it was before the submission
-    // and the title left its byte as it was, else the title's. (With the
-    // two searches above this was 44 ms a frame for 970 pieces.)
-    // Where the shader and the title both changed a byte while the GPU ran,
-    // the title's stays: the shader computed its byte from the copy's older
-    // data (one cleared a bit of a record the title had already replaced,
-    // and copying it back broke the title's object: an access violation
-    // through 0xffffffff00000000; PalmVIDev e0b70476, VIctory f39c6c2).
+    // bytes in turn. Without a branch, so the loop runs many bytes at a
+    // time: the GPU's byte where the copy's byte is not what it was before
+    // the submission and the title left its byte as it was, else the
+    // title's. (With the two searches above this was 44 ms a frame for 970
+    // pieces.) Where the shader and the title both changed a byte while the
+    // GPU ran, the title's stays: the shader computed its byte from the
+    // copy's older data.
     mask.clear();
     mask.resize(n, 0);
     let mut differs = 0u8;
@@ -2326,9 +2314,7 @@ fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("DILIH_WC_NO_BACK").is_some_and(|v| v == "1");
-        // (`DILIH_HW_RT`, as Darner's `wc_no_back`) With hardware ray tracing every shader
-        // write is copied back: left on the card, Darner's DXR lighting swapped between two
-        // states every frame. `DILIH_WC_NO_BACK_RT=1` keeps it on with hardware RT.
+        // `DILIH_WC_NO_BACK_RT=1` keeps it on with hardware RT.
         asked && (!crate::hwrt::requested() || std::env::var_os("DILIH_WC_NO_BACK_RT").is_some_and(|v| v == "1"))
     })
 }
@@ -2534,14 +2520,14 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// (C3, from another-victory-fork 6f3ede5) `DILIH_UNDER_FUSED=1`, default
-/// off: [`Shadow::merge_under_writes`] puts the title's bytes into the CPU's
-/// side of a copy in the card's memory as it compares, a block of 32 bytes
-/// where one of its words differs (off: the runs are found first and copied
-/// one by one afterwards, as before). The same bytes end up there: the words
-/// of a block that do not differ are equal. Their session: 190,000 runs in
-/// 400 pages a frame, each a copy of a few bytes of its own. Counter: the
-/// "pages fused" count in [`MERGED_FUSED`].
+/// `DILIH_UNDER_FUSED=1`, default off: [`Shadow::merge_under_writes`] puts
+/// the title's bytes into the CPU's side of a copy in the card's memory as
+/// it compares, a block of 32 bytes where one of its words differs (off: the
+/// runs are found first and copied one by one afterwards, as before). The
+/// same bytes end up there: the words of a block that do not differ are
+/// equal. Their session: 190,000 runs in 400 pages a frame, each a copy of a
+/// few bytes of its own. Counter: the "pages fused" count in
+/// [`MERGED_FUSED`].
 fn under_fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_UNDER_FUSED").is_ok_and(|v| v.trim() == "1"))
@@ -2716,8 +2702,8 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 mod merge_tests {
     use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
 
-    /// (C3, from another-victory-fork 6f3ede5) The fused pass finds the same
-    /// runs as [`word_runs`] and leaves the title's bytes in `held`.
+    /// The fused pass finds the same runs as [`word_runs`] and leaves the
+    /// title's bytes in `held`.
     #[test]
     fn word_runs_put_finds_the_word_runs_and_puts_the_title_in() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -2780,7 +2766,7 @@ mod merge_tests {
         wanted[4] = gpu[9];
         assert_eq!(scratch, wanted);
         assert_eq!(host[5..10], wanted);
-        // Only the GPU's two bytes are written back (upstream #2009).
+        // Only the GPU's two bytes are written back.
         assert_eq!(runs, [(0, 1), (4, 1)]);
         // The copy outside the stretch is left as it was.
         assert!(host[..5] == gpu[..5] && host[10..] == gpu[10..]);
@@ -2812,7 +2798,7 @@ mod merge_tests {
     /// A byte the shader and the title both changed while the GPU ran keeps
     /// the title's (the shader computed it from the copy's older data); a
     /// byte only the shader changed goes back, and only such bytes are in
-    /// the runs to write (PalmVIDev e0b70476, upstream #2009).
+    /// the runs to write.
     #[test]
     fn a_byte_both_changed_keeps_the_titles_and_only_gpu_bytes_are_written() {
         let old = vec![1u8, 2, 3, 4, 5, 6];
@@ -2979,8 +2965,6 @@ impl Drop for Shadow {
             return;
         }
         if self.tiled.is_some() {
-            // From Neptune/our fps fork (`DILIH_TILED`): never counted with the copies
-            // (`Shadow::tiled_image`).
             return;
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3101,8 +3085,7 @@ mod piece_tests {
 /// at `written` alone, so a page of a range shaders may be writing that the
 /// copy never took, and the title had not written lately, was neither
 /// merged nor a reason to settle; the refresh leaves such ranges alone, and
-/// shaders read zeros there (fxceless/victory-fork#206: missing geometry
-/// with `DILIH_LATE_WAIT`/`DILIH_RELAY`).
+/// shaders read zeros there.
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
@@ -3242,7 +3225,7 @@ mod stale_tests {
 /// bytes.
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// (Fox port C) For the housekeeping line: windows alive (each once) and
+/// For the housekeeping line: windows alive (each once) and
 /// their bytes.
 pub(crate) fn windows_alive() -> [u64; 2] {
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
@@ -3251,7 +3234,7 @@ pub(crate) fn windows_alive() -> [u64; 2] {
     [seen.len() as u64, bytes]
 }
 
-/// (Fox port C) For the housekeeping line: windows let go since the start
+/// For the housekeeping line: windows let go since the start
 /// and their bytes.
 pub(crate) fn windows_let_go() -> [u64; 2] {
     [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed)]
@@ -3325,7 +3308,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    // (Fox port C, `DILIH_WINDOW_UNMAP`) Windows under memory the title
+    // (`DILIH_WINDOW_UNMAP`) Windows under memory the title
     // unmapped go first.
     let_go_unmapped();
     let gone: Vec<Arc<Shadow>> = {
@@ -3336,7 +3319,7 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // (Fox F, `DILIH_WINDOW_COVERED=1`) Windows that lie wholly in
+        // (`DILIH_WINDOW_COVERED=1`) Windows that lie wholly in
         // another alive one: no ask takes them again while it lives.
         let covered = if window_covered() && fine() { covered_windows(map.keys().copied()) } else { Default::default() };
         let idle: Vec<(u64, u64)> = map
@@ -3372,7 +3355,7 @@ pub(crate) fn let_go_idle() {
     }
 }
 
-/// (Fox F, memory audit item 3; `DILIH_WINDOW_COVERED=1`, default off) With
+/// (memory audit item 3; `DILIH_WINDOW_COVERED=1`, default off) With
 /// finer windows or tails ([`fine`]), a window that lies wholly inside another
 /// alive window goes at the next sweep once nothing holds it, not after the
 /// idle time: an ask takes the longest window that holds its range
@@ -3418,12 +3401,8 @@ fn covered_windows(windows: impl Iterator<Item = (u64, u64)>) -> std::collection
     out
 }
 
-/// (Fox port C, from victory-dev) Whether windows of title memory outside
-/// buffers go at the next sweep once the title unmapped all memory under
-/// them (`DILIH_WINDOW_UNMAP=1`; default 0 = cool_fox's behaviour, only
-/// by idle time; A/B candidate). Run-98 let 1,270 windows (6.5 GB) go this way; cool_fox
-/// keeps them for the idle time (10 s here, 5 min on a PC with 12 GiB free)
-/// whether or not anything is mapped under them.
+/// (from dilih-dev) Whether windows of title memory outside buffers go at
+/// the next sweep once the title unmapped all memory under them.
 pub(crate) fn window_unmap() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_WINDOW_UNMAP").is_some_and(|v| v == "1"))
@@ -3639,9 +3618,8 @@ impl Shadow {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1) + self.tiled.unwrap_or(0)
     }
 
-    /// From Neptune/our fps fork (`DILIH_TILED`): title memory `[start, start + len)` on
-    /// the tiled image. Shaped as a copy, as [`Shadow::placed`] is: binding, views and keeping
-    /// work unchanged; refreshes and copy-backs are the image's (`crate::tiled`).
+    /// Shaped as a copy, as [`Shadow::placed`] is: binding, views and keeping work unchanged;
+    /// refreshes and copy-backs are the image's (`crate::tiled`).
     fn tiled_image(placed: crate::tiled::Placed, start: u64, len: u64, window: bool) -> Shadow {
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
@@ -3651,8 +3629,6 @@ impl Shadow {
         shadow
     }
 
-    /// From Neptune/our fps fork (`DILIH_TILED`): whether this is a use of the tiled image,
-    /// not a copy.
     pub(crate) fn tiled(&self) -> bool {
         self.tiled.is_some()
     }
@@ -3677,8 +3653,6 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        // From Neptune/our fps fork (`DILIH_TILED`): the image is brought up to date at
-        // submission for what the lists use; the list only keeps the buffer (once).
         if self.tiled.is_some() {
             if list.first_use(Arc::as_ptr(self) as usize | 1) {
                 list.keep(&self.buffer);
@@ -3831,8 +3805,7 @@ impl Shadow {
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
-        // lists). (From Neptune/our fps fork, `DILIH_TILED`: on the tiled
-        // image too, whose compare finds them.)
+        // lists).
         if self.card.is_some() || self.tiled.is_some() {
             pending.push(range);
             return;
@@ -4915,7 +4888,7 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
-        // (Fox port C, F21 chunk meter) What our refreshes take from the title's chunk segment.
+        // (F21 chunk meter) What our refreshes take from the title's chunk segment.
         crate::chunks::refreshed(from, to);
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -5417,8 +5390,6 @@ impl Shadow {
             return;
         }
         if self.tiled.is_some() {
-            // From Neptune/our fps fork (`DILIH_TILED`): the image's chunks there count as
-            // sent (title memory holds the bytes): not sent up ahead of the list's copy.
             crate::tiled::placed(self.start as usize + from, to - from);
             return;
         }
@@ -5521,8 +5492,8 @@ impl Shadow {
     /// The bytes of the copy the card's hashes cover: the title buffer's own,
     /// rounded up to the hash's 16-byte step. The card's buffer is the title
     /// buffer rounded up to 64 KiB, of which a title buffer of 288 bytes can
-    /// give nothing back but those (after fxceless c36971b2).
-    /// `DILIH_CARD_HASH_LEN=0`: the whole buffer.
+    /// give nothing back but those. `DILIH_CARD_HASH_LEN=0`: the whole
+    /// buffer.
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let size = self.card.as_ref().map_or(self.len, |c| c.size);
@@ -5672,7 +5643,6 @@ impl Shadow {
         if ranges.is_empty() {
             return 0;
         }
-        // fxceless#1350: reuse scratch buffer; skip fully superseded reads.
         if title.len() < n {
             title.resize(n, 0);
         }
@@ -6281,8 +6251,6 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
-        // From Neptune/our fps fork (`DILIH_TILED`): on the tiled image, if it covers the
-        // buffer.
         if let Some(placed) = crate::tiled::place_for(key.0, len) {
             entry.shadow = Some(Arc::new(Shadow::tiled_image(placed, key.0, len, false)));
             return entry.shadow.clone();
@@ -6580,7 +6548,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// (Fox F, memory audit item 3) Windows made since the start and their bytes:
+/// (memory audit item 3) Windows made since the start and their bytes:
 /// with finer windows or tails, how often one is made again.
 pub(crate) static WINDOWS_MADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -6629,7 +6597,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             named
         }
     };
-    // (Fox F, memory audit item 3) With finer windows or tails the window is
+    // (memory audit item 3) With finer windows or tails the window is
     // chosen among several: chosen under the shared lock first, and the
     // writers' lock taken only to make one (before, every such ask took it:
     // recording threads waited on each other).
@@ -6646,8 +6614,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // From Neptune/our fps fork (`DILIH_TILED`): on the tiled image, if it covers the
-    // window.
     if let Some(placed) = crate::tiled::place_for(start, len) {
         let shadow = Arc::new(Shadow::tiled_image(placed, start, len, true));
         note(&shadow);
@@ -6736,10 +6702,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// A host view counts its first element from its buffer's start; a console
 /// view starts at any address, and the title places views at ring
 /// positions inside its big GPU heap. Such a view was refused and its slot
-/// read zeros ("buffer view not on an element of its host copy", in every
-/// run; upstream VIctory 86a5ed6 found its meshlet culling constants and
-/// colour-bake parameter blocks among them and gives each a copy of its
-/// own bytes, as here).
+/// read zeros.
 ///
 /// The copy is brought up to date and written back like any other (a list
 /// refreshes the copy its view's slot shows, `buffer_copy`). Kept by

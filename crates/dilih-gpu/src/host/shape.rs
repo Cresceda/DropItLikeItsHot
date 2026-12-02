@@ -1,11 +1,11 @@
-//! (Fox T, diagnostics) The shape of a submission's list steps, for running
-//! them on several threads (`DILIH_PREPARE_SHAPE=1`): the steps of the
-//! submission's lists, in order, cut where a step may write any title memory
-//! (`Step::Run`), and in each piece grouped into chains by the memory they
-//! touch: a step of a host copy (refresh, declared write) is that copy's; a
-//! title copy joins its destination's and its source's; a fill, a host step
-//! or a placed copy is the memory it reads (and writes). Chains of a piece
-//! could run side by side, each in order. Measures only.
+//! The shape of a submission's list steps, for running them on several
+//! threads (`DILIH_PREPARE_SHAPE=1`): the steps of the submission's lists,
+//! in order, cut where a step may write any title memory (`Step::Run`), and
+//! in each piece grouped into chains by the memory they touch: a step of a
+//! host copy (refresh, declared write) is that copy's; a title copy joins
+//! its destination's and its source's; a fill, a host step or a placed copy
+//! is the memory it reads (and writes). Chains of a piece could run side by
+//! side, each in order. Measures only.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

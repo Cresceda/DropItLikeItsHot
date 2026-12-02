@@ -113,7 +113,7 @@ fn loads_binds_and_calls_probe() {
         "{imports:?}"
     );
     assert!(
-        imports.contains(&"victory-probe-missing.dll".to_owned()),
+        imports.contains(&"dilih-probe-missing.dll".to_owned()),
         "{imports:?}"
     );
     assert!(
@@ -122,24 +122,24 @@ fn loads_binds_and_calls_probe() {
             .delay_imports
             .iter()
             .any(|m| m.dll.eq_ignore_ascii_case("dilih-probe-delayed.dll")),
-        "fixture must delay-load victory-probe-delayed.dll"
+        "fixture must delay-load dilih-probe-delayed.dll"
     );
 
     let dir = tempfile::tempdir().unwrap();
     let image = dilih_loader::load(&prepared, dir.path()).unwrap();
 
-    // The "title" ships victory-probe-title.dll: any real DLL will do.
+    // The "title" ships dilih-probe-title.dll: any real DLL will do.
     let title_dir = tempfile::tempdir().unwrap();
     std::fs::copy(
         r"C:\Windows\System32\version.dll",
-        title_dir.path().join("victory-probe-title.dll"),
+        title_dir.path().join("dilih-probe-title.dll"),
     )
     .unwrap();
     let dlls =
         dilih_loader::load_title_dlls(image.info(), title_dir.path(), dir.path(), &|_| true)
             .unwrap();
     let names: Vec<_> = dlls.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["victory-probe-title.dll"]);
+    assert_eq!(names, ["dilih-probe-title.dll"]);
     let resolver = WithTitleDlls {
         inner: &TestResolver,
         dlls: &dlls,

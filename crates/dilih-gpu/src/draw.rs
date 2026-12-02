@@ -41,10 +41,10 @@ struct TableGroup {
     indexed: Vec<RootIndexedView>,
     // Descriptor number -> first declaration, matching the bind-time search.
     by_descriptor: Vec<(u32, usize)>,
-    /// (Fox T, `DILIH_TABLE_NAMED_ONLY`) The descriptors of the table the
-    /// program can read (`HostShader::table_reads`) and those its used-resource
-    /// list names, sorted; `None`: any (read at a computed place, picked by a
-    /// root constant, or not known).
+    /// The descriptors of the table the program can read
+    /// (`HostShader::table_reads`) and those its used-resource list names,
+    /// sorted; `None`: any (read at a computed place, picked by a root
+    /// constant, or not known).
     named: Option<Vec<u32>>,
 }
 
@@ -420,15 +420,14 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
-/// What one title list has set, and what its host list was last given.
-/// (Fox port C2, from victory-dev P3; `DILIH_BIND_FILTER=1`, default off =
-/// cool_fox) Root arguments a draw would give the host list again unchanged
-/// are left out. D3D12 keeps root arguments from one draw to the next until a
-/// root signature is set; fox sets the root signature only when it changes
+/// What one title list has set, and what its host list was last given. Root
+/// arguments a draw would give the host list again unchanged are left out.
+/// D3D12 keeps root arguments from one draw to the next until a root
+/// signature is set; the base sets the root signature only when it changes
 /// (`State::host_roots`, zeroed by every pass of ours that binds its own and
-/// by `replay`), and this record is cleared with it. Fox's `BIND_CACHE`
-/// covers targets and pipelines only. Counted in "bind filter: root
-/// arguments given N, left out M" with the copystat lines.
+/// by `replay`), and this record is cleared with it. The `BIND_CACHE`
+/// covers targets and pipelines only. Counted in "bind filter: root arguments
+/// given N, left out M" with the copystat lines.
 pub(crate) fn bind_filter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_BIND_FILTER").is_some_and(|v| v == "1"))
@@ -494,9 +493,8 @@ pub(crate) struct State {
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
-    /// (fxceless a35c557, V1 visual fixes) The formats of the views [`State::set_targets`]
-    /// bound on the host list: a draw's pipeline is one for them
-    /// (`crate::pipeline::host_pipeline_for`).
+    /// The formats of the views [`State::set_targets`] bound on the host list: a draw's
+    /// pipeline is one for them (`crate::pipeline::host_pipeline_for`).
     target_formats: crate::pipeline::host::TargetFormats,
     /// The render target views and the depth view the host list has, once
     /// it has any ([`State::set_targets`]): per view the host texture (0:
@@ -525,7 +523,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
-    /// (Fox port C2, `DILIH_BIND_FILTER`) Root arguments as last given to
+    /// (`DILIH_BIND_FILTER`) Root arguments as last given to
     /// the host list, graphics and compute, by parameter.
     given: [Vec<GivenRoot>; 2],
     host_heaps: [usize; 2],
@@ -548,26 +546,26 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
-    /// (Fox T, `DILIH_BIND_SAME`) What the last whole bind was made from,
-    /// and the tested-depth answer it left ([`BindKey`]).
+    /// What the last whole bind was made from, and the tested-depth
+    /// answer it left ([`BindKey`]).
     last_bind: Option<(BindKey, (usize, bool))>,
-    /// (Fox T, `DILIH_TABLE_MEMO`) Table entries made readable in this
-    /// list, by what they are: the epoch the list had after it, and whether it
-    /// read the depth target the draw tests ([`State::entry_begin`]).
+    /// Table entries made readable in this list, by what they are: the epoch
+    /// the list had after it, and whether it read the depth target the draw
+    /// tests ([`State::entry_begin`]).
     entry_memo: std::collections::HashMap<EntryKey, (u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// (Fox T, `DILIH_TABLE_MEMO`) Root views brought up to date in this
-    /// list: (address, kind) -> (epoch after, host address).
+    /// Root views brought up to date in this list: (address, kind) ->
+    /// (epoch after, host address).
     view_memo: std::collections::HashMap<(u64, u8), (u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// (Fox T, diagnostics) New tables' (slot count, descriptors' hash) in this list.
+    /// New tables' (slot count, descriptors' hash) in this list.
     #[cfg(feature = "diagnostics")]
     fresh_contents: std::collections::HashSet<(u32, u64)>,
-    /// (Fox T, `DILIH_LIST_BATCH`) Reused for each new table's copies.
+    /// Reused for each new table's copies.
     copy_batch: crate::descriptor::host::CopyBatch,
 }
 
-/// (Fox T, `DILIH_TABLE_MEMO`) A table entry as [`readable`] takes it: the
-/// descriptor's address and its 32 bytes in title memory, how the shader
-/// reads it, whether the shader stores, and the depth target the draw tests.
+/// A table entry as [`readable`] takes it: the descriptor's address and its
+/// 32 bytes in title memory, how the shader reads it, whether the shader
+/// stores, and the depth target the draw tests.
 type EntryKey = (u64, [u64; 4], ResourceType, bool, usize);
 
 /// What [`State::entry_begin`] says: skip the entry, or do it (and tell
@@ -715,14 +713,14 @@ pub(crate) fn table_memo_line(frames: f64) {
     );
 }
 
-/// (Fox T, `DILIH_BIND_SAME`) What a bind's work depends on, beyond the
-/// list's epoch: the same key twice in a row with the same epoch means the
-/// second bind would record nothing (the host list has the pipeline, root
-/// signature, heaps and root arguments; every texture and buffer it would
-/// bring up to date was brought up to date in this list, and nothing changed
-/// since: each change bumps the epoch, `HostList::changed_something`; a
-/// refresh of a range already refreshed in the list is no step, until a step
-/// writes title memory, which bumps the epoch too).
+/// What a bind's work depends on, beyond the list's epoch: the same key
+/// twice in a row with the same epoch means the second bind would record
+/// nothing (the host list has the pipeline, root signature, heaps and root
+/// arguments; every texture and buffer it would bring up to date was brought
+/// up to date in this list, and nothing changed since: each change bumps the
+/// epoch, `HostList::changed_something`; a refresh of a range already
+/// refreshed in the list is no step, until a step writes title memory, which
+/// bumps the epoch too).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct BindKey {
     epoch: u64,
@@ -809,16 +807,15 @@ pub(crate) fn bind_same_line(frames: f64) {
     );
 }
 
-/// (Fox T, diagnostics, `DILIH_LIST_CALLS=1`) `State::tables` in parts, all
-/// recording threads: 0 groups (needs_snapshot, halves); 1 direct entries; 2
-/// fresh tables already made in the list, taken whole; 3 fresh tables already
-/// made, their entries made readable again; 4 a table's key (its descriptors'
-/// bytes hashed) and a new table's slots found; 5 a new table's slots made
-/// (views copied or made, entries made readable); 6 the rest. Counts: calls,
-/// direct entries, fresh tables taken whole, made readable again, new tables,
-/// their slots, of those copied from a view made before in the list
-/// (`make_listed`), new tables with the same descriptors as one made before
-/// in the list at another address.
+/// `State::tables` in parts, all recording threads: 0 groups (needs_snapshot,
+/// halves); 1 direct entries; 2 fresh tables already made in the list, taken
+/// whole; 3 fresh tables already made, their entries made readable again; 4 a
+/// table's key (its descriptors' bytes hashed) and a new table's slots found;
+/// 5 a new table's slots made (views copied or made, entries made readable);
+/// 6 the rest. Counts: calls, direct entries, fresh tables taken whole, made
+/// readable again, new tables, their slots, of those copied from a view made
+/// before in the list (`make_listed`), new tables with the same descriptors
+/// as one made before in the list at another address.
 #[cfg(feature = "diagnostics")]
 const TS_PARTS: usize = 11;
 #[cfg(feature = "diagnostics")]
@@ -975,16 +972,15 @@ pub(crate) fn list_alias_line(frames: f64) {
     );
 }
 
-/// (Fox T, `DILIH_PROBE_RAYS`) Binds of programs with node tests that were
-/// told the structures are empty.
+/// Binds of programs with node tests that were told the structures are
+/// empty.
 pub(crate) static PROBE_EMPTY: AtomicU64 = AtomicU64::new(0);
 
-/// (Fox T, diagnostics, `DILIH_LIST_CALLS=1`) New tables against those of
-/// the frame before, all recording threads: tables, slots; tables whose
-/// descriptor records (the records' words: view index and generation) were a
-/// table's of the frame before, and their slots; tables whose views (what the
-/// records describe, whatever their index) were, and their slots; tables at
-/// the same address with as many slots.
+/// New tables against those of the frame before, all recording threads:
+/// tables, slots; tables whose descriptor records (the records' words: view
+/// index and generation) were a table's of the frame before, and their slots;
+/// tables whose views (what the records describe, whatever their index) were,
+/// and their slots; tables at the same address with as many slots.
 #[cfg(feature = "diagnostics")]
 static CROSS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
@@ -1055,8 +1051,8 @@ fn cross_frame_seen(table: u64, n: u32, records: u64) {
     s.places[1].insert((table, n));
 }
 
-/// (Fox T, diagnostics) New tables without and with slots picked by a root
-/// constant: tables, slots built, slots the program names.
+/// New tables without and with slots picked by a root constant: tables,
+/// slots built, slots the program names.
 #[cfg(feature = "diagnostics")]
 static NAMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
@@ -2066,7 +2062,7 @@ impl State {
         self.targets.clear();
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
-        // (fxceless a35c557) The formats of the host views, for the draws' pipelines.
+        // The formats of the host views, for the draws' pipelines.
         let mut formats = [0u32; 9];
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
@@ -2299,7 +2295,7 @@ impl State {
             };
             return if matches!(dword, 0 | 2 | 5) { at as u32 } else { (at >> 32) as u32 };
         }
-        // (Fox T, `DILIH_PROBE_RAYS`) The structures are empty: never built.
+        // The structures are empty: never built.
         if kind == dilih_shader::emit::USER_BVH_EMPTY {
             let empty = !crate::pipeline::builder_runs();
             if empty {
@@ -2307,7 +2303,7 @@ impl State {
             }
             return u32::from(empty);
         }
-        // (Fox T, `DILIH_NAN_METER`) The program's place in the counts.
+        // The program's place in the counts.
         if kind == dilih_shader::emit::USER_NAN_SLOT {
             #[cfg(feature = "diagnostics")]
             return crate::nanmeter::slot(self.pipeline, || crate::pipeline::label(self.pipeline as This));
@@ -2446,8 +2442,8 @@ impl State {
         done
     }
 
-    /// (Fox T) After a bind: depth planes this draw or dispatch uses before
-    /// their pass. Logged (the first 30, with the pipeline); with
+    /// After a bind: depth planes this draw or dispatch uses before their
+    /// pass. Logged (the first 30, with the pipeline); with
     /// `DILIH_PLANE_NOW=1` the pass is recorded now and the title's state set
     /// again: true then, and the caller binds anew.
     fn planes_due(&mut self, list: &HostList) -> bool {
@@ -2669,8 +2665,8 @@ impl State {
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
-        // (Fox T, `DILIH_BIND_SAME`) The same bind as the last one, with
-        // nothing changed in the list since: nothing to record.
+        // The same bind as the last one, with nothing changed in the
+        // list since: nothing to record.
         let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
         if let Some(k) = key {
             same_count(0);
@@ -2722,18 +2718,18 @@ impl State {
         done
     }
 
-    /// (Fox T, `DILIH_BIND_SAME`) After a whole bind: its key as the list
-    /// is now (the bind's own changes included), and its tested-depth answer.
+    /// After a whole bind: its key as the list is now (the bind's own changes
+    /// included), and its tested-depth answer.
     fn remember_bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool, done: bool) {
         self.last_bind = if done { self.bind_key(list, p, compute).map(|k| (k, TESTED_DEPTH.get())) } else { None };
     }
 
-    /// (Fox T, `DILIH_BIND_SAME`) The key of a bind of `p`, if its work
-    /// depends on nothing beyond it: not for programs that read title memory
-    /// by address, pick views or buffers from the heap by a computed index,
-    /// move 16-bit halves, store through views they pick, feed the stand-in
-    /// for the indirect light, or are the structure builder's; nor when the
-    /// host list does not hold this pipeline, root signature and heaps.
+    /// The key of a bind of `p`, if its work depends on nothing beyond it:
+    /// not for programs that read title memory by address, pick views or
+    /// buffers from the heap by a computed index, move 16-bit halves, store
+    /// through views they pick, feed the stand-in for the indirect light, or
+    /// are the structure builder's; nor when the host list does not hold
+    /// this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
         use dilih_shader::emit::{SLOT_DXR_MAP, SLOT_DXR_MAP_B, SLOT_DXR_NODES, SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
@@ -2904,8 +2900,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            // (fxceless #927, coder B's host half) The table places this stage moves
-            // 16-bit halves through.
+            // The table places this stage moves 16-bit halves through.
             HALF_PLACES.with_borrow_mut(|h| {
                 h.clear();
                 h.extend_from_slice(&t.host.half_views);
@@ -2918,8 +2913,7 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             split.part(2);
-            // (Fox T, `DILIH_PASS_TIMES`) Timed by its parts (`readable`): the
-            // rest of it is in the gaps.
+            // Timed by its parts (`readable`): the rest of it is in the gaps.
             let made = self.tables(list, &t.tables, compute);
             #[cfg(feature = "diagnostics")]
             split.part(3);
@@ -3036,10 +3030,9 @@ impl State {
                         }
                         continue;
                     }
-                    // (`DILIH_HW_RT`, ported from Darner, after Leslie-d-a/VIctory-NVIDIA-HWRT
-                    // 61e389e0) A lifted ray query's structure: the host's build of the console
-                    // structure whose address is in the buffer descriptor the title's table holds
-                    // there (an empty structure until it is built: every ray misses).
+                    // A lifted ray query's structure: the host's build of the console structure
+                    // whose address is in the buffer descriptor the title's table holds there (an
+                    // empty structure until it is built: every ray misses).
                     if srv
                         && (dilih_shader::emit::SLOT_HW_TLAS_FIRST..=dilih_shader::emit::SLOT_HW_TLAS_LAST).contains(&slot)
                     {
@@ -3193,7 +3186,7 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
-                // (Fox T, `DILIH_NAN_METER`) Ours: where NaNs are counted.
+                // Ours: where NaNs are counted.
                 #[cfg(feature = "diagnostics")]
                 if slot == dilih_shader::emit::SLOT_NAN {
                     if let Some(at) = crate::nanmeter::address() {
@@ -3208,7 +3201,7 @@ impl State {
                     }
                     continue;
                 }
-                // (Fox T, `DILIH_BVH_WALK`) Ours: where node tests are counted.
+                // Ours: where node tests are counted.
                 #[cfg(feature = "diagnostics")]
                 if slot == dilih_shader::emit::SLOT_WALK {
                     if let Some(at) = crate::host::walk::address() {
@@ -4014,8 +4007,6 @@ impl State {
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
         if !room {
-            // fxceless#1269: give idle textures and host copies one immediate
-            // chance to leave before refusing new texture slots.
             crate::shadow::let_go_idle();
             crate::resource::let_go_idle();
             room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
@@ -4123,8 +4114,6 @@ impl State {
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
-            // (Fox port C) `DILIH_TEXTURE_RAM_CAPS=1` takes all of
-            // cool_fox's caps; by default only the critical one.
             crate::residency::texture_pass_limit(bytes_at_most)
         };
 
@@ -4570,8 +4559,7 @@ impl State {
         });
     }
 
-    /// (Fox T, `DILIH_BVH_WALK`) After a dispatch of `p`: its node-test counts are
-    /// taken, if it has them.
+    /// After a dispatch of `p`: its node-test counts are taken, if it has them.
     #[cfg(feature = "diagnostics")]
     fn walked(&mut self, list: &HostList, p: &HostPipeline) {
         if crate::host::walk::on()
@@ -4683,15 +4671,14 @@ impl State {
         list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
         // (`DILIH_DISPATCH_BARRIER=1`, a diagnostic) Every earlier shader write of the list
         // finished before this dispatch reads: tells a missing wait between passes (the ray
-        // tracing builder's output read half-written) from anything else.
-        // (`DILIH_RT_BARRIER=1`) Only around the title's ray-tracing builder and trace
-        // programs: before each (the structures they walk finished), and before the dispatch
-        // after one (what they wrote finished): with these passes reading each other's
-        // unfinished writes, lighting patches faded in and out on still surfaces.
-        // (`DILIH_BVH_BARRIER=1`; from Prometheus 0.6 / Whiplash AMD #66, GPL-3.0) The same
-        // around the structure builder's stages: a stage reads what the one before it stored (the
-        // header's node count, scratch counters), and with no wait the size stage answered from a
-        // header not yet written, too small, and the copy sized by it ran over its neighbours.
+        // tracing builder's output read half-written) from anything else. (`DILIH_RT_BARRIER=1`)
+        // Only around the title's ray-tracing builder and trace programs: before each (the
+        // structures they walk finished), and before the dispatch after one (what they wrote
+        // finished): with these passes reading each other's unfinished writes, lighting patches
+        // faded in and out on still surfaces. The same around the structure builder's stages: a
+        // stage reads what the one before it stored (the header's node count, scratch counters),
+        // and with no wait the size stage answered from a header not yet written, too small, and
+        // the copy sized by it ran over its neighbours.
         let tracer = (rt_barrier() && crate::pipeline::counted_name(self.pipeline as This).is_some())
             || (bvh_barrier() && crate::pipeline::is_builder(self.pipeline as This));
         let after_draw = std::mem::replace(&mut self.drew_since_dispatch, false);
@@ -4764,7 +4751,6 @@ impl State {
         wide_rows(x)
     }
 
-    // (Port of trustno1-coder/VIctory-NVIDIA 7c04c61's `ambient`, GPL-3.0: the reflections stand-in's views.)
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
@@ -5389,7 +5375,7 @@ impl State {
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
     /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
-    /// unknown. (Ported from HotScarlett v0.2.0, after VIctory-NVIDIA e2d7854.)
+    /// unknown.
     fn miss_layer(&self, p: &HostPipeline) -> u32 {
         p.stages
             .first()
@@ -5408,8 +5394,7 @@ impl State {
     /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain or a
     /// frosted gloss the title's denoiser cannot smooth (the house's parquet). Left out, those
     /// rays keep what the screen-space passes found. Water's are kept: without them its
-    /// reflections hold earlier frames' bytes. (Ported from HotScarlett v0.2.0, after
-    /// VIctory-NVIDIA e2d7854, GPL-3.0-or-later.)
+    /// reflections hold earlier frames' bytes.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         p.stages.first().is_some_and(|s| s.shader.sky_miss)
@@ -5490,11 +5475,11 @@ impl State {
         }
     }
 
-    /// (Fox T, `DILIH_TABLE_MEMO`) Before a table entry at `handle` read
-    /// as `kind` is made readable: skip it if this list made the same entry
-    /// (the same descriptor bytes, read the same way) readable and nothing
-    /// changed in the list since; what it does then (its views, refreshes,
-    /// texture states, twins) is all done, and every change bumps the epoch.
+    /// Before a table entry at `handle` read as `kind` is made readable:
+    /// skip it if this list made the same entry (the same descriptor bytes,
+    /// read the same way) readable and nothing changed in the list since;
+    /// what it does then (its views, refreshes, texture states, twins) is
+    /// all done, and every change bumps the epoch.
     fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
         if table_memo() == 0 {
             return EntryMemo::Off;
@@ -5533,7 +5518,7 @@ impl State {
         EntryMemo::Do { key, hit, epoch, steps: list.deferred_steps(), depth_before: tested, depth_hit }
     }
 
-    /// (Fox T, `DILIH_TABLE_MEMO`) After the entry of [`State::entry_begin`].
+    /// After the entry of [`State::entry_begin`].
     fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&crate::descriptor::View>) {
         let EntryMemo::Do { key, hit, epoch, steps, depth_before, depth_hit } = memo else {
             return;
@@ -5576,8 +5561,8 @@ impl State {
         }
     }
 
-    /// (Fox T, `DILIH_TABLE_MEMO`) [`root_view`], once per list for the
-    /// same address and kind while nothing changes in the list.
+    /// [`root_view`], once per list for the same address and kind while
+    /// nothing changes in the list.
     fn root_view_memo(&mut self, list: &HostList, address: u64, srv: bool) -> Option<u64> {
         if table_memo() == 0 {
             return root_view(list, address, srv);
@@ -5609,10 +5594,10 @@ impl State {
         gpu
     }
 
-    /// (Fox T, `DILIH_TABLE_MEMO`) A root view's bringing up to date
-    /// (`key`: address and kind) done earlier in the list with nothing changed
-    /// since: true if it was, and `whole` need not run (verify: `whole` runs
-    /// here, and what it changed is counted). False: the caller runs it.
+    /// A root view's bringing up to date (`key`: address and kind) done
+    /// earlier in the list with nothing changed since: true if it was, and
+    /// `whole` need not run (verify: `whole` runs here, and what it changed is
+    /// counted). False: the caller runs it.
     fn root_ready_memo(&mut self, list: &HostList, key: (u64, u8), whole: impl FnOnce(&HostList)) -> bool {
         if table_memo() == 0 {
             return false;
@@ -5704,10 +5689,10 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
-        // (fxceless #927) A table with a 16-bit float or signed buffer view at a place the
-        // shader moves halves through is made afresh too, with that view in the unsigned
-        // format of the same layout (`descriptor::host::half_view`); the title's own slot
-        // keeps the title's format for the shaders that read it as floats.
+        // A table with a 16-bit float or signed buffer view at a place the shader moves
+        // halves through is made afresh too, with that view in the unsigned format of the
+        // same layout (`descriptor::host::half_view`); the title's own slot keeps the
+        // title's format for the shaders that read it as floats.
         let half: Vec<(u8, u32)> = HALF_PLACES.with_borrow(|h| h.clone());
         for &(slot, at) in &half {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5790,7 +5775,7 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                // (fxceless #927) A table made with unsigned twins is another table.
+                // A table made with unsigned twins is another table.
                 let twins = half.iter().any(|&(s, _)| s == slot);
                 (table, n, if twins { h.0 ^ 0x9e37_79b9_7f4a_7c15 } else { h.0 })
             };
@@ -5800,9 +5785,8 @@ impl State {
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
-                // (Fox T, `DILIH_TABLE_NAMED_ONLY`) Slots this program reads
-                // that the table was made without: made now (verify: only noted,
-                // the table has all).
+                // Slots this program reads that the table was made without: made
+                // now (verify: only noted, the table has all).
                 let mut fill: Vec<u32> = Vec::new();
                 if table_named_only() != 0
                     && let Some(built) = known.built.as_mut()
@@ -5933,7 +5917,7 @@ impl State {
                     NAMED[i + 2].fetch_add(named, Ordering::Relaxed);
                 }
             }
-            // (Fox T, `DILIH_TABLE_NAMED_ONLY`) The slots made (as if, verify).
+            // The slots made (as if, verify).
             let built = match named_need(group, n) {
                 Some(need) if table_named_only() != 0 => {
                     let mut bits = vec![0u64; n.div_ceil(64) as usize];
@@ -6065,9 +6049,9 @@ impl State {
                 let was = (listed.ready, listed.tabled);
                 if let Some(kind) = kind {
                     let tested = TESTED_DEPTH.get();
-                    // (Fox T, `DILIH_LIST_ALIAS_EXACT=1`) A view of an aliased
-                    // texture is not known ready by the epoch: its copy follows
-                    // the source's writes (`crate::texture::alias`).
+                    // A view of an aliased texture is not known ready by the
+                    // epoch: its copy follows the source's writes
+                    // (`crate::texture::alias`).
                     let alias_view = (kind == ResourceType::Srv
                         && list_alias_exact()
                         && listed.ready.0 == list.epoch()
@@ -6104,8 +6088,8 @@ impl State {
                             TESTED_DEPTH.set((tested.0, true));
                         }
                     } else {
-                        // (Fox T, `DILIH_TABLE_MEMO_SLOTS`) The same entry made
-                        // readable earlier in the list, nothing changed since.
+                        // The same entry made readable earlier in the list,
+                        // nothing changed since.
                         let handle = table + u64::from(k) * 32;
                         let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
                         if !matches!(memo, EntryMemo::Skip)
@@ -6158,7 +6142,7 @@ impl State {
                     host.constant_at(index, &buffer, gpu, size);
                 }
                 Some(view) => {
-                    // (fxceless #927) The unsigned twin where the shader moves halves.
+                    // The unsigned twin where the shader moves halves.
                     let twin = if half.contains(&(slot, k * 8)) {
                         crate::descriptor::host::half_view(&view)
                     } else {
@@ -6493,10 +6477,9 @@ impl State {
         }
     }
 
-    /// (`DILIH_BARRIER_MERGE=1`; from Neptune / victory-perf c3faf2a, GPL-3.0-or-later) Whether
-    /// the title's wait for every shader write has anything to wait for: not when nothing that can
-    /// store through unordered access was recorded since its last one in this list. Back-to-back
-    /// waits each drained the card.
+    /// Whether the title's wait for every shader write has anything to wait for: not when nothing
+    /// that can store through unordered access was recorded since its last one in this list.
+    /// Back-to-back waits each drained the card.
     pub(crate) fn wait_needed(&mut self) -> bool {
         if !barrier_merge() {
             return true;
@@ -6875,8 +6858,8 @@ impl State {
         } else {
             self.drew(Some(p));
         }
-        // (Port, trustno1-coder/VIctory-NVIDIA) The stand-in for reflections after the program that gives rays
-        // that found nothing the sky (`crate::ambient`, `Role::Miss`).
+        // The stand-in for reflections after the program that gives rays that found nothing the sky
+        // (`crate::ambient`, `Role::Miss`).
         if kind == DISPATCH
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -6899,8 +6882,8 @@ impl State {
     }
 }
 
-/// (Fox T, `DILIH_PASS_TIMES`) A step of the layer's before a draw or
-/// dispatch, timed as a pass of kind `layer-step`.
+/// A step of the layer's before a draw or dispatch, timed as a pass
+/// of kind `layer-step`.
 #[cfg(feature = "diagnostics")]
 struct LayerStep<'a>(Option<&'a HostList>);
 
@@ -6919,9 +6902,9 @@ impl<'a> LayerStep<'a> {
     }
 }
 
-/// (Fox T, diagnostics) `what` and the host texture of title resource
-/// `resource`: size, format, levels, flags (render target 1, depth 2,
-/// unordered access 4), for the pass times.
+/// `what` and the host texture of title resource `resource`: size,
+/// format, levels, flags (render target 1, depth 2, unordered access
+/// 4), for the pass times.
 #[cfg(feature = "diagnostics")]
 fn texture_label(what: &str, resource: usize) -> std::sync::Arc<str> {
     match crate::resource::host_resource(resource as This) {
@@ -6946,10 +6929,9 @@ impl Drop for LayerStep<'_> {
     }
 }
 
-/// `DispatchX`: the counts are threads (the console's dispatch initiator bit
-/// "use thread dimensions"; DexNom/VIctory bc3cd4b0). Taken for groups, a
-/// rehydration stage of the structure builder ran up to 64 times its threads
-/// and stored over the structures after its own (runs light-1 to light-9).
+/// `DispatchX`: the counts are threads. Taken for groups, a rehydration
+/// stage of the structure builder ran up to 64 times its threads and stored
+/// over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;
 
 /// `DILIH_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
@@ -7083,17 +7065,17 @@ pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
 }
 
 thread_local! {
-    /// (fxceless #927) While a stage's tables are made: the table places it moves 16-bit
-    /// halves through (`HostShader::half_views`).
+    /// While a stage's tables are made: the table places it moves 16-bit halves through
+    /// (`HostShader::half_views`).
     static HALF_PLACES: std::cell::RefCell<Vec<(u8, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// (fxceless #927) Since the start: host slots of tables made with the unsigned twin of a
-/// 16-bit float or signed buffer view (`descriptor::host::half_view`).
+/// Since the start: host slots of tables made with the unsigned twin of a 16-bit float or
+/// signed buffer view (`descriptor::host::half_view`).
 pub(crate) static HALF_VIEWS_SHOWN: AtomicU64 = AtomicU64::new(0);
 
-/// (fxceless #927) Logs, once per shader (at most 256), that a stage moves 16-bit halves as
-/// unsigned integers through table places: the face programs (`compute_graph_ops`,
+/// Logs, once per shader (at most 256), that a stage moves 16-bit halves as unsigned
+/// integers through table places: the face programs (`compute_graph_ops`,
 /// `ped_standard_head_cs`, `ped_skinning_cs`) should show here.
 fn note_half_views(pipeline: &str, shader: &str, places: &[(u8, u32)]) {
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
@@ -7110,9 +7092,9 @@ fn note_half_views(pipeline: &str, shader: &str, places: &[(u8, u32)]) {
     );
 }
 
-/// (fxceless a35c557) The format of a host view of `texture` whose description names
-/// `described` (none without a description): that one, or the texture's own, which is what
-/// the host gives a view without a format.
+/// The format of a host view of `texture` whose description names `described` (none
+/// without a description): that one, or the texture's own, which is what the host gives a
+/// view without a format.
 fn bound_format(texture: &ID3D12Resource, described: Option<DXGI_FORMAT>) -> u32 {
     match described {
         Some(format) if format.0 != 0 => format.0 as u32,
@@ -7194,8 +7176,8 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
-    /// (Fox T, `DILIH_TABLE_NAMED_ONLY`) Its slots made, one bit each
-    /// (verify: those named-only would have made); `None`: all.
+    /// Its slots made, one bit each (verify: those named-only would
+    /// have made); `None`: all.
     built: Option<Vec<u64>>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
@@ -7234,7 +7216,7 @@ impl RecordHash {
 fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
-    // (Fox port C2, F11) The texture views draws bind, meter only.
+    // (F11) The texture views draws bind, meter only.
     #[cfg(feature = "diagnostics")]
     if kind == ResourceType::Srv {
         crate::texdetail::bound(view, placed.as_ref(), record);
@@ -7574,8 +7556,8 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
     }
 
-    /// (Fox T, `DILIH_TABLE_NAMED_ONLY`) A table's named slots: what the code reads
-    /// and what the used-resource list names; any when read at a computed place.
+    /// A table's named slots: what the code reads and what the used-resource list
+    /// names; any when read at a computed place.
     #[test]
     fn named_slots_join_code_reads_and_the_used_list() {
         use dilih_shader::{ResourceType, RootType, UsedResource};

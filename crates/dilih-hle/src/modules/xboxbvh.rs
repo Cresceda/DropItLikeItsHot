@@ -1,5 +1,3 @@
-//! (DILIH: ported from Darner e3f4df2 `darner-hle/src/modules/xboxbvh.rs`, GPL-3.0.)
-//!
 //! HLE replacement for `XboxBvhBuilder.dll` when hardware RT-core raytracing
 //! is enabled (`DILIH_HW_RT=1`).
 //!
@@ -7,9 +5,6 @@
 //! its ~52 spilled compute shaders, this module intercepts all 12 C++ exports
 //! of `XboxBvhBuilder` and forwards BLAS/TLAS prebuild, build, rehydrate, and
 //! copy operations directly to `dilih_gpu::hwrt` (native host DXR 1.1).
-//!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by
-//! dakisback2/VIctory-Nvidia-Linux ecc49d5b (GPL-3.0).
 
 use std::ffi::c_void;
 

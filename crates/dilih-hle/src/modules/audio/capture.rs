@@ -54,7 +54,7 @@ const TARGET: &str = "DILIH_AUDIO_CAPTURE_OF";
 pub fn start() {
     if tracing::enabled!(tracing::Level::DEBUG) {
         let _ = std::thread::Builder::new()
-            .name("victory timing probe".into())
+            .name("dilih timing probe".into())
             .spawn(|| {
                 loop {
                     std::thread::sleep(Duration::from_secs(1));

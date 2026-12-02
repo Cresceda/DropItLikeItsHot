@@ -128,7 +128,6 @@ pub fn hwrt_count() -> bool {
     if let Some(on) = HWRT_COUNT_FOR_TESTS.with(std::cell::Cell::get) {
         return on && false;
     }
-    // (not wired in DILIH: Prometheus's counter slot 248 is `SLOT_DXR_TRIS` here)
     false
 }
 

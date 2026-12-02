@@ -711,7 +711,7 @@ pub(crate) fn lifetime_on() -> bool {
 
 /// (coder K2, decision after run-154) `DILIH_GPU_ONLY_LIFETIME`: the copy-lifetime half of `DILIH_GPU_ONLY=1`.
 /// `0` (default): copies live exactly as without the rule (room rule and idle sweep as today; the title's free
-/// only counted); `free`: copies released at the title's free (f7c9cac's way); `dead`: marked dead at the free,
+/// only counted); `free`: copies released at the title's free (the earlier way); `dead`: marked dead at the free,
 /// re-filled in place by a new level of the same description, released after `DILIH_GPU_ONLY_DEAD_S` or first
 /// under room pressure (4f548e5). run-154 (dead, 180 s): let go for room 19.6 GB / made again 3.9 GB against
 /// 9.5-10.5 / 0.8-1.1 GB without the rule. `DILIH_GPU_ONLY_HOLD=1` needs a lifetime mode.
@@ -824,7 +824,7 @@ pub(crate) fn start_net() {
         return;
     }
     ONCE.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("victory-gpuonly-net".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("dilih-gpuonly-net".into()).spawn(|| {
             #[cfg(windows)]
             {
                 let mut from = 0u64;

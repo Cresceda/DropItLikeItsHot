@@ -1,5 +1,3 @@
-// (Port: this file as of trustno1-coder/VIctory-NVIDIA 7c04c61, GPL-3.0: DILIH_AMBIENT_ONCE, the
-// reflections stand-in DILIH_AMBIENT_SPECULAR. Local: DILIH_AMBIENT_LEFTOVER=0.)
 //! A stand-in for the indirect light the title traces rays for.
 //!
 //! With the ray-tracing structure builder off (`crate::pipeline::builder_runs`)
@@ -10,16 +8,13 @@
 //! memory held. Right after that program the light is raised to an estimate
 //! and bounded by a multiple of it.
 //!
-//! That a stand-in can be put there, and in which of the program's images,
-//! is beloooo's find (VIctory-Belobug-AMD, 06031237, 4f45ab88, cd9f78ce,
-//! GPL-3.0-or-later), which puts a constant there, shaded in creases from the
-//! scene's depth. The estimate here is worked out from the frame instead, so
-//! it follows the hour, the room and its lamps by itself: the light the
-//! visible surfaces send out (the title keeps it for its own screen traces:
-//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
-//! cells, and every point gets the mean of the cells weighted by the share of
-//! its surroundings they cover, as a directional value (first-order harmonics
-//! at 160x90 points, taken between them by depth).
+//! The estimate here is worked out from the frame instead, so it follows the
+//! hour, the room and its lamps by itself: the light the visible surfaces send
+//! out (the title keeps it for its own screen traces:
+//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36 cells,
+//! and every point gets the mean of the cells weighted by the share of its
+//! surroundings they cover, as a directional value (first-order harmonics at
+//! 160x90 points, taken between them by depth).
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
@@ -28,7 +23,6 @@
 //! `DILIH_AMBIENT`:
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
-//! - `constant:<level>`: the constant, as beloooo's fork has it.
 //!
 //! `DILIH_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `DILIH_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
@@ -70,14 +64,12 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
-    /// (`DILIH_AMBIENT_ALPHA=<multiple>`; ported from HotScarlett v0.2.0,
-    /// after El1xr 0080268, ProjectLeonida/mandy 915f7654 / dc644c6 and
-    /// KyleS98/VIctory-Neo a6e85c6, GPL-3.0-or-later) `CS_SpatialFilterAlpha`:
-    /// filters the light transparent surfaces and particles get (glass, smoke,
-    /// spray, dust) in a 32x16x64 frustum volume of R11G11B10_FLOAT. With the
-    /// rays finding nothing it holds the sky's light indoors too: white specks
-    /// of dust in the air and glitter on floors. Right after it, the volume is
-    /// held to that multiple of the light around, as the air's is ([`alpha`]).
+    /// `CS_SpatialFilterAlpha`: filters the light transparent surfaces and
+    /// particles get (glass, smoke, spray, dust) in a 32x16x64 frustum volume
+    /// of R11G11B10_FLOAT. With the rays finding nothing it holds the sky's
+    /// light indoors too: white specks of dust in the air and glitter on
+    /// floors. Right after it, the volume is held to that multiple of the
+    /// light around, as the air's is ([`alpha`]).
     Alpha,
 }
 
@@ -233,11 +225,10 @@ fn shade() -> [f32; 2] {
 
 /// The programs' text, by `DILIH_AMBIENT_LEFTOVER`: what the raise does with what the title's program left
 /// in the image.
-/// - unset: kept as far as it can be true (as trustno1-coder/VIctory-NVIDIA), and only where its colour can
+/// - unset: kept as far as it can be true, and only where its colour can
 ///   be the light's here. Memory the program never wrote is of other hues: magenta and violet patches (what
-///   Yaekai/victory-scarlett-3070's "leftover=off" was for, at the price of the title's own light).
 /// - `0`: not kept, only the estimate (the 3070 fork's line).
-/// - `1`: kept by its brightness alone (VIctory-NVIDIA's line).
+/// - `1`: kept by its brightness alone.
 fn source() -> String {
     const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);\n";
     let text = match std::env::var("DILIH_AMBIENT_LEFTOVER").as_deref().map(str::trim) {
@@ -470,7 +461,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    // How open it is.
     float open = 1.0;
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));

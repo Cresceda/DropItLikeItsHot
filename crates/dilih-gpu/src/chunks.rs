@@ -90,17 +90,16 @@ pub fn take() -> [u64; 6] {
     [0, 1, 2, 3, 4, 5].map(|i| COUNTS[i].swap(0, Ordering::Relaxed))
 }
 
-/// (Fox port C2, F21; `DILIH_CHUNK_FINAL=1`, default off = cool_fox) Bytes of
-/// the arena's chunk segment are final from the close of the list that used
-/// them (0x1424749d0 retires the chunk with the list's fence token) until the
-/// title reuses the chunk, which it does only after that token passed and
-/// which ends at a later close that names the chunk again (open or retired).
-/// So a host copy's refresh of a range that lies in retired chunks, and that
-/// this copy already took whole since their last retirement, finds nothing
-/// new: it is dropped before the write-watch is asked and before any compare
-/// (`host::Batch`). A chunk named still open at a close is left to the
-/// usual path until it is retired. Every list we submit was closed before,
-/// so the chunks it reads were named at its close.
+/// Bytes of the arena's chunk segment are final from the close of the list
+/// that used them (0x1424749d0 retires the chunk with the list's fence token)
+/// until the title reuses the chunk, which it does only after that token
+/// passed and which ends at a later close that names the chunk again (open or
+/// retired). So a host copy's refresh of a range that lies in retired chunks,
+/// and that this copy already took whole since their last retirement, finds
+/// nothing new: it is dropped before the write-watch is asked and before any
+/// compare (`host::Batch`). A chunk named still open at a close is left to
+/// the usual path until it is retired. Every list we submit was closed
+/// before, so the chunks it reads were named at its close.
 pub fn final_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_CHUNK_FINAL").is_some_and(|v| v == "1"))

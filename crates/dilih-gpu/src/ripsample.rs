@@ -25,7 +25,7 @@ pub(crate) fn note_presenting_thread() {
     }
     #[cfg(windows)]
     {
-        let _ = std::thread::Builder::new().name("victory-rip-sample".into()).spawn(sample);
+        let _ = std::thread::Builder::new().name("dilih-rip-sample".into()).spawn(sample);
     }
 }
 

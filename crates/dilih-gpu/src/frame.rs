@@ -115,14 +115,11 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
-/// (`DILIH_HOLD_FOR_PIPELINES=1`, after UranusT's `URANUST_HOLD_FOR_PIPELINES`, GPL-3.0; off
-/// by default) At the first frame wait after the gameplay clock started ([`gameplay_ms`]), the
-/// title's thread is held, once, until no host pipeline has been waiting to be made for 1 s, at
-/// most `DILIH_HOLD_FOR_PIPELINES_S` seconds (180 unless given). The title builds its world's
-/// pipelines while it loads, and UranusT found 200-1,000 still queued when the world appeared:
-/// their draws were dropped (black and broken) for the first 30-60 s. Held, the screen stays on
-/// that first frame, and the world shows with its pipelines made. (Pipelines that are never
-/// made, "0 being made" on the frame-rate line, are another matter.)
+/// At the first frame wait after the gameplay clock started ([`gameplay_ms`]), the title's
+/// thread is held, once, until no host pipeline has been waiting to be made for 1 s, at most
+/// `DILIH_HOLD_FOR_PIPELINES_S` seconds (180 unless given). Held, the screen stays on that
+/// first frame, and the world shows with its pipelines made. (Pipelines that are never made, "0
+/// being made" on the frame-rate line, are another matter.)
 fn hold_at_first_world_frame() {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -159,10 +156,8 @@ fn hold_at_first_world_frame() {
     );
 }
 
-/// (`DILIH_LOAD_UNPACED=1`, after UranusT's `URANUST_LOAD_UNPACED`, GPL-3.0; off by default)
 /// Until the gameplay clock starts ([`gameplay_ms`]: boot, logos, menus, loading screens) the
-/// title's frame waits end at once, so those frames are not held to its interval. UranusT
-/// booted cleanly with it; its load-time gain was inside the boot-to-boot spread there.
+/// title's frame waits end at once, so those frames are not held to its interval.
 fn load_unpaced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_LOAD_UNPACED").is_ok_and(|v| v.trim() == "1"))
@@ -182,10 +177,9 @@ pub(crate) fn gameplay_drew(drawn: u64) {
     }
 }
 
-/// (After vesper's `gameplay_elapsed_ms`, monte-alt/vesper a8fd1d4, GPL-3.0) Milliseconds since
-/// the first frame of 500 draws or more, `None` before it: what `DILIH_INPUT_RECORD` and
-/// `DILIH_INPUT_PLAY` time the world's inputs by, so a replay follows the scene, not the
-/// frame rate.
+/// Milliseconds since the first frame of 500 draws or more, `None` before it: what
+/// `DILIH_INPUT_RECORD` and `DILIH_INPUT_PLAY` time the world's inputs by, so a replay follows
+/// the scene, not the frame rate.
 pub fn gameplay_ms() -> Option<u64> {
     GAMEPLAY_START.get().map(|t| t.elapsed().as_millis() as u64)
 }

@@ -63,7 +63,7 @@ pub enum T {
     Remaps,
     RemapUs,
     RemapWaitUs,
-    /// (Fox port C2) Of the remapping time: what our notes of the change take
+    /// Of the remapping time: what our notes of the change take
     /// (`title_memory_unmapping`, `title_memory_remapped`,
     /// `title_memory_view`: guards, views, descriptor and in-place records),
     /// the rest being the system's calls and the runtime's own work.
@@ -353,7 +353,7 @@ pub fn here(h: H, n: u64) {
 }
 
 /// Whether frames are logged.
-/// (Fox port C2) Adds the nanoseconds it lives to `T` when the frame log
+/// Adds the nanoseconds it lives to `T` when the frame log
 /// is on.
 pub(crate) struct Timed(Option<std::time::Instant>, T);
 
@@ -469,7 +469,7 @@ fn sample() -> [u64; S] {
         pk,
         page_faults(),
         crate::draw::drawn(),
-        // (Not fed in the fox base yet: pipelines made / loaded, staging
+        // (Not fed yet: pipelines made / loaded, staging
         // reused / made.)
         0,
         0,
@@ -734,7 +734,7 @@ fn per_second() {
     *s = Second { since: std::time::Instant::now(), totals, frames: 0, fia_max: 0, fia_last: fia, hard };
 }
 
-/// A frame ends. In the fox base this is called from `crate::frame` when
+/// A frame ends. This is called from `crate::frame` when
 /// the title's frame wait begins a new frame (once a frame, on the title's
 /// frame thread), not from the present call: the "render thread" columns
 /// are that thread's. Counters nobody feeds yet read 0.

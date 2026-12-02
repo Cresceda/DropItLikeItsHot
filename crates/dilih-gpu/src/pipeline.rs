@@ -392,8 +392,8 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("DILIH_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T, diagnostics) The name the pass times (`DILIH_PASS_TIMES`) sum
-/// the title pipeline `this`'s draws and dispatches under.
+/// The name the pass times (`DILIH_PASS_TIMES`) sum the title pipeline
+/// `this`'s draws and dispatches under.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn label(this: This) -> Arc<str> {
     if this.is_null() {
@@ -422,8 +422,8 @@ pub(crate) fn builder_rests(why: &'static str) {
 }
 
 /// Whether the title's rays find what is there this frame: its structure builder runs, or
-/// hardware ray tracing (`DILIH_HW_RT=1`, [`crate::hwrt`], from Darner) builds the structures.
-/// The stand-ins for traced light (`crate::ambient`, the sky-miss rule) stand aside then.
+/// hardware ray tracing builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, the sky-miss rule) stand aside then.
 #[cfg(windows)]
 pub(crate) fn rays_found() -> bool {
     builder_runs() || crate::hwrt::active()
@@ -467,10 +467,9 @@ pub(crate) fn builder_runs() -> bool {
 /// Whether a console program can store to buffer memory: it has a buffer,
 /// typed-buffer, scalar-memory, flat or global store or atomic, or code
 /// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// an indirect jump, code that does not decode). Stores to textures (image
+/// instructions) and to the program's own scratch memory do not count:
+/// neither reaches a buffer's host copy.
 #[cfg(windows)]
 fn stores(program: &dilih_shader::NativeProgram) -> bool {
     use dilih_shader::gfx10::{Encoding, decode};
@@ -567,11 +566,11 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// (fxceless a35c557) As [`host_pipeline`], for a draw into render target and depth views
-/// of the formats `bound`: if a bound view has another format than the title's pipeline
-/// declares for its slot (`host::formats_differ`), the host pipeline of the same shaders
-/// and state made for the bound formats (`make::for_formats`). A draw whose views are as
-/// declared pays one comparison of nine words.
+/// As [`host_pipeline`], for a draw into render target and depth views of the formats
+/// `bound`: if a bound view has another format than the title's pipeline declares for its
+/// slot (`host::formats_differ`), the host pipeline of the same shaders and state made
+/// for the bound formats (`make::for_formats`). A draw whose views are as declared pays
+/// one comparison of nine words.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -676,7 +675,7 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
-/// (Fox P, diagnostics) Counts a dispatch (`indirect`: an indirect one) of
+/// (diagnostics) Counts a dispatch (`indirect`: an indirect one) of
 /// `this` run or dropped, if it is of a program left out by name.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_family(this: This, indirect: bool, ran: bool) {
@@ -689,7 +688,7 @@ pub(crate) fn note_family(this: This, indirect: bool, ran: bool) {
     }
 }
 
-/// (Fox P, diagnostics) The pending-pipelines lines (`make::report`).
+/// (diagnostics) The pending-pipelines lines (`make::report`).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn pending_report(frames: f64) {
     make::report(frames);
@@ -946,7 +945,7 @@ mod make;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
-    // (Fox port C, `DILIH_LIBRARY_SAVE_S`) Pipelines waiting to be written.
+    // (`DILIH_LIBRARY_SAVE_S`) Pipelines waiting to be written.
     library::save_due();
 }
 

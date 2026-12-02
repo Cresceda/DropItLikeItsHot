@@ -1,5 +1,5 @@
-//! (Fox port A) Notes the runtime (`dilih-hle`) makes about title memory
-//! that the fox base's GPU side has no function for yet. Each is a plain
+//! Notes the runtime (`dilih-hle`) makes about title memory
+//! that the GPU side has no function for yet. Each is a plain
 //! function the runtime calls; the GPU code that acts on it registers
 //! itself here (`on_*`, once), so the runtime's side and the GPU side can
 //! be ported separately. Unregistered: counted only.
@@ -60,8 +60,8 @@ mod tests {
 
 /// (F1, F4, F9, F14 hooks of `dilih-hle/src/readback.rs`) What the title's
 /// hooked code tells, forwarded to the GPU side's read-back set and stream
-/// meters once they are ported to the fox base and registered ([`set`]);
-/// counted only until then. Switches (all default OFF in the fox port):
+/// meters once they are ported and registered ([`set`]);
+/// counted only until then. Switches (all default off):
 /// `DILIH_READBACK_SET=1` (the read-back ring hook; the old tree had it on),
 /// `DILIH_READBACK_LOCKS=1` (the generic buffer lock/unlock and the ring
 /// reader hooks), `DILIH_STREAM_METER=1` (the streamer's group-drop and the

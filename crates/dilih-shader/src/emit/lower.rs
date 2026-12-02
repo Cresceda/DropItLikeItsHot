@@ -24,25 +24,23 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
-// (`DILIH_RT_INJECT`, ported from Prometheus 0.6) Walk loops driven by inline ray queries.
+// Walk loops driven by inline ray queries.
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
-/// (`DILIH_HW_RT`, ported from Darner e3f4df2's `emit/rayquery.rs`, GPL-3.0; from
-/// Leslie-d-a/VIctory-NVIDIA-HWRT and dakisback2) Whole traversal loops lifted to `RayQuery`.
+/// Whole traversal loops lifted to `RayQuery`.
 #[path = "lift.rs"]
 pub(super) mod lift;
 #[path = "raywave.rs"]
 pub(super) mod raywave;
 
-/// (fxceless #927 via trustno1 77e13a9) Format loads that move 16-bit halves without the
-/// d16 form, a child module so it shares the emitter's state.
+/// Format loads that move 16-bit halves without the d16 form, a child module so it
+/// shares the emitter's state.
 #[path = "halves.rs"]
 mod halves;
 
 /// Whether table places that move 16-bit halves are lowered as unsigned integers and named
 /// to the host ([`super::HostShader::half_views`]; `DILIH_HALF_VIEWS=0`: as before, the
-/// halves go through float views, which read zeros on NVIDIA: frozen faces). Where a
-/// place is no halves place, cool_fox's view kinds ([`Lower::integer_view`]) stand.
+/// halves go through float views, which read zeros on NVIDIA: frozen faces).
 fn half_views_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HALF_VIEWS.get() {
@@ -58,7 +56,7 @@ thread_local! {
     pub(crate) static TEST_HALF_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// (D1) `DILIH_NAN_GUARD_STORES` (default 0; =1: as victory-dev before D1): the NaN guard
+/// (D1) `DILIH_NAN_GUARD_STORES` (default 0; =1: as dilih-dev before D1): the NaN guard
 /// also on typed image and buffer stores, not only on float colour exports.
 fn nan_guard_stores() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -72,8 +70,6 @@ fn d16_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_D16_BITS").is_none_or(|v| v != "0"))
 }
 
-/// `DILIH_D16_VIEW_KINDS` (default 1; =0: off): cool_fox's view-kind bits for d16 accesses
-/// ([`Lower::integer_view`]), as the switch of the same name in victory-dev D1.
 pub fn d16_view_kinds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_D16_VIEW_KINDS").is_none_or(|v| v != "0"))
@@ -81,7 +77,6 @@ pub fn d16_view_kinds() -> bool {
 
 /// (portB) Counters of the d16 / halves accesses lowered by each mechanism, since the start.
 pub static HALVES_PLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// See [`HALVES_PLACES`]: cool_fox's view-kind selects.
 pub static D16_VIEW_KIND_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// See [`HALVES_PLACES`]: D1's bit test without a view-kind word.
 pub static D16_BITS_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -181,13 +176,12 @@ fn counted_in_threads(parts: &Parts) -> bool {
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
-/// (Fox T, upstream 06fe22a / PR #66) `DILIH_BVH_COUNT32=1`: a wave64 program of the
-/// structure builder dispatched by a count of threads is counted on a 32-lane host too
-/// (NVIDIA): before, its lanes past the count ran in the last group, counted in wave
-/// operations and stored. Its threads past the count stay for the halves' group barriers
-/// and are left out of memory accesses, EXEC's ballots and the wave's reductions
-/// (`Lower::partial_active`). Off: as before. A translation switch: the shader cache keys
-/// it (`shader_cache.rs`).
+/// `DILIH_BVH_COUNT32=1`: a wave64 program of the structure builder dispatched by a count
+/// of threads is counted on a 32-lane host too (NVIDIA): before, its lanes past the count
+/// ran in the last group, counted in wave operations and stored. Its threads past the
+/// count stay for the halves' group barriers and are left out of memory accesses, EXEC's
+/// ballots and the wave's reductions (`Lower::partial_active`). Off: as before. A
+/// translation switch: the shader cache keys it (`shader_cache.rs`).
 pub fn counted_halves() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_COUNTED_HALVES.get() {
@@ -258,11 +252,10 @@ pub fn base_reuse() -> bool {
 }
 
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
-/// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
-/// bc3cd4b0, which does so for two of the programs by their digests).
+/// at once.
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    // (`DILIH_HW_RT`, from Darner) The traversal loops lifted to `RayQuery` where they can be;
-    // a program the lifted form does not lower is lowered as it was, every query of it.
+    // The traversal loops lifted to `RayQuery` where they can be; a program the lifted form
+    // does not lower is lowered as it was, every query of it.
     let plan = lift::analyze(parts);
     if !plan.is_active() {
         let mut l = lower_with(parts, counted, lift::Plan::default())?;
@@ -307,8 +300,8 @@ fn lower_with(parts: &Parts, counted: bool, plan: lift::Plan) -> Result<Lowered,
     }
 }
 
-/// (`DILIH_HW_RT`, from Darner's `lower.rs`) Whether `inst` stores, exports or touches LDS
-/// beyond a read: what a lifted query's callback must not hold in a whole-wave section.
+/// Whether `inst` stores, exports or touches LDS beyond a read: what a lifted query's
+/// callback must not hold in a whole-wave section.
 fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
     let name = inst.name();
     matches!(inst.fields, Fields::Exp { .. })
@@ -347,8 +340,6 @@ const POPS_EXITING: u8 = 239;
 /// without such a section.
 fn ordered_section(p: &Program) -> HashSet<Site> {
     let starts = |i: &Inst| {
-        // (both forms: soldsawn 26600c6 saw the immediate one in the pedestrian cut-out
-        // programs)
         matches!(i.name(), "s_setreg_b32" | "s_setreg_imm32_b32")
             && matches!(i.fields, Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == POPS_PACKER)
     };
@@ -1375,18 +1366,18 @@ fn packed_half(
 }
 
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
-/// second row) ([`packed_layout`]).
-/// Whether a pixel program runs its depth and stencil tests before the
-/// shader on the console (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12:
-/// HLSL `[earlydepthstencil]`), so the host is told too (ShaderFlags
+/// second row) ([`packed_layout`]). Whether a pixel program runs its depth
+/// and stencil tests before the shader on the console
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12: HLSL
+/// `[earlydepthstencil]`), so the host is told too (ShaderFlags
 /// ForceEarlyDepthStencil). Without it the host tests after the shader, and
 /// a program that writes unordered views writes them for pixels the depth
 /// test then rejects: the title's glass prepass wrote its depth and motion
 /// for every pixel of a window pane, the character standing in front of it
 /// too, and a later pass copied those over the character's. Not for a
 /// program that exports depth, stencil or coverage (bits 0-2 and 8, or such
-/// an output), which cannot test before it runs. (myokex c3723f3.)
-/// `DILIH_EARLY_DEPTH=0`: never declared, as before.
+/// an output), which cannot test before it runs. `DILIH_EARLY_DEPTH=0`:
+/// never declared, as before.
 pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
     const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
     const EXPORTS: u32 = 0b111 | 1 << 8;
@@ -2531,8 +2522,7 @@ impl<'a> Lower<'a> {
 
     /// The first `steps` levels of [`Self::half_sum`]'s tree over this host wave: its lanes'
     /// sum when they are all of its waves' lanes (6 steps for 64, 5 for 32), in the low half;
-    /// the high half lane 0's. `every`: every lane of the host wave runs (else the lanes
-    /// that are elsewhere count as +0, cool_fox's `half_sum`).
+    /// the high half lane 0's. `every`: every lane of the host wave runs.
     fn half_tree(&mut self, x: V, steps: u32, every: bool) -> V {
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -2599,8 +2589,8 @@ impl<'a> Lower<'a> {
         if half_views_on() {
             self.halves_only = self.places_read_as_halves();
         }
-        // (Fox T) The paired form (one host thread runs two console lanes) has no
-        // per-lane form of the partial group: such a program is lowered as before.
+        // The paired form (one host thread runs two console lanes) has no per-lane
+        // form of the partial group: such a program is lowered as before.
         let counted = counted && (self.twin.is_none() || !self.x.native.wave64 || host_max_wave() >= 64);
         // Before anything else too (the counted lanes below number their groups so).
         self.wide_groups();
@@ -2647,9 +2637,7 @@ impl<'a> Lower<'a> {
             });
         }
         // Loop headers count iterations (`LOOP_LIMIT`). Not those of lifted
-        // ray queries (no longer loops) nor blocks inside them (a callback's
-        // own loops get their counters in `emit_ray_query`; `DILIH_HW_RT`,
-        // from Darner).
+        // ray queries (no longer loops) nor blocks inside them.
         for &b in &order {
             if self.rq.by_header.contains_key(&b) || self.rq.skipped_blocks.contains(&b) {
                 continue;
@@ -3544,8 +3532,8 @@ impl<'a> Lower<'a> {
         (handle.expect("asked for"), byte)
     }
 
-    /// (Fox T) The raw view of title memory at heap slot `slot` (as [`Lower::memory`]
-    /// makes it), in the current block.
+    /// The raw view of title memory at heap slot `slot` (as [`Lower::memory`] makes
+    /// it), in the current block.
     pub(super) fn memory_handle(&mut self, slot: V) -> V {
         let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
@@ -4041,8 +4029,8 @@ impl<'a> Lower<'a> {
                 };
                 self.balloting.remove(&lo);
                 let (bit, upper) = bits?;
-                // (Fox T, after upstream 06fe22a) EXEC's ballot: not the threads a
-                // partial final group keeps for its barriers.
+                // EXEC's ballot: not the threads a partial final group keeps for
+                // its barriers.
                 let bit = self.launched(at, bit, lo);
                 let i32t = self.s.t.i32;
                 let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -4088,8 +4076,7 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
-            // src_scc: SCC as 0 or 1 (VIctory upstream 0b35b7f, as the dot
-            // products and packed multiply-adds below).
+            // src_scc: SCC as 0 or 1.
             Operand::Const(253) => {
                 let bit = self.scc_in(inst)?;
                 Ok(self.s.m.cast(self.cur, Cast::ZExt, bit, self.s.t.i32))
@@ -4105,9 +4092,7 @@ impl<'a> Lower<'a> {
     }
 
     /// An operand read as f16 data: GFX10 puts an inline f16 constant in
-    /// the low half of the operand (upstream PR #637, checked there against
-    /// the instruction encodings; the half-and-half reading taken from PR
-    /// #458 gave the high half the constant too).
+    /// the low half of the operand.
     fn f16_operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
         match *op {
             Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(inline_f16(c))),
@@ -4805,8 +4790,7 @@ impl<'a> Lower<'a> {
         let at = at(self)?;
         let mut bit = self.boolean(m, at)?;
         if let Some(a) = self.partial_active {
-            // (Fox T, after upstream 06fe22a) a mask ANDed with EXEC: the threads kept
-            // for barriers have no bit
+            // a mask ANDed with EXEC: the threads kept for barriers have no bit
             bit = self.s.m.bin(at, Bin::And, bit, a);
         }
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
@@ -5069,7 +5053,7 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let x = self.as_int(f);
-        // (Fox T, `DILIH_NAN_ORIGIN`) Where a NaN is made.
+        // Where a NaN is made.
         if let Some(k) = super::nan_origin(&self.x.native.code) {
             self.nan_origin_count(x, guard, k, inst.machine.offset);
         }
@@ -5361,13 +5345,10 @@ impl<'a> Lower<'a> {
         r
     }
 
-    /// Whether a quad-local read takes its lane with the host's quad
-    /// operations: in a pixel program always. Lanes of a quad the primitive
-    /// does not cover, or that were discarded, are helpers on the host;
-    /// wave reads leave those out (AMD gives 0 from them), quad reads are
-    /// what reaches them.
-    /// `DILIH_PS_QUAD_READS=0` (victory-dev's switch, avatarmanz 1c8dd31 / myokex
-    /// 95e9571): wave reads as before; on by default, as cool_fox always has it.
+    /// Whether a quad-local read takes its lane with the host's quad operations:
+    /// in a pixel program always. Lanes of a quad the primitive does not cover,
+    /// or that were discarded, are helpers on the host; wave reads leave those
+    /// out (AMD gives 0 from them), quad reads are what reaches them.
     fn helpers_read(&self, quad: bool) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         quad && self.s.pixel && *ON.get_or_init(|| std::env::var_os("DILIH_PS_QUAD_READS").is_none_or(|v| v != "0"))
@@ -5437,7 +5418,7 @@ impl<'a> Lower<'a> {
     /// helper lanes in EXEC, so a waterfall loop serves them too, and the host's wave operations
     /// leave them out. Once only helper lanes are left in such a loop none of them ever matched:
     /// they ran to the iteration limit, and left with no sample for their quad's derivatives,
-    /// along every triangle's edges (upstream #908, the fix of #1733 for this tree's form).
+    /// along every triangle's edges.
     fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
         let (first, any) = self.first_live_lane(x, guard);
         if !self.s.pixel || !super::helper_own() {
@@ -5946,8 +5927,7 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
-        // A lifted query's leftovers (`DILIH_HW_RT`, from Darner): a constant, or one of its
-        // getters.
+        // A lifted query's leftovers: a constant, or one of its getters.
         if let Some(&val) = self.rq.dead_sites.get(&(b, i)) {
             let k = self.s.m.i32(val);
             for &(r, w) in &inst.writes {
@@ -6003,7 +5983,7 @@ impl<'a> Lower<'a> {
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
         // waits for its writes there, and those waits are not in the code
-        // here (after beloooo's 72e748ea, VIctory-Belobug-AMD).
+        // here.
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
@@ -7333,7 +7313,7 @@ impl<'a> Lower<'a> {
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
                 {
-                    // (fxceless #927) Unsigned integers where the access moves halves.
+                    // Unsigned integers where the access moves halves.
                     let halves = self.table_place(&src).is_some_and(|p| {
                         self.halves_only.contains(&p)
                             && (un.contains("_format_d16_") || self.format_load_read_as_halves(ui))
@@ -7978,11 +7958,11 @@ impl<'a> Lower<'a> {
         (kind == Some(ResourceType::Uav)).then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
-    /// The used-resource entry a descriptor loaded from a table falls in.
-    /// (fxceless #927) The table descriptor `src` is, as (root parameter, dword in the
-    /// table), when the code loads it from a fixed place in a table: the load's own place,
-    /// not the start of the range its used-resource entry describes. `None` for a
-    /// descriptor picked at run time, built in the code or chosen by control flow.
+    /// The used-resource entry a descriptor loaded from a table falls in. The table
+    /// descriptor `src` is, as (root parameter, dword in the table), when the code loads
+    /// it from a fixed place in a table: the load's own place, not the start of the range
+    /// its used-resource entry describes. `None` for a descriptor picked at run time,
+    /// built in the code or chosen by control flow.
     fn table_place(&self, src: &Source) -> Option<(u8, u32)> {
         let Source::Loaded { load, first } = src else {
             return None;
@@ -7992,17 +7972,15 @@ impl<'a> Lower<'a> {
         (rp.root == RootType::Table && a.dynamic.is_none()).then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
-    /// (Neptune 25fbf69, upstream) `DILIH_NAN_GUARD` (on unless `0`): a float a pixel
-    /// program exports to a colour target with NaN made 0 and an infinity +-65504, so one bad
-    /// pixel does not stay in a history the title blends into each frame (glowing eyes, white
-    /// shots). `strict` (colour targets): every NaN. Otherwise (typed stores, only with
-    /// `DILIH_NAN_GUARD_STORES=1`) only the NaNs the GPU makes and infinities.
-    /// (Fox T, `DILIH_NAN_METER=1`) Counts `f` in the program's place of the
-    /// [`super::SLOT_NAN`] buffer if it is a NaN or an infinity, for lanes that
-    /// run (`guard`), by `class`: 0 a typed store of a value a float operation
-    /// made (dword 0 NaNs, 1 infinities); 1 a typed store of a value of integer
-    /// or unknown origin (dword 2: those bits are likely an integer's); 2 a
-    /// float colour export (dword 3).
+    /// `DILIH_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour target
+    /// with NaN made 0 and an infinity +-65504, so one bad pixel does not stay in a history
+    /// the title blends into each frame (glowing eyes, white shots). `strict` (colour
+    /// targets): every NaN. Otherwise (typed stores, only with `DILIH_NAN_GUARD_STORES=1`)
+    /// only the NaNs the GPU makes and infinities. Counts `f` in the program's place of the
+    /// [`super::SLOT_NAN`] buffer if it is a NaN or an infinity, for lanes that run
+    /// (`guard`), by `class`: 0 a typed store of a value a float operation made (dword 0
+    /// NaNs, 1 infinities); 1 a typed store of a value of integer or unknown origin (dword 2:
+    /// those bits are likely an integer's); 2 a float colour export (dword 3).
     fn nan_meter(&mut self, f: V, guard: Option<V>, class: u8) {
         if !super::nan_meter() || self.s.mesh.is_some() {
             return;
@@ -8041,8 +8019,8 @@ impl<'a> Lower<'a> {
         self.end_guarded(gate, &[]);
     }
 
-    /// (Fox T, `DILIH_NAN_ORIGIN`) `x` (a float's bits) counted at the
-    /// instruction's dword in program `k`'s part of the counts if it is a NaN.
+    /// `x` (a float's bits) counted at the instruction's dword in program
+    /// `k`'s part of the counts if it is a NaN.
     fn nan_origin_count(&mut self, x: V, guard: Option<V>, k: u32, offset: usize) {
         if self.s.mesh.is_some() {
             return;
@@ -10251,9 +10229,7 @@ impl<'a> Lower<'a> {
             }
             // Toward zero, saturating at the 16-bit range (infinities
             // included); NaN gives 0. Clamped in f32 first, where every
-            // f16 is exact, so the conversion never leaves i32's range
-            // (upstream PR #384's arithmetic; the source's abs and neg
-            // modifiers are applied by `half_fsrc`, as before).
+            // f16 is exact, so the conversion never leaves i32's range.
             let a = self.half_fsrc(inst, 0)?;
             let (lo, hi) = if name == "v_cvt_u16_f16" {
                 (0.0f32, 65535.0f32)
@@ -11188,10 +11164,7 @@ impl<'a> Lower<'a> {
             // this half has no value of its own. Where its register is kept, a 16-bit write over
             // it reads 0 for the half it keeps (`v_fma_mix*`); read as data, the program is
             // translated once more with first halves evaluated as the pairs they start
-            // ([`with_first_half_pairs`]). (Writing 0 here for every first half changed 59 of
-            // the title's pixel programs that translated already, and translated none more.)
-            // (portB) cool_fox writes the 0 (its form, kept by default); soldsawn's error and
-            // retry with `DILIH_FIRST_HALF_RETRY=1`.
+            // ([`with_first_half_pairs`]).
             static RETRY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let name = inst.name();
             if !*RETRY.get_or_init(|| super::base_switch("DILIH_FIRST_HALF_RETRY"))
@@ -11367,7 +11340,7 @@ impl<'a> Lower<'a> {
                     let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     if let Fields::Valu(v) = &inst.fields {
                         // omod, then clamp, before the one rounding to 16 bits; op_sel[3]
-                        // picks the destination half (VIctory e29391f: the low half was
+                        // picks the destination half (commit e29391f: the low half was
                         // always written, the high one's value never arrived).
                         let (omod, clamp) = (v.omod, v.clamp);
                         if omod != 0 {
@@ -11757,7 +11730,7 @@ impl<'a> Lower<'a> {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                // (Fox T, `DILIH_NAN_METER`) Whether a float operation made it.
+                // Whether a float operation made it.
                 origin.push(*d16 || self.floats.contains_key(&v));
                 vals.push(if *d16 {
                     let mut x = self.i32_of(v)?;
@@ -11772,7 +11745,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // (Fox T, `DILIH_NAN_METER`) What the program stores, counted.
+            // What the program stores, counted.
             for (&v, &float) in vals.iter().zip(&origin) {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
@@ -11947,7 +11920,6 @@ impl<'a> Lower<'a> {
                 let f32t = self.s.t.f32;
                 // The level comes from the coordinates the size divides: an array's layer
                 // is none of them (DXIL wants it undefined).
-                // (portB: soldsawn's, `DILIH_LOD_LAYER_UNDEF=1`; cool_fox passes them all)
                 let mut at = [cs[0], cs[1], cs[2]];
                 if super::base_switch("DILIH_LOD_LAYER_UNDEF") {
                     at = [fu; 3];
@@ -12069,9 +12041,8 @@ impl<'a> Lower<'a> {
                     if offset_word {
                         // DXIL wants immediate offsets in -8..=7 here; the
                         // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
+                        // constant word in range becomes immediates;
+                        // anything else keeps the offsets computed above.
                         let w = addr_val(self, 0)?;
                         if let Some(w) = self.s.m.int_value(w) {
                             let w = w as u32;
@@ -12141,11 +12112,9 @@ impl<'a> Lower<'a> {
                     let width = self.s.m.extract(c, d, 0);
                     let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
                     let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL's logarithm is the one to base 2 (it was taken for
-                    // the natural one: every level came out 1.44 times too
-                    // high; DexNom/VIctory 921d8d3b). A length of 0 gives
-                    // minus infinity, which the sampler clamps to level 0.
-                    // SampleLevel takes no clamp: the instruction's least
+                    // DXIL's logarithm is the one to base 2. A length of 0
+                    // gives minus infinity, which the sampler clamps to level
+                    // 0. SampleLevel takes no clamp: the instruction's least
                     // level is applied here.
                     let lod = self.unary(23, texels);
                     let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
@@ -12489,12 +12458,12 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
-        // (fxceless #927) Sixteen bits a channel through a view of a table: the bits go as
-        // they are, as unsigned integers, and the host is told, which shows the shader a
-        // 16-bit float view there as its unsigned twin ([`super::HostShader::half_views`]).
-        // A d16 access, or a format load of whole dwords whose every use reads one half of
-        // a result as a half float, where every access through its place does
-        // ([`Self::places_read_as_halves`]). Elsewhere cool_fox's view kinds stand.
+        // Sixteen bits a channel through a view of a table: the bits go as they are, as
+        // unsigned integers, and the host is told, which shows the shader a 16-bit float
+        // view there as its unsigned twin ([`super::HostShader::half_views`]). A d16
+        // access, or a format load of whole dwords whose every use reads one half of a
+        // result as a half float, where every access through its place does
+        // ([`Self::places_read_as_halves`]).
         let place = (typed && format.is_none())
             .then(|| self.table_place(src))
             .flatten()
@@ -12743,16 +12712,15 @@ impl<'a> Lower<'a> {
             let mut vals =
                 self.vgprs(inst, data.as_ref().ok_or("buffer store data")?, regs as u8)?;
             if d16 {
-                // d16 data is taken as f16, widened for the 32-bit float
-                // store; through a view of an integer format it is a 16-bit
-                // integer, zero- or sign-extended (VIctory 4243a96a: the face
-                // network keeps its halves in UINT views; its output was
-                // noise). Both `ResourceHeap` (`SLOT_STRIDES`) and `Table`
-                // (`SLOT_TABLE_STRIDES`, dynamic table snapshots included)
-                // populate the view-kind bits, while the handle stays a float
-                // one (`0x409`), whose raw bits RTX and WARP pass bit-exact
-                // without extra CFG blocks or touching non-d16 shaders.
-                // (fxceless #927) Through a halves place each half is stored as it is.
+                // d16 data is taken as f16, widened for the 32-bit float store;
+                // through a view of an integer format it is a 16-bit integer, zero- or
+                // sign-extended (commit 4243a96a: the face network keeps its halves
+                // in UINT views; its output was noise). Both `ResourceHeap`
+                // (`SLOT_STRIDES`) and `Table` (`SLOT_TABLE_STRIDES`, dynamic table
+                // snapshots included) populate the view-kind bits, while the handle
+                // stays a float one (`0x409`), whose raw bits RTX and WARP pass
+                // bit-exact without extra CFG blocks or touching non-d16 shaders.
+                // Through a halves place each half is stored as it is.
                 let integer = if typed && !halves { self.integer_view(src)? } else { None };
                 if integer.is_some() {
                     D16_VIEW_KIND_ACCESSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -12793,7 +12761,7 @@ impl<'a> Lower<'a> {
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                // (fxceless #927) Four unsigned integers for halves, four floats otherwise.
+                // Four unsigned integers for halves, four floats otherwise.
                 let component = if halves { 0x405 } else { 0x409 };
                 args.push(self.handle(site, src, false, (10 | u, component))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
@@ -12869,7 +12837,7 @@ impl<'a> Lower<'a> {
             }
             let index = index.unwrap_or(self.s.m.i32(0));
             if halves {
-                // (fxceless #927) The halves as unsigned integers.
+                // The halves as unsigned integers.
                 let h = self.handle(site, src, false, (10 | u, 0x405))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -12947,7 +12915,7 @@ impl<'a> Lower<'a> {
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
                     let mut h = if halves {
-                        // (fxceless #927) The 16 bits of each as they are.
+                        // The 16 bits of each as they are.
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
                     } else if typed && integer.is_none() {
@@ -13191,7 +13159,7 @@ impl<'a> Lower<'a> {
             let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            // (Neptune) A pixel program's float colour target (`DILIH_NAN_GUARD`).
+            // A pixel program's float colour target (`DILIH_NAN_GUARD`).
             let (kind, comp) = (el.kind, el.comp);
             let target = !mesh && pixel && kind == 16 && comp == 9;
             let (suffix, x) = match comp {
@@ -13465,7 +13433,6 @@ impl<'a> Lower<'a> {
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            // (portB: soldsawn's ray-walk cap, a speed change, `DILIH_TRACE_LOOP_LIMIT=1`)
             LOOP_LIMIT if self.traces && super::base_switch("DILIH_TRACE_LOOP_LIMIT") => TRACE_LOOP_LIMIT,
             LOOP_LIMIT => 1 << 12,
             named => named,

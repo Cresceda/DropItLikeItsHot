@@ -255,26 +255,23 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    /// (Fox T, foxhound 7fa0e95) Whether the pipeline this thread makes has
-    /// static samplers ([`with_static_samplers`]).
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// (Fox T, port of foxhound 7fa0e95) The pipelines this thread makes while
-/// the guard lives have static samplers (`samplers`). With
-/// `DILIH_SAMPLERS_MADE=1` (default off) they are made every run, never
-/// loaded from or stored in the library.
+/// The pipelines this thread makes while the guard lives have static samplers
+/// (`samplers`). With `DILIH_SAMPLERS_MADE=1` (default off) they are made every
+/// run, never loaded from or stored in the library.
 ///
-/// Why (foxhound's measurement on a 4070 SUPER, `examples/lut3d_probe.rs` there):
-/// the driver keeps static samplers in a table of its own and compiles their
-/// places in that table into the pipeline. A pipeline loaded from the library
-/// in another process keeps the places of the process that stored it; where
-/// that process made static samplers in another order, they are other
-/// samplers (other filters, address modes, levels, comparisons). Their case:
-/// PS_CompositeNMB loaded so read its colour-grading tables unfiltered,
-/// posterized light (bands); made in the run, smooth.
-/// shortcut: such pipelines are compiled every run (the driver's own cache
-/// keeps that quick).
+/// Why: the driver keeps static samplers in a table of its own and compiles their
+/// places in that table into the pipeline. A pipeline loaded from the library in
+/// another process keeps the places of the process that stored it; where that
+/// process made static samplers in another order, they are other samplers (other
+/// filters, address modes, levels, comparisons). Their case: PS_CompositeNMB
+/// loaded so read its colour-grading tables unfiltered, posterized light (bands);
+/// made in the run, smooth. shortcut: such pipelines are compiled every run (the
+/// driver's own cache keeps that quick).
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
     StaticSamplers(STATIC_SAMPLERS.replace(samplers))
 }
@@ -450,7 +447,7 @@ pub(crate) fn trim() {
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
     };
-    if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
+    if std::thread::Builder::new().name("dilih-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
     }
 }
@@ -643,14 +640,11 @@ static LAST_SAVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// A save running on [`save_due`]'s thread.
 static SAVING_NOW: AtomicBool = AtomicBool::new(false);
 
-/// (Fox port C, from victory-dev; `DILIH_LIBRARY_SAVE_S`, default 0 =
-/// cool_fox's behaviour; ours ran 10; A/B candidate) Called once a second by the host's sweep: a library with
-/// pipelines not yet written is saved on a thread of its own once that many
-/// seconds passed since the last save. Without it a save came only from a
-/// pipeline worker after a make, at most every 20 s, and at a clean exit:
-/// pipelines made in the last 20 s before the watchdog ends a run were never
-/// written (run-49: 18 made at 355 s, last save 341 s, run ended at 360 s;
-/// the next run made them again, 3.7 s of waits in one frame).
+/// Called once a second by the host's sweep: a library with pipelines not yet written is saved on a
+/// thread of its own once that many seconds passed since the last save. Without it a save came only
+/// from a pipeline worker after a make, at most every 20 s, and at a clean exit: pipelines made in
+/// the last 20 s before the watchdog ends a run were never written (run-49: 18 made at 355 s, last
+/// save 341 s, run ended at 360 s; the next run made them again, 3.7 s of waits in one frame).
 pub(crate) fn save_due() {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let secs = *S.get_or_init(|| {
@@ -675,7 +669,7 @@ pub(crate) fn save_due() {
         save(true);
         SAVING_NOW.store(false, Ordering::Relaxed);
     };
-    if std::thread::Builder::new().name("victory-library-save".into()).spawn(work).is_err() {
+    if std::thread::Builder::new().name("dilih-library-save".into()).spawn(work).is_err() {
         SAVING_NOW.store(false, Ordering::Relaxed);
     }
 }
@@ -708,7 +702,7 @@ pub(crate) fn save(now: bool) {
             let _done = Done;
             write_now();
         };
-        if std::thread::Builder::new().name("victory-library-save".into()).spawn(work).is_ok() {
+        if std::thread::Builder::new().name("dilih-library-save".into()).spawn(work).is_ok() {
             ASYNC_SAVES[0].fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -717,12 +711,10 @@ pub(crate) fn save(now: bool) {
     write_now();
 }
 
-/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `DILIH_ASYNC_PSO_SAVE`,
-/// off unless set; `-Whip` sets it) Whether a save that is not forced runs
-/// on a thread of its own instead of the pipeline worker that asked for it:
-/// the serialisation holds the library's store lock for as long as it
-/// writes (a second and more for a 1 GB library), and the worker's other
-/// pipelines wait behind it.
+/// Whether a save that is not forced runs on a thread of its own instead of
+/// the pipeline worker that asked for it: the serialisation holds the
+/// library's store lock for as long as it writes (a second and more for a 1
+/// GB library), and the worker's other pipelines wait behind it.
 fn async_save() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DILIH_ASYNC_PSO_SAVE"))
@@ -772,7 +764,7 @@ fn write_now() {
             size
         }
     };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // Through `used`: a process that asked for none yet (`dilih shaders`)
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };

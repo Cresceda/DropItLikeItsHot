@@ -1,5 +1,5 @@
-//! (F10, `DILIH_MAP_DEFER`; fox port: default OFF = every unmapping done
-//! in the call, as the fox base does, until an A/B run; `=1`: on, our tree's
+//! (F10, `DILIH_MAP_DEFER`; default OFF = every unmapping done
+//! in the call, as the base does, until an A/B run; `=1`: on, our tree's
 //! default) The title's two page-mapping calls on its frame thread
 //! (`XMemMapPhysicalPagesScatter` for its CPU view, `CopyPageMappingsBatchX`
 //! for its GPU view) return without doing their UNMAPPINGS: those go, in call
@@ -159,7 +159,7 @@ pub(crate) fn applying() -> bool {
     APPLYING.with(|a| a.get() != 0)
 }
 
-/// `DILIH_MAP_DEFER` (fox port: default off; `=1` on; never on the applying thread).
+/// `DILIH_MAP_DEFER` (default off; `=1` on; never on the applying thread).
 pub(crate) fn on() -> bool {
     if applying() {
         return false;
@@ -173,7 +173,7 @@ pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             let on = std::env::var_os("DILIH_MAP_DEFER").is_some_and(|v| v == "1");
-            tracing::info!(on, "DILIH_MAP_DEFER: unmappings of the title's mapping calls applied on the victory-map thread");
+            tracing::info!(on, "DILIH_MAP_DEFER: unmappings of the title's mapping calls applied on the dilih-map thread");
             on
         })
     }
@@ -207,7 +207,7 @@ impl Deferrer {
     pub(crate) fn defer(&'static self, op: Op) {
         self.started.call_once(|| {
             if std::thread::Builder::new().name("dilih-map".into()).spawn(move || self.work()).is_err() {
-                tracing::error!("DILIH_MAP_DEFER: the victory-map thread did not start; callers apply what they defer");
+                tracing::error!("DILIH_MAP_DEFER: the dilih-map thread did not start; callers apply what they defer");
             }
         });
         let depth = {
@@ -432,8 +432,8 @@ impl Deferrer {
     }
 }
 
-/// (Fox port) The meter's line every five seconds while unmappings are
-/// deferred; the fox base has no "frame thread streaming" line to append
+/// The meter's line every five seconds while unmappings are
+/// deferred; the base has no "frame thread streaming" line to append
 /// it to.
 pub(crate) fn line_now() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);

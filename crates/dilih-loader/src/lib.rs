@@ -26,8 +26,8 @@ pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
-/// (Ported from Kryogenik 7g, after Marvisak/VIctory PR #3817 / ToLIManl/VIctory-Hydra 85e7e07) The title's
-/// engine settings (LOD scale, small-object cull, vehicle LOD bias, shadows, volumetrics), each off unless asked.
+/// The title's engine settings (LOD scale, small-object cull, vehicle LOD bias, shadows,
+/// volumetrics), each off unless asked.
 pub mod engine;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -53,7 +53,7 @@ mod tls;
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;
-// LOCAL: DILIH_NO_WATCHDOG (from victory-nvidia-megafork, GPL-3.0-or-later).
+// LOCAL: DILIH_NO_WATCHDOG.
 #[cfg(windows)]
 mod watchdog;
 

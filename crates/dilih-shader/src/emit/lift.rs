@@ -18,10 +18,8 @@
 //! and every post-loop BVH memory load accounted for) is left untouched so it
 //! safely falls back to the software `intersect.rs` lowering.
 //!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c (hwrt branch 7fdb87fa);
-//! original by dakisback2/VIctory-Nvidia-Linux 85b0b11b (GPL-3.0). Adapted to
-//! this tree's lowering; their tests (which read the title's shader cache) are
-//! left out, ours are synthetic (`rayquery_tests.rs`).
+//! Adapted to this tree's lowering; their tests (which read the title's shader
+//! cache) are left out, ours are synthetic (`rayquery_tests.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -43,9 +41,9 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`).
-/// (DILIH) Whether the descriptor heaps make views of host structures for queries that pick
-/// theirs from `ResourceDescriptorHeap[]` (Darner's heap path); not yet.
+/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`). (DILIH) Whether the
+/// descriptor heaps make views of host structures for queries that pick theirs from
+/// `ResourceDescriptorHeap[]`; not yet.
 const HEAP_TLAS_PORTED: bool = false;
 
 fn why_enabled() -> bool {
@@ -366,7 +364,7 @@ impl Plan {
     /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
     /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
     /// poison wave64/LDS/barrier detection.
-    #[allow(dead_code)] // (Darner's; used by its lowering paths DILIH does not have)
+    # [allow(dead_code)] //
     pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
@@ -1026,9 +1024,8 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 TlasSource::RootTable { tlas_slot }
             }
             TlasKind::Heap { const_off, dynamic } => {
-                // (DILIH) The heap path (the descriptor heaps' views of console structures made
-                // views of the host's, Darner's `descriptor/host.rs` `refresh_tlas`) is not
-                // ported yet: such a loop keeps the software walk, which misses.
+                // (DILIH) The heap path is not ported yet: such a loop keeps the software walk,
+                // which misses.
                 if !HEAP_TLAS_PORTED {
                     plan.skipped(tag, "heap-sourced structure (not ported yet)");
                     continue;

@@ -2,12 +2,11 @@
 //! driver's table in every process.
 //!
 //! The NVIDIA driver keeps static samplers in a table of its own and compiles their places into
-//! each pipeline (foxhound 7fa0e95, see `library::with_static_samplers`): which place a sampler
-//! gets follows the order in which this process first made it. So a pipeline with static samplers
-//! made in one process differs from the same pipeline made in another, and the driver's own cache
-//! cannot serve it: with `DILIH_SAMPLERS_MADE=1` (the launcher scripts' default) some 870-1,300
-//! such pipelines were compiled at about a second each in every run (run B5-emulated,
-//! 2026-12-01), and no warm-up could make them ahead.
+//! each pipeline: which place a sampler gets follows the order in which this process first made
+//! it. So a pipeline with static samplers made in one process differs from the same pipeline made
+//! in another, and the driver's own cache cannot serve it: with `DILIH_SAMPLERS_MADE=1` (the
+//! launcher scripts' default) some 870-1,300 such pipelines were compiled at about a second each
+//! in every run (run B5-emulated, 2026-12-01), and no warm-up could make them ahead.
 //!
 //! Here every static sampler a host root signature has used is written down (by its state alone:
 //! `static-samplers.bin` beside the pipeline library, only ever added to), and before this process

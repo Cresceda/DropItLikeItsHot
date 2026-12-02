@@ -5,21 +5,17 @@
 //! CPU, no CPU walk, no wait for a later builder run ([`crate::dxr`]'s mirror stays for what this
 //! does not cover, and leaves alone what it does).
 //!
-//! Ported from Prometheus 0.6 exp1 (GPL-3.0-or-later, as this layer): `dilih-gpu/src/dxr.rs`
-//! (the builder's wrappers, the build descriptions' layout, the sizes the builder tells the
-//! title), `hwrt/decode.rs` (the decode pass: one thread a leaf node, the linear layout, broken
-//! triangles collapsed to a point) and `hwrt/host.rs` (the recording at the builder's place).
 //! Adapted here: no top levels of ours at the builder's call (the same-frame top level,
 //! [`crate::dxr_frame`], names these bottom levels through its table); the pass also writes the
 //! hit identity the spliced walks read (the triangle buffer's object word and primitive index,
 //! the node pointers), at the bottom level's place in the identity buffers
 //! ([`crate::dxr_build::identity_room`], from the end down).
 //!
-//! The layout (Prometheus `hwrt/mirror.rs`): the title's bottom level holds its leaves from its
-//! header's dword 13 (bytes, 64-aligned), dword 3 of them, one or two triangles a 64-byte leaf
-//! (the second when bit 7 of dword 12 is set). Host primitive `2n + k` is leaf `n`'s triangle
-//! `k`: its title node pointer `((dword13 / 64 + n) << 3) | k`, its object word dword 12, its
-//! primitive index dword 13 (k = 0) or 14 (k = 1). Its vertices in the node test's order
+//! The layout: the title's bottom level holds its leaves from its header's dword 13 (bytes,
+//! 64-aligned), dword 3 of them, one or two triangles a 64-byte leaf (the second when bit 7 of
+//! dword 12 is set). Host primitive `2n + k` is leaf `n`'s triangle `k`: its title node pointer
+//! `((dword13 / 64 + n) << 3) | k`, its object word dword 12, its primitive index dword 13 (k =
+//! 0) or 14 (k = 1). Its vertices in the node test's order
 //! (`dilih_shader::bvh::triangle_vertices`), so the host's barycentrics and facing are the
 //! title's.
 
@@ -38,7 +34,7 @@ pub fn on() -> bool {
     *ON.get_or_init(|| crate::switch::on("DILIH_DXR_DECODE") && crate::switch::on("DILIH_DXR"))
 }
 
-// ---- The build descriptions (Prometheus `dxr.rs`) ----
+// The build descriptions ----
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` as the title passes it (48 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,8 +183,7 @@ fn geometries(inputs: &Inputs) -> Option<Vec<Geometry>> {
 const BATCHED_SYMBOL: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
 const PREBUILD_SYMBOL: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z";
 
-/// The copy method, by name and class only (its return type and arguments are not part of the
-/// match, as Prometheus found for the rehydration's).
+/// The copy method, by name and class only.
 const COPY_PREFIX: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAA";
 
 type Batched = extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void);
@@ -519,7 +514,7 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
 /// pass on the card. The title reads that slot a frame or two after it asks, without looking
 /// whether the answer came, takes memory of that size and has the structure copied there; our
 /// submissions land up to two frames late, so it read the slot's old value (another structure's
-/// size) and the copy wrote over the neighbours (docs/fork-ray-tracing.md, "Known gaps"): their
+/// size) and the copy wrote over the neighbours (docs/ray-tracing.md, "Known gaps"): their
 /// triangles, as decoded, were others' or torn, and the ray-traced light near them darkened.
 fn post_early() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -548,12 +543,11 @@ fn answer_bound(n: u32, posts: u64, bound: u64) {
     }
 }
 
-/// (`DILIH_DXR_KEEP_ANSWERS=1`, with `DILIH_DXR_POST_EARLY=1`; after Prometheus 0.6's
-/// `keep_answers`, GPL-3.0) The answer slots written at the title's call ([`answer_now`]), and
-/// their span. The builder's own store of a compacted size comes back with what shaders wrote,
-/// frames later, by when the slot may hold the answer for another structure; and its size stage
-/// can answer from a header the build stage had not stored yet (too small). Kept out of title
-/// memory where it lands on a slot of ours.
+/// The answer slots written at the title's call ([`answer_now`]), and their span. The builder's
+/// own store of a compacted size comes back with what shaders wrote, frames later, by when the
+/// slot may hold the answer for another structure; and its size stage can answer from a header
+/// the build stage had not stored yet (too small). Kept out of title memory where it lands on a
+/// slot of ours.
 static SLOTS: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
 static SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
 
@@ -562,10 +556,9 @@ fn keep_on() -> bool {
     *ON.get_or_init(|| post_early() && std::env::var_os("DILIH_DXR_KEEP_ANSWERS").is_some_and(|v| v == "1"))
 }
 
-/// `DILIH_SLOT_COPY_LATE=1` (with `DILIH_DXR_POST_EARLY=1`): a title buffer copy out of an
-/// answer slot ([`is_size_slot`]) is made once its list has run, behind the builder's answer, not
-/// at submission (Prometheus 0.6 / Whiplash AMD #66, GPL-3.0: with the builder barrier, copies
-/// longer than their target 56 of 975 -> 0).
+/// `DILIH_SLOT_COPY_LATE=1` (with `DILIH_DXR_POST_EARLY=1`): a title buffer copy out of an answer
+/// slot ([`is_size_slot`]) is made once its list has run, behind the builder's answer, not at
+/// submission.
 fn slot_copy_late() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| post_early() && std::env::var_os("DILIH_SLOT_COPY_LATE").is_some_and(|v| v == "1"))
@@ -679,7 +672,7 @@ fn record_native(host: &crate::host::HostList, dest: u64, n: Native, post: Optio
     true
 }
 
-// ---- The decode pass (Prometheus `hwrt/decode.rs`) ----
+// The decode pass ----
 
 /// Copies of title memory one pass reads, at most.
 pub(crate) const ARENAS: usize = 8;
@@ -883,7 +876,7 @@ impl Decoder {
     }
 }
 
-// ---- The host's bottom levels (Prometheus `hwrt/host.rs`, cut down) ----
+// The host's bottom levels ----
 
 /// A host build's buffers and its place in the identity buffers, shared by the title addresses a
 /// copy of the structure named (a clone, a compaction) and given back once none holds them: the

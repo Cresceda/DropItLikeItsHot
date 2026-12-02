@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// (Fox V, `DILIH_PAGE_POOL`) Texture copies on shared 64 KiB pages.
+/// (`DILIH_PAGE_POOL`) Texture copies on shared 64 KiB pages.
 mod pages;
 pub(crate) use pages::ready_on as pages_ready;
 pub(crate) use pages::adopt as pages_adopt;
@@ -64,7 +64,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
         pool.drain = drain();
         pool.mark_draining();
-        // (Fox V) The meters copy under the lock and write after it.
+        // The meters copy under the lock and write after it.
         #[cfg(feature = "diagnostics")]
         {
             static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -110,13 +110,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-/// (Fox port C) The most empty blocks of staging buffers kept while the PC
-/// has room (`DILIH_STAGING_SPARE_BLOCKS`; unset: as many as texture
-/// blocks, [`SPARE_KEPT`] = 4 GiB of the PC's memory below 85 % of the card,
-/// cool_fox's behaviour). Staging blocks are the PC's own memory, not the
-/// card's, so the device-loss guard of [`crate::host::keep_freed`] is about
-/// texture blocks; run-101 held 2,560 MB of staging blocks at 37 GB private
-/// on a 32 GB PC. A/B candidate: 8 (`STAGING_KEPT`, 512 MiB).
+/// The most empty blocks of staging buffers kept while the PC
+/// has room. Staging blocks are the PC's own memory, not the card's, so the
+/// device-loss guard of [`crate::host::keep_freed`] is about texture blocks;
+/// run-101 held 2,560 MB of staging blocks at 37 GB private on a 32 GB PC.
+/// A/B candidate: 8 (`STAGING_KEPT`, 512 MiB).
 fn staging_spares() -> Option<usize> {
     static MOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("DILIH_STAGING_SPARE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
@@ -126,12 +124,10 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     spares_of(memory, keep, by_headroom())
 }
 
-/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `DILIH_SPARES_BY_HEADROOM`,
-/// off unless set; `-Whip` sets it) Whether the empty blocks kept follow the
-/// card's room below 85 % of its budget (at most half of it) instead of
-/// jumping to [`SPARE_KEPT`], 4 GiB, as soon as the card is below that line.
-/// Staging blocks take the same number unless `DILIH_STAGING_SPARE_BLOCKS`
-/// says less, and they are the PC's memory.
+/// Whether the empty blocks kept follow the card's room below 85 % of its budget
+/// (at most half of it) instead of jumping to [`SPARE_KEPT`], 4 GiB, as soon as
+/// the card is below that line. Staging blocks take the same number unless
+/// `DILIH_STAGING_SPARE_BLOCKS` says less, and they are the PC's memory.
 fn by_headroom() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DILIH_SPARES_BY_HEADROOM"))
@@ -158,17 +154,16 @@ fn spares_of(memory: Option<[u64; 4]>, keep: bool, by_headroom: bool) -> usize {
 /// a second, with up to 18 submissions in the air.)
 const REST: u64 = 2500;
 
-/// (Fox F, memory audit item 1) Milliseconds until a piece of a staging block
-/// given back is used again (`DILIH_STAGING_REST_MS`; unset: [`REST`], as
-/// cool_fox). A staging piece comes back only when the last host list that
-/// recorded its copy is reset, and a list is reset only after every
-/// submission of it has run ([`crate::list`], `host::HostList::reset`): the
-/// card is done reading it then, so the rest is a second guard only. At
+/// (memory audit item 1) Milliseconds until a piece of a staging block
+/// given back is used again. A staging piece comes back only when the last
+/// host list that recorded its copy is reset, and a list is reset only after
+/// every submission of it has run ([`crate::list`], `host::HostList::reset`):
+/// the card is done reading it then, so the rest is a second guard only. At
 /// 130-890 MB/s of uploads, 2.5 s of rest held 0.7-3.4 GB of staging blocks
 /// for 60-240 MB live (run-121). A/B candidates: 250, 0. Risk: wrong texels if
-/// some path drops a staging buffer before its copy ran (none known).
-/// Staging blocks are upload heaps in the PC's memory: no texture lies in
-/// them, so the device-loss guard of [`ahead`] is not about them.
+/// some path drops a staging buffer before its copy ran (none known). Staging
+/// blocks are upload heaps in the PC's memory: no texture lies in them, so the
+/// device-loss guard of [`ahead`] is not about them.
 fn staging_rest() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
@@ -180,11 +175,10 @@ fn staging_rest() -> u64 {
     })
 }
 
-/// (Fox F, memory audit item 1) `DILIH_STAGING_PACK=1`: a staging piece goes
+/// (memory audit item 1) `DILIH_STAGING_PACK=1`: a staging piece goes
 /// into the fullest block it fits (as `DILIH_HEAP_PACK` for textures), and
 /// at most [`STAGING_PACKED_KEPT`] empty staging blocks stay, so blocks
-/// empty and go. Default off = cool_fox: first block with room, up to
-/// [`STAGING_KEPT`] empty blocks.
+/// empty and go.
 fn staging_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_STAGING_PACK").is_ok_and(|v| v.trim() == "1"))
@@ -573,7 +567,7 @@ impl<B: Clone> Pool<B> {
         class: u8,
         over: bool,
     ) -> (Option<(usize, u64, u64, u64)>, usize, bool) {
-        // (Fox V) One pass over the blocks for every tier (it was a pass per
+        // One pass over the blocks for every tier (it was a pass per
         // tier, up to four): each block's best fit once, kept per tier as the
         // smallest (range, room, index).
         // Tiers 0-4 leave out blocks being drained, 5-9 the same with them:
@@ -919,10 +913,9 @@ struct Reclaim {
     texture: usize,
 }
 
-/// (Fox port C, from victory-dev; `DILIH_HEAP_PACK`; default off = cool_fox:
-/// first block with room, lowest place) Texture blocks are packed so that sparse
-/// ones empty and go back (fragmentation: run-103 held 16.3 GB of the card "counting
-/// free heap space" for 13.0 GB in use, on a 14.9 GB budget):
+/// Texture blocks are packed so that sparse ones empty and go back (fragmentation:
+/// run-103 held 16.3 GB of the card "counting free heap space" for 13.0 GB in use,
+/// on a 14.9 GB budget):
 /// - `=1` or `=place`: a new piece goes into the fullest block it fits (lowest
 ///   place in it), so holes in full blocks fill before sparse blocks get more;
 /// - `=1` also: the room rule (`resource::let_go_idle`, `vram_keep`) takes the
@@ -940,11 +933,10 @@ pub(crate) fn heap_pack() -> (bool, bool) {
     })
 }
 
-/// (Fox F, holes design step 2; `DILIH_POOL_CLASSES=1`, default off =
-/// cool_fox: one first-fit pool) Texture blocks by size class, best fit, and a
-/// cap on making new blocks by the card's raw use, so that holes are taken
-/// again instead of new blocks made (run-121: 2.0-2.9 GB free inside blocks
-/// that hold something; raw over budget by that much):
+/// Texture blocks by size class, best fit, and a cap on making new blocks by
+/// the card's raw use, so that holes are taken again instead of new blocks
+/// made (run-121: 2.0-2.9 GB free inside blocks that hold something; raw over
+/// budget by that much):
 /// - pieces of up to `DILIH_POOL_CLASS_KB` (default `1024,8192`) KiB, of up
 ///   to the second figure, and larger ones go in blocks of their class only;
 ///   an empty block takes any class;
@@ -1079,7 +1071,7 @@ pub(crate) fn classes_line(budget: u64, raw: u64, net: u64) -> String {
     )
 }
 
-/// (Fox V, holes; `DILIH_POOL_DRAIN=1`, default off = as before) Texture
+/// (holes; `DILIH_POOL_DRAIN=1`, default off = as before) Texture
 /// blocks follow what is in them. run-130 (`DILIH_POOL_CLASSES=1`): the pool
 /// grew from 18 to 187 blocks in the 16 s the world loaded and stayed at
 /// 177-187 (11.3 GB) for ~8.0 GB of copies alive (the room rule's level); no
@@ -1109,7 +1101,7 @@ pub(crate) fn drain() -> Option<u64> {
     })
 }
 
-/// (Fox V; `DILIH_POOL_CAP=1`, default off; on with `DILIH_POOL_DRAIN=1`)
+/// (`DILIH_POOL_CAP=1`, default off; on with `DILIH_POOL_DRAIN=1`)
 /// The raw cap of `DILIH_POOL_CLASSES` without classes (run-159: drain
 /// without it grew the pool 171 -> 194 blocks, raw 15.7 -> 18.1 GB, through
 /// the blocks made ahead, which nothing capped): a piece takes a hole in any
@@ -1151,7 +1143,7 @@ static DRAIN_NOW: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the microseconds of the last marking.
 static PLACING: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// (Fox V; `DILIH_POOL_SIZES=1`, a meter, default off) Every 30 s a line of
+/// (`DILIH_POOL_SIZES=1`, a meter, default off) Every 30 s a line of
 /// the texture pieces alive and the holes by size, the sizes asked for since
 /// the last line, and the blocks by the age of their oldest piece.
 pub(crate) fn sizes() -> bool {
@@ -1412,7 +1404,7 @@ pub(crate) fn texture_blocks() -> [u64; 8] {
     out
 }
 
-/// (Fox F) For the memory line: staging blocks alive, of them empty; bytes of
+/// For the memory line: staging blocks alive, of them empty; bytes of
 /// pieces taken and not yet given back (live), bytes of pieces given back and
 /// resting; empty staging blocks let go since the start; the rest (ms) and
 /// whether pieces are packed.
@@ -1513,7 +1505,6 @@ fn made_now(texture: &ID3D12Resource) {
     unseen.insert(raw, begun);
 }
 
-/// (`DILIH_SHOW_NEW_LATER`, UranusT via foxhound, from Belobug/VIctory-Belobug-AMD 4cd2d13)
 /// Pooled textures made while submissions begun before them may still run: the submissions
 /// begun when each was made.
 static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
@@ -1820,7 +1811,7 @@ mod tests {
         assert!(none.take(65536, 65536, 0, || None).is_none());
     }
 
-    /// (Fox F, `DILIH_POOL_CLASSES`) Pieces stay in blocks of their class,
+    /// (`DILIH_POOL_CLASSES`) Pieces stay in blocks of their class,
     /// take the smallest hole they fit, and past the cap go into another
     /// class's block before a new one is made.
     #[test]
@@ -1868,7 +1859,7 @@ mod tests {
         assert!(CLASSED[CLASS_OTHER].load(Ordering::Relaxed) + CLASSED[CLASS_EMPTY].load(Ordering::Relaxed) >= 1);
     }
 
-    /// (Fox V, `DILIH_POOL_DRAIN`) The sparsest blocks past what the bytes
+    /// (`DILIH_POOL_DRAIN`) The sparsest blocks past what the bytes
     /// in use need get no piece while another block can take it, empty as
     /// their pieces go, and go back; with no other room they still take one
     /// before a block is made.
@@ -1944,7 +1935,7 @@ mod tests {
         }
     }
 
-    /// (Fox V, `DILIH_POOL_CAP`) Past the raw cap no block is made ahead,
+    /// (`DILIH_POOL_CAP`) Past the raw cap no block is made ahead,
     /// a hole in a block holding something comes before an empty block, and
     /// a block is made only when none can take the piece (counted).
     #[test]
@@ -1980,7 +1971,7 @@ mod tests {
         CARD[0].store(0, Ordering::Relaxed);
     }
 
-    /// (Fox V) Size steps of the sizes meter.
+    /// Size steps of the sizes meter.
     #[test]
     fn size_steps() {
         assert_eq!(step(4096), 0);
@@ -1991,7 +1982,7 @@ mod tests {
         assert_eq!(step(0), 0);
     }
 
-    /// (Fox F) A pool's own rest (`DILIH_STAGING_REST_MS`), and packing
+    /// A pool's own rest (`DILIH_STAGING_REST_MS`), and packing
     /// staging pieces into the fullest block so that the sparse one empties.
     #[test]
     fn a_shorter_rest_and_packing_let_a_staging_block_empty() {

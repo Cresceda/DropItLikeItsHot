@@ -484,13 +484,13 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
-    // (Fox port C, `DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
+    // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
     crate::list::let_go_idle_lists();
-    // (Fox port C) The housekeeping line, every five seconds.
+    // The housekeeping line, every five seconds.
     crate::resource::housekeeping();
 }
 
-/// (Fox V, `DILIH_PAGE_MIGRATE`) Runs `f` with the host's queue under the
+/// (`DILIH_PAGE_MIGRATE`) Runs `f` with the host's queue under the
 /// submission lock: what `f` sends lies between two title submissions, with
 /// nothing of theirs between its calls. `f` must not wait for the card.
 pub(crate) fn between_submissions<R>(f: impl FnOnce(&ID3D12CommandQueue) -> R) -> Option<R> {
@@ -795,7 +795,7 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
-/// (Fox port C) [`SUBMISSION_US`] and the frame log's totals
+/// [`SUBMISSION_US`] and the frame log's totals
 /// (`crate::framelog`: "preparing", "waiting for the card", submissions).
 fn submission_us(i: usize, us: u64) {
     SUBMISSION_US[i].fetch_add(us, Ordering::Relaxed);
@@ -805,13 +805,13 @@ fn submission_us(i: usize, us: u64) {
     }
 }
 
-/// (Fox port C) [`COPY_BACK`] and the frame log's "copy-back".
+/// [`COPY_BACK`] and the frame log's "copy-back".
 fn copy_back(i: usize, n: u64) {
     COPY_BACK[i].fetch_add(n, Ordering::Relaxed);
     crate::framelog::add([crate::framelog::T::CopyBackUs, crate::framelog::T::CopyBackBytes][i], n);
 }
 
-/// (Fox port C) [`CARD_CLOCK_US`] and the frame log's card idle times.
+/// [`CARD_CLOCK_US`] and the frame log's card idle times.
 fn card_clock_us(i: usize, us: u64) {
     CARD_CLOCK_US[i].fetch_add(us, Ordering::Relaxed);
     if i == 0 {
@@ -820,7 +820,7 @@ fn card_clock_us(i: usize, us: u64) {
     crate::framelog::add([crate::framelog::T::CardIdleUs, crate::framelog::T::CardIdleBehindUs][i], us);
 }
 
-/// (Fox port C) [`PREPARING`] and the frame log's copies (time, bytes) and
+/// [`PREPARING`] and the frame log's copies (time, bytes) and
 /// texture refresh time.
 fn preparing(i: usize, n: u64) {
     PREPARING[i].fetch_add(n, Ordering::Relaxed);
@@ -832,7 +832,7 @@ fn preparing(i: usize, n: u64) {
     }
 }
 
-/// (Fox port C) A time summed over threads put right in [`PREPARING`] and the frame log.
+/// A time summed over threads put right in [`PREPARING`] and the frame log.
 fn preparing_sub(i: usize, n: u64) {
     PREPARING[i].fetch_sub(n, Ordering::Relaxed);
     crate::framelog::sub([crate::framelog::T::CopyUs, crate::framelog::T::CopyUs, crate::framelog::T::RefreshUs][i], n);
@@ -930,10 +930,10 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| {
-        // (Fox port C) The runtime's real unmappings (`hlehooks`, coder A's hle
+        // The runtime's real unmappings (`hlehooks`, coder A's hle
         // side) reach `DILIH_UNMAP_EXACT` / `DILIH_WINDOW_UNMAP`.
         crate::hlehooks::on_title_memory_unmapped(title_memory_really_unmapped);
-        // (Fox port C) The hang watch's line names what the submitting thread does.
+        // The hang watch's line names what the submitting thread does.
         crate::hangwatch::set_state(hang_state);
         match create() {
         Ok(host) => Some(host),
@@ -945,7 +945,7 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// (Fox port C) The runtime really unmapped `[at, at + len)`: host copies of
+/// The runtime really unmapped `[at, at + len)`: host copies of
 /// textures and windows under it go at the next sweep if nothing is mapped
 /// there by then (`DILIH_UNMAP_EXACT`, `DILIH_WINDOW_UNMAP`, both off by
 /// default). Records only.
@@ -954,7 +954,7 @@ fn title_memory_really_unmapped(at: usize, len: usize) {
     crate::shadow::note_window_unmapped(at as u64, len as u64);
 }
 
-/// (Fox port C) For the hang watch: what the submitting thread was doing,
+/// For the hang watch: what the submitting thread was doing,
 /// and the submissions started and finished.
 fn hang_state() -> String {
     let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
@@ -1200,10 +1200,10 @@ mod tests {
     #[cfg(feature = "diagnostics")]
     #[test]
     fn a_list_is_found_by_the_number_in_its_name() {
-        assert_eq!(super::list_number("victory host list 7"), Some(7));
-        assert_eq!(super::list_number("victory host list 158 (debug layer indirect)"), Some(158));
-        assert_eq!(super::list_number("victory host list 7x"), None);
-        assert_eq!(super::list_number("victory host list 7 x"), None);
+        assert_eq!(super::list_number("dilih host list 7"), Some(7));
+        assert_eq!(super::list_number("dilih host list 158 (debug layer indirect)"), Some(158));
+        assert_eq!(super::list_number("dilih host list 7x"), None);
+        assert_eq!(super::list_number("dilih host list 7 x"), None);
         assert_eq!(super::list_number("another list 7"), None);
         assert_eq!(super::list_number(""), None);
     }
@@ -1400,9 +1400,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// (Fox T) Depth planes used since the last draw or dispatch before the
-    /// pass that gives them their twin's contents ([`HostList::twin_use`]):
-    /// for the log, and with `DILIH_PLANE_NOW=1` the pass recorded at once
+    /// Depth planes used since the last draw or dispatch before the pass
+    /// that gives them their twin's contents ([`HostList::twin_use`]): for
+    /// the log, and with `DILIH_PLANE_NOW=1` the pass recorded at once
     /// ([`HostList::planes_now`]).
     plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
@@ -1453,12 +1453,12 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
-    /// (Fox T) With `DILIH_PASS_TIMES=1`: the stamps around its commands
+    /// With `DILIH_PASS_TIMES=1`: the stamps around its commands
     /// ([`passtimes`]).
     #[cfg(feature = "diagnostics")]
     passes: Mutex<Option<Option<passtimes::Passes>>>,
-    /// (Fox T) With `DILIH_BVH_WALK=1`: the node-test counts its dispatches
-    /// copied ([`walk`]).
+    /// With `DILIH_BVH_WALK=1`: the node-test counts its dispatches copied
+    /// ([`walk`]).
     #[cfg(feature = "diagnostics")]
     pub(crate) walks: walk::Taken,
 }
@@ -1481,10 +1481,10 @@ fn lazy_prelude() -> bool {
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
 
-/// (Fox T, diagnostics) `Host::card_before` in parts, nanoseconds: 0 what
-/// changed gathered (`card_dirty`), 1 "before" twins made, 2 the bytes taken
-/// (`send::take`), 3 the list of sends and hash passes recorded and sent, 4
-/// the compare planned and recorded; then calls, copies with changes, ranges.
+/// `Host::card_before` in parts, nanoseconds: 0 what changed gathered
+/// (`card_dirty`), 1 "before" twins made, 2 the bytes taken (`send::take`), 3
+/// the list of sends and hash passes recorded and sent, 4 the compare planned
+/// and recorded; then calls, copies with changes, ranges.
 #[cfg(feature = "diagnostics")]
 static CARD_SPLIT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
@@ -1510,9 +1510,8 @@ fn card_split_line(frames: f64) {
     );
 }
 
-/// (Fox T, diagnostics) What asks a refresh, for [`refresh_kinds_line`]:
-/// set before a call that may queue one ([`refresh_kind`]), back to "other"
-/// after each.
+/// What asks a refresh, for [`refresh_kinds_line`]: set before a call that
+/// may queue one ([`refresh_kind`]), back to "other" after each.
 #[cfg(feature = "diagnostics")]
 pub(crate) const REFRESH_KINDS: [&str; 10] = [
     "root views (CBV, SRV as descriptor)",
@@ -1537,8 +1536,7 @@ thread_local! {
 #[cfg(feature = "diagnostics")]
 static REFRESH_SUMS: [[std::sync::atomic::AtomicU64; 3]; 10] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 10];
 
-/// (Fox T, diagnostics) The refreshes asked from here on are of kind `k`
-/// ([`REFRESH_KINDS`]).
+/// The refreshes asked from here on are of kind `k` ([`REFRESH_KINDS`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn refresh_kind(k: u8) {
     REFRESH_KIND.set(k);
@@ -1583,18 +1581,18 @@ fn refresh_kinds_line(frames: f64) {
     }
 }
 
-/// (Fox T) `DILIH_PLANE_NOW=1` (default off): a depth plane whose twin a
-/// list wrote is given the twin's contents (`HostList::pass_plane`) before
-/// the draw or dispatch that next uses it, not when the list closes: such a
-/// use read the plane as it was (tiled lighting's class plane, tested
-/// depth-equal: about 0.84 uses a frame in run-231).
+/// `DILIH_PLANE_NOW=1` (default off): a depth plane whose twin a list wrote
+/// is given the twin's contents (`HostList::pass_plane`) before the draw or
+/// dispatch that next uses it, not when the list closes: such a use read
+/// the plane as it was (tiled lighting's class plane, tested depth-equal:
+/// about 0.84 uses a frame in run-231).
 pub(crate) fn plane_now() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_PLANE_NOW").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T) Depth planes used before their pass, and those given their twin
-/// at once (`DILIH_PLANE_NOW`).
+/// Depth planes used before their pass, and those given their twin at once
+/// (`DILIH_PLANE_NOW`).
 pub(crate) static PLANE_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A marker's text and the host range its command reads (diagnostics).
@@ -1735,7 +1733,7 @@ pub(crate) fn compile(
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
-            windows::core::s!("victory"),
+            windows::core::s!("dilih"),
             None,
             None,
             entry,
@@ -2078,11 +2076,11 @@ static LIST_NOTES: Mutex<
     >,
 > = Mutex::new(std::collections::BTreeMap::new());
 
-/// The number in the name of a list of ours ("victory host list 7", which the
+/// The number in the name of a list of ours ("dilih host list 7", which the
 /// debug layer ends with a note of its own in brackets).
 #[cfg(feature = "diagnostics")]
 fn list_number(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix("victory host list ")?;
+    let rest = name.strip_prefix("dilih host list ")?;
     let digits = rest.split(' ').next()?;
     (rest.len() == digits.len() || rest[digits.len()..].starts_with(" (")).then(|| digits.parse().ok()).flatten()
 }
@@ -2120,7 +2118,7 @@ fn timing() -> bool {
 /// allocations a page fault hit (only with device-removed data on), or for
 /// the frame recorder (`DILIH_RECORD`).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    // (Fox F) The name of a buffer the holders' meter maps ([`crate::holders`]).
+    // The name of a buffer the holders' meter maps ([`crate::holders`]).
     if crate::holders::noted(object.as_raw() as usize) {
         let text = text();
         crate::holders::named(object.as_raw() as usize, &text);
@@ -2667,8 +2665,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// (`DILIH_HW_RT`, from Darner) Objects kept alive until the list is reset (scratch leases,
-    /// read-backs of compacted sizes).
+    /// Objects kept alive until the list is reset (scratch leases, read-backs of compacted
+    /// sizes).
     held: Vec<Box<dyn Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -2684,8 +2682,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
-    /// (fxceless 19a45d1) The last card-written source copied into each
-    /// aliased host texture in this list (`crate::texture::alias`).
+    /// The last card-written source copied into each aliased host
+    /// texture in this list (`crate::texture::alias`).
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -2708,9 +2706,6 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
-    /// From Neptune/our fps fork (`DILIH_TILED`): title ranges (address, bytes) of the
-    /// tiled image the list's commands use: what the image brings up to date at submission
-    /// (`crate::tiled`).
     tiled: Vec<(usize, usize)>,
 }
 
@@ -3070,12 +3065,10 @@ struct Sent {
 /// exact landings, its fetches on a copy queue of their own and the sends taken at preparing
 /// (`relay_exact`, `relay_copy`, `send::own`); without any of those the switch does nothing.
 ///
-/// Ported from UranusT (GPL-3.0), which took it from foxhound 662ed95, a port of
-/// Biskwit/VIctory-reloaded d5bd9d8 ("perf(host): prepare a submission while one is sent",
-/// GPL-3.0-or-later). One thread did both, 45 of a 47 ms frame there, some 7 ms of it after the
-/// submission was prepared (the list that sends to copies in the card's memory and the compare,
-/// the slots that wait for textures, the lists' sending); nothing of the next submission's
-/// preparing needs those.
+/// One thread did both, 45 of a 47 ms frame there, some 7 ms of it after the submission was
+/// prepared (the list that sends to copies in the card's memory and the compare, the slots that
+/// wait for textures, the lists' sending); nothing of the next submission's preparing needs
+/// those.
 ///
 /// The line's thread prepares as before, takes what goes up to copies in the card's memory
 /// (`card_take`) and puts the placed copies' bytes into their references. Then it publishes the
@@ -3089,12 +3082,9 @@ struct Sent {
 /// Whether the descriptor slots a published submission's steps on the card fill
 /// ([`card_steps::Slots`]) are written by [`sender`], not by the line's thread
 /// (`DILIH_OFF_LINE=1`, and only with [`split_send`]; unset: written on the line's thread, as
-/// before). After UranusT's `URANUST_OFF_LINE` (from Biskwit/VIctory-reloaded 821867c,
-/// GPL-3.0): there the line's thread was 37 of a 39 ms frame, 1.9 ms of it these slots (11,000
-/// a frame), while the sender was idle 30 ms; frames came out about 1.7 ms shorter. The sender
-/// writes them after the submission's heaps' records and before its lists go; a slot two
-/// submissions fill is written in their order: both by the sender, or the later one by the
-/// line's thread once every published one was sent ([`wait_sent`]).
+/// before). The sender writes them after the submission's heaps' records and before its lists
+/// go; a slot two submissions fill is written in their order: both by the sender, or the later
+/// one by the line's thread once every published one was sent ([`wait_sent`]).
 fn off_line() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_OFF_LINE").is_ok_and(|v| v.trim() == "1")) && split_send()
@@ -3157,7 +3147,7 @@ static EVER_PUBLISHED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 fn publish(handoff: Box<Handoff>) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("victory-send".into()).spawn(sender) {
+        if let Err(e) = std::thread::Builder::new().name("dilih-send".into()).spawn(sender) {
             fail(format_args!("no thread to send prepared submissions (DILIH_SUBMIT_SPLIT): {e}"));
         }
         tracing::info!("submissions are sent by a thread of their own, the next one prepared meanwhile (DILIH_SUBMIT_SPLIT)");
@@ -3207,7 +3197,7 @@ fn sender() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     // SAFETY: this thread's own priority.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    crate::cores::keep_helper_on_fast_cores("victory-send");
+    crate::cores::keep_helper_on_fast_cores("dilih-send");
     let Some(host) = host() else {
         return;
     };
@@ -3728,16 +3718,11 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         }
     }
     if late_exact() {
-        // The title's bytes are put in beside the flights' writes; a
-        // settle is still due where that could not be done. At most this
-        // many changed runs go up to copies in the card's memory, each a
-        // copy of its own there. With [`card_steps`] the pages of the
-        // title's ring of constants come here too, which were waited for
-        // before: hundreds of short runs each, at about 1.5 us a run.
-        // From Neptune/our fps fork: `DILIH_UNDER_WRITES_RUNS=<n>` (or our build's
-        // `DILIH_MERGE_RUNS`, clamped 1-65,536; Neptune's name wins) raises the cap (unset:
-        // as before). Neptune's first scene changes 26,000-33,000 such runs a frame, and the
-        // submitting thread stood 64-73 ms a frame in the settles the cap made.
+        // The title's bytes are put in beside the flights' writes; a settle is still due
+        // where that could not be done. At most this many changed runs go up to copies in
+        // the card's memory, each a copy of its own there. With [`card_steps`] the pages of
+        // the title's ring of constants come here too, which were waited for before:
+        // hundreds of short runs each, at about 1.5 us a run.
         static RUNS: OnceLock<Option<usize>> = OnceLock::new();
         let asked = *RUNS.get_or_init(|| {
             let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -3755,17 +3740,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 /// host as one (`DILIH_JOIN_PARTS=<n>`; off by default, 1; `DILIH_JOIN_LISTS`,
 /// 48).
 ///
-/// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
-/// this): the title's lists wait for memory values, which cuts a frame into
-/// some 29 parts, each prepared on its own: the write watch asked, the heaps'
-/// records, the title's bytes under the flights' writes, a list that sends
-/// what changed and one that compares. (Run submit-1, the dorm, 12 of 28 parts
-/// joined, eight at most: the thread works 51.4 ms a frame instead of 54.8, the
-/// frame is 0.6 to 3 ms shorter.) What differs here: the parts are taken
-/// off one queue's entries of the line (`crate::queue`), still go to the queue
-/// in calls of their own, and everything they refresh is brought up to date in
-/// front of the first ([`refresh_front`], without which a later part's title
-/// bytes under an earlier part's declared writes would go missing).
+/// (Run submit-1, the dorm, 12 of 28 parts joined, eight at most: the thread
+/// works 51.4 ms a frame instead of 54.8, the frame is 0.6 to 3 ms shorter.)
+/// What differs here: the parts are taken off one queue's entries of the line
+/// (`crate::queue`), still go to the queue in calls of their own, and
+/// everything they refresh is brought up to date in front of the first
+/// ([`refresh_front`], without which a later part's title bytes under an
+/// earlier part's declared writes would go missing).
 pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
@@ -4188,7 +4169,7 @@ struct RelayBack {
 }
 
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
-    crate::tiled::hand_back(); // From Neptune/our fps fork (DILIH_TILED)
+    crate::tiled::hand_back();
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
@@ -4508,8 +4489,6 @@ fn declare_once() -> bool {
     *ON.get_or_init(|| std::env::var("DILIH_DECLARE_ONCE").map_or(true, |v| v != "0"))
 }
 
-/// From Neptune/our fps fork (`DILIH_TILED`): the ranges of the tiled image the lists use,
-/// as (start, end), sorted and joined.
 fn tiled_uses(runs: &[&HostList]) -> Vec<(usize, usize)> {
     let mut all: Vec<(usize, usize)> = Vec::new();
     for list in runs {
@@ -4520,8 +4499,6 @@ fn tiled_uses(runs: &[&HostList]) -> Vec<(usize, usize)> {
     out
 }
 
-/// From Neptune/our fps fork (`DILIH_TILED`): the ranges (address, bytes) the lists'
-/// shaders may write in the tiled image, as declared, and through views they pick.
 fn tiled_writes(declared: &[Declared], picked: &crate::picked::Ranges) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = Vec::new();
     for (_, ranges) in declared.iter().filter(|(s, _)| s.tiled()) {
@@ -4617,7 +4594,7 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
-    crate::tiled::hand_back(); // From Neptune/our fps fork (DILIH_TILED)
+    crate::tiled::hand_back();
     if crate::shadow::wide_back() {
         // Every range first (the pieces that differ, found on several
         // threads), then the merges, in order, as below.
@@ -4814,7 +4791,7 @@ impl Host {
             if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-                name(&list, || format!("victory host list {number}"));
+                name(&list, || format!("dilih host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
                     all.retain(|_, l| l.0.strong_count() > 0);
@@ -4878,7 +4855,7 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
+            if let Err(e) = std::thread::Builder::new().name("dilih-card-clock".into()).spawn(move || card_clock_watch(clock)) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
         });
@@ -4998,18 +4975,18 @@ impl Host {
         self.card_record(take, order, flown)
     }
 
-    /// [`Host::card_before`]'s first half (after UranusT, from foxhound 662ed95, GPL-3.0): what
-    /// changed on the copies' CPU sides is taken, numbered with `order` (the order of the queue,
-    /// which the caller holds), with its bytes as they are now ([`send`]); copies declared for
-    /// the first time get the buffers of their hashes. With `DILIH_SUBMIT_SPLIT` this half
-    /// stays on the thread that prepares, before the next submission's refreshes write the CPU
-    /// sides, and [`Host::card_record`] is the sender's.
+    /// [`Host::card_before`]'s first half: what changed on the copies' CPU sides is taken,
+    /// numbered with `order` (the order of the queue, which the caller holds), with its bytes as
+    /// they are now ([`send`]); copies declared for the first time get the buffers of their
+    /// hashes. With `DILIH_SUBMIT_SPLIT` this half stays on the thread that prepares, before the
+    /// next submission's refreshes write the CPU sides, and [`Host::card_record`] is the
+    /// sender's.
     fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
         }
-        // (Fox T, diagnostics) Where the time goes ([`card_split_line`]).
+        // Where the time goes ([`card_split_line`]).
         #[cfg(feature = "diagnostics")]
         let mut was = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6116,7 +6093,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
                 from = to;
             }
-            crate::tiled::after_execute(&self.queue); // From Neptune/our fps fork (DILIH_TILED)
+            crate::tiled::after_execute(&self.queue);
             self.queue.Signal(&self.fence, h.fence)
         };
         awake::sent(&self.device);
@@ -6693,9 +6670,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // From Neptune/our fps fork (`DILIH_TILED`): the image brought up to date (the queue
-        // waits for it on the card), and the compare of what the lists' shaders write in it
-        // around them. (The first run's group keeps the list in front: `firsts[0]` stays.)
+        // (The first run's group keeps the list in front: `firsts[0]` stays.)
         if crate::tiled::on()
             && let Some((pre, check)) =
                 crate::tiled::before_execute(&self.queue, (&self.fence, *submitted), &tiled_uses(runs), &tiled_writes(&declared, &picked))
@@ -6780,7 +6755,7 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
-                crate::tiled::after_execute(&self.queue); // From Neptune/our fps fork (DILIH_TILED)
+                crate::tiled::after_execute(&self.queue);
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
@@ -6835,7 +6810,7 @@ impl Host {
             unsafe {
                 self.queue.ExecuteCommandLists(group);
                 if i + 1 == groups.len() {
-                    crate::tiled::after_execute(&self.queue); // From Neptune/our fps fork (DILIH_TILED)
+                    crate::tiled::after_execute(&self.queue);
                 }
                 self.card_sent();
                 let waited = self
@@ -7477,8 +7452,7 @@ impl HostList {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
     }
 
-    /// (Fox T, `DILIH_BIND_SAME=verify`) How many deferred steps the list
-    /// has queued.
+    /// How many deferred steps the list has queued.
     pub(crate) fn deferred_steps(&self) -> usize {
         self.deferred().copies.len()
     }
@@ -7624,8 +7598,8 @@ impl HostList {
         if copy && !colour && twin.plane.is_some() {
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
             self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
-            // (Fox T, `DILIH_PLANE_NOW`) The pass is recorded before the
-            // draw that uses the plane (`crate::draw`), not when the list closes.
+            // The pass is recorded before the draw that uses the plane
+            // (`crate::draw`), not when the list closes.
             if !plane_now() {
                 u.late = true;
             }
@@ -7643,15 +7617,15 @@ impl HostList {
         true
     }
 
-    /// (Fox T) The depth planes used before their pass since the last call.
+    /// The depth planes used before their pass since the last call.
     pub(crate) fn take_plane_late(&self) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
         let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
         if late.is_empty() { Vec::new() } else { std::mem::take(&mut *late) }
     }
 
-    /// (Fox T, `DILIH_PLANE_NOW=1`) Records now the pass that draws each
-    /// plane's twin into the plane (`pass_plane`), which before ran when the
-    /// list closed: the caller sets the title's state on the list again
+    /// Records now the pass that draws each plane's twin into the plane
+    /// (`pass_plane`), which before ran when the list closed: the caller
+    /// sets the title's state on the list again
     /// (`crate::draw::State::replay`) and binds anew before its draw.
     pub(crate) fn planes_now(&self, late: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)]) {
         for (depth, twin) in late {
@@ -7873,9 +7847,9 @@ impl HostList {
         list.cast().ok()
     }
 
-    /// (Fox T, diagnostics) A title command of `kind` named `name` (or the
-    /// layer's clamp) is about to be recorded: its stamp before
-    /// (`DILIH_PASS_TIMES=1`; nothing without).
+    /// A title command of `kind` named `name` (or the layer's clamp) is
+    /// about to be recorded: its stamp before (`DILIH_PASS_TIMES=1`;
+    /// nothing without).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn pass_begin(&self, kind: passtimes::Kind, name: impl FnOnce() -> std::sync::Arc<str>) {
         if passtimes::on() {
@@ -7883,8 +7857,8 @@ impl HostList {
         }
     }
 
-    /// (Fox T, diagnostics) The command of [`HostList::pass_begin`] is
-    /// recorded: its stamp after.
+    /// The command of [`HostList::pass_begin`] is recorded: its stamp
+    /// after.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn pass_end(&self) {
         if passtimes::on() {
@@ -8090,7 +8064,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        // Local (`DILIH_GPU_BACK_MAX_KB=n`, from the victory-fps build; unset: every range, as
+        // Local (`DILIH_GPU_BACK_MAX_KB=n`, unset: every range, as
         // before): a range over n KiB is not copied back and nothing waits for it; 0 copies
         // none. What shaders write there stays on the card.
         static MOST: OnceLock<Option<usize>> = OnceLock::new();
@@ -8416,14 +8390,14 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
-    /// Keeps `object` alive until the list is reset.
-    /// (`DILIH_HW_RT`, from Darner) Keeps `object` alive until the list is reset.
+    /// Keeps `object` alive until the list is reset. Keeps `object` alive until
+    /// the list is reset.
     pub(crate) fn hold(&self, object: Box<dyn Send>) {
         self.deferred().held.push(object);
     }
 
-    /// (`DILIH_HW_RT`, from Darner) Runs `work` when the list is submitted (a step over no title
-    /// memory, so it waits for nothing).
+    /// Runs `work` when the list is submitted (a step over no title memory, so it waits for
+    /// nothing).
     pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
     }
@@ -8466,9 +8440,6 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
-    /// From Neptune/our fps fork (`DILIH_TILED`): the list's commands use `[address,
-    /// address + len)` of the tiled image (`crate::tiled::before_execute` brings it up to
-    /// date).
     pub(crate) fn defer_tiled_use(&self, address: usize, len: usize) {
         let mut deferred = self.deferred();
         if deferred.tiled.last() != Some(&(address, len)) {
@@ -8476,9 +8447,8 @@ impl HostList {
         }
     }
 
-    /// (fxceless 19a45d1) Whether `source` is not the last card-written
-    /// texture copied into the aliased host texture `view` in this list (and
-    /// notes it as that now).
+    /// Whether `source` is not the last card-written texture copied into the
+    /// aliased host texture `view` in this list (and notes it as that now).
     pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
         let view = view.as_raw() as usize;
         let source = source.as_raw() as usize;
@@ -8535,11 +8505,10 @@ impl HostList {
         Some(source)
     }
 
-    /// (`DILIH_PRELUDE_RECHECK`, ported from HotScarlett v0.2.0, after
-    /// VIctory-NVIDIA 3f6ba01, GPL-3.0-or-later) A slot of 8 bytes in upload
-    /// memory this list owns until it is reset, set to 0: the buffer, the
-    /// slot's offset in it and its host address. The texture uploads it
-    /// records are predicated on it (skipped when it is not 0).
+    /// A slot of 8 bytes in upload memory this list owns until it is reset,
+    /// set to 0: the buffer, the slot's offset in it and its host address.
+    /// The texture uploads it records are predicated on it (skipped when it
+    /// is not 0).
     pub(crate) fn upload_predicate(&self) -> Option<(ID3D12Resource, u64, usize)> {
         const SLOTS: u32 = 512;
         let mut deferred = self.deferred();
@@ -8881,7 +8850,7 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
-    crate::watch::ported_line(frames); // From Neptune/our fps fork (DILIH_ASK_QUIET, DILIH_VIEW_KNOWN)
+    crate::watch::ported_line(frames);
 }
 
 /// Whether the heap pass beside a list's recording is waited for at its
@@ -9106,11 +9075,10 @@ fn ask_kept_early() -> bool {
 #[cfg(feature = "diagnostics")]
 pub(crate) static KEPT_EARLY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (Fox port C2, from victory-dev P6; `DILIH_PREPARE_WIDE=1`, default off =
-/// cool_fox) Fox already gathers fills and refreshes and runs them on the wide
-/// workers (run-103: 6,793 of 7,593 refreshes a frame wide; copies and fills
-/// 1.8 ms a frame); ours went wide earlier: fills from 32 (fox 96) and a
-/// flush's refreshes from 2 copies (fox 4). Only those two thresholds.
+/// The base already gathers fills and refreshes and runs them on the wide workers
+/// (run-103: 6,793 of 7,593 refreshes a frame wide; copies and fills 1.8 ms a
+/// frame); ours went wide earlier: fills from 32 (before: 96) and a flush's
+/// refreshes from 2 copies (before: 4). Only those two thresholds.
 fn prepare_wide() -> bool {
     // (`DILIH_AB` naming it: on and off, in turn.)
     #[cfg(feature = "diagnostics")]
@@ -9121,22 +9089,20 @@ fn prepare_wide() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_PREPARE_WIDE").is_some_and(|v| v == "1"))
 }
 
-/// (Fox port C2, from victory-dev / upstream VIctory 6d021fe;
-/// `DILIH_REFRESH_ONCE=1`, default off = cool_fox) A copy's range brought up
-/// to date in a submission is not asked again in it until a step of ours
-/// writes title memory there. Fox has the skip (`Batch::ahead`, from
-/// `DILIH_REFRESH_AHEAD` / `_FRONT`) but clears it at every title copy (4,700
-/// a frame in run-103) and fills it only ahead of the steps: there 19,922
-/// refresh steps a frame (22 GB of ranges) became 7,593 refreshes in 64
-/// flushes, 6,480 of them finding nothing new, and 461 write-watch askings
-/// (8.3 ms, 8.5 GB checked, 8.4 GB unchanged). With this: a title copy trims
-/// only the ranges it overlaps (the larger side stays), and what a flush
-/// brought up to date joins the skip. What the title's other threads write
-/// meanwhile is taken by the next submission (as `watch::once` has it).
-/// Counted in copystat's "refreshes ..., N skipped M MB".
-/// `=verify` (diagnostics builds): every skip is decided, the refresh done
-/// all the same, and a refresh that took bytes is counted ("refreshes the
-/// skip would have missed": must read 0 for `=1` to be adopted).
+/// A copy's range brought up to date in a submission is not asked again in it
+/// until a step of ours writes title memory there. The base has the skip
+/// (`Batch::ahead`, from `DILIH_REFRESH_AHEAD` / `_FRONT`) but clears it at
+/// every title copy (4,700 a frame in run-103) and fills it only ahead of the
+/// steps: there 19,922 refresh steps a frame (22 GB of ranges) became 7,593
+/// refreshes in 64 flushes, 6,480 of them finding nothing new, and 461
+/// write-watch askings (8.3 ms, 8.5 GB checked, 8.4 GB unchanged). With this:
+/// a title copy trims only the ranges it overlaps (the larger side stays),
+/// and what a flush brought up to date joins the skip. What the title's other
+/// threads write meanwhile is taken by the next submission (as `watch::once`
+/// has it). Counted in copystat's "refreshes..., N skipped M MB". `=verify`
+/// (diagnostics builds): every skip is decided, the refresh done all the
+/// same, and a refresh that took bytes is counted ("refreshes the skip would
+/// have missed": must read 0 for `=1` to be adopted).
 fn refresh_once() -> Once {
     static ON: OnceLock<Once> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DILIH_REFRESH_ONCE").as_deref().map(str::trim) {
@@ -9590,7 +9556,7 @@ impl Batch {
     /// [`Batch::title_written`] for a write of ours into `[at, at + len)`.
     /// (`DILIH_REFRESH_ONCE=1`) Of a copy brought up to date in this
     /// submission that holds some of those bytes, the larger part beside them
-    /// stays so (fox: every copy is asked again after every title copy).
+    /// stays so (before: every copy is asked again after every title copy).
     fn title_written_at(&mut self, at: usize, len: usize) {
         self.narrow_verify();
         match narrow_writes() {
@@ -9600,7 +9566,7 @@ impl Batch {
                     self.narrow_keep(at, len);
                 }
                 self.flush();
-                // Fox's skip goes whole, as before.
+                // The skip goes whole, as before.
                 self.ahead.clear();
                 self.ahead_runs.clear();
                 self.textures.clear();
@@ -10720,12 +10686,12 @@ fn outside_per_frame(seen: &mut (u32, [u64; 9]), now: (u32, [u64; 9]), frames: f
     out
 }
 
-/// (C3, from another-victory-fork f36a0fc) `DILIH_METER_THREAD=1`, default
-/// off: the frame meter's lines of every 5 s (sorting, system calls, some
-/// forty lines: about 30 ms on the presenting thread once every 5 s) are made
-/// by a thread of ours ("dilih-meter"), in order; their counters are read a
-/// moment later than the frames they are divided by (only logged). Unset or
-/// `0`: on the presenting thread, as before.
+/// `DILIH_METER_THREAD=1`, default off: the frame meter's lines of every 5 s
+/// (sorting, system calls, some forty lines: about 30 ms on the presenting
+/// thread once every 5 s) are made by a thread of ours ("dilih-meter"), in
+/// order; their counters are read a moment later than the frames they are
+/// divided by (only logged). Unset or `0`: on the presenting thread, as
+/// before.
 fn meter_lines(lines: impl FnOnce() + Send + 'static) {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("DILIH_METER_THREAD").is_ok_and(|v| v.trim() == "1"));
@@ -10971,12 +10937,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            // (`DILIH_HW_RT`, from Darner) "ray queries: lifted ..." and "hardware RT: BLAS live ...".
+            // "ray queries: lifted..." and "hardware RT: BLAS live...".
             #[cfg(windows)]
             crate::hwrt::report_line(frames);
             #[cfg(feature = "diagnostics")]
             let copy_stats_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
-            // (C3, `DILIH_METER_THREAD`, from another-victory-fork f36a0fc)
             // The lines of every 5 s: made by a thread of ours when on.
             let lines = move || {
             tracing::info!(
@@ -11006,7 +10971,7 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
-                // (Fox port C) What held the pass back or made it upload in part.
+                // What held the pass back or made it upload in part.
                 let [checked, more, whole] =
                     [0, 1, 2].map(|i| crate::texture::MAPPED_CHECKED[i].load(Ordering::Relaxed));
                 let [critical, soft] = [0, 1].map(|i| crate::residency::CAPPED[i].load(Ordering::Relaxed));
@@ -11019,7 +10984,7 @@ impl Meter {
                     u8::from(std::env::var_os("DILIH_MAPPED_CHECK").is_some_and(|v| v == "1"))
                 );
                 tracing::info!(
-                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view from title memory (fxceless 19a45d1; skipped before); {} pipelines made again for the render target formats bound at their draw (DILIH_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's minimum level (ResourceMinLODClamp)",
+                    "since the start: {} copies of a card-written texture into its aliased view after the list had uploaded that view from title memory (skipped before); {} pipelines made again for the render target formats bound at their draw (DILIH_TARGET_VARIANTS=0: off); {} views moved to their first level with memory kept the title's minimum level (ResourceMinLODClamp)",
                     crate::texture::ALIAS_AFTER_UPLOAD.load(Ordering::Relaxed),
                     crate::pipeline::variants_made(),
                     crate::tiles::KEPT_MIN_LOD.load(Ordering::Relaxed)
@@ -11203,7 +11168,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        // (Fox port A) Our scripts' caption: "DILIH |<game> | F FPS | M ms
+        // Our scripts' caption: "DILIH |<game> | F FPS | M ms
         // | D draws" (fields split at '|'; run-auto/input-check/run-compare).
         let _ = ms;
         crate::shell::note_draws(draws);
@@ -11229,7 +11194,7 @@ impl Meter {
         *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
         SETTER.call_once(|| {
             let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
+                .name("dilih-caption".into())
                 .spawn(|| {
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -11553,7 +11518,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            // (Fox port A) `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
+            // `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
             let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| p.swap_chain.Present(0, DXGI_PRESENT(flags)));
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
@@ -11570,7 +11535,7 @@ impl Host {
     }
 
     /// Lets the swap chain and what presents with it go, once everything
-    /// sent has run (`victory upscaler-check`: before Streamline is shut
+    /// sent has run (`dilih upscaler-check`: before Streamline is shut
     /// down; nothing presents afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
@@ -11587,7 +11552,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
-        // (Fox port A) The game's logos as the window's icons, on a thread of
+        // The game's logos as the window's icons, on a thread of
         // their own (nothing waits for them; a failure leaves the window's own).
         crate::shell::set_icons(hwnd);
         self.log_video_memory("right before the swap chain is made");
@@ -11611,7 +11576,7 @@ impl Host {
             // Generation does not run): FidelityFX's frame interpolation swap chain.
             let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
             if fsr.is_some() {
-                // Alt+Enter would take FidelityFX's swap chain to exclusive full screen (VIctory-NVIDIA a30a8eca).
+                // Alt+Enter would take FidelityFX's swap chain to exclusive full screen.
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
             // With DLSS Frame Generation, through Streamline's factory proxy
@@ -12122,7 +12087,7 @@ pub(crate) fn transition(
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("victory-window".into())
+        .name("dilih-window".into())
         .spawn(move || {
             let made = make_window(width, height);
             let ok = made.is_ok();
@@ -12149,7 +12114,7 @@ extern "system" fn window_proc(
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    const CLASS: PCWSTR = w!("VIctory");
+    const CLASS: PCWSTR = w!("DILIH");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -12172,7 +12137,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("DILIH"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

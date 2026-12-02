@@ -1,5 +1,3 @@
-//! (DILIH: ported from Darner e3f4df2 `darner-gpu/src/hwrt.rs`, GPL-3.0, behind `DILIH_HW_RT`.)
-//!
 //! Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via
 //! `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery`
 //! execution on the host GPU's RT cores).
@@ -11,10 +9,7 @@
 //! the GPU with a tiny compute shader, and hands host TLAS GPU VAs to lifted
 //! `RayQuery` trace shaders.
 //!
-//! Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0 + 5f55bca8 (hwrt branch
-//! 7fdb87fa); original by dakisback2/VIctory-Nvidia-Linux ecc49d5b and 72f8316a
-//! (GPL-3.0). Adapted to this tree: its descriptor views, residency books and
-//! counters.
+//! Adapted to this tree: its descriptor views, residency books and counters.
 //!
 //! What the card is given is made safe at each build (#3706, a device removal
 //! after minutes with no command of the title's among those it stopped):
@@ -22,14 +17,13 @@
 //!   `VertexCount` becomes `0,0,0` (`clamp_ib`), at every build and refit,
 //!   whatever the CPU could read of the title's buffer, and a geometry that
 //!   cannot be given keeps its place as an inactive one, so `GeometryIndex`
-//!   stays the title's (idea from mrvdkpro/VIctory-NativeRT);
+//!   stays the title's;
 //! - positions that are not finite or farther than 1e10 become NaN, which DXR
 //!   takes for an inactive triangle (`copy_vb`, and [`sane_position`] for the
-//!   vertices decoded here) (idea from mrvdkpro/VIctory-NativeRT);
+//!   vertices decoded here);
 //! - every build has scratch and instance memory of its own, used again only
 //!   once the list that used it has run its last time ([`LeasePool`]), and a
 //!   TLAS keeps the BLASes it may name until it is built again or let go
-//!   (idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455)).
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`dilih-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -665,7 +659,7 @@ const NAN_BITS: u32 = 0x7FC0_0000;
 /// A vertex position as the builds are given it: with a component not finite
 /// or farther than 1e10, NaN (an inactive triangle, which a build must take;
 /// infinities and huge values it need not). The rule of `copy_vb`, for the
-/// vertices decoded on the CPU. (Idea from mrvdkpro/VIctory-NativeRT.)
+/// vertices decoded on the CPU.
 fn sane_position(p: [f32; 3]) -> [f32; 3] {
     if p.iter().any(|c| c.to_bits() & 0x7FFF_FFFF > FAR_BITS) {
         [f32::from_bits(NAN_BITS); 3]
@@ -677,7 +671,7 @@ fn sane_position(p: [f32; 3]) -> [f32; 3] {
 /// A triangle's indices as the builds are given them: one naming a vertex at
 /// or past `vertex_count` becomes `0,0,0` (degenerate: it keeps its place, so
 /// `PrimitiveIndex` stays the title's). The rule of `clamp_ib`, for the
-/// indices decoded on the CPU. (Idea from mrvdkpro/VIctory-NativeRT.)
+/// indices decoded on the CPU.
 fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
     if t.iter().any(|&i| i >= vertex_count) { [0; 3] } else { t }
 }
@@ -754,8 +748,7 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// taken is the taker's alone until it is given back, which happens when the
 /// list that used it is reset after its last execution ([`HostList::hold`]):
 /// two lists, or two executions in flight, never share one. Before, one
-/// scratch buffer and one instance buffer served every list. (Idea from
-/// akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox #455).)
+/// scratch buffer and one instance buffer served every list.
 struct LeasePool<T> {
     free: Vec<(u64, T)>,
     free_bytes: u64,
@@ -817,8 +810,7 @@ impl Drop for Lease {
 /// The BLAS buffers a TLAS may name (those of the remap table it was built
 /// from): kept with it until it is built again or let go, then retired, so
 /// that a BLAS built anew elsewhere or evicted is never freed under a TLAS
-/// still used. (Idea from akimfomin/VIctory-NVIDIA-Lab issue #8 (TuxBox
-/// #455).)
+/// still used.
 #[derive(Default)]
 struct BlasRefs {
     #[allow(dead_code)]
@@ -849,8 +841,7 @@ unsafe impl Sync for BlasRefs {}
 // request (through the per-frame budget, its instances masked meanwhile).
 // Which BLASes the instances name is known only on the card: the remap marks
 // the table slots it finds ([`REMAP_HLSL`], `g_used`), copied back and read
-// once the list is reset after its last execution ([`Feedback`]). (Point of
-// akimfomin on #3706: never free under a TLAS still in flight.)
+// once the list is reset after its last execution ([`Feedback`]).
 
 /// The BLAS budget: this share (percent) of the card's local budget (DXGI)...
 const BLAS_BUDGET_SHARE: u64 = 10;
@@ -4701,14 +4692,12 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 }
 
 
-/// (DILIH) Darner's `dxr::note_answer` logs each distinct size answer once; here a trace line.
 #[allow(dead_code)] // (called from diagnostics-only paths)
 fn note_answer(builder: &'static str, what: &'static str, key: Option<u64>, sizes: [u64; 3]) {
     tracing::trace!(builder, what, ?key, ?sizes, "hardware RT: size answer");
 }
 
-/// (DILIH) A short label for a program container in the log (Darner's `emit::program_key`): its
-/// FNV-1a hash.
+/// (DILIH) A short label for a program container in the log: its FNV-1a hash.
 fn program_key(container: &[u8]) -> u32 {
     container.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }

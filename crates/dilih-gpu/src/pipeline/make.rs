@@ -12,14 +12,12 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
-//! screen (no vertex input, no depth) have workers and a longer budget of
-//! their own ([`screen_budget`]): the title fills its lighting tables with
-//! such draws once, at the world's first frame, and behind a world's worth of
-//! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! The default budget is half a second per title frame. A pass the title runs
+//! only once and whose pipeline takes longer is lost. Passes over the screen
+//! (no vertex input, no depth) have workers and a longer budget of their own
+//! ([`screen_budget`]): the title fills its lighting tables with such draws
+//! once, at the world's first frame, and behind a world's worth of pipelines
+//! they were dropped; that run had no lamps and no diffuse light to its end.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -50,11 +48,11 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
-    /// (Fox P) Which of the programs left out by name ([`FAMILIES`]) it is
+    /// Which of the programs left out by name ([`FAMILIES`]) it is
     /// one of, made or not: for the per-frame counters.
     #[cfg(feature = "diagnostics")]
     pub(crate) family: Option<usize>,
-    /// (Fox P, diagnostics) When it was first queued, its draws and
+    /// (diagnostics) When it was first queued, its draws and
     /// dispatches dropped since the last report, and whether the report
     /// already follows it ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -63,13 +61,13 @@ pub(crate) struct Pending {
     drops: AtomicU64,
     #[cfg(feature = "diagnostics")]
     followed: AtomicBool,
-    /// (fxceless a35c557) The formats its state declares for what a draw draws into
-    /// (zeros without a graphics state), and the same shaders and state for other formats
-    /// bound at a draw ([`for_formats`]): a chain, one link per set of formats met.
+    /// The formats its state declares for what a draw draws into (zeros without a
+    /// graphics state), and the same shaders and state for other formats bound at a draw
+    /// ([`for_formats`]): a chain, one link per set of formats met.
     pub(crate) formats: TargetFormats,
     variant: OnceLock<Arc<Pending>>,
-    /// (Fox T, diagnostics) Its programs' names for the pass times
-    /// (`DILIH_PASS_TIMES`), made on first use ([`Pending::label`]).
+    /// Its programs' names for the pass times (`DILIH_PASS_TIMES`),
+    /// made on first use ([`Pending::label`]).
     #[cfg(feature = "diagnostics")]
     label: OnceLock<Arc<str>>,
 }
@@ -80,13 +78,13 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
         .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
 }
 
-/// (Fox P) The programs [`left_out`] leaves out by name, the only such list in
+/// The programs [`left_out`] leaves out by name, the only such list in
 /// this tree: one per material (`billboard_nobump:CS_RaytracingResolve_*`,
 /// `cloth_default:...`; ~1,000) that shades the hits of the title's rays, and
 /// the screen probes' program that activates their rays.
 pub(crate) const FAMILIES: [&str; 2] = ["CS_RaytracingResolve", "CS_ScreenProbes_ActivateRays"];
 
-/// (Fox P, diagnostics) Per family: dispatches run, dropped; indirect ones
+/// (diagnostics) Per family: dispatches run, dropped; indirect ones
 /// run, dropped; since the last report.
 #[cfg(feature = "diagnostics")]
 pub(crate) static FAMILY_RUNS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
@@ -113,9 +111,6 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        // (RT v2, `DILIH_HW_RT`/`DILIH_RT_V2`, as Darner: hardware ray tracing has real
-        // structures too, so the hit shading runs; it had been left out and the bounced light
-        // was black.)
         let builder = std::env::var_os("DILIH_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::requested();
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
         // clogging the cold compiler queue; skip unless DILIH_RT_RESOLVE=1.
@@ -139,7 +134,7 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
         if builder {
             return std::env::var_os("DILIH_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
-        // (Fox T) `DILIH_PROBE_RAYS=1`: made, against empty structures.
+        // `DILIH_PROBE_RAYS=1`: made, against empty structures.
         if dilih_shader::emit::probe_rays() {
             return false;
         }
@@ -215,10 +210,10 @@ impl Pending {
         }
     }
 
-    /// (Fox T, diagnostics) What the pass times call it: each stage's
-    /// program name as its container carries it (`group:CS_Name_hash`), or
-    /// the stage and hash where it carries none; `builder` puts
-    /// `bvh-builder` in front (the console's structure builder's stages).
+    /// What the pass times call it: each stage's program name as its
+    /// container carries it (`group:CS_Name_hash`), or the stage and hash
+    /// where it carries none; `builder` puts `bvh-builder` in front (the
+    /// console's structure builder's stages).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn label(&self, builder: bool) -> Arc<str> {
         self.label
@@ -243,7 +238,7 @@ impl Pending {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            // (Fox P) A creation that fails is final: `made` holds `None`
+            // A creation that fails is final: `made` holds `None`
             // (the reason was logged by `HostPipeline::new`), never "being made".
             if made.is_none() {
                 FAILED.fetch_add(1, Ordering::Relaxed);
@@ -261,14 +256,14 @@ impl Pending {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
-    // (Fox P) A pipeline left out by name is never queued and never made: it
+    // A pipeline left out by name is never queued and never made: it
     // was counted as "being made" for whole runs (~600 dispatches a frame).
     if let Some(why) = p.left_out {
         return Some(format!("left out by name: {}", FAMILIES[p.family.unwrap_or(0)]) + ", " + why);
     }
     match p.made.get() {
         Some(Some(_)) => None,
-        // (Fox P) Never queued: the draw went to a variant for its bound
+        // Never queued: the draw went to a variant for its bound
         // formats (`for_formats`), which is what is not there.
         None if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED => {
             Some("its variant for the bound render target formats is not there (DILIH_TARGET_VARIANTS)".into())
@@ -396,7 +391,7 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
-/// (fxceless a35c557) Pipelines made again for the formats bound at a draw, since the start.
+/// Pipelines made again for the formats bound at a draw, since the start.
 pub(crate) static VARIANTS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a draw into views of other formats than its pipeline declares gets a host
@@ -407,10 +402,10 @@ fn variants_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_TARGET_VARIANTS").is_none_or(|v| v != "0"))
 }
 
-/// (fxceless a35c557) The host pipeline for a draw with `p` into views of the formats
-/// `bound`, which `p` does not declare (`host::formats_differ`): that of the same shaders
-/// and state for those formats, a pipeline like the title's own (queued at its first draw,
-/// the draw dropped while it is not there, [`ready`]).
+/// The host pipeline for a draw with `p` into views of the formats `bound`, which `p` does
+/// not declare (`host::formats_differ`): that of the same shaders and state for those
+/// formats, a pipeline like the title's own (queued at its first draw, the draw dropped
+/// while it is not there, [`ready`]).
 #[cold]
 pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     match p.graphics.as_deref() {
@@ -596,7 +591,7 @@ struct Queue {
     slow: VecDeque<Arc<Pending>>,
     slow_now: usize,
     requested: VecDeque<Arc<Pending>>,
-    /// (Fox P, diagnostics) Every pipeline queued and not seen made yet by
+    /// (diagnostics) Every pipeline queued and not seen made yet by
     /// [`report`].
     #[cfg(feature = "diagnostics")]
     all: Vec<Arc<Pending>>,
@@ -751,7 +746,7 @@ fn workers() -> bool {
         for i in 0..workers + screens {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
+                .name(format!("dilih-pipelines-{i}"))
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
@@ -766,7 +761,7 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        // (Fox P) A creation that panics (translator or
+                        // A creation that panics (translator or
                         // driver wrapper) would end this worker and leave the
                         // pipeline "being made" for good: it is made final
                         // without a host pipeline instead, and said once.
@@ -805,19 +800,19 @@ fn workers() -> bool {
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// (Fox P) Creations that ended without a host pipeline since the start;
+/// Creations that ended without a host pipeline since the start;
 /// creations ended since the last [`report`]; workers making one now, of all.
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static MADE_RECENT: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 
-/// (Fox P, diagnostics) Pipelines whose draws or dispatches were dropped,
+/// (diagnostics) Pipelines whose draws or dispatches were dropped,
 /// followed by [`report`] until they are made and drop nothing.
 #[cfg(feature = "diagnostics")]
 static DROPPERS: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
 
-/// (Fox P, diagnostics) Counts a draw or dispatch of `p` dropped for want of
+/// (diagnostics) Counts a draw or dispatch of `p` dropped for want of
 /// its host pipeline.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn note_dropped(p: &Arc<Pending>) {
@@ -870,7 +865,7 @@ fn state(p: &Pending) -> String {
     }
 }
 
-/// (Fox P, diagnostics) The line on pipelines not there, for the frame
+/// (diagnostics) The line on pipelines not there, for the frame
 /// lines (every few seconds, over `frames` frames): pending ones, failed
 /// ones, made of late, the queue and the workers; the ten pipelines whose
 /// draws and dispatches were dropped most; and the programs left out by name.
@@ -1002,7 +997,7 @@ mod tests {
         assert!(matches!(p.made.get(), Some(None)));
     }
 
-    /// (Fox P) A pipeline left out by name is told as such, never as
+    /// A pipeline left out by name is told as such, never as
     /// "being made"; one never queued names the variant.
     #[cfg(feature = "diagnostics")]
     #[test]

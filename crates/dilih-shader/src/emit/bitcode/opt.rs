@@ -66,17 +66,16 @@ pub const LOADS: u32 = 16;
 pub const FIRST: u32 = 32;
 /// Not a pass over the module either: the lowering reads the dwords of one
 /// console load (`s_buffer_load_dwordx2` to `x16` from an SRV, a
-/// `global_load_dwordx2` to `x4`) by one call for every four of them, not
-/// by a call each (`lower.rs`, `raw_dwords`). The same bytes are read.
-/// From fxceless/victory-fork c36971b2. On an RX 7900 XTX it is worth nothing:
-/// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
-/// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
+/// `global_load_dwordx2` to `x4`) by one call for every four of them, not by a
+/// call each (`lower.rs`, `raw_dwords`). The same bytes are read. On an RX
+/// 7900 XTX it is worth nothing: the yard's frame replayed turn by turn,
+/// dispatches and draws 18.47 -> 18.45 ms (12 loops) and 18.23 -> 18.16 (5
+/// loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
 /// Reads reused across blocks and loop-invariant instructions computed
 /// before their loop, in modules that write no memory (see the module's
 /// notes). Not in [`DEFAULT`]: `DILIH_HOIST_LOADS=1` adds it.
 pub const HOIST: u32 = 128;
-/// (`DILIH_GUARD_SINK=1`, after UranusT's `URANUST_GUARD_SINK`, GPL-3.0; not in [`DEFAULT`])
 /// One select for a run of writes under one guard ([`Module::sink_guards`]). Not measured on a
 /// card yet; it changes the translation (its own shader cache).
 pub const GUARDS: u32 = 256;

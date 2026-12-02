@@ -308,23 +308,23 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
-/// (Fox T) Whether `this` is a title R9G9B9E5 texture (67) whose host copy is
-/// the 16-bit float RGBA stand-in ([`target_format`]).
+/// Whether `this` is a title R9G9B9E5 texture (67) whose host copy is the
+/// 16-bit float RGBA stand-in ([`target_format`]).
 #[cfg(windows)]
 pub(crate) fn e5_stand_in(this: This) -> bool {
     !this.is_null() && pc_format(resource(this).desc.format) == 67 && stands_in(this)
 }
 
-/// (Fox T, `DILIH_E5_ALPHA_ONE=1`, default off) A shader view of an R9G9B9E5
-/// target's stand-in reads alpha as 1, as a read of the console's format does
-/// (it has no alpha; the stand-in keeps what the pixel shader exported there).
+/// A shader view of an R9G9B9E5 target's stand-in reads alpha as 1, as a read
+/// of the console's format does (it has no alpha; the stand-in keeps what the
+/// pixel shader exported there).
 pub(crate) fn e5_alpha_one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_E5_ALPHA_ONE").is_some_and(|v| v == "1"))
 }
 
-/// (Fox T, diagnostics) `DILIH_E5_METER=1`: draws into R9G9B9E5 stand-in
-/// targets per frame, by pipeline and target index; line 'R9G9B9E5 targets'.
+/// `DILIH_E5_METER=1`: draws into R9G9B9E5 stand-in targets per frame, by
+/// pipeline and target index; line 'R9G9B9E5 targets'.
 pub(crate) fn e5_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_E5_METER").is_some_and(|v| v == "1"))
@@ -1403,7 +1403,7 @@ fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
-/// texture (the others show whole textures). After victory-amd 4436f8f1.
+/// texture (the others show whole textures).
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
     const TEXTURE_2D_VIEW: u32 = 4;
     match *view {
@@ -1661,8 +1661,6 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
-/// (Ported from Kryogenik 7c, after Whiplash NVIDIA, GPL-3.0-or-later;
-/// `DILIH_SWEEP_WRAP`, off unless set; the launcher's `-Whip` sets it)
 /// Whether the idle sweep's part starts again from the first texture when
 /// nothing is left after where the last part ended. Without it a part that
 /// ended on the last texture, or past textures let go since, finds nothing,
@@ -1674,11 +1672,9 @@ fn sweep_wraps() -> bool {
     *ON.get_or_init(|| crate::switch::on("DILIH_SWEEP_WRAP"))
 }
 
-/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `DILIH_TEXTURE_RETRY`,
-/// off unless set; `-Whip` sets it) A texture the card had no memory for
-/// (an out-of-memory refusal) is asked for again after [`RETRY_MS`] instead
-/// of never: without it one refused once in a full moment stayed missing for
-/// the rest of the run.
+/// A texture the card had no memory for (an out-of-memory refusal) is asked
+/// for again after [`RETRY_MS`] instead of never: without it one refused
+/// once in a full moment stayed missing for the rest of the run.
 #[cfg(windows)]
 fn texture_retry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1847,7 +1843,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
             let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
-            // (Fox V, `DILIH_LEVELS_ALL=1`) Every such texture, also one
+            // (`DILIH_LEVELS_ALL=1`) Every such texture, also one
             // that holds all its levels (on this title a level change is a
             // new texture with only the levels held, F11, so none was ever
             // "partly" held and the path stood idle): the speed A/B of
@@ -1888,7 +1884,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 crate::tiles::refused(why, bytes);
             }
         } else if crate::tiles::all_levels() && crate::tiles::wanted() {
-            // (Fox V) Why the tiled path did not take a texture the title
+            // Why the tiled path did not take a texture the title
             // makes: the first test it fails.
             use crate::tiles::Refused as R;
             let why = if !fills(&r.desc) {
@@ -1976,7 +1972,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
-        // (Fox V, `DILIH_PAGE_MIGRATE`) A copy on pages knows its record.
+        // (`DILIH_PAGE_MIGRATE`) A copy on pages knows its record.
         if let Some((host, _)) = made.as_ref() {
             crate::pool::pages_adopt(host);
         }
@@ -2489,13 +2485,13 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
-    // (Fox port C, `DILIH_UNMAP_EXACT`) Copies under memory the title
+    // (`DILIH_UNMAP_EXACT`) Copies under memory the title
     // really unmapped go first, whatever the room rule says.
     let_go_unmapped();
     let memory = crate::host::host().and_then(|h| h.video_memory());
     // (coder K2) `DILIH_GPU_ONLY_HOLD=1`: copies all on GPU-only pages are the title's to end (its free):
     // the idle sweep keeps them; under room pressure the room rule takes them only after every other idle
-    // copy, least recently used first (no budget valve: the order is the valve). (f7c9cac's valve went by
+    // copy, least recently used first (no budget valve: the order is the valve). (the earlier valve went by
     // the raw use, which counts the free space of our texture blocks and sat past 97 % of the budget for
     // most of run-148/149: the rule held nothing against the room rule there, and "let go past 97 %"
     // counted rule copies the sweep looked at, each sweep again, not copies let go.)
@@ -2934,17 +2930,15 @@ pub(crate) fn rule_census() -> (u64, u64, [u64; 4]) {
 #[cfg(windows)]
 pub(crate) static ROOM_LET_GO: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// (Fox port C, vram-plan #1's raw stop; `DILIH_VRAM_RAW_PCT`, unset = off =
-/// cool_fox) The room rule goes by the net use (the system's count less the
-/// free space of our texture blocks); the system goes by the raw count, and
-/// past the budget it moves card memory into the PC's (run-103: raw 16.3 GB
-/// of a 14.9 GB budget at 13.0 GB net, 6.2 GB of the PC's memory shared with
-/// the card). With this set (80-99), while the net use is under fox's 88 %
-/// mark and the raw use is past this share of the budget, the room rule takes
-/// copies idle for 5 s, at most 128 MB a second, down to 3 points under it.
-/// Meant with `DILIH_HEAP_PACK=1` (sparsest block first: what goes empties
-/// blocks, which then go; without it LRU copies leave holes and raw use
-/// barely falls).
+/// The room rule goes by the net use (the system's count less the free space
+/// of our texture blocks); the system goes by the raw count, and past the
+/// budget it moves card memory into the PC's (run-103: raw 16.3 GB of a 14.9
+/// GB budget at 13.0 GB net, 6.2 GB of the PC's memory shared with the card).
+/// With this set (80-99), while the net use is under the 88 % mark and the
+/// raw use is past this share of the budget, the room rule takes copies idle
+/// for 5 s, at most 128 MB a second, down to 3 points under it. Meant with
+/// `DILIH_HEAP_PACK=1` (sparsest block first: what goes empties blocks, which
+/// then go; without it LRU copies leave holes and raw use barely falls).
 #[cfg(windows)]
 fn raw_guard(budget: u64, raw: u64) -> Option<(u64, u64)> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2969,17 +2963,11 @@ fn raw_guard(budget: u64, raw: u64) -> Option<(u64, u64)> {
 #[cfg(windows)]
 static RAW_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (Fox port C, from victory-dev; `DILIH_UNMAP_EXACT=1`; default 0 =
-/// cool_fox's behaviour, copies go by the room rule alone; A/B candidate) Whether a host
-/// copy of a placed texture the title fills goes at the next sweep once the
-/// title really unmapped its memory: the runtime tells of each unmapping
-/// (`crate::title_memory_unmapping`, [`note_unmapped_exact`]) and the sweep
-/// lets a copy go when no page of it is mapped now ([`mapped_now`]) and
-/// nothing holds it (no list, no slot; a held one is looked at again at the
-/// next sweep). This is the game's own release signal: cool_fox kept every
-/// copy for ten minutes under 88 % of the card (`vram_keep`, tuned on 24 GB),
-/// so streamed-out textures held the card until the room rule ran; ours let
-/// go 33,846 (8.8 GB) this way in run-98.
+/// Whether a host copy of a placed texture the title fills goes at the next sweep once
+/// the title really unmapped its memory: the runtime tells of each unmapping
+/// (`crate::title_memory_unmapping`, [`note_unmapped_exact`]) and the sweep lets a copy
+/// go when no page of it is mapped now ([`mapped_now`]) and nothing holds it (no list,
+/// no slot; a held one is looked at again at the next sweep).
 #[cfg(windows)]
 pub(crate) fn unmap_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3216,7 +3204,7 @@ mod exact_tests {
     }
 }
 
-/// (Fox port C, from victory-dev) Once every five seconds, from the sweep:
+/// (from dilih-dev) Once every five seconds, from the sweep:
 /// one line of what the layer holds and gave back, in our tree's wording
 /// (scripts read "card N MB in use (N MB counting free heap space) of N MB",
 /// "texture copies alive N MB", "made again N MB (N MB in the last 5 s)",
@@ -3333,7 +3321,7 @@ pub(crate) fn housekeeping() {
             mb(by[4][1]),
         );
     }
-    // (Fox F, `DILIH_POOL_CLASSES`) Texture blocks by size class.
+    // (`DILIH_POOL_CLASSES`) Texture blocks by size class.
     #[cfg(feature = "diagnostics")]
     if crate::pool::classes().is_some() {
         tracing::info!("memory housekeeping, {}", crate::pool::classes_line(budget, raw, net));
@@ -4354,7 +4342,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     note_placed_overlap(&map, address, desc);
     map.insert((address, *desc), out as usize);
-    // (Fox port C2, F11) A description seen at another address: a level change moved it.
+    // (F11) A description seen at another address: a level change moved it.
     #[cfg(feature = "diagnostics")]
     crate::texdetail::texture_made(address, desc);
     crate::texture::placed_in_host_written(address, desc);

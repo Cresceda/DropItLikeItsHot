@@ -704,9 +704,9 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     }
 }
 
-/// (Fox T, `DILIH_BVH_PAGE_REUSE=1`) The second half of a 128-byte box node read through
-/// the first half's directory entry where both lie in one page: the same results on the
-/// card, and through the host's directory the program still lowers and validates.
+/// The second half of a 128-byte box node read through the first half's directory entry
+/// where both lie in one page: the same results on the card, and through the host's
+/// directory the program still lowers and validates.
 #[test]
 fn the_second_half_of_a_box_node_in_the_same_page_gives_the_same_results() {
     let was = crate::emit::TEST_BVH_PAGE_REUSE.replace(Some(true));
@@ -728,8 +728,8 @@ fn the_second_half_of_a_box_node_in_the_same_page_gives_the_same_results() {
     crate::emit::TEST_BVH_PAGE_REUSE.set(was);
 }
 
-/// (Fox T) With `DILIH_BVH_PAGE_REUSE` off the translation is the one before the switch:
-/// the same module whether the switch is unset or set to off.
+/// With `DILIH_BVH_PAGE_REUSE` off the translation is the one before the switch: the
+/// same module whether the switch is unset or set to off.
 #[test]
 fn page_reuse_off_translates_as_before() {
     let was = crate::emit::TEST_BVH_PAGE_REUSE.replace(Some(false));

@@ -215,8 +215,8 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     static STARTED: std::sync::Once = std::sync::Once::new();
     static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     STARTED.call_once(|| {
-        let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
-            crate::cores::keep_on_fast_cores("victory-heap-sync");
+        let made = std::thread::Builder::new().name("dilih-heap-sync".into()).spawn(|| {
+            crate::cores::keep_on_fast_cores("dilih-heap-sync");
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -273,8 +273,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
 
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
-/// it has not been. 0: as [`begin_sync_heaps`]. Ported from
-/// Belobug/VIctory-Belobug-AMD 673be0e and a609a2f.
+/// it has not been. 0: as [`begin_sync_heaps`].
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     if mark == 0 || !sync_aside() {
@@ -339,7 +338,7 @@ pub(crate) fn round_mark() -> u64 {
 /// Whether `[at, at + len)` touches the title memory of a placed
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
-#[allow(dead_code)] // ported with DILIH_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
+#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
     let (from, to) = (at as u64, at as u64 + len as u64);
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
@@ -365,10 +364,6 @@ impl Drop for SyncedHeaps {
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
 ///
-/// Upstream VIctory 86a5ed6 does the same and counts 1,300 to 14,400 such
-/// slots a frame in the world of the title this fork works on, against a
-/// few hundred views made by calls; without it those host slots stayed
-/// null, or went on showing what they showed before.
 /// `DILIH_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
@@ -617,13 +612,10 @@ static SYNC_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// a time (`DILIH_SYNC_IN_PLACE=1`; off by default: into a copy of the page
 /// first, through the kernel, then compared, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD 15ab94e (measured there: the copy
-/// and the compare were each a pass over all of the page, 7.4 and 5.3 ms a
-/// frame of the six threads for 35 MB, run heapsync-ab1; on by default there
-/// since 8822ed4). Here the round's "reading and comparing" was 2.6-3.1 ms a
-/// frame (release run 233354), and the submitting thread waits for the
-/// round. A page the title unmaps meanwhile fails where the copy failed; the
-/// records before the place are taken as they were read.
+/// Here the round's "reading and comparing" was 2.6-3.1 ms a frame (release
+/// run 233354), and the submitting thread waits for the round. A page the
+/// title unmaps meanwhile fails where the copy failed; the records before the
+/// place are taken as they were read.
 #[cfg(windows)]
 fn sync_in_place() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -674,11 +666,6 @@ const SYNC_AT_A_TIME_FINE: usize = 64;
 /// Pages and records [`sync_heaps`] gives a thread at a time
 /// (`DILIH_SYNC_FINE=1`: [`SYNC_PAGES_FINE`] and [`SYNC_AT_A_TIME_FINE`];
 /// off by default: [`SYNC_PAGES`] and [`SYNC_AT_A_TIME`], as before).
-///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7: a round for a submission
-/// finds a dozen pages or so; by eight a job that was two jobs, on two of the
-/// six threads, while the submission waited for the round (2 to 3.4 ms at a
-/// time, their run city4).
 #[cfg(windows)]
 fn sync_jobs() -> (usize, usize) {
     #[cfg(feature = "diagnostics")]
@@ -1805,10 +1792,10 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-/// (`DILIH_HW_RT`, from Darner) Makes every descriptor-heap slot whose view names the console
-/// structure at `console_va` a view of the host structure at `host_va`. DILIH has not ported the
-/// heaps' side of this yet (queries that pick their structure from the heap are not lifted,
-/// `emit/lift.rs` `HEAP_TLAS_PORTED`), so there are no such slots and nothing to do.
+/// Makes every descriptor-heap slot whose view names the console structure at `console_va` a
+/// view of the host structure at `host_va`. DILIH has not ported the heaps' side of this yet
+/// (queries that pick their structure from the heap are not lifted, `emit/lift.rs`
+/// `HEAP_TLAS_PORTED`), so there are no such slots and nothing to do.
 #[cfg(windows)]
 pub(crate) fn refresh_tlas_views(_console_va: u64, _host_va: u64, _kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {}
 

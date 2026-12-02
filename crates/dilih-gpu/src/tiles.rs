@@ -105,7 +105,7 @@ pub(crate) fn wanted() -> bool {
     })
 }
 
-/// (Fox V, `DILIH_LEVELS_ALL=1`, default off; only with
+/// (`DILIH_LEVELS_ALL=1`, default off; only with
 /// [`wanted`]) Every texture that fits this path is made this way, not only
 /// those that do not hold all their levels: those take tiles for every level
 /// at their first upload (`Staging::held_levels` answers all of them).
@@ -120,7 +120,7 @@ pub(crate) fn all_levels() -> bool {
     })
 }
 
-/// (Fox V, `DILIH_LEVELS_ALL`) Which test a host copy of a title texture
+/// (`DILIH_LEVELS_ALL`) Which test a host copy of a title texture
 /// made with the switch passed or failed first, for [`status`].
 #[derive(Clone, Copy)]
 pub(crate) enum Refused {
@@ -714,8 +714,8 @@ impl Drop for Tiled {
     }
 }
 
-/// Views moved by [`show_from`] whose `ResourceMinLODClamp` was above 0 and
-/// is now kept as it is (before fxceless 41f9857 it was lowered by the shift).
+/// Views moved by [`show_from`] whose `ResourceMinLODClamp` was above 0 and is
+/// now kept as it is.
 pub(crate) static KEPT_MIN_LOD: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps a two-dimensional shader view (2D or 2D array) from the levels
@@ -723,9 +723,8 @@ pub(crate) static KEPT_MIN_LOD: AtomicU64 = AtomicU64::new(0);
 /// it started before it, shows as many levels fewer (clamped to the
 /// remaining levels). `ResourceMinLODClamp` is measured from mip 0 of the
 /// resource, so moving the start of the view keeps that field as the title
-/// set it (fxceless 41f9857, V1 visual fixes): lowered, the view could
-/// sample a level the title held back. [`KEPT_MIN_LOD`] counts the views
-/// where that mattered.
+/// set it: lowered, the view could sample a level the title held back.
+/// [`KEPT_MIN_LOD`] counts the views where that mattered.
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
     if first >= levels {
         return;
@@ -764,7 +763,7 @@ pub(crate) fn status() {
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if all_levels() && wanted() {
-        // (Fox V) Printed at zero too.
+        // Printed at zero too.
         let mut line = String::from("tiled host copies (DILIH_LEVELS_ALL=1), since the start, by the first test failed:");
         for (i, name) in REFUSED_NAMES.iter().enumerate() {
             let n = REFUSALS[0][i].load(Ordering::Relaxed);

@@ -542,7 +542,7 @@ pub(crate) fn unmapping(at: usize, len: usize) {
 fn reporter() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-loadmeter".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("dilih-loadmeter".into()).spawn(|| {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 report(false);

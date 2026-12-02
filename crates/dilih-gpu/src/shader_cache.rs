@@ -56,7 +56,7 @@ fn build() -> [u8; 32] {
         }
         // (portB) One bump for the whole port (paired form, halves, NaN guard, d16 bits,
         // early depth...): the entry gained `half_views`, so no old entry may be read.
-        let mut bytes = b"victory shader cache key foxB 1\0".to_vec();
+        let mut bytes = b"dilih shader cache key foxB 1\0".to_vec();
         bytes.extend_from_slice(env!("DILIH_TRANSLATOR").as_bytes());
         // Every `DILIH_*` switch the translator reads, by its own list
         // (`dilih_shader::emit::switch_fingerprint`): a switch that changes the
@@ -92,8 +92,8 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&dilih_shader::emit::shader_opt().to_le_bytes());
-        // (`DILIH_HW_RT=1`, from Darner) Traversal loops lifted to `RayQuery`, and the
-        // unlifted ones always missing. Only when on, so every other run keeps its keys.
+        // Traversal loops lifted to `RayQuery`, and the unlifted ones always missing.
+        // Only when on, so every other run keeps its keys.
         if dilih_shader::emit::hw_rt() {
             bytes.extend_from_slice(b"DILIH_HW_RT=1\0");
             // `DILIH_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when set.
@@ -117,7 +117,7 @@ pub(crate) fn translation() -> [u8; 32] {
 }
 
 /// Puts the translation of `container` into the cache before any title asks
-/// for it (`victory shaders`): whether it was there already, or why it does
+/// for it (`dilih shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
@@ -283,13 +283,13 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
-    // (fxceless #927, portB) The table places the shader moves halves through.
+    // The table places the shader moves halves through.
     word(&mut out, s.half_views.len() as u32);
     for &(slot, dword) in &s.half_views {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
-    // (Fox T, `DILIH_TABLE_NAMED_ONLY`) The table descriptors the code reads; u32::MAX: not known.
+    // The table descriptors the code reads; u32::MAX: not known.
     match &s.table_reads {
         None => word(&mut out, u32::MAX),
         Some(reads) => {
@@ -300,8 +300,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
             }
         }
     }
-    // (`DILIH_HW_RT`, from Darner) The ray queries' record after the rest, none for a program
-    // without any (so the entries of every other one are as before).
+    // The ray queries' record after the rest, none for a program without any (so the entries
+    // of every other one are as before).
     let q = &s.ray_queries;
     if *q != dilih_shader::emit::RayQueries::default() {
         word(&mut out, q.tlas_srvs.len() as u32);

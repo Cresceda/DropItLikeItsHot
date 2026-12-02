@@ -173,8 +173,7 @@ struct Journal {
 /// guarded, with the range held in [`ASKING`] and not under this lock. Under
 /// one lock for all of it those threads ran one at a time: 22 of 96 looks at
 /// the submitting thread, and one in six of those at the six threads beside
-/// it, found it waiting for that lock (run pooloff1).
-/// (C3, from another-victory-fork c83e54c) The page ranges of
+/// it, found it waiting for that lock (run pooloff1). The page ranges of
 /// [`Journal::ahead`]. `DILIH_AHEAD_SEARCH=1` (default off: one walk through
 /// all of them per question, as before): kept by their starts with, for
 /// each, the furthest end of it and those before it, so whether one holds a
@@ -424,14 +423,10 @@ pub(crate) fn blocks_unchanged_since(start: usize, end: usize, n: u64) -> bool {
         .all(|b| BLOCK_SEQS.piece(b).is_none_or(|p| p[b % BlockSeqs::IN_PIECE].load(std::sync::atomic::Ordering::SeqCst) <= n))
 }
 
-/// (`DILIH_CLEAN_STAMP_JOURNAL`, after UranusT's `URANUST_REFRESH_GEN`, GPL-3.0) Whether a
-/// range [`nothing_new`] answered clean from the journal when the block counter was `n` is
-/// still clean: the submission's asking still covers it (or its bits know it), and no block of
-/// it changed since. Sound for the same reason as UranusT's: the journal changes only in
-/// [`Journal::note`], under its lock held alone, and every note raises its block's number
-/// first; with the journal held shared here, every note of an asking that covers the range is
-/// in the blocks' numbers, so none above `n` means none since the answer. A range the asking
-/// no longer covers is looked at again (writes since are not in the journal yet).
+/// Whether a range [`nothing_new`] answered clean from the journal when the block counter was
+/// `n` is still clean: the submission's asking still covers it (or its bits know it), and no
+/// block of it changed since. A range the asking no longer covers is looked at again (writes
+/// since are not in the journal yet).
 pub(crate) fn journal_still_clean(start: usize, end: usize, n: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let known = published(start, end);
@@ -735,7 +730,7 @@ fn note_hot(written: &[(usize, u16)]) {
     drop(hot);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("victory-ask-early".into()).spawn(move || ask_early(every));
+        let _ = std::thread::Builder::new().name("dilih-ask-early".into()).spawn(move || ask_early(every));
     });
 }
 
@@ -835,9 +830,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         early_reset();
     }
     ask_once_end();
-    // From Neptune/our fps fork (`DILIH_ASK_QUIET`). (Fault tracking, being ported in
-    // another tree, answers for memory with no kernel asking: once it lands, this is to be
-    // skipped while it is on, unless `DILIH_ASK_QUIET_FAULT=1`, as in the source.)
+    // (Fault tracking, being ported in another tree, answers for memory with no kernel
+    // asking: once it lands, this is to be skipped while it is on, unless
+    // `DILIH_ASK_QUIET_FAULT=1`, as in the source.)
     if quiet_frames() > 0 {
         ask_once_quiet(ranges);
         return;
@@ -846,17 +841,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_rest(ranges);
 }
 
-/// From Neptune/our fps fork. `DILIH_ASK_QUIET=<frames>` (0 or unset: off): memory nothing
-/// was found written in for that many frames is asked about once a frame, not once a
-/// submission.
+/// `DILIH_ASK_QUIET=<frames>` (0 or unset: off): memory nothing was found written in for that
+/// many frames is asked about once a frame, not once a submission.
 ///
 /// The kernel walks every page of a range it is asked about, and each of a frame's
-/// submissions asked about the ranges its lists refresh, mostly the same ones (Neptune: some
-/// 3,000 askings over 11 GB, a third of the submitting thread's time). Title memory is taken
-/// in blocks of 1 MiB here, and a block is asked about whole. One in which a written page was
-/// found within the last `frames` frames is asked about at every submission that refreshes
-/// part of it, as before; any other at the first such submission of a frame, and the journal
-/// answers for it until the next frame.
+/// submissions asked about the ranges its lists refresh, mostly the same ones. Title memory
+/// is taken in blocks of 1 MiB here, and a block is asked about whole. One in which a written
+/// page was found within the last `frames` frames is asked about at every submission that
+/// refreshes part of it, as before; any other at the first such submission of a frame, and
+/// the journal answers for it until the next frame.
 ///
 /// What changes: a write into a quiet block that arrives after the first asking of the frame
 /// is seen by the next frame, so a list later in the same frame draws from the bytes of
@@ -1012,8 +1005,6 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
     j.ahead.set(ahead);
 }
 
-/// From Neptune/our fps fork: the frame line of [`quiet_frames`] and [`view_known`], when
-/// either is on.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn ported_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1051,21 +1042,17 @@ pub(crate) fn ported_line(frames: f64) {
     }
 }
 
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
-/// (`DILIH_ASK_FIRST=1`, after UranusT's `URANUST_ASK_FIRST`, from foxhound 1af17ab, GPL-3.0;
-/// off by default; with [`once`]) A submission's one asking is begun as soon as the submission
-/// has the lock, on a thread kept for it ([`ask_first`]), beside the steps done on the card and
-/// the wait for flights; the submission waits for it before its sweep (which may write title
-/// memory and end the asking), and asks for more where it asked before if it has to
-/// ([`ask_more`]).
+/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the asking stands. A
+/// submission's one asking is begun as soon as the submission has the lock, on a thread kept
+/// for it ([`ask_first`]), beside the steps done on the card and the wait for flights; the
+/// submission waits for it before its sweep (which may write title memory and end the asking),
+/// and asks for more where it asked before if it has to ([`ask_more`]).
 ///
 /// Why: the asking is the kernel resetting the pages found written, 4 to 5 ms a frame on the
-/// thread a frame waits for (UranusT, session 2026-11-28: 4.3-5.4 ms of asking, 5.8-18.5 ms of
-/// planning ahead of it), and it reads nothing the steps before it make. Memory the title's
+/// thread a frame waits for, and it reads nothing the steps before it make. Memory the title's
 /// other threads write meanwhile is seen by the next submission's asking, as what they write
-/// while the refreshes run is today. After a wait for flights (what they landed is title
-/// memory written) the asking is made again, whole, where it was made before.
+/// while the refreshes run is today. After a wait for flights (what they landed is title memory
+/// written) the asking is made again, whole, where it was made before.
 pub(crate) fn first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     once() && *ON.get_or_init(|| std::env::var("DILIH_ASK_FIRST").is_ok_and(|v| v.trim() == "1"))
@@ -1102,9 +1089,9 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
-            .name("victory-ask".into())
+            .name("dilih-ask".into())
             .spawn(move || {
-                crate::cores::keep_helper_on_fast_cores("victory-ask");
+                crate::cores::keep_helper_on_fast_cores("dilih-ask");
                 // (The submitting thread waits for it: above normal, as that thread is.)
                 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
                 // SAFETY: this thread's own priority.
@@ -1499,7 +1486,6 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    // From Neptune/our fps fork (`DILIH_VIEW_KNOWN`): nor a block once guarded.
     let refused = refused || guarded && known_view(first) && {
         VIEW_KNOWN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -1907,10 +1893,9 @@ impl Bits {
     }
 }
 
-/// From Neptune/our fps fork (`DILIH_VIEW_KNOWN=1`; off by default). Whether a block once
-/// made read-only by our hand stays known as view memory while its guard is open, until the
-/// runtime maps, unmaps or frees memory there ([`title_memory_changed`],
-/// [`title_memory_freed`], [`title_memory_allocated`]).
+/// Whether a block once made read-only by our hand stays known as view memory while its
+/// guard is open, until the runtime maps, unmaps or frees memory there
+/// ([`title_memory_changed`], [`title_memory_freed`], [`title_memory_allocated`]).
 ///
 /// A range whose first block the title wrote since it was last asked about has that block
 /// neither read-only nor noted absent, so nothing here says it is a view: the kernel's write
@@ -2086,13 +2071,12 @@ pub(crate) fn opened_for_writing(at: usize) {
     }
 }
 
-/// Renderer port #6 (`DILIH_PORT_GUARD=1`, off by default; after UranusT's
-/// `URANUST_PORT_GUARD`, from avatarmanz/VIctory-7900XTX, GPL-3.0): a write fault no longer
-/// takes the guards' one lock alone. [`GUARDS`] is a lock for readers and one writer and its
-/// block sets are atomic words ([`Blocks`]); a fault takes the lock shared and the claims of
-/// the block it opens and of its page's other views ([`Claims`]), so it waits only for faults
-/// on the same blocks and for what still takes the lock alone (every guarding, a mapping
-/// changed, memory freed...), which no claim can be held across.
+/// Renderer port #6: a write fault no longer takes the guards' one lock alone. [`GUARDS`] is a
+/// lock for readers and one writer and its block sets are atomic words ([`Blocks`]); a fault
+/// takes the lock shared and the claims of the block it opens and of its page's other views
+/// ([`Claims`]), so it waits only for faults on the same blocks and for what still takes the
+/// lock alone (every guarding, a mapping changed, memory freed...), which no claim can be held
+/// across.
 ///
 /// Why: per game thread about 4 ms of fault handling and another ~4 ms waiting for the guards'
 /// lock a frame (run P1-stampverify); the open world takes ~1,850-2,400 faults a frame.
@@ -2265,7 +2249,7 @@ fn placeholder(block: usize) -> bool {
 pub fn title_memory_allocated(at: usize, len: usize) {
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
-    view_forgotten(at, len); // From Neptune/our fps fork (DILIH_VIEW_KNOWN)
+    view_forgotten(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2370,9 +2354,9 @@ fn guards_timed() -> GuardsHeld {
 
 /// A set of blocks, a bit each: a fault, or a look at a range of thousands of
 /// blocks, is a few words of it and no walk through a tree of every guarded
-/// block there is. Of atomic words (renderer port #6, after UranusT, GPL-3.0): a
-/// set can be read, and a block's bit changed, through a shared reference;
-/// who holds the guards' lock alone sees and changes them as before.
+/// block there is. Of atomic words: a set can be read, and a block's bit
+/// changed, through a shared reference; who holds the guards' lock alone sees
+/// and changes them as before.
 struct Blocks(Bits);
 
 impl Blocks {
@@ -2535,15 +2519,13 @@ struct Opened {
     hot: u8,
 }
 
-/// (`DILIH_GUARD_HOT=<ms>`, after UranusT's `URANUST_GUARD_HOT`, avatarmanz/VIctory-7900XTX
-/// renderer port #6, GPL-3.0; unset or 0: off, [`rest`] for all) How long a block the title
-/// writes again soon after each time it is taken rests at most. A block opened by a fault
-/// within its rest and 50 ms more after the last time rests twice as long the next time, up to
-/// this; one that stayed clean longer rests [`rest`] again. A resting block is told as written
-/// at every asking (as it always was), so nothing is missed: what it costs is a look at its
-/// bytes at every refresh over it, in place of a protection change and a fault each time.
-/// The open world took 2,214-2,398 faults a frame, 29.5-32.5 ms of all threads (play session
-/// 2026-11-30 20:23).
+/// How long a block the title writes again soon after each time it is taken rests at most. A
+/// block opened by a fault within its rest and 50 ms more after the last time rests twice as
+/// long the next time, up to this; one that stayed clean longer rests [`rest`] again. A
+/// resting block is told as written at every asking (as it always was), so nothing is missed:
+/// what it costs is a look at its bytes at every refresh over it, in place of a protection
+/// change and a fault each time. The open world took 2,214-2,398 faults a frame, 29.5-32.5 ms
+/// of all threads (play session 2026-11-30 20:23).
 fn hot_rest() -> std::time::Duration {
     #[cfg(test)]
     if HOT_IN_TEST.get() != 0 {
@@ -2968,7 +2950,6 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
         });
-    // From Neptune/our fps fork (`DILIH_VIEW_KNOWN`): a block once guarded is a view too.
     let known = known || known_view(first) && {
         VIEW_KNOWN[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -3300,7 +3281,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
         if view_known() {
-            VIEWED.set(block); // From Neptune/our fps fork (DILIH_VIEW_KNOWN)
+            VIEWED.set(block);
         }
         #[cfg(feature = "diagnostics")]
         crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
@@ -3349,7 +3330,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
         if view_known() {
-            (from..to).for_each(|block| VIEWED.set(block)); // From Neptune/our fps fork (DILIH_VIEW_KNOWN)
+            (from..to).for_each(|block| VIEWED.set(block));
         }
     };
     // Ahead of the protection (`PROTECTED`).
@@ -3736,12 +3717,9 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// read to a plain address has finished, of which [`writing`] was told
 /// before it began.
 ///
-/// Upstream's c75fdba does the same for its trackers (its `Writing` marks
-/// the pages once more when dropped; page destinations are reported at
-/// each address showing them). Here it is counted always and acted on as
-/// [`page_writes`] says. Called without the runtime's page-table lock;
-/// takes the guards' lock, then, alone, the lock of the ranges kept for
-/// the texture pass.
+/// Here it is counted always and acted on as [`page_writes`] says. Called
+/// without the runtime's page-table lock; takes the guards' lock, then,
+/// alone, the lock of the ranges kept for the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::pagekinds::ours(if pages { crate::pagekinds::Ours::KernelPages } else { crate::pagekinds::Ours::KernelRead }, at, len);
     crate::lockmeter::note(if pages { crate::lockmeter::Source::KernelPages } else { crate::lockmeter::Source::KernelRead }, at, len);
@@ -3865,7 +3843,7 @@ pub struct Remapping(#[allow(dead_code)] Changing, std::time::Instant);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        // (Fox port C) From asking for the lock until it is let go (the frame log).
+        // From asking for the lock until it is let go (the frame log).
         crate::framelog::add(crate::framelog::T::RemapUs, self.1.elapsed().as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         fine::line();
@@ -4342,8 +4320,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
         let n = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
         crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, n);
     }
-    // From Neptune/our fps fork (DILIH_VIEW_KNOWN). (With no length, the whole allocation:
-    // what is known of it as views is forgotten from `at` to its end.)
+    // (With no length, the whole allocation: what is known of it as views is forgotten
+    // from `at` to its end.)
     if view_known() {
         view_forgotten(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at).max(BLOCK) });
     }
@@ -4408,7 +4386,7 @@ fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
-    view_forgotten(at, len); // From Neptune/our fps fork (DILIH_VIEW_KNOWN)
+    view_forgotten(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();

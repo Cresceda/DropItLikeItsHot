@@ -1,11 +1,11 @@
-//! (Fox T, diagnostics) Which programs make NaNs and infinities
-//! (`DILIH_NAN_METER=1`). The translator makes every float a program
-//! stores through a typed view or exports to a float colour target count
-//! itself, before any guard, when it is a NaN or an infinity
-//! (`dilih_shader::emit::SLOT_NAN`): an atomic add to the program's four
-//! dwords in a buffer of ours the CPU maps. Each title pipeline gets its
-//! place on first use; the frame lines read and clear the counts.
-//! What the programs compute is unchanged.
+//! Which programs make NaNs and infinities (`DILIH_NAN_METER=1`). The
+//! translator makes every float a program stores through a typed view or
+//! exports to a float colour target count itself, before any guard, when
+//! it is a NaN or an infinity (`dilih_shader::emit::SLOT_NAN`): an
+//! atomic add to the program's four dwords in a buffer of ours the CPU
+//! maps. Each title pipeline gets its place on first use; the frame
+//! lines read and clear the counts. What the programs compute is
+//! unchanged.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

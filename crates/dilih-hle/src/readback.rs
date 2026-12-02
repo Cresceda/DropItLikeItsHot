@@ -211,7 +211,7 @@ pub unsafe fn install(base: usize) {
     // (F5: `DILIH_STREAM_ISSUE_WAIT_FRAMES` / `_FREE_WAIT_FRAMES` not
     // ported: measured and rejected, the waits stay 2 frames.)
     BASE.store(base as u64, Ordering::Relaxed);
-    // (Fox port) The streamer's hooks only with `DILIH_STREAM_METER=1`
+    // The streamer's hooks only with `DILIH_STREAM_METER=1`
     // (meters off by default; the old tree hooked them always).
     if dilih_gpu::hlehooks::readback::stream_on() {
         // SAFETY: the caller's promise.

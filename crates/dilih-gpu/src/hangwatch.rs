@@ -142,7 +142,7 @@ pub fn set_stacks(dump: fn()) {
 }
 
 /// The layer's state for the report (locks held, flights): set by the
-/// code that knows it (the host's, once ported to the fox base); "-" else.
+/// code that knows it (the host's, once they are ported); "-" else.
 static STATE: OnceLock<fn() -> String> = OnceLock::new();
 
 /// Registers [`STATE`] (once).
@@ -169,7 +169,7 @@ pub(crate) fn start() {
                 return;
             }
             let _ = START.get_or_init(std::time::Instant::now);
-            if let Err(e) = std::thread::Builder::new().name("victory-hang-watch".into()).spawn(move || watch(n)) {
+            if let Err(e) = std::thread::Builder::new().name("dilih-hang-watch".into()).spawn(move || watch(n)) {
                 tracing::warn!(error = %e, "no hang watch thread (DILIH_HANG_WATCH_S)");
             } else {
                 tracing::info!(seconds = n, "hang watch on: where the layer's threads wait is said once a stall when no frame begins for this long (DILIH_HANG_WATCH_S, 0 off)");
@@ -178,7 +178,7 @@ pub(crate) fn start() {
     }
 }
 
-/// Progress: frames begun, draws run on the host (the fox base counts no
+/// Progress: frames begun, draws run on the host (the base counts no
 /// presents of its own outside the host).
 #[cfg(all(windows, feature = "diagnostics"))]
 fn progress() -> (u64, u64) {
@@ -213,9 +213,9 @@ fn watch(n: u64) {
         let line = report(since.elapsed().as_secs_f64(), now);
         tracing::warn!("{line}");
         // Also straight to stderr: a hang may be inside the log's own lock.
-        eprintln!("VIctory: {line}");
+        eprintln!("DILIH: {line}");
         if let Some(dump) = STACKS.get() {
-            eprintln!("VIctory: hang watch: stacks follow");
+            eprintln!("DILIH: hang watch: stacks follow");
             dump();
         }
     }

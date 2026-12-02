@@ -532,7 +532,7 @@ impl Drop for Queue {
 
 type QueueRef = *const Instance<Queue>;
 
-/// (F10) `DILIH_DSTORAGE_OLDEST_FIRST` (fox port: default 0 = the fox
+/// (F10) `DILIH_DSTORAGE_OLDEST_FIRST` (default 0 = the
 /// base's order until an A/B run; 1 our tree's default; 2: over priority
 /// classes too): workers take the reads of the oldest
 /// batch first. The title retires its batches strictly oldest first and
@@ -543,11 +543,7 @@ fn oldest_first() -> u8 {
     *MODE.get_or_init(|| std::env::var("DILIH_DSTORAGE_OLDEST_FIRST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0u8).min(2))
 }
 
-/// How many storage workers run at once (soldsawn 0bba762,
-/// `DILIH_DSTORAGE_WORKERS=<n>` sets it outright, 1..=64;
-/// `DILIH_DSTORAGE_WORKERS=physical`: the PC's PHYSICAL cores, not its
-/// logical processors, our tree's default; unset: the fox base's every
-/// logical processor). The pool reads, inflates and
+/// How many storage workers run at once. The pool reads, inflates and
 /// unpacks in parallel; SMT twins add little and crowd the submitting
 /// thread and the copies. The author on an 8c/16t PC: copying back
 /// 2.4-3.5 ms/MB with 8 against 5.7 ms/MB with 16.
@@ -555,7 +551,7 @@ fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // (Fox port) Unset: the fox base's count (every logical processor)
+        // Unset: the base's count (every logical processor)
         // until an A/B run; `physical` (our tree's default): the physical
         // cores; a number 1..=64: that many.
         match std::env::var("DILIH_DSTORAGE_WORKERS").ok().as_deref().map(str::trim) {
@@ -937,7 +933,7 @@ impl Lanes {
     }
 
     /// [`Lanes::start`] with `DILIH_DSTORAGE_OLDEST_FIRST` = `mode`: 0 the
-    /// lane of the class that has started the fewest bytes (the fox base);
+    /// lane of the class that has started the fewest bytes (the base);
     /// 1 (default) the class as before, then the lane whose next read was
     /// submitted first (submission numbers are over all queues, a lane's
     /// reads in order, so that read belongs to the oldest batch not yet all
@@ -1640,7 +1636,7 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables DILIH ships with.
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))

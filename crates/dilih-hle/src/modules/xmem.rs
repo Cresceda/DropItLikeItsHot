@@ -215,8 +215,6 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
-    // From Neptune/our fps fork (`DILIH_TILED`; nothing without it): a write-watched
-    // reservation of the title's is a stretch of the tiled image.
     if base.is_null() && !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         dilih_gpu::tiled::reserved(at as usize, size);
     }
@@ -1681,13 +1679,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
-    // into that gap (`dilih_gpu::title_memory_remapping`).
-    // (Neptune, `DILIH_REMAP_SAME`) The pages are there already, each where
-    // it is asked for, or nothing is there and nothing is asked for: no view
-    // is taken away or made, and the notes of a remapping are not made, as
-    // nothing they describe changed. The GPU side is told the bytes may have
-    // changed (`kernel_will_write`), as a remapping told it (`=2`: told
-    // nothing; `=0`: mapped again, as before).
+    // into that gap (`dilih_gpu::title_memory_remapping`). The pages are
+    // there already, each where it is asked for, or nothing is there and
+    // nothing is asked for: no view is taken away or made, and the notes of
+    // a remapping are not made, as nothing they describe changed. The GPU
+    // side is told the bytes may have changed (`kernel_will_write`), as a
+    // remapping told it (`=2`: told nothing; `=0`: mapped again, as before).
     let mode = remap_same();
     if mode != 0 {
         let same = match &pages {
@@ -1791,7 +1788,7 @@ fn apply_deferred(op: &super::mapdefer::Op) {
 
 /// (F10, `DILIH_MAP_DEFER`) `XMemMapPhysicalPagesScatter` with its
 /// unmappings deferred (entries that follow on page by page as one
-/// operation, applied page by page) and its maps done now by the fox path
+/// operation, applied page by page) and its maps done now by the path
 /// ([`scatter_now`], side by side as `DILIH_MAP_THREADS` says), after the
 /// pending unmappings of their pages. An unmapping is deferred only after
 /// the maps before it in the call are done (one may be of its page).
@@ -1844,7 +1841,7 @@ fn scatter_deferred(addresses: *const *mut c_void, n: usize, pages: *const usize
     ok
 }
 
-/// The fox base's `XMemMapPhysicalPagesScatter` after its checks, as it was.
+/// The base's `XMemMapPhysicalPagesScatter` after its checks, as it was.
 fn scatter_now(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1982,7 +1979,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     if super::mapdefer::on() {
         lift_thread();
         // (F10, `DILIH_MAP_DEFER`) Unmappings deferred in order; the maps
-        // between them go by the fox path after the pending unmappings of
+        // between them go by the path after the pending unmappings of
         // their ranges (an unmapping after a map of the same page is
         // deferred only once the maps before it are done).
         let mut ok = true;
@@ -2014,7 +2011,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     map_aliases_now(ranges)
 }
 
-/// The fox base's [`map_aliases`], as it was.
+/// The base's [`map_aliases`], as it was.
 fn map_aliases_now(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(
         None,
@@ -3016,12 +3013,12 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     ok
 }
 
-/// (Neptune) What a mapping of pages that are shown there already does
-/// (`DILIH_REMAP_SAME`; fox port: default 0 = mapped again as the fox base
-/// does, until an A/B run; our tree's default was 1): 1: no view is taken away or made,
-/// and the GPU side is told the bytes may have changed; 2: nothing; 0: the
-/// pages are mapped again. The title's CPU view only (`XMemMapPhysicalPages`
-/// and its scatter form); the GPU view's copies of mappings go as before.
+/// What a mapping of pages that are shown there already does (`DILIH_REMAP_SAME`;
+/// default 0 = mapped again as the base does, until an A/B run; our tree's
+/// default was 1): 1: no view is taken away or made, and the GPU side is told the bytes
+/// may have changed; 2: nothing; 0: the pages are mapped again. The title's CPU view
+/// only (`XMemMapPhysicalPages` and its scatter form); the GPU view's copies of
+/// mappings go as before.
 fn remap_same() -> u8 {
     static MODE: LazyLock<u8> =
         LazyLock::new(|| std::env::var("DILIH_REMAP_SAME").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
@@ -3046,8 +3043,8 @@ fn shows_nothing(physical: &Physical, base: usize, len: usize) -> bool {
     !before && physical.views.range(base..base.saturating_add(len)).next().is_none()
 }
 
-/// (Neptune) Since the last line: pages asked to be mapped or unmapped, of
-/// them there already, of nothing unmapped (nothing done).
+/// Since the last line: pages asked to be mapped or unmapped, of them
+/// there already, of nothing unmapped (nothing done).
 static SAME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Counts `n` pages asked (`mapped`: pages, not an unmapping; `same`: there
@@ -3540,7 +3537,7 @@ fn commit_limit_message(
     info: Option<&PERFORMANCE_INFORMATION>,
 ) -> String {
     let mut message = format!(
-        "VIctory: Windows commit limit reached while committing {len} bytes of {what}: {error}.\n"
+        "DILIH: Windows commit limit reached while committing {len} bytes of {what}: {error}.\n"
     );
     if let Some(info) = info {
         use std::fmt::Write;
@@ -4119,9 +4116,9 @@ mod soft {
 
 }
 
-/// (Storage wait job, ported) `DILIH_POOL_DISCARD` (fox port: default 0,
-/// the fox base's behaviour, until an A/B run; 1 on, our tree's default;
-/// needs the section's lasting view, `DILIH_SECTION_WINDOW`, the fox
+/// (Storage wait job, ported) `DILIH_POOL_DISCARD` (default 0,
+/// the base's behaviour, until an A/B run; 1 on, our tree's default;
+/// needs the section's lasting view, `DILIH_SECTION_WINDOW`, the
 /// base's form of our `DILIH_DSTORAGE_LINEAR_VIEW`). The lasting view
 /// keeps every page DirectStorage ever wrote through it in this process's
 /// working set, also after the title has given the page back (run-49: 24.7
@@ -4228,7 +4225,7 @@ mod pool_discard {
         UNSHOWN.lock().unwrap_or_else(|e| e.into_inner()).push_back((Instant::now(), page.clone()));
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            let _ = std::thread::Builder::new().name("victory-pool-discard".into()).spawn(discard_loop);
+            let _ = std::thread::Builder::new().name("dilih-pool-discard".into()).spawn(discard_loop);
         });
     }
 

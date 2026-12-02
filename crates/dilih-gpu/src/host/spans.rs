@@ -66,7 +66,7 @@ impl Sums {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // (Fox port C) `DILIH_CARD_METER=1`, our card meter's switch, asks for them
+    // `DILIH_CARD_METER=1`, our card meter's switch, asks for them
     // too: they feed the frame log's card column ("all other lists").
     *ON.get_or_init(|| {
         ["DILIH_CARD_SPANS", "DILIH_CARD_METER"].iter().any(|name| std::env::var_os(name).is_some_and(|v| v == "1"))
@@ -104,7 +104,7 @@ impl Host {
         };
         let before = spans.sums.busy;
         spans.sums.add(start, end);
-        // (Fox port C) The card's time on this submission, for the frame log
+        // The card's time on this submission, for the frame log
         // (`crate::framelog`'s "all other lists": every list of the submission,
         // ours inside it included; as read a ring of submissions later).
         let took = spans.sums.busy - before;

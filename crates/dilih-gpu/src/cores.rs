@@ -1,6 +1,5 @@
 //! Which processors our own threads run on, where a processor has two kinds
-//! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
-//! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
+//! of cores.
 
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
@@ -101,7 +100,6 @@ fn ask(what: &str, from: u32) {
     }
 }
 
-// (Port of trustno1-coder/VIctory-NVIDIA 80c70b7, GPL-3.0.)
 /// Whether the threads the submitting thread waits for run at its priority
 /// (`DILIH_HELPER_PRIORITY`, on unless `0`; `DILIH_AB` can flip it while
 /// the title runs): above normal, ahead of the title's threads and of the

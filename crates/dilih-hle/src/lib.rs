@@ -29,7 +29,7 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use dilih_gpu::console;
-/// DLSS and frame generation (`DILIH_DLSS`, `DILIH_FRAMEGEN`; ported from foxhound).
+/// DLSS and frame generation.
 #[cfg(windows)]
 pub use dilih_gpu::streamline;
 /// (#127) Bottom levels built on the card at the title's builder call (`DILIH_DXR_DECODE`).

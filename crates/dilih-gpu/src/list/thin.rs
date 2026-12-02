@@ -170,7 +170,7 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<Ready<Arc<Recording>>> = Mutex::new(Ready::new());
 
-/// (From another VIctory fork's `DILIH_THIN_URGENT`, GPL-3.0.) The line of
+/// (From another DILIH fork's `DILIH_THIN_URGENT`, GPL-3.0.) The line of
 /// recordings with words to translate: first come, first served, but for
 /// those a submission waits for (`DILIH_THIN_URGENT=1`), which go ahead of
 /// the others, first come, first served among themselves.

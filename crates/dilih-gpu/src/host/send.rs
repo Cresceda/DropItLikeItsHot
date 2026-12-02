@@ -98,7 +98,7 @@ fn pass(host: &Host) -> Option<&'static Pass> {
                     ..Default::default()
                 })
                 .ok()?;
-            name(&pso, || "victory: changed words sent to the card".into());
+            name(&pso, || "dilih: changed words sent to the card".into());
             Some(Pass { root, pso })
         }
     })
@@ -110,11 +110,11 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
-    /// (Fox F) When it was last given back ([`now_ms`], ms).
+    /// When it was last given back ([`now_ms`], ms).
     given: u64,
 }
 
-/// (Fox F, memory audit item 2) Send memory alive and its bytes (spare or
+/// (memory audit item 2) Send memory alive and its bytes (spare or
 /// held by a submission).
 static ALIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -125,7 +125,7 @@ impl Drop for Memory {
     }
 }
 
-/// (Fox F) For the holders line: send buffers alive and their bytes, of them
+/// For the holders line: send buffers alive and their bytes, of them
 /// spare and their bytes, the spare's oldest idle time (ms), and the most
 /// kept spare ([`kept`]).
 pub(crate) fn meter() -> [u64; 6] {
@@ -150,11 +150,10 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 ///
-/// (Fox F, memory audit item 2) `DILIH_SEND_SPARE_MB=<n>`: at most n MiB
-/// kept (unset: 768 MiB, 256 with [`on_card`], as cool_fox; sized for a big
-/// PC). A/B candidate on a 32 GB PC: 128 (a submission sends 73-93 MB a frame
-/// at most, run card-3: what is kept covers one; a bigger send makes its
-/// buffer anew, an upload buffer of 8-128 MiB).
+/// (memory audit item 2) `DILIH_SEND_SPARE_MB=<n>`: at most n MiB
+/// kept. A/B candidate on a 32 GB PC: 128 (a submission sends 73-93 MB a
+/// frame at most, run card-3: what is kept covers one; a bigger send makes
+/// its buffer anew, an upload buffer of 8-128 MiB).
 fn kept() -> u64 {
     static MOST: OnceLock<Option<u64>> = OnceLock::new();
     let most = *MOST.get_or_init(|| {
@@ -179,11 +178,9 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-/// (`DILIH_SEND_WARM_MB=<n>`, after vesper's warm `SEND_OWN` slab, monte-alt/vesper 04e1a70,
-/// GPL-3.0; default 0, off) The first submission that sends makes one buffer of n MiB (at most
-/// 512) and puts it with the spares, so that sends of up to that much later find memory
-/// instead of making an upload buffer on the submitting thread then (vesper: one such
-/// stall 862.9 ms, 2.1 ms with the slab). The first send happens while the title boots.
+/// The first submission that sends makes one buffer of n MiB (at most 512) and puts it with
+/// the spares, so that sends of up to that much later find memory instead of making an upload
+/// buffer on the submitting thread then. The first send happens while the title boots.
 fn send_warm() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
     *MB.get_or_init(|| {

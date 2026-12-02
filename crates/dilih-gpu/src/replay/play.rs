@@ -37,9 +37,9 @@ mod upcopies;
 
 /// The name of the argument clamp's pipeline, by which its passes are
 /// recognised.
-pub const CLAMP: &str = "victory: argument clamp";
+pub const CLAMP: &str = "dilih: argument clamp";
 /// The name of the pipeline that compares and hashes card buffers.
-pub const COMPARE: &str = "victory: card compare";
+pub const COMPARE: &str = "dilih: card compare";
 
 /// An upload buffer contents come back through.
 const STAGING: u64 = 256 << 20;
@@ -450,7 +450,7 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
     Ok(())
 }
 
-/// Loads a capture and runs it: the whole of `victory replay`. The reports,
+/// Loads a capture and runs it: the whole of `dilih replay`. The reports,
 /// with what each is of.
 pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>> {
     let mut player = Player::load(folder, options)?;

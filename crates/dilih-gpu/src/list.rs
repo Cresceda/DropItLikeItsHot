@@ -176,8 +176,8 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
-/// (`DILIH_HW_RT`, from Darner) Records a hardware ray-tracing operation (structure builds,
-/// copies, the instances' remap) at this point of the title's list.
+/// Records a hardware ray-tracing operation (structure builds, copies, the instances'
+/// remap) at this point of the title's list.
 pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
     external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
 }
@@ -230,9 +230,9 @@ pub(crate) fn tables_done(lists: &[This]) {
 
 /// The host list behind a title list, if there is a host GPU.
 #[cfg(windows)]
-/// (Fox T, `DILIH_PASS_TIMES`) A title list method that is not a draw or a
-/// dispatch, timed as a pass of its own (copies, barriers, clears, resolves,
-/// syncs, waits, writes): its stamp before at the start, after when dropped.
+/// A title list method that is not a draw or a dispatch, timed as a pass of
+/// its own (copies, barriers, clears, resolves, syncs, waits, writes): its
+/// stamp before at the start, after when dropped.
 #[cfg(feature = "diagnostics")]
 struct TitleOp(This);
 
@@ -374,12 +374,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
-/// (Fox port C, from victory-dev) The seconds a host list may stay idle
-/// before it goes (`DILIH_LIST_POOL_IDLE_S`; default 0 = cool_fox's
-/// behaviour, kept; ours ran 10; A/B candidate for RAM). An idle list keeps its two command allocators, and the driver
-/// keeps what the longest recording each held needed with them over a
-/// reset: up to 512 such lists stayed for the whole run (cool_fox's own
-/// count: "lists' allocators 9 GB" of 40-46 GB private).
+/// (from dilih-dev) The seconds a host list may stay idle before it goes. An idle
+/// list keeps its two command allocators, and the driver keeps what the longest recording each held
+/// needed with them over a reset: up to 512 such lists stayed for the whole run.
 #[cfg(windows)]
 fn idle_list_ms() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1081,11 +1078,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // debug layer: "CopyResource with its destination in the
             // COPY_SOURCE state", 37 times, a 2560x1440 depth texture).
             // Only the two state changes and the copy are left out: what
-            // is noted of the textures stays as it was. After
-            // triippywhale 6e502b3b.
+            // is noted of the textures stays as it was.
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
-            // A source the title fills itself is uploaded first (upstream
-            // PR #671): a copy read whatever the host texture held.
+            // A source the title fills itself is uploaded first: a copy
+            // read whatever the host texture held.
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }

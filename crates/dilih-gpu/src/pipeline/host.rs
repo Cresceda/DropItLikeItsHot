@@ -151,16 +151,15 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
  
-/// (fxceless a35c557) The formats of what a draw draws into, as the host has them: the
-/// eight render targets (0 where there is none), then depth (0 for none).
+/// The formats of what a draw draws into, as the host has them: the eight render
+/// targets (0 where there is none), then depth (0 for none).
 pub(crate) type TargetFormats = [u32; 9];
 
-/// (fxceless a35c557) Whether a draw into views of the formats `bound` cannot go to the
-/// host with a pipeline that declares `declared`: a render target slot for which the
-/// pipeline declares a format AND a view of another format is bound (fxceless run 289, a
-/// full-screen zoom and blur: R10G10B10A2_UNORM declared, R11G11B10_FLOAT bound; on the
-/// host an invalid draw). Only that case: an empty slot, a view in a slot the pipeline
-/// declares nothing for, and the depth view do not count.
+/// Whether a draw into views of the formats `bound` cannot go to the host with a
+/// pipeline that declares `declared`: a render target slot for which the pipeline
+/// declares a format AND a view of another format is bound. Only that case: an empty
+/// slot, a view in a slot the pipeline declares nothing for, and the depth view do not
+/// count.
 pub(crate) fn formats_differ(declared: &TargetFormats, bound: &TargetFormats) -> bool {
     declared[..8].iter().zip(&bound[..8]).any(|(&d, &b)| d != 0 && b != 0 && b != d)
 }
@@ -179,8 +178,8 @@ pub(crate) fn formats_for(declared: &TargetFormats, bound: &TargetFormats) -> Ta
 }
 
 impl GraphicsState {
-    /// (fxceless a35c557) The formats the state declares ([`TargetFormats`]): nothing past
-    /// its count of render targets.
+    /// The formats the state declares ([`TargetFormats`]): nothing past its count of
+    /// render targets.
     pub(crate) fn formats(&self) -> TargetFormats {
         let mut formats = [0; 9];
         let n = (self.targets.NumRenderTargets as usize).min(8);
@@ -191,9 +190,9 @@ impl GraphicsState {
         formats
     }
 
-    /// (fxceless a35c557) The same state for a draw into views of the formats `bound`
-    /// (what [`formats_for`] gives): those render target formats, everything else the
-    /// title's. Blending for integer targets is decided again when the pipeline is made
+    /// The same state for a draw into views of the formats `bound` (what [`formats_for`]
+    /// gives): those render target formats, everything else the title's. Blending for
+    /// integer targets is decided again when the pipeline is made
     /// ([`GraphicsState::host_blend`]). Its [`GraphicsState::describe`] differs (the
     /// formats are part of it), so its host pipeline has a name of its own in the library.
     pub(crate) fn with_formats(&self, bound: &TargetFormats) -> GraphicsState {
@@ -230,9 +229,9 @@ impl GraphicsState {
 }
 
 impl GraphicsState {
-    /// Whether the draws are a pass over the screen: no vertex input, no
-    /// depth or stencil, a target. Such passes fill tables once; their shaders
-    /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
+    /// Whether the draws are a pass over the screen: no vertex input, no depth
+    /// or stencil, a target. Such passes fill tables once; their shaders are
+    /// few.
     pub(crate) fn screen_pass(&self) -> bool {
         self.inputs.is_empty()
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
@@ -338,8 +337,8 @@ impl GraphicsState {
         }
     }
 
-    /// Blending off for integer render targets (fxceless#501): D3D12 refuses
-    /// pipelines that blend integer targets with `E_INVALIDARG`.
+    /// Blending off for integer render targets: D3D12 refuses pipelines that
+    /// blend integer targets with `E_INVALIDARG`.
     pub(crate) fn integer_targets_unblended(&mut self) {
         let integer = |f: DXGI_FORMAT| {
             matches!(
@@ -490,8 +489,8 @@ const QUADS: i32 = 32;
 /// buffer's host copy, whose reads past its end return zeros, rather than
 /// as root descriptors, which have no size: a mesh shader's vertex fetch
 /// has no record limit, and a read past the copy reaches whatever the host
-/// placed after it (memory it has freed: the device is removed, upstream
-/// PR #493). `DILIH_ROOT_SRV_DIRECT=1` goes back to root descriptors.
+/// placed after it. `DILIH_ROOT_SRV_DIRECT=1` goes back to root
+/// descriptors.
 pub(crate) fn bounded_root_srvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_ROOT_SRV_DIRECT").is_none())
@@ -759,9 +758,9 @@ impl HostPipeline {
                 return None;
             }
         };
-        // (Fox T, `DILIH_SAMPLERS_MADE`) Whether it has static samplers
-        // (`library::with_static_samplers`); (`DILIH_SAMPLERS_FIXED`) not when every one of
-        // them had its place from the start: then it is stored and loaded as any other.
+        // Whether it has static samplers (`library::with_static_samplers`);
+        // (`DILIH_SAMPLERS_FIXED`) not when every one of them had its place from the start:
+        // then it is stored and loaded as any other.
         let _samplers = super::library::with_static_samplers(!samplers.is_empty() && !super::samplers::all_placed(&samplers));
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
@@ -1261,8 +1260,8 @@ mod tests {
         assert!(!g.over_depth(), "a depth pass itself");
     }
 
-    /// (fxceless a35c557) A draw needs another host pipeline only for a bound view whose
-    /// format its pipeline does not name for that slot.
+    /// A draw needs another host pipeline only for a bound view whose format its
+    /// pipeline does not name for that slot.
     #[test]
     fn bound_formats_are_compared_slot_by_slot() {
         let mut g = GraphicsState::default();

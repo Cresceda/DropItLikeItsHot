@@ -6,9 +6,9 @@ param(
     [int]$CardWindowsMB = 512,
     [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
     [switch]$NoThin,
-    # (Kryogenik 7c, after Whiplash NVIDIA) The stutter set, on by default: idle sweep wrap, out-of-memory
-    # texture retry, async pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal
-    # priority, a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
+    # The stutter set, on by default: idle sweep wrap, out-of-memory texture retry, async
+    # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,
+    # a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
     [switch]$NoWhip,
     [switch]$NoWcBar,
     [switch]$NoTiled,
@@ -89,8 +89,8 @@ if ($cardMB -ge 12000) {
     if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
     if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
 }
-# Cards under 12 GB (8 GB measured, VIctory-NVIDIA and an 8 GB RTX 4070 Mobile report): windows of title memory
-# off the card leave ~1 GB to textures (distant buildings no longer black, +3-4 fps in the city there).
+# Cards under 12 GB: windows of title memory off the card leave ~1 GB to textures (distant buildings
+# no longer black, +3-4 fps in the city there).
 elseif ($cardMB -gt 0 -and -not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 0 }
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Game)) {
@@ -104,7 +104,7 @@ if (-not $PrintEnv) {
     if (-not $exe) {
         throw "dilih.exe not found in target\fast, target\release or next to the script"
     }
-    if (Get-Process victory -ErrorAction SilentlyContinue) {
+    if (Get-Process dilih -ErrorAction SilentlyContinue) {
         Write-Host "dilih.exe is already running." -ForegroundColor Yellow
         exit 1
     }
@@ -199,7 +199,7 @@ $set = [ordered]@{
     DILIH_SYNC_FINE            = '1'
     DILIH_HEAP_SYNC_FIRST      = '1'
     DILIH_HEAP_SYNC_AT_SUBMIT  = '1'
-    DILIH_HEAP_HOOKS           = '1'    # (SandBar 28403581) the title's view-heap stores report their slots: house H1 vs K1 13.4/13.3 fps, guard faults 1500/1738, freezes >200 ms 7/17
+    DILIH_HEAP_HOOKS           = '1'    # the title's view-heap stores report their slots: house H1 vs K1 13.4/13.3 fps, guard faults 1500/1738, freezes >200 ms 7/17
     DILIH_SOFT_VIEWS           = 'copies'
     DILIH_SAMPLERS_MADE        = '1'   # 0 loads them from the saved library (faster starts) but colour grading comes out posterized: dark, banded light
     DILIH_TABLE_NAMED_ONLY     = '1'
@@ -248,12 +248,12 @@ if ($NarrowWrites) {
 # native 1440p: 36.6-37.9 fps as before, 2.3 GB more RAM free while playing (5.8 against 3.4 GB), peak commit
 # 27.2 against 29.6 GB.
 if ($cardMB -ge 12000) { $set.DILIH_WINDOWS_BAR_MB = '4096' }
-# The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on Series S
-# (VIctory-NVIDIA docs/windows-memory.md): on cards under 12 GB 768 MB, the rest to textures.
+# The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on
+# Series S: on cards under 12 GB 768 MB, the rest to textures.
 if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_ROOM_FOR_TARGETS_MB = '768' }
-# With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or less) before the
-# upscaler's 24 MB network is made, which then runs from PC memory (UranusT: 31-41 ms a pass on an RTX 3060 against
-# 0.2-0.9). 256 MB past the cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
+# With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or
+# less) before the upscaler's 24 MB network is made, which then runs from PC memory. 256 MB past the
+# cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
 if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_BIG_ROOM = '256' }
 if ($Dxr) {
     $set.DILIH_DXR = '1'
@@ -314,7 +314,6 @@ if ($LowRam) {
     if (-not $PSBoundParameters.ContainsKey('CardWindowsMB') -and $cardMB -lt 12000) { $set.DILIH_CARD_WINDOWS_MB = '0' }
 }
 if (-not $NoWhip) {
-    # Kryogenik's same-session A/B: frame-time jumps over 30 ms 38 -> 19 a minute, long frames 63 -> 24.
     $set.DILIH_SWEEP_WRAP = '1'
     $set.DILIH_TEXTURE_RETRY = '1'
     $set.DILIH_ASYNC_PSO_SAVE = '1'
@@ -339,10 +338,10 @@ if ($ProbeRays -and -not $RayTracing) {
 } elseif (-not $RayTracing) {
     $set.DILIH_AMBIENT = '0.8'
     $set.DILIH_AMBIENT_AIR = '0.6'       # trimmed from 1.5 to reduce washed-out haze and deepen blacks
-    $set.DILIH_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors (HotScarlett v0.2.0)
+    $set.DILIH_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors
     $set.DILIH_AMBIENT_SHADE = '0.5,0.4' # contact-shadow crease contrast
     $set.DILIH_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
-    $set.DILIH_AMBIENT_SPECULAR = '1'    # reflections stand-in (from trustno1-coder/VIctory-NVIDIA)
+    $set.DILIH_AMBIENT_SPECULAR = '1'    # reflections stand-in
 }
 if ($RayTracing) { $set.DILIH_BVH_BUILDER = '1' }
 if ($AutoA -gt 0) { $set.DILIH_AUTO_A = "$AutoA" }
@@ -415,7 +414,7 @@ New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logPath = Join-Path $runsDir "3070-$stamp.log"
 
-Write-Host "=== victory-scarlett RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, PagePool=1) ===" -ForegroundColor Green
+Write-Host "=== DILIH RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, PagePool=1) ===" -ForegroundColor Green
 Write-Host "Log: $logPath"
 $ErrorActionPreference = 'Continue'
 & $exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $logPath

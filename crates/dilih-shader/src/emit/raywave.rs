@@ -1,7 +1,3 @@
-//! (DILIH: ported from Prometheus 0.6-exp1, GPL-3.0, behind `DILIH_RT_INJECT`; the TLAS step
-//! names the candidate by its instance index through the splices' maps, the BLAS step its triangle
-//! through their node table, as `rayquery` does.)
-//!
 //! Native ray tracing of the 32-bit form (EXP-0034, RT-3): the wave's TLAS walk with a lane's
 //! BLAS walk inside it ([`crate::hwrt::WaveWalk`]), driven by a waterfall over instances.
 //!
@@ -32,14 +28,14 @@ use crate::hwrt::{RayAt, WaveWalk};
 const MODE: usize = 0;
 const PEND: usize = 1;
 const TLAS: usize = 2;
-#[allow(dead_code)] // (DILIH: Prometheus's table state, unused here; kept so the slots stay numbered)
+# [allow(dead_code)] //
 const ELEMENTS: usize = 3;
 const SLOT: usize = 4;
 const OFFERED: usize = 5;
 const ENTERED: usize = 6;
 /// The context's table version, and the v3 leaves' first node of the BLAS being walked.
 const VERSION: usize = 7;
-#[allow(dead_code)] // (DILIH: Prometheus's table state, unused here; kept so the slots stay numbered)
+# [allow(dead_code)] //
 const FIRST: usize = 8;
 const VARS: usize = 9;
 

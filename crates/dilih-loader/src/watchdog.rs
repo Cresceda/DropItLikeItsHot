@@ -1,11 +1,8 @@
 //! `DILIH_NO_WATCHDOG=1`: disarm the title's own watchdog (off by default).
 //!
-//! LOCAL: the watchdog part of rorodev6/victory-nvidia-megafork
-//! `crates/dilih-loader/src/hooks.rs`, which copied it from vitutu1/victory-perf,
-//! which ported it from ZigZagBoi1/ScarlettPort (`runtime/victory`), all
-//! GPL-3.0-or-later. Only per-build offsets and short byte signatures live here
-//! (asset policy: nothing of the title itself). Each patch checks the build's
-//! hash and the exact bytes it replaces, and does nothing otherwise.
+//! Only per-build offsets and short byte signatures live here (asset policy:
+//! nothing of the title itself). Each patch checks the build's hash and the exact
+//! bytes it replaces, and does nothing otherwise.
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};

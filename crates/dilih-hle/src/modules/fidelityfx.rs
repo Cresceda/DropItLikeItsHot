@@ -13,10 +13,6 @@
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
-//!
-//! The description layouts are the FidelityFX SDK's API (MIT) as DexNom's fork
-//! reads them (DexNom/VIctory, `crates/dilih-hle/src/modules/fidelityfx.rs`,
-//! GPL-3.0-or-later), from which they are ported.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]

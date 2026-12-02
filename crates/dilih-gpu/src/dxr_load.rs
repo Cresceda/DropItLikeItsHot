@@ -8,12 +8,9 @@
 //! title's walks that stay emulated cull with. The decode pass then reads it as it reads the
 //! builder's ([`crate::dxr_decode`]).
 //!
-//! Ported from Prometheus 0.6 exp1 (GPL-3.0-or-later, as this layer), `hwrt/load.rs`: the load
-//! and tree passes. Changed here: dword 12 per geometry (its index << 8 and its opaque flag;
-//! Prometheus wrote 1 everywhere: every hit then named geometry 0's object and every triangle was
-//! opaque, so cut-out leaves would have cast solid shadows), a postbuild answer (the compacted or
-//! current size the title asks the builder for, which a structure left out of the builder's call
-//! would not get), and the passes made on a thread of their own.
+//! Changed here: dword 12 per geometry, a postbuild answer (the compacted or current size the title
+//! asks the builder for, which a structure left out of the builder's call would not get), and the
+//! passes made on a thread of their own.
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -417,8 +414,8 @@ fn make(device: &ID3D12Device5) -> Result<Loader, String> {
     Ok(Loader { root, pso, tree_root, tree_pso })
 }
 
-/// The passes once made: compiled on a thread of their own from the first ask (Prometheus: a
-/// compile in the builder's call stalled the title long enough to crash it), `None` until then.
+/// The passes once made: compiled on a thread of their own from the first ask, `None` until
+/// then.
 pub(crate) fn loader() -> Option<&'static Loader> {
     static MADE: std::sync::OnceLock<Option<Loader>> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -493,7 +490,7 @@ pub(crate) struct Geometry {
     pub(crate) transform: u64,
     /// (DILIH) Its leaves' dword 12, the object word the title's programs add (shifted down 8) to
     /// the instance's contribution, and whose bit 0 marks an opaque triangle: the geometry's index
-    /// << 8 and its opaque flag (Prometheus wrote 1 into every leaf: geometry 0, opaque).
+    /// << 8 and its opaque flag.
     pub(crate) object: u32,
 }
 

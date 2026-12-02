@@ -544,7 +544,7 @@ fn kind(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..7].copy_from_slice(b"victory");
+        id[..7].copy_from_slice(b"dilih");
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -704,9 +704,9 @@ unsafe impl Sync for Hub {}
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// `DILIH_AUTO_A=<seconds>` (from Neptune): for that long after the start,
-/// Enter (the stand-in pad's A) is down for a quarter of a second in every
-/// four, whether or not the window has focus, so an unattended launch gets
+/// `DILIH_AUTO_A=<seconds>`: for that long after the start, Enter (the
+/// stand-in pad's A) is down for a quarter of a second in every four,
+/// whether or not the window has focus, so an unattended launch gets
 /// through the title's "press A" screens. 0 (the default) is off.
 static AUTO_A: LazyLock<u64> = LazyLock::new(|| {
     let seconds = std::env::var("DILIH_AUTO_A")
@@ -2194,11 +2194,9 @@ mod host {
     }
 }
 
-/// (`DILIH_INPUT_RECORD=<file>` / `DILIH_INPUT_PLAY=<file>`, after vesper's
-/// `VESPER_INPUT_RECORD` / `VESPER_INPUT_PLAY`, monte-alt/vesper a8fd1d4, GPL-3.0) The pad the
-/// title sees, written to a file as it changes or read back from one in its place, so that
-/// test runs follow the same route. Times are milliseconds since the process started for the
-/// menus (`menu`), and since the gameplay clock started (`play`,
+/// The pad the title sees, written to a file as it changes or read back from one in its place,
+/// so that test runs follow the same route. Times are milliseconds since the process started
+/// for the menus (`menu`), and since the gameplay clock started (`play`,
 /// `dilih_gpu::frame::gameplay_ms`) for the world: a replay follows the scene, not the frame
 /// rate. A line: `menu|play <ms> <buttons hex> <left trigger> <right trigger> <left x> <left y>
 /// <right x> <right y>`. While a recording plays, the PC's own pads and mouse look are left
@@ -2344,7 +2342,7 @@ mod replay {
                     Ok(f) => {
                         tracing::info!(path = ?path, "recording the pad (DILIH_INPUT_RECORD)");
                         let mut file = std::io::BufWriter::new(f);
-                        let _ = writeln!(file, "# victory input v1: menu|play ms buttons lt rt lx ly rx ry");
+                        let _ = writeln!(file, "# dilih input v1: menu|play ms buttons lt rt lx ly rx ry");
                         Some(Mutex::new(Script { start, mode: Mode::Record { file, last: None, flushed: start } }))
                     }
                     Err(e) => {

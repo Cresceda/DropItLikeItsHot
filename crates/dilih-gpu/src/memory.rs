@@ -966,10 +966,10 @@ pub(crate) fn pages_at(address: u64, len: u64, most: usize) -> Option<(Vec<u64>,
     Some((pages, address % PAGE))
 }
 
-/// (#127, `DILIH_DXR_NATIVE_BUILD`; Prometheus 0.6's `memory::take`) Title memory
-/// `[start, start + len)` that a pass of ours writes as a structure on the card in `list`, where
-/// the title's builder no longer does: its pages get places in the arenas, as a builder dispatch's
-/// written views do, and the copies are brought up to date when `list` is submitted (once a list).
+/// Title memory `[start, start + len)` that a pass of ours writes as a structure on the card in
+/// `list`, where the title's builder no longer does: its pages get places in the arenas, as a
+/// builder dispatch's written views do, and the copies are brought up to date when `list` is
+/// submitted (once a list).
 pub(crate) fn take(list: &HostList, start: u64, len: u64) {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
@@ -984,11 +984,11 @@ pub(crate) fn take(list: &HostList, start: u64, len: u64) {
     }
 }
 
-/// (#127, `DILIH_DXR_DECODE`; after Prometheus 0.6's `memory::on_card`) Where the card's shaders
-/// read title memory `[address, address + len)`: the GPU addresses of the host copies holding it
-/// (at most `most`, each named once), and per 64 KiB page from the first a table entry of 8 bytes
-/// (the copy's slot among those, the page's byte offset in that copy; slot 0xff where the page has
-/// no copy), and the pages without one. `None` past the memory's pages or past `most` copies.
+/// Where the card's shaders read title memory `[address, address + len)`: the GPU addresses of the
+/// host copies holding it (at most `most`, each named once), and per 64 KiB page from the first a
+/// table entry of 8 bytes (the copy's slot among those, the page's byte offset in that copy; slot
+/// 0xff where the page has no copy), and the pages without one. `None` past the memory's pages or
+/// past `most` copies.
 pub(crate) fn on_card(address: u64, len: u64, most: usize) -> Option<(Vec<u64>, Vec<u8>, u32)> {
     let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let m = guard.as_ref()?;

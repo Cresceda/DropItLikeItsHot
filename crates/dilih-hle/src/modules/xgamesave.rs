@@ -207,7 +207,7 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
 /// save (and with it the profile's accepted terms, so the first-boot screens come back). Before
 /// this, a leftover that would not go failed the whole look at its container (`current`) or the
 /// whole save (`commit`). One try, no sleeping; a leftover that stayed is left alone for the
-/// rest of the run. After UranusT's `discard` (GPL-3.0, `URANUST_SAVE_NO_WAIT`).
+/// rest of the run.
 fn discard(path: &Path) {
     static STAYED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let stayed = || STAYED.lock().unwrap_or_else(|e| e.into_inner());
@@ -225,9 +225,7 @@ fn discard(path: &Path) {
 }
 
 /// `remove_dir_all`, and where that fails, the folder's files one by one and then the folder by
-/// its path. UranusT measured `remove_dir_all` removing the files and then failing on the folder
-/// itself with a sharing violation every time under the user's profile, also for an empty
-/// folder hours old, while `remove_dir` removed it at once.
+/// its path.
 fn remove_plainly(path: &Path) -> std::io::Result<()> {
     let Err(first) = std::fs::remove_dir_all(path) else {
         return Ok(());

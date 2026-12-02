@@ -132,8 +132,7 @@ fn coverage_on() -> bool {
 /// (Diagnostics) `DILIH_DXR_ALL_MISS=1`: the same-frame top level is built with every instance
 /// inactive (the kernel is given an empty table), so every native ray misses while the rest of
 /// the path (decode, builds, splices) runs as before. A picture that does not change with it
-/// says the rays were not hitting anything. (The idea of Darner's `DARNER_HW_RT_LIFT=0`,
-/// GPL-3.0.)
+/// says the rays were not hitting anything.
 fn all_miss() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_DXR_ALL_MISS").is_some_and(|v| v == "1"))

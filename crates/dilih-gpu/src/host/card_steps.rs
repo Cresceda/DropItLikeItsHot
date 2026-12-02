@@ -432,8 +432,6 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
     };
     let (start, len) = shadow.span();
-    // (From Neptune/our fps fork, `DILIH_TILED`: nor on the tiled image, which has no CPU
-    // side for a step to take: it waits as for memory in place.)
     if shadow.in_place() || shadow.tiled() || (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
@@ -668,8 +666,7 @@ pub(super) struct Slots {
 unsafe impl Send for Slots {}
 
 impl Slots {
-    /// By the sender (`crate::host::off_line`, after UranusT, from Biskwit/VIctory-reloaded
-    /// 821867c, GPL-3.0), on the threads of the heaps' records, which it has just waited for.
+    /// By the sender, on the threads of the heaps' records, which it has just waited for.
     /// (11,000 slots a frame in a street, two descriptors each: on several threads, a slot
     /// always on the same one, in the steps' order.)
     pub(super) fn write(self) {

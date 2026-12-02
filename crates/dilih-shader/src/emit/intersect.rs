@@ -29,8 +29,8 @@ use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, RootType, Term, 
 use crate::bvh;
 use crate::resource::BvhNodes;
 
-/// (Fox T) Ray-tracing node tests translated with the second half of a 128-byte box
-/// node read through the first half's directory entry (`DILIH_BVH_PAGE_REUSE=1`).
+/// Ray-tracing node tests translated with the second half of a 128-byte box node
+/// read through the first half's directory entry (`DILIH_BVH_PAGE_REUSE=1`).
 pub static PAGES_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
@@ -48,11 +48,10 @@ thread_local! {
 enum NodeAt {
     /// At this byte of a raw buffer of the host.
     Buffer { handle: V, byte: V },
-    /// In title memory: the raw view of the host copy holding the node's
-    /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
-    /// the node's address, for the second half of a 128-byte node, and
-    /// whether there is a copy.
-    /// (Fox T) `slot`: the heap slot of the view, for [`super::bvh_page_reuse`].
+    /// In title memory: the raw view of the host copy holding the node's first
+    /// 64 bytes and the node's byte in it ([`Lower::bvh_memory`]), the node's
+    /// address, for the second half of a 128-byte node, and whether there is a
+    /// copy. `slot`: the heap slot of the view, for [`super::bvh_page_reuse`].
     Memory { handle: V, byte: V, low: V, high: V, mapped: V, slot: V },
 }
 
@@ -172,10 +171,9 @@ impl<'a> Lower<'a> {
             return Err("a ray-tracing structure that returns triangle ids");
         }
         let guard = self.guard(b, i)?;
-        // (Fox T, `DILIH_PROBE_RAYS`) An empty structure (the host says so):
-        // no node is read, and the answer is that of an empty one (below).
-        // (`DILIH_HW_RT`, as Darner's `bvh_miss`) With the HLE builder the title's
-        // structures are never written: a walk left unlifted always takes the empty answer.
+        // An empty structure (the host says so): no node is read, and the answer is that of
+        // an empty one (below). With the HLE builder the title's structures are never
+        // written: a walk left unlifted always takes the empty answer.
         let empty = if crate::emit::hw_rt() {
             Some(self.s.m.bool(true))
         } else {
@@ -356,16 +354,15 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// (Fox T, `DILIH_BVH_WALK=1`) This thread's node test counted in its dword of the
-    /// [`crate::emit::SLOT_WALK`] buffer: 1 for a box node, 0x10000 for a triangle.
-    /// (#127, `DILIH_DXR_SPLICE`) A traversal spliced into a title's program
-    /// ([`crate::native::dxr_splice`]): its node test, marked by `unorm` clear, stands for the
-    /// whole walk. `f`: the operands after the node pointer, as floats: the ray's extent (its
-    /// largest distance), origin, direction, then its smallest distance (where the inverse
-    /// direction's first dword was). One ray query against the host's top level (root SRV
-    /// [`SLOT_DXR_TLAS`](crate::emit::SLOT_DXR_TLAS)) that takes the first triangle hit (a
-    /// shadow's question). The instruction's `dim` (which the node test does not read) says what
-    /// the four result dwords are:
+    /// This thread's node test counted in its dword of the [`crate::emit::SLOT_WALK`] buffer: 1
+    /// for a box node, 0x10000 for a triangle. (#127, `DILIH_DXR_SPLICE`) A traversal spliced
+    /// into a title's program ([`crate::native::dxr_splice`]): its node test, marked by `unorm`
+    /// clear, stands for the whole walk. `f`: the operands after the node pointer, as floats:
+    /// the ray's extent (its largest distance), origin, direction, then its smallest distance
+    /// (where the inverse direction's first dword was). One ray query against the host's top
+    /// level (root SRV [`SLOT_DXR_TLAS`](crate::emit::SLOT_DXR_TLAS)) that takes the first
+    /// triangle hit (a shadow's question). The instruction's `dim` (which the node test does not
+    /// read) says what the four result dwords are:
     /// - 0: a hit (1, else 0), its distance (the extent for none), 0, 0;
     /// - 1: a hit, its distance, the hit object's index as the title's programs make it (the
     ///   instance's contribution, low 24 bits, plus its triangle's node dword at byte 48 shifted
@@ -1085,7 +1082,7 @@ impl<'a> Lower<'a> {
         (handle.expect("asked for"), byte, mapped, slot)
     }
 
-    /// (Fox T) [`Lower::bvh_memory`] without the view, for lanes that all run: the
+    /// [`Lower::bvh_memory`] without the view, for lanes that all run: the
     /// (unused) view, the slot, the byte and whether the page is there.
     fn bvh_memory_slot(&mut self, low: V, high: V) -> (Option<V>, V, V, V) {
         #[cfg(test)]
@@ -1098,8 +1095,8 @@ impl<'a> Lower<'a> {
         (None, slot, byte, mapped)
     }
 
-    /// (Fox T) The view of title memory at heap slot `slot`, as [`Lower::bvh_memory`]
-    /// makes it.
+    /// The view of title memory at heap slot `slot`, as [`Lower::bvh_memory`] makes
+    /// it.
     fn bvh_view(&mut self, slot: V) -> V {
         #[cfg(test)]
         if TEST_MEMORY.get().is_some() {
@@ -1132,9 +1129,9 @@ impl<'a> Lower<'a> {
                 }
             }
             NodeAt::Memory { byte: first, low: first_low, high: first_high, mapped: first_mapped, slot: first_slot, .. } => {
-                // (Fox T, `DILIH_BVH_PAGE_REUSE`) The second half in the first one's
-                // page: its directory entry is the first half's; only a node that
-                // crosses into the next page looks that page up.
+                // The second half in the first one's page: its directory entry is
+                // the first half's; only a node that crosses into the next page
+                // looks that page up.
                 let c = self.cur;
                 let (k64k, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF - 64));
                 let within = self.s.m.bin(c, Bin::And, first_low, k64k);

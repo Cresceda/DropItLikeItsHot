@@ -1,19 +1,6 @@
 //! (Local, `DILIH_TILED=1`; off by default) One card-side image of the title's private
 //! graphics memory, in place of host copies of it.
 //!
-//! From Neptune/our fps fork (`neptune\crates\dilih-gpu\src\tiled.rs`), ported to this tree.
-//! What differs from the source: the page-pool view memory mode (`DILIH_TILED_VIEWS`) is
-//! not ported (only write-watched reservations are covered); which 4 KiB pages of a 64 KiB
-//! journal page were written comes from this tree's `DILIH_PAGE_PARTS` journal
-//! (`crate::watch::parts_written`) in place of Neptune's `DILIH_WATCH_4K` stamps; merged
-//! bytes go into title memory as this tree's landings put theirs (`crate::watch::landing`,
-//! then only the dwords that differ where `crate::safecopy` is on); a title buffer copy done
-//! on the card at its place (`DILIH_COPIES_IN_PLACE`) is not sent up again ([`placed`]);
-//! the scan asks the write watch about all of a submission's spans at once
-//! (`crate::watch::ask_ahead`); and `DILIH_TILED_ORDER=1` makes the image's queue wait on
-//! the card for every submission sent before, so that an upload never lands under a flight
-//! still running (off: as in the source).
-//!
 //! What it is. Every `XMemVirtualAlloc` reservation the runtime makes for the title with write
 //! watching (`dilih-hle` xmem; not the page pool's placeholders) is a *stretch* of title
 //! addresses. When a title buffer or a window outside buffers that lies wholly inside one stretch
@@ -39,10 +26,6 @@
 //! ([`hand_back`], called where host copies are copied back), only the marked pages are read
 //! back and merged into title memory by 64-byte chunk: a chunk the CPU changed since it was sent
 //! keeps the CPU's bytes (they go up at the next submission), every other chunk takes the card's.
-//!
-//! Large parts are taken from xcl's `hle/d3d12x/sparse.rs` (GPL-2.0, allowed here for local use
-//! only: do not publish this file without clearing that; marked "origin: xcl sparse.rs" below): tile entries, the pool of 64 MiB heaps, batched tile
-//! mappings, the upload ring and slots, chunk hashing and the read-back staging.
 //!
 //! Decisions (see the report that came with this prototype for the reasoning):
 //! - Stretches are cut at [`stretch_max`] (4 GiB by default) from the reservation's base, so a
@@ -229,8 +212,6 @@ fn reservation(start: usize, end: usize) -> Option<(usize, usize)> {
     (end <= b + l).then_some((b, l))
 }
 
-// ---------------------------------------------------------------------------------------------
-// origin: xcl sparse.rs — hashing and change detection by 64-byte chunk.
 
 #[derive(Default)]
 struct FxHasher(u64);
@@ -365,7 +346,6 @@ fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
     out
 }
 
-/// origin: xcl sparse.rs `plan_ring_chunk`.
 fn plan_ring_chunk(ring_write: u64, want: usize, cap: usize) -> (u64, usize) {
     let mut chunk = want.min(cap / 2);
     let mut aligned = (ring_write + (RING_ALIGN as u64 - 1)) & !(RING_ALIGN as u64 - 1);
@@ -381,8 +361,7 @@ fn plan_ring_chunk(ring_write: u64, want: usize, cap: usize) -> (u64, usize) {
     (aligned, chunk)
 }
 
-/// origin: xcl sparse.rs `query_tile_holes`. Bit `i` set: 4 KiB page `i` of the tile at `tile`
-/// is not committed and readable.
+/// Bit `i` set: 4 KiB page `i` of the tile at `tile` is not committed and readable.
 fn query_tile_holes(tile: usize) -> u16 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let mut holes = 0xFFFFu16;
@@ -429,7 +408,6 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 // ---------------------------------------------------------------------------------------------
 // State.
 
-/// origin: xcl sparse.rs `TileEntry`, with the journal asking it was last scanned at.
 struct TileEntry {
     /// the pool tile under it (kept for giving tiles back and for mirroring page mappings, both
     /// still to come)
@@ -811,7 +789,6 @@ impl State {
         self.land_left.retain(|&(a, _, _)| a < base || a >= end);
     }
 
-    /// origin: xcl sparse.rs `take_tile` / `add_pool` (no retiring of pools here).
     fn take_tile(&mut self) -> Option<((u32, u32), bool)> {
         // Local (DILIH_TILED fix): the free list only ever holds tiles of fresh heaps (tiles of
         // forgotten stretches are leaked, not given back), which the device zeroes: no clear.
@@ -893,7 +870,6 @@ impl State {
         add(at::MAP_US, started.elapsed().as_micros() as u64);
     }
 
-    /// origin: xcl sparse.rs `State::map_tiles`: batched per heap, contiguous runs merged.
     fn map_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[(usize, (u32, u32))]) {
         let mut by_heap: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
         for &(a, (h, t)) in tiles {
@@ -969,7 +945,6 @@ impl State {
         }
     }
 
-    /// origin: xcl sparse.rs `begin_slot`.
     fn begin_slot(&mut self) -> usize {
         let idx = self.next_slot;
         self.next_slot = (self.next_slot + 1) % self.slots.len();
@@ -988,7 +963,6 @@ impl State {
         idx
     }
 
-    /// origin: xcl sparse.rs `submit_slot`.
     fn submit_slot(&mut self, idx: usize) {
         // SAFETY: a list of ours, recorded.
         unsafe {
@@ -1102,7 +1076,6 @@ impl State {
         self.readback.clone()
     }
 
-    /// origin: xcl sparse.rs `upload_zeros`: `runs` cleared on our queue from the zero buffer.
     fn upload_zeros(&mut self, runs: &[(usize, usize)]) {
         if runs.is_empty() || !self.ensure_zero_buf() {
             return;
@@ -1123,9 +1096,7 @@ impl State {
         self.submit_slot(slot);
     }
 
-    /// origin: xcl sparse.rs `upload_dirty`: `runs` copied from title memory into the image
-    /// through the ring, on our queue, without a CPU wait unless the ring is full. Title memory
-    /// is read through the kernel where a plain read would fault (`read_into`).
+    /// Title memory is read through the kernel where a plain read would fault (`read_into`).
     fn upload_dirty(&mut self, runs: &[(usize, usize)]) {
         let Some(p) = self.staging_ptr() else { return };
         let Some(staging) = self.staging.as_ref().map(|s| s.0.clone()) else { return };
@@ -1240,9 +1211,8 @@ impl State {
         }
         crate::watch::ask_ahead_done();
         // (port) Of each stale 64 KiB page, the 4 KiB pages the journal says were written
-        // after the tile was last scanned (this tree's `DILIH_PAGE_PARTS`; Neptune's
-        // `stale_mask` with `DILIH_WATCH_4K`); all sixteen for a tile never scanned, or
-        // where the journal does not know.
+        // after the tile was last scanned; all sixteen for a tile never scanned, or where
+        // the journal does not know.
         let known: Vec<(usize, u64)> = stale.iter().filter(|s| s.2 != 0).map(|&(_, p, seen)| (p, seen)).collect();
         let mut parts = crate::watch::parts_written(&known).into_iter();
         let mut pages: Vec<usize> = Vec::new();

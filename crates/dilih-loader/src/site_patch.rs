@@ -6,7 +6,7 @@
 //! leaves a half-patched image (for example patching output size without
 //! also patching the back-buffer pool check).
 
-/// What became of a site (ported from VIctory-Hydra `frame_rate::Patched`).
+/// What became of a site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Patched {
     Done,

@@ -1,7 +1,7 @@
-//! (Fox T) Diagnostics: the card's time per pass, by program name
-//! (`DILIH_PASS_TIMES=1`). A GPU timestamp before and after each title
-//! draw, dispatch and indirect execution a host list records, and around
-//! the layer's own argument clamps, in a query heap of the list's own; the
+//! Diagnostics: the card's time per pass, by program name
+//! (`DILIH_PASS_TIMES=1`). A GPU timestamp before and after each title draw,
+//! dispatch and indirect execution a host list records, and around the
+//! layer's own argument clamps, in a query heap of the list's own; the
 //! stamps are resolved at the list's close and read at its reset (when every
 //! submission of it has run, so nothing waits for them). Summed by program
 //! name (`group:CS_Name_hash`, what the title's containers carry) and by

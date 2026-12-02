@@ -5,7 +5,7 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-/// (From another VIctory fork, GPL-3.0: `DILIH_LIST_VIEWS_KEEP`.)
+/// (From another DILIH fork, GPL-3.0: `DILIH_LIST_VIEWS_KEEP`.)
 pub(crate) mod list_keep;
 
 use std::sync::Mutex;
@@ -125,8 +125,7 @@ pub(crate) struct HostHeap {
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
     /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
-    /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
-    /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
+    /// sampler heaps.
     dynamic: u32,
     sampler: bool,
     /// Where the raw twins of the title's slots start
@@ -234,7 +233,6 @@ pub(crate) static SPANS_QUICK: [std::sync::atomic::AtomicU64; 2] = [const { std:
 /// when the slot is not in it ([`HostHeap::spanned`]; `DILIH_SPANS_QUICK=1`;
 /// off by default: its lock is taken for every write, as before).
 ///
-/// Ported from Belobug/VIctory-Belobug-AMD a284ca7 (on by default there).
 /// Every record the pass over records copied as bytes mirrors went by that
 /// one lock of the heap, from six threads, with the title's own threads and
 /// the texture passes: 4 of the 16 ms a frame the submitting thread waited
@@ -331,14 +329,6 @@ pub(crate) fn show_after() -> bool {
 /// Whether a title slot that would show a texture made while submissions begun before it may
 /// still run shows it only once those have finished (`DILIH_SHOW_NEW_LATER=1`; off: at
 /// once, as before).
-///
-/// Ported from UranusT (GPL-3.0), which took it from foxhound v0.8.2, which took it from
-/// Belobug/VIctory-Belobug-AMD 4cd2d13 and 91018a5. [`show_after`] waits for the texture's own
-/// upload only, and leaves out slots made "at once" from a draw's table and the texture pass's
-/// paths that are no upload of theirs; lists sent before the texture was made read such a slot
-/// by index while it already names the new texture. [`HostHeap::mirror`] then holds the slot
-/// on what it showed (or the neutral texture) and flips it when every submission begun before
-/// the texture was made has finished.
 pub(crate) fn show_new_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
@@ -979,9 +969,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
-/// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
-/// several threads map and write, some 5,000 ranges a frame, the same
-/// textures' over and over, and each was looked up).
+/// Ranges of memory, those that touch made one.
 fn join(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     ranges.dedup_by(|next, last| {
@@ -1021,10 +1009,9 @@ const TABLED_READ: u32 = 1 << 31;
 pub(crate) static TABLED_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `DILIH_TABLED_REREAD`,
-/// off unless set; `-Whip` sets it) Whether a table read of a slot the queue
-/// holds takes it out also when the slot was read through a table before in
-/// the same frame (off: once a frame, as before).
+/// Whether a table read of a slot the queue holds takes it out also when the
+/// slot was read through a table before in the same frame (off: once a
+/// frame, as before).
 fn tabled_reread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("DILIH_TABLED_REREAD"))
@@ -1064,9 +1051,9 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
-/// (Fox T, diagnostics, `DILIH_LIST_CALLS=1`) The texture queue's lock
-/// ([`HostHeap::queue`]): per thread, times taken, nanoseconds waited for it
-/// and held; flushed into [`QUEUE_LOCK_ALL`] every 256 takes.
+/// The texture queue's lock ([`HostHeap::queue`]): per thread, times taken,
+/// nanoseconds waited for it and held; flushed into [`QUEUE_LOCK_ALL`] every
+/// 256 takes.
 #[cfg(feature = "diagnostics")]
 static QUEUE_LOCK_ALL: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 
@@ -1145,16 +1132,16 @@ pub(crate) fn queue_lock_line(frames: f64) {
     );
 }
 
-/// (Fox T, port of foxhound 2ad55e6) Which title slots the texture queue holds,
-/// readable without its lock: per slot the write number of its entry (0:
-/// none). Changed only by the queue itself, under its lock; read without it
-/// (`DILIH_QUEUE_MARKS=1`) by the places that would change nothing if they
-/// took the lock: a slot's record noted that takes out a slot the queue does
-/// not hold, or keeps one it holds (`seen`); a table read or a stale view
-/// that takes out a slot it does not hold. A mark read while the queue
-/// changes it says what the queue held just before or just after, as if the
-/// lock had been taken a moment earlier or later, which any of these threads
-/// may always do. Writes (not `seen`) always take the lock.
+/// Which title slots the texture queue holds, readable without its lock: per
+/// slot the write number of its entry (0: none). Changed only by the queue
+/// itself, under its lock; read without it (`DILIH_QUEUE_MARKS=1`) by the
+/// places that would change nothing if they took the lock: a slot's record
+/// noted that takes out a slot the queue does not hold, or keeps one it holds
+/// (`seen`); a table read or a stale view that takes out a slot it does not
+/// hold. A mark read while the queue changes it says what the queue held just
+/// before or just after, as if the lock had been taken a moment earlier or
+/// later, which any of these threads may always do. Writes (not `seen`) always
+/// take the lock.
 #[derive(Default)]
 pub(crate) struct QueueMarks(Box<[std::sync::atomic::AtomicU64]>);
 
@@ -1179,8 +1166,7 @@ impl QueueMarks {
 
 /// `DILIH_QUEUE_MARKS=1` (default off): the texture queue's marks
 /// ([`QueueMarks`]) spare its lock where a note would change nothing, and
-/// the due slots are ordered after the lock is let go
-/// ([`TextureQueue::due_and_census`], foxhound 2de963d).
+/// the due slots are ordered after the lock is let go.
 fn queue_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_QUEUE_MARKS").is_some_and(|v| v == "1"))
@@ -1321,9 +1307,9 @@ impl TextureQueue {
         Due { again, fresh }.order(max)
     }
 
-    /// (`DILIH_QUEUE_MARKS`, foxhound 2de963d) [`TextureQueue::due`]'s
-    /// slots, not in order yet, and [`TextureQueue::census`], in one look:
-    /// what the lock is held for; the order is made after it is let go.
+    /// [`TextureQueue::due`]'s slots, not in order yet, and
+    /// [`TextureQueue::census`], in one look: what the lock is held for;
+    /// the order is made after it is let go.
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 5]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
@@ -1878,9 +1864,8 @@ pub(crate) fn probe_view_limit() {
 
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
-/// took until it is reset (its submissions have run) or released.
-/// 2^16 ran out in the world ("no free dynamic descriptor slots", run 11;
-/// upstream PR #336 takes 2^18). On a host heap capped at 1,000,000 views
+/// took until it is reset (its submissions have run) or released. 2^16
+/// ran out in the world. On a host heap capped at 1,000,000 views
 /// (NVIDIA) these come out of the title's slots, whose highest seen is
 /// about 720,000: 2^17 left 868,000 of them, and ran out in the opening
 /// cutscene (a frame asks for up to 16,000 tables while the frame before
@@ -1903,7 +1888,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(DYNAMIC << 2)
     });
-    // (Fox port C2, from victory-dev; F19 `DILIH_CHUNK_COUNT=N`, unset = fox)
+    // (F19 `DILIH_CHUNK_COUNT=N`)
     // The title's view heap spans its chunk segment: 8,192 slots per 256 KiB
     // chunk (32 chunks = 2^18). With more chunks asked for and no
     // `DILIH_DYNAMIC_SLOTS`, the dynamic slots scale with them (on a capped
@@ -3123,10 +3108,9 @@ impl HostHeap {
                 }
             }
         } else if tabled_out() && tabled_reread() && self.queued(index) != Some(false) {
-            // (Kryogenik 7c, Whiplash `DILIH_TABLED_REREAD`) Read again in the
-            // frame of its first read, and queued since that read (the title
-            // wrote it again): this draw brought it up to date too, so the
-            // pass over textures picked by index need not.
+            // Read again in the frame of its first read, and queued since that
+            // read (the title wrote it again): this draw brought it up to date
+            // too, so the pass over textures picked by index need not.
             let mut textures = self.queue();
             if textures.take_out(index) {
                 TABLED_WRITES[1].fetch_add(1, Relaxed);
@@ -3390,11 +3374,11 @@ impl HostHeap {
         self.make_listed_in(recording, words, index, None)
     }
 
-    /// (Fox T, `DILIH_LIST_BATCH=1`) As [`HostHeap::make_listed`], with the
-    /// descriptor copies put in `batch` (destination, source) for one
-    /// `CopyDescriptors` when the table is done ([`flush_copies`]), and the
-    /// view's resource kept by the list once (the second value, the first
-    /// time the recording uses the view: `HostList::keep`), not by the slot.
+    /// As [`HostHeap::make_listed`], with the descriptor copies put in
+    /// `batch` (destination, source) for one `CopyDescriptors` when the
+    /// table is done ([`flush_copies`]), and the view's resource kept by the
+    /// list once (the second value, the first time the recording uses the
+    /// view: `HostList::keep`), not by the slot.
     pub(crate) fn make_listed_batched(
         &self,
         recording: u64,
@@ -4006,9 +3990,8 @@ impl HostHeap {
                 }
                 kept
             };
-            // (Kryogenik 7c, Whiplash, `DILIH_TEXTURE_RETRY`) A texture the card had no
-            // memory for (`crate::resource::retrying`): the slot is not noted as made from
-            // this record, so the next ask makes it again.
+            // A texture the card had no memory for (`crate::resource::retrying`): the slot
+            // is not noted as made from this record, so the next ask makes it again.
             let retry = !later
                 && kept.is_none()
                 && match &view {
@@ -4353,15 +4336,14 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 type Kept = Option<ID3D12Resource>;
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
-/// `offset` bytes into its host copy) as a raw view of the same bytes:
-/// its first dword and its dwords. Translated shaders read untyped buffers
-/// as raw bytes at `element * stride + offset` (the stride from the
+/// `offset` bytes into its host copy) as a raw view of the same bytes: its
+/// first dword and its dwords. Translated shaders read untyped buffers as
+/// raw bytes at `element * stride + offset` (the stride from the
 /// used-resource entry, or from the table by heap slot for a buffer picked
 /// by index), and a raw read through a structured view gives zeros on
-/// NVIDIA (reported upstream with PR #193; structured reads through raw
-/// views were right there). So the host's view is raw whenever it can be:
-/// the bytes must start on 16 (the host's raw view alignment) and be whole
-/// dwords. A view that cannot stays structured.
+/// NVIDIA. So the host's view is raw whenever it can be: the bytes must
+/// start on 16 (the host's raw view alignment) and be whole dwords. A view
+/// that cannot stays structured.
 fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
     if stride == 0 {
         return None;
@@ -5113,8 +5095,8 @@ fn make_twinned(
                 {
                     from_base(desc, copy.base);
                 }
-                // (Fox T, `DILIH_E5_ALPHA_ONE=1`) The console's R9G9B9E5 has no
-                // alpha: a read gives 1 (component 3 forced to 1: mapping 0, 1, 2, 5).
+                // The console's R9G9B9E5 has no alpha: a read gives 1 (component 3
+                // forced to 1: mapping 0, 1, 2, 5).
                 if crate::resource::e5_alpha_one() && crate::resource::e5_stand_in(resource) {
                     match &mut desc {
                         Some(d) => {
@@ -5284,8 +5266,8 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (fxceless #927 via trustno1 77e13a9) The unsigned integer format with the layout of a
-/// 16-bit float or signed integer format (one, two or four channels), if `format` is one.
+/// The unsigned integer format with the layout of a 16-bit float or signed integer format
+/// (one, two or four channels), if `format` is one.
 pub(crate) fn half_format(format: u32) -> Option<u32> {
     match format {
         // R16G16B16A16_FLOAT and _SINT: R16G16B16A16_UINT.
@@ -5298,11 +5280,11 @@ pub(crate) fn half_format(format: u32) -> Option<u32> {
     }
 }
 
-/// (fxceless #927) `view` as a shader is shown it where it moves a buffer's 16-bit channels
-/// as unsigned integers (`dilih_shader::emit::HostShader::half_views`): a buffer view in a
-/// 16-bit float or signed format, in the unsigned format of the same layout, through which
-/// every 16-bit pattern is read and stored as it is. `None` for every other view: the
-/// title's own serves.
+/// `view` as a shader is shown it where it moves a buffer's 16-bit channels as unsigned
+/// integers (`dilih_shader::emit::HostShader::half_views`): a buffer view in a 16-bit float
+/// or signed format, in the unsigned format of the same layout, through which every 16-bit
+/// pattern is read and stored as it is. `None` for every other view: the title's own
+/// serves.
 pub(crate) fn half_view(view: &View) -> Option<View> {
     // Buffer views: dimension 1 in the title's description of either kind.
     const BUFFER: u32 = 1;
@@ -5326,10 +5308,10 @@ pub(crate) fn half_view(view: &View) -> Option<View> {
     }
 }
 
-/// (fxceless #927) The format of `view`, a buffer view through which a shader moves 16-bit
-/// channels as unsigned integers, if those integers are not what the console gives (wider,
-/// normalised or signed 8-bit channels, which the console converts). `None` for the formats
-/// the integers serve exactly, and for anything not a buffer view.
+/// The format of `view`, a buffer view through which a shader moves 16-bit channels as
+/// unsigned integers, if those integers are not what the console gives (wider, normalised
+/// or signed 8-bit channels, which the console converts). `None` for the formats the
+/// integers serve exactly, and for anything not a buffer view.
 pub(crate) fn half_inexact(view: &View) -> Option<u32> {
     const BUFFER: u32 = 1;
     // R16G16B16A16, R16G16 and R16 (float, unsigned, signed), then R10G10B10A2, R8G8B8A8,
@@ -5922,9 +5904,8 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
-    /// (Fox T, `DILIH_QUEUE_MARKS`, port of foxhound 2ad55e6/2de963d) The
-    /// queue's marks say which slots it holds, by the write of each entry; the
-    /// slots due taken with the census and ordered after are the same.
+    /// The queue's marks say which slots it holds, by the write of each entry;
+    /// the slots due taken with the census and ordered after are the same.
     #[test]
     fn the_texture_queue_marks_what_it_holds() {
         let marks = std::sync::Arc::new(QueueMarks::new(32));
@@ -5967,8 +5948,8 @@ mod tests {
         assert!(plain.take_out(40));
     }
 
-    /// (fxceless #927) The unsigned twin of a 16-bit float or signed format has its layout,
-    /// and only buffer views in such a format are shown as another view.
+    /// The unsigned twin of a 16-bit float or signed format has its layout, and only buffer
+    /// views in such a format are shown as another view.
     #[test]
     fn only_16_bit_float_and_signed_buffer_views_get_an_unsigned_twin() {
         for (format, unsigned) in [(10, 12), (14, 12), (34, 36), (38, 36), (54, 57), (59, 57)] {
@@ -6993,21 +6974,20 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
-    /// (Fox T, `DILIH_LIST_BATCH`) The list of this recording holds `kept`.
+    /// The list of this recording holds `kept`.
     list_kept: bool,
 }
 
-/// (Fox T, `DILIH_LIST_BATCH=1`, default off) The descriptor copies of a new
-/// table's slots made from views made before in the list
-/// ([`HostHeap::make_listed_batched`]): done by one `CopyDescriptors` per
-/// table ([`flush_copies`]), the same copies; and the resources the list is
-/// to hold.
+/// The descriptor copies of a new table's slots made from views made before
+/// in the list ([`HostHeap::make_listed_batched`]): done by one
+/// `CopyDescriptors` per table ([`flush_copies`]), the same copies; and the
+/// resources the list is to hold.
 #[derive(Default)]
 pub(crate) struct CopyBatch {
     copies: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE)>,
     pub(crate) keep: Vec<ID3D12Resource>,
-    /// (Fox T, `DILIH_LIST_HOLD=1`) The copies done at once, one by one,
-    /// as without a batch: only the holds go to the list.
+    /// The copies done at once, one by one, as without a batch: only the
+    /// holds go to the list.
     pub(crate) now: bool,
 }
 

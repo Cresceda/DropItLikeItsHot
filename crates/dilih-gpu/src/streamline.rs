@@ -51,7 +51,7 @@ pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
-const ENGINE_VERSION: &CStr = c"VIctory 0.1";
+const ENGINE_VERSION: &CStr = c"DILIH 0.1";
 /// The viewport of the upscaling; frame generation wants 0.
 const VIEWPORT_DLSS: u32 = 1;
 const VIEWPORT_FG: u32 = 0;
@@ -457,8 +457,8 @@ pub fn init(asked: &Asked) -> Available {
         }
     };
     // FSR 3 frame generation needs the title's upscaling to run: on Series X that is DLSS's (the
-    // title's own FidelityFX takes the Series S sizes only). DLAA is no upscaling of the title's
-    // (VIctory-NVIDIA 2c28b27d): the scene at the output's size gives no upscale to take inputs from.
+    // title's own FidelityFX takes the Series S sizes only). DLAA is no upscaling of the title's:
+    // the scene at the output's size gives no upscale to take inputs from.
     let fsr_needs_dlss = asked.fsr_framegen && !asked.series_s && (!available.dlss || asked.mode == Mode::Dlaa);
     if fsr_needs_dlss {
         tracing::warn!(
@@ -1226,8 +1226,8 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
     let by_plugin = plan::pick_mode_by(camera.render, output, &optimal_of_mode);
     if by_plugin.is_none() {
-        // Once: the plugin's sizes hold no mode for this render (a driver-side
-        // DLSS override, foxhound#10); DLSS's scale factors choose instead.
+        // Once: the plugin's sizes hold no mode for this render; DLSS's scale
+        // factors choose instead.
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             let answered: Vec<(&str, Option<[u32; 2]>)> = sizes.iter().map(|&(m, size)| (plan::sl_mode_name(m), size)).collect();
@@ -1305,14 +1305,13 @@ pub fn upscaler_destroyed(context: usize) {
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
-/// The title's interface composite where the interface is no plane of the
-/// present (Series X): one triangle that blends the interface target
-/// (3840x2160, premultiplied) over the frame's colour, with these vertex and
-/// pixel shaders, the frame's last draw into the texture it presents. Seen
-/// in every frame listing of 2026-11-26 (stock 3840x2160 output: once a
-/// frame, after the scene's composite into the same texture) and bound from
-/// frame 3 on in the 1440p runs with DLSS; `draw::State::native_frontend_viewport`
-/// (DexNom's) names the same draw.
+/// The title's interface composite where the interface is no plane of the present
+/// (Series X): one triangle that blends the interface target (3840x2160,
+/// premultiplied) over the frame's colour, with these vertex and pixel shaders,
+/// the frame's last draw into the texture it presents. Seen in every frame listing
+/// of 2026-11-26 (stock 3840x2160 output: once a frame, after the scene's
+/// composite into the same texture) and bound from frame 3 on in the 1440p runs
+/// with DLSS; `draw::State::native_frontend_viewport` names the same draw.
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame
@@ -1824,7 +1823,7 @@ pub(crate) fn resizing() {
     }
 }
 
-/// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
+/// `dilih upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
 /// this PC, without the title. Always: the library loads (signature,
 /// `slInit`) and says what this GPU supports. With `device`: the host device
 /// is made and handed over (versions, the queue through the device proxy

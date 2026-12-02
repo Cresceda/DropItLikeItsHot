@@ -3,10 +3,6 @@
 //! upscaling, `crate::streamline`): the title textures' host copies in the
 //! states the library is told, prepared as a compute shader's inputs would
 //! be, and what was written.
-//!
-//! Ported from DexNom's fork (DexNom/VIctory, `crates/dilih-gpu/src/external.rs`,
-//! GPL-3.0-or-later); the work runs where the title's list is translated
-//! (`crate::list::external`, also with `DILIH_THIN=1`).
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 

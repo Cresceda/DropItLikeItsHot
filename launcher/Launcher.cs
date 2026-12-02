@@ -15,10 +15,10 @@
 // It only starts dilih.exe (beside it) with environment switches; nothing of the title is in
 // it. Settings: %LOCALAPPDATA%\dilih\launcher.ini. Logs: %LOCALAPPDATA%\dilih\logs.
 //
-// DILIH port (from readmet3xt-lab/foxhound's launcher, GPL-3.0): the base switches are the repository
-// launcher's own (scripts\scarlet-fps.ps1 -PrintEnv, beside this program or up to two folders up); the
-// Display, VRAM limit and keyboard Controls choices are left out (DILIH's layer does not read them), and
-// so is the Windows 10 Direct3D 12 runtime download (DILIH's layer does not load it).
+// DILIH port: the base switches are the repository launcher's own (scripts\dilih.ps1
+// -PrintEnv, beside this program or up to two folders up); the Display, VRAM limit and keyboard
+// Controls choices are left out (DILIH's layer does not read them), and so is the Windows 10
+// Direct3D 12 runtime download (DILIH's layer does not load it).
 //
 // Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
 // Windows 10/11 has (C# 5: no newer syntax here).
@@ -40,7 +40,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("DILIH launcher")]
 [assembly: AssemblyProduct("DILIH")]
 [assembly: AssemblyDescription("Settings and start for the DILIH layer")]
-[assembly: AssemblyCompany("readmet3xt-lab")]
+[assembly: AssemblyCompany("DILIH")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.8.2.0")]
 [assembly: AssemblyFileVersion("0.8.2.0")]
@@ -216,7 +216,7 @@ namespace Dilih
     // A page file whose size Windows manages grows as needed: no warning then.
     // Windows 10's own Direct3D 12 refuses the root signatures every translated shader uses (descriptor
     // heaps indexed directly); dilih.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
-    // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
+    // from a D3D12 folder beside it (apps\dilih\src\agility.rs). `dilih get-d3d12` fetches it.
     static class D3d12Check
     {
         static bool Windows10()
@@ -232,8 +232,8 @@ namespace Dilih
             catch (Exception) { return false; }
         }
 
-        // Always false in DILIH: its layer does not load a D3D12 folder beside dilih.exe, so nothing is
-        // fetched (foxhound: true on Windows 10 while D3D12\D3D12Core.dll is not there).
+        // Always false in DILIH: its layer does not load a D3D12 folder beside dilih.exe, so
+        // nothing is fetched.
         public static bool Missing(string here)
         {
             return here == null && Windows10();
@@ -535,7 +535,7 @@ namespace Dilih
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\dilih), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -551,7 +551,7 @@ namespace Dilih
             };
         }
 
-        // The base switches: the repository launcher's own (scripts\scarlet-fps.ps1 -PrintEnv), so this window
+        // The base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so this window
         // starts the title as that script and the test harness do. Looked for beside this program and up to two
         // folders up (the repository's layout: target\launcher\ -> ..\..\scripts). Empty if not found (the
         // layer's defaults).
@@ -560,7 +560,7 @@ namespace Dilih
             string here = Path.GetDirectoryName(Application.ExecutablePath);
             foreach (string up in new string[] { here, Path.Combine(here, ".."), Path.Combine(here, Path.Combine("..", "..")) })
             {
-                string p = Path.GetFullPath(Path.Combine(Path.Combine(up, "scripts"), "scarlet-fps.ps1"));
+                string p = Path.GetFullPath(Path.Combine(Path.Combine(up, "scripts"), "dilih.ps1"));
                 if (File.Exists(p)) return p;
             }
             return null;
@@ -661,11 +661,12 @@ namespace Dilih
                 // Bottom levels decoded and built on the card at the title's builder call: coverage
                 // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
                 env["DILIH_DXR_DECODE"] = "1";
-                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4 without the injection):
-                // every splice native with its candidate streams (reflections included: with the title's own
-                // reflection walk the water showed a black patch, run L0), and the title's other 64-bit ray walks
-                // driven by the card's ray queries (ported from Prometheus 0.6). With the reflection splice off the
-                // injection took the reflection walks too and they flickered (run L1).
+                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4
+                // without the injection): every splice native with its candidate streams
+                // (reflections included: with the title's own reflection walk the water showed a
+                // black patch, run L0), and the title's other 64-bit ray walks driven by the card's
+                // ray queries. With the reflection splice off the injection took the reflection
+                // walks too and they flickered (run L1).
                 env["DILIH_DXR_STREAM"] = "1";
                 env["DILIH_RT_INJECT"] = "1";
                 // The title's unordered access barriers on a resource as barriers on every resource: its
@@ -728,7 +729,7 @@ namespace Dilih
             if (s.Get("framegen", "0") == "fsr")
             {
                 env["DILIH_FSR_FRAMEGEN"] = "1";
-                // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
+                // Generation kept inside the picture, the letterbox and binocular bars cleared.
                 env["DILIH_FG_RECT"] = "auto";
                 env["DILIH_FG_BARS_CLEAR"] = "1";
             }
@@ -2158,7 +2159,7 @@ namespace Dilih
         IntPtr window = IntPtr.Zero;
         bool quitting;
 
-        string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "dilih-diag.exe" : "dilih.exe"); } }
+        string DILIH { get { return Path.Combine(here, Settings.Diag(store) ? "dilih-diag.exe" : "dilih.exe"); } }
 
         readonly bool playAtOnce;
         readonly bool prepareOnly;
@@ -2315,7 +2316,7 @@ namespace Dilih
 
         void FirstStart()
         {
-            if (!File.Exists(Victory))
+            if (!File.Exists(DILIH))
             {
                 status.Text = "dilih.exe is not beside this launcher. Keep the files of the release together.";
                 return;
@@ -2474,7 +2475,7 @@ namespace Dilih
             if (game != null || loading != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
-            if (!File.Exists(Victory)) { status.Text = "dilih.exe is not beside this launcher."; return; }
+            if (!File.Exists(DILIH)) { status.Text = "dilih.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
@@ -2527,7 +2528,7 @@ namespace Dilih
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd) toolEnv["DILIH_HOST_WAVE"] = "32";
-                FileInfo layer = new FileInfo(Victory);
+                FileInfo layer = new FileInfo(DILIH);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
@@ -2617,7 +2618,7 @@ namespace Dilih
             using (Process p = new Process())
             {
                 w.AutoFlush = true;
-                p.StartInfo = Info(Victory, arguments, here, env);
+                p.StartInfo = Info(DILIH, arguments, here, env);
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
@@ -2636,7 +2637,7 @@ namespace Dilih
             }
         }
 
-        // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
+        // Ends a tool or the game. The processes `dilih warm` starts end by themselves at their
         // next line once the one that started them is gone.
         static void EndProcess(Process p)
         {
@@ -2670,12 +2671,12 @@ namespace Dilih
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
-                p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
+                p2.StartInfo = Info(DILIH, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
-                    if (e.Data.StartsWith("victory-key ", StringComparison.Ordinal))
+                    if (e.Data.StartsWith("dilih-key ", StringComparison.Ordinal))
                     {
                         string key = e.Data.Substring(12).Trim();
                         Ui(delegate { GameKey(key); });
@@ -2756,7 +2757,7 @@ namespace Dilih
             }
         }
 
-        // A key the game's window was given (its line "victory-key F1" on standard output).
+        // A key the game's window was given (its line "dilih-key F1" on standard output).
         void GameKey(string key)
         {
             if (game == null) return;

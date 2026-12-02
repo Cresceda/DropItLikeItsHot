@@ -1,11 +1,9 @@
 //! The heaps' records asked for at the title's submit
 //! (`DILIH_HEAP_SYNC_AT_SUBMIT=1`, off by default).
 //!
-//! Ported from Belobug/VIctory-Belobug-AMD 673be0e and a609a2f (renderer
-//! port 7, its heaps' records part; there under `DILIH_PORT_JOURNAL` with
-//! the journal in parts, which is not taken here). There the submitting lane
-//! waited 4.5-5.2 ms a frame for the heaps' records, and port 7 took 2.4 ms
-//! off the lane. Here it waited 2.7-5.8 ms a frame (release run 233354).
+//! There the submitting lane waited 4.5-5.2 ms a frame for the heaps'
+//! records, and port 7 took 2.4 ms off the lane. Here it waited 2.7-5.8 ms a
+//! frame (release run 233354).
 //!
 //! A round of the heap-sync thread (`crate::descriptor::sync_heaps`) is asked
 //! for when the title submits ([`round_after`]), so it runs while the
@@ -65,7 +63,7 @@ static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// A step of the submission being prepared wrote, or may have written, title
 /// memory of a heap of descriptors: every submission prepared after it waits
 /// for a round begun after now.
-#[allow(dead_code)] // ported with DILIH_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
+#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn prep_wrote() {
     PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
@@ -101,14 +99,14 @@ const NO_MARK: usize = 5;
 pub(crate) const LATE_ROUNDS: usize = 6;
 
 /// The submitting thread waited `ns` for the heaps' records.
-#[allow(dead_code)] // ported with DILIH_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
+#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn heaps_waited(ns: u64) {
     STATS[HEAPS_NS].fetch_add(ns, Relaxed);
     STATS[HEAPS].fetch_add(1, Relaxed);
 }
 
 /// The frame line's, per frame.
-#[allow(dead_code)] // ported with DILIH_HEAP_SYNC_AT_SUBMIT (dd799de4), no caller wired yet
+#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn line(frames: f64) {
     let s: [f64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64);
     if !on() {

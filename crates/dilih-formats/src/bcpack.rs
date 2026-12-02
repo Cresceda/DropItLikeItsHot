@@ -119,7 +119,7 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VIctory ships with.
+    /// The tables DILIH ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
     }
@@ -744,7 +744,6 @@ fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
 }
 
-// (Port of trustno1-coder/VIctory-NVIDIA 6726920, GPL-3.0.)
 /// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field.
 fn rotation(ctrl: u16) -> usize {
     if matches!(ctrl & 7, 4 | 5) {

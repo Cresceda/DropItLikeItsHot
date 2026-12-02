@@ -13,8 +13,7 @@
 //! Here each lane reserves its own slot with an atomic add of one: right at any wave
 //! size; only the order within a list changes, which the tiled programs do not depend on.
 //!
-//! Port of VIctory-NVIDIA 69e7e009 (xss3009, "Fix transmission tile allocation on wave32
-//! hosts", GPL-3.0). `DILIH_WATER_TILE_APPEND=0` leaves the program as it is.
+//! `DILIH_WATER_TILE_APPEND=0` leaves the program as it is.
 
 use std::ops::Range;
 

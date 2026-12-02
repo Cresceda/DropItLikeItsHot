@@ -29,11 +29,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
-/// (Fox T, diagnostics meter `DILIH_BVH_WALK=1`) The root UAV `u<SLOT_WALK>` in
-/// [`ROOT_CBV_SPACE`]: [`WALK_SLOTS`] dwords, one per thread of a dispatch (its
-/// `SV_DispatchThreadID` x + 4096 y, modulo the slots); each ray-tracing node test a
-/// thread runs adds 1 (a box node) or 0x10000 (a triangle) to its dword. The host reads
-/// the buffer back after each dispatch that has it.
+/// The root UAV `u<SLOT_WALK>` in [`ROOT_CBV_SPACE`]: [`WALK_SLOTS`] dwords, one per
+/// thread of a dispatch (its `SV_DispatchThreadID` x + 4096 y, modulo the slots); each
+/// ray-tracing node test a thread runs adds 1 (a box node) or 0x10000 (a triangle) to
+/// its dword. The host reads the buffer back after each dispatch that has it.
 pub const SLOT_WALK: u8 = 251;
 /// Dwords of the [`SLOT_WALK`] buffer.
 pub const WALK_SLOTS: u32 = 1 << 22;
@@ -45,7 +44,7 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 28) - 1;
 pub const VIEW_TWIN_SHIFT: u32 = 28;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+/// (After commit 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
@@ -111,13 +110,12 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
-/// (Fox T, `DILIH_NAN_METER=1`) `RootType::Other` code of a user-data dword
-/// the host sets: the program's place in the [`SLOT_NAN`] buffer.
+/// `RootType::Other` code of a user-data dword the host sets: the program's
+/// place in the [`SLOT_NAN`] buffer.
 pub const USER_NAN_SLOT: u32 = 0x107;
-/// (Fox T, `DILIH_PROBE_RAYS=1`) `RootType::Other` code of a user-data dword
-/// the host sets: nonzero while the title's ray-tracing structures are not
-/// built (the structure builder is off). A node test then answers as for a
-/// structure with nothing in it.
+/// `RootType::Other` code of a user-data dword the host sets: nonzero while
+/// the title's ray-tracing structures are not built (the structure builder
+/// is off). A node test then answers as for a structure with nothing in it.
 pub const USER_BVH_EMPTY: u32 = 0x108;
 /// (`DILIH_WIDE_SPLIT`, [`super::wide_split`]) `RootType::Other` code of a user-data
 /// dword the host sets: 0, or the groups along X the title asked of a dispatch the host
@@ -128,11 +126,10 @@ pub const USER_BVH_EMPTY: u32 = 0x108;
 pub const USER_WIDE_GROUPS_X: u32 = 0x109;
 /// The groups along X of a row of a wide dispatch ([`USER_WIDE_GROUPS_X`]).
 pub const WIDE_ROW: u32 = 65_535;
-/// (Fox T, `DILIH_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
-/// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
-/// infinities stored through typed views (images, typed buffers), NaNs and
-/// infinities exported to float colour targets. Counted where they are made,
-/// before any guard.
+/// The root UAV `u<SLOT_NAN>` in [`ROOT_CBV_SPACE`]: per program
+/// ([`USER_NAN_SLOT`]) four dwords: NaNs and infinities stored through typed
+/// views (images, typed buffers), NaNs and infinities exported to float
+/// colour targets. Counted where they are made, before any guard.
 pub const SLOT_NAN: u8 = 250;
 /// (#127, `DILIH_DXR_SPLICE=1`) The root SRV `t<SLOT_DXR_TLAS>` in [`ROOT_CBV_SPACE`]: the
 /// host's top-level acceleration structure (a `RaytracingAccelerationStructure`) mirroring the
@@ -140,9 +137,8 @@ pub const SLOT_NAN: u8 = 250;
 /// ray query. Address 0 when the host has none: every ray misses.
 pub const SLOT_DXR_TLAS: u8 = 249;
 
-/// (`DILIH_HW_RT`, ported from Darner e3f4df2, GPL-3.0) The root SRVs the lifted ray queries
-/// bind their host top levels at: `t230..=t241` in [`ROOT_CBV_SPACE`] (Darner's slots; below
-/// ours, which start at 243).
+/// The root SRVs the lifted ray queries bind their host top levels at: `t230..=t241` in
+/// [`ROOT_CBV_SPACE`].
 pub const SLOT_HW_TLAS_FIRST: u8 = 230;
 /// The last of them.
 pub const SLOT_HW_TLAS_LAST: u8 = 241;
@@ -155,7 +151,6 @@ pub fn is_tlas_slot(slot: u8) -> bool {
 
 
 /// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
-/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
 #[allow(dead_code)]
 pub(crate) mod rq_op {
     pub const ALLOCATE: u32 = 178;
@@ -229,9 +224,9 @@ pub const USER_DXR_BASES: u32 = 0x10A;
 pub const DXR_TRIS: u32 = 8 << 20;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
-/// (Fox T, `DILIH_NAN_ORIGIN`) After the programs' counts, per program named
-/// there (by its code's tag, [`code_tag`]), one dword per instruction dword of
-/// its code: how many float results that instruction made that are NaN.
+/// After the programs' counts, per program named there (by its code's tag,
+/// [`code_tag`]), one dword per instruction dword of its code: how many float
+/// results that instruction made that are NaN.
 pub const NAN_ORIGIN_DWORDS: u32 = 1 << 14;
 /// Programs `DILIH_NAN_ORIGIN` can name.
 pub const NAN_ORIGINS: u32 = 4;
@@ -849,7 +844,7 @@ impl Shader {
         }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
-        // picked from the heap (VIctory a1a2077a).
+        // picked from the heap (commit a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
@@ -1143,7 +1138,7 @@ impl Shader {
             .m
             .md_node(vec![Some(main), Some(name), sigs, resources, props]);
 
-        let ident = self.m.md_str("victory");
+        let ident = self.m.md_str("dilih");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
