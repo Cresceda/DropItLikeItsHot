@@ -55,6 +55,7 @@ mod book;
 mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
 mod memline; // (#163) the -Diag memory line, in every build
+mod growth; // buffer sizes: doubling up to 16 MiB, then 16 MiB steps
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
