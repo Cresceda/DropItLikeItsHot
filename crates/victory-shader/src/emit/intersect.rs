@@ -862,6 +862,27 @@ impl<'a> Lower<'a> {
         let pick = |l: &mut Self, v: V| l.s.m.select(c, more, v, zero);
         let inside = [answer, t, instance_node, triangle_node, u, v, kind, index];
         let pairs: Vec<(V, V)> = inside.into_iter().map(|v| (pick(self, v), zero)).collect();
+        // (`VICTORY_DXR_STREAM_COMMIT=1`) An opaque candidate (its triangle word's bit 0, which
+        // the title's walks always take) is committed once read, so that the query offers only
+        // nearer ones after it, as the title's walk skips what lies past its nearest hit; else
+        // every triangle along the whole ray comes back to the title's code.
+        if stream_commit() {
+            let tris = self.s.root_srv_handle(crate::emit::SLOT_DXR_TRIS);
+            let k3 = self.s.m.i32(3);
+            let tri_byte = self.s.m.bin(c, Bin::Shl, at, k3);
+            let w = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[tris, tri_byte, iu, one_word, align]);
+            let w = self.s.m.extract(c, w, 0);
+            let word = self.as_int(w);
+            let opaque = self.s.m.bin(c, Bin::And, word, one);
+            let opaque = self.s.m.cmp(c, pred::NE, opaque, zero);
+            let commit = self.s.m.bin(c, Bin::And, opaque, more);
+            let (committing, after) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(c, Term::CondBr(commit, committing, after));
+            let void = self.s.t.void;
+            self.s.op(committing, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+            self.s.m.terminate(committing, Term::Br(after));
+            self.cur = after;
+        }
         let results = self.end_guarded(gate, &pairs);
         for (k, &r) in results[..4].iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
@@ -1420,4 +1441,11 @@ impl<'a> Lower<'a> {
             self.as_int(f)
         })
     }
+}
+
+/// (#127) Whether a candidate stream commits its opaque candidates (`VICTORY_DXR_STREAM_COMMIT=1`;
+/// off unless set): see [`Lower::bvh_spliced_next`].
+fn stream_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_DXR_STREAM_COMMIT").is_ok_and(|v| v == "1"))
 }
