@@ -441,6 +441,9 @@ fn bottoms(this: *mut c_void, n: u32, descs: u64) -> Vec<Made> {
             COUNTS[NO_SIZE].fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        if post_early() {
+            answer_bound(dword(e, 48), qword(e, 56), size);
+        }
         let nodes = (size / 64).min(u64::from(MOST_NODES));
         if triangles == 0 || nodes < 2 {
             continue;
@@ -494,6 +497,10 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
                 if inputs.len() < NATIVE_MOST || inputs.contains_key(&dest) {
                     inputs.insert(dest, native.clone());
                 }
+                drop(inputs);
+                if let Some(at) = post.filter(|_| post_early()) {
+                    answer_now(at, u64::from(crate::dxr_load::nodes_with_tree(native.triangles)) * 64);
+                }
                 Box::new(move |host| record_native(host, dest, native, post))
             }
             Made::Native { fallback, .. } | Made::Decode(fallback) => {
@@ -504,6 +511,51 @@ extern "system" fn batched(this: *mut c_void, list: *mut c_void, n: u32, descs: 
         if !crate::list::external(list as crate::object::This, work) {
             COUNTS[NO_LIST].fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// `VICTORY_DXR_POST_EARLY=1` (with `VICTORY_DXR_NATIVE_BUILD=1`): the compacted size a native
+/// build will answer is put into the title's answer slot at the title's call, not only by the load
+/// pass on the card. The title reads that slot a frame or two after it asks, without looking
+/// whether the answer came, takes memory of that size and has the structure copied there; our
+/// submissions land up to two frames late, so it read the slot's old value (another structure's
+/// size) and the copy wrote over the neighbours (docs/fork-ray-tracing.md, "Known gaps"): their
+/// triangles, as decoded, were others' or torn, and the ray-traced light near them darkened.
+fn post_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DXR_POST_EARLY").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_DXR_POST_EARLY`, the builder's own builds) The compacted or current size each of
+/// an element's `n` postbuild descriptions at `posts` asks for, answered at the title's call with
+/// `bound`, the most the builder said the structure takes: never less than the answer it will
+/// give, so the place the title takes for the copy holds it, whenever the builder's answer comes.
+fn answer_bound(n: u32, posts: u64, bound: u64) {
+    if n == 0 || n > 8 {
+        return;
+    }
+    let Some(b) = title_bytes(posts, 16 * n as usize) else { return };
+    for k in 0..n as usize {
+        // D3D12_..._POSTBUILD_INFO_DESC: the answer's address, then its kind: COMPACTED_SIZE (0)
+        // or CURRENT_SIZE (3), 8 bytes each.
+        if matches!(dword(&b, 16 * k + 8), 0 | 3) {
+            answer_now(qword(&b, 16 * k), bound);
+        }
+    }
+}
+
+/// Stores `size` at title address `at` (a postbuild answer: 8 bytes), if that memory is there.
+fn answer_now(at: u64, size: u64) {
+    if at == 0 || !at.is_multiple_of(8) || !crate::texture::committed(at as *const u8, 8) {
+        return;
+    }
+    // SAFETY: committed title memory of 8 aligned bytes the title gave as the answer's place; the
+    // title's thread waits in this wrapper, and the load pass writes the same value later.
+    unsafe { std::ptr::write_volatile(at as *mut u64, size) };
+    static EARLY: AtomicU64 = AtomicU64::new(0);
+    let n = EARLY.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() || n.is_multiple_of(1000) {
+        tracing::info!(n, size, "dxr decode: compacted sizes answered at the title's call (VICTORY_DXR_POST_EARLY)");
     }
 }
 
@@ -859,8 +911,23 @@ pub(crate) fn entries(always: bool) -> Option<Vec<(u64, u64, u32)>> {
     if !std::mem::take(&mut s.dirty) && !always {
         return None;
     }
+    let leave_out = no_dynamic();
     // SAFETY: live buffers.
-    Some(s.entries.iter().map(|(&t, e)| (t, unsafe { e.bufs.result.GetGPUVirtualAddress() }, e.bufs.base)).collect())
+    Some(
+        s.entries
+            .iter()
+            .map(|(&t, e)| (t, if leave_out && e.builds > 1 { 0 } else { unsafe { e.bufs.result.GetGPUVirtualAddress() } }, e.bufs.base))
+            .collect(),
+    )
+}
+
+/// (Diagnostics) `VICTORY_DXR_NO_DYNAMIC=1`: bottom levels the title built more than once (its
+/// animated ones: characters, rebuilt every frame) take no host address in the table, so their
+/// instances are inactive in the same-frame top level: whether their host builds are what darkens
+/// the ray-traced light near them.
+fn no_dynamic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DXR_NO_DYNAMIC").is_some_and(|v| v == "1"))
 }
 
 fn card_buffer(device: &ID3D12Device5, bytes: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
