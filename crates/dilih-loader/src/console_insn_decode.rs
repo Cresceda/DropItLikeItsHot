@@ -3,6 +3,8 @@
 //! SHA) or on any Intel CPU (CLZERO, RDPRU, MONITORX / MWAITX and SSE4a's EXTRQ / INSERTQ,
 //! which are AMD's). The exception handler (`eh`) emulates the ones decoded here and steps over
 //! them.
+//!
+//! Licence: GPL-2.0-only code from another project, used unchanged; see `CREDITS.md`.
 
 /// A console-only instruction at the faulting address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

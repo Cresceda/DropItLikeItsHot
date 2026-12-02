@@ -1,6 +1,9 @@
 //! Instructions the console's CPU (Zen 2) has and an Intel PC's lacks, emulated: the title's
 //! code raises STATUS_ILLEGAL_INSTRUCTION on them (the title zeroes memory with a `clzero` loop at
 //! its first frames), and the vectored handler steps over them here.
+//!
+//! Licence: the decoder (`console_insn_decode.rs`) and `emulate_console_only` are GPL-2.0-only
+//! code from another project, used unchanged; see `CREDITS.md`.
 
 #[path = "console_insn_decode.rs"]
 mod decode;

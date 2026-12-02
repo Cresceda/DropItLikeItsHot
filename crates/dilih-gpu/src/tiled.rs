@@ -213,103 +213,128 @@ fn reservation(start: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 
-#[derive(Default)]
-struct FxHasher(u64);
+// ---------------------------------------------------------------------------------------------
+// What the card holds, by 64-byte chunk.
+//
+// For every 4 KiB page the image has sent, a 64-bit fingerprint of each of its 64 chunks is
+// kept; a chunk goes up again when its fingerprint changes. A page never sent is all zeros on
+// the card (its tile's memory was zeroed when made), so it needs no fingerprints until one of
+// its chunks is not zero.
 
-impl Hasher for FxHasher {
-    #[inline]
+/// Hashing of tile addresses (multiples of [`TILE`]) for the tile table: the tile number times
+/// an odd constant (multiplicative hashing, Knuth's golden-ratio multiplier), with the high
+/// half folded down so that the table's bucket (low bits) and tag (high bits) both change from
+/// one tile to the next.
+#[derive(Default)]
+struct TileHasher(u64);
+
+impl Hasher for TileHasher {
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
         }
     }
-    #[inline]
+
     fn write_usize(&mut self, i: usize) {
-        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+        self.0 ^= i as u64;
     }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517C_C1B7_2722_0A95);
-    }
-    #[inline]
+
     fn finish(&self) -> u64 {
-        self.0.rotate_right(23)
+        let x = (self.0 >> TILE.trailing_zeros()).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x ^ (x >> 32)
     }
 }
 
-type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+/// Tile address -> what is known of that tile.
+type TileMap<V> = HashMap<usize, V, BuildHasherDefault<TileHasher>>;
 
-const K0: u64 = 0x9E37_79B9_7F4A_7C15;
-const K1: u64 = 0xBF58_476D_1CE4_E5B9;
-const K2: u64 = 0x94D0_49BB_1331_11EB;
-const K3: u64 = 0x243F_6A88_85A3_08D3;
+/// One odd multiplier per word of a chunk: all different, about half their bits set.
+const WORD_MUL: [u64; 8] = [
+    0xA71D_BA49_5552_DA89,
+    0x8FDE_5639_132A_29CF,
+    0x8BCA_49D9_622D_E24D,
+    0xA472_6041_AC37_4EED,
+    0xC938_600D_475D_F379,
+    0xF2F8_068D_3830_AB6F,
+    0xC636_5AED_4725_29BD,
+    0xC917_0557_778E_A681,
+];
 
-#[inline(always)]
-const fn hash_words(w: [u64; 8]) -> u64 {
-    let a = (w[0] ^ K3).wrapping_mul(K0) ^ w[4].wrapping_mul(K1);
-    let b = (w[1] ^ K0).wrapping_mul(K1) ^ w[5].wrapping_mul(K2);
-    let c = (w[2] ^ K1).wrapping_mul(K2) ^ w[6].wrapping_mul(K3);
-    let d = (w[3] ^ K2).wrapping_mul(K3) ^ w[7].wrapping_mul(K0);
-    let h = a.rotate_left(27).wrapping_add(b.rotate_left(13)) ^ c.rotate_left(41).wrapping_add(d.rotate_left(53));
-    h.wrapping_mul(K0) ^ (h >> 32)
+/// The fingerprint of a 64-byte chunk given as its eight little-endian words.
+///
+/// Each word is multiplied by its own odd constant (a one-to-one map of the word), the products
+/// are added at rotations of 0, 8, .. 56 bits so that equal words in different places do not
+/// cancel, and the sum goes through splitmix64's output mixer (two xor-shift-multiply rounds,
+/// one-to-one too) so that every input bit reaches every output bit. A change to a single word
+/// therefore always changes the fingerprint; changes to several words collide with odds of
+/// about one in 2^64.
+const fn fingerprint(w: [u64; 8]) -> u64 {
+    let mut sum = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        sum = sum.wrapping_add(w[i].wrapping_mul(WORD_MUL[i]).rotate_left(8 * i as u32));
+        i += 1;
+    }
+    let z = (sum ^ (sum >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
-const ZERO_HASH: u64 = hash_words([0; 8]);
-const ZERO_HASHES: [u64; CHUNKS] = [ZERO_HASH; CHUNKS];
+/// The fingerprint of an all-zero chunk, and a page of them: what the card holds where nothing
+/// was sent.
+const BLANK_CHUNK: u64 = fingerprint([0; 8]);
+const BLANK_PAGE: [u64; CHUNKS] = [BLANK_CHUNK; CHUNKS];
 
+/// The eight little-endian words of the 64-byte chunk `c`.
 #[inline(always)]
-fn read_chunk_words(c: &[u8]) -> [u64; 8] {
+fn words_of(c: &[u8]) -> [u64; 8] {
     debug_assert_eq!(c.len(), CHUNK);
-    std::array::from_fn(|i| u64::from_le_bytes(c[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8])))
+    let mut w = [0u64; 8];
+    for (x, b) in w.iter_mut().zip(c.chunks_exact(8)) {
+        let mut le = [0u8; 8];
+        le.copy_from_slice(b);
+        *x = u64::from_le_bytes(le);
+    }
+    w
 }
 
 #[inline(always)]
-fn chunk_hash(c: &[u8]) -> u64 {
-    hash_words(read_chunk_words(c))
+fn fingerprint_of(c: &[u8]) -> u64 {
+    fingerprint(words_of(c))
 }
 
+/// `[addr, addr + len)` added to the address runs `out`: to the last run when it continues it.
 #[inline(always)]
-fn push_run(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
-    match out.last_mut() {
-        Some(last) if last.0 + last.1 == addr => last.1 += len,
-        _ => out.push((addr, len)),
+fn extend_runs(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
+    if let Some((a, n)) = out.last_mut()
+        && *a + *n == addr
+    {
+        *n += len;
+    } else {
+        out.push((addr, len));
     }
 }
 
-/// The 64-byte chunks of the 4 KiB page `page` (title address `pg`) that differ from what was
-/// sent (`slot`; `None`: all zeros), appended to `out` as runs; `slot` updated.
-fn scan_page(page: &[u8], pg: usize, slot: &mut Option<Box<[u64; CHUNKS]>>, out: &mut Vec<(usize, usize)>) {
-    if let Some(sent) = slot.as_deref_mut() {
-        for (k, c) in page.chunks_exact(CHUNK).enumerate() {
-            let h = chunk_hash(c);
-            if h != sent[k] {
-                sent[k] = h;
-                push_run(out, pg + k * CHUNK, CHUNK);
-            }
+/// The 64-byte chunks of the 4 KiB page `page` (title address `pg`) whose fingerprints differ
+/// from those in `known` (what the card holds; `None`: zeros), added to `out` as runs, and
+/// `known` brought up to date. Zero chunks of a page the card holds as zeros cost no hashing.
+fn changed_chunks(page: &[u8], pg: usize, known: &mut Option<Box<[u64; CHUNKS]>>, out: &mut Vec<(usize, usize)>) {
+    for (k, c) in page.chunks_exact(CHUNK).enumerate() {
+        let w = words_of(c);
+        let was = match known.as_deref() {
+            Some(f) => f[k],
+            None if w == [0; 8] => continue,
+            None => BLANK_CHUNK,
+        };
+        let now = fingerprint(w);
+        if now != was {
+            known.get_or_insert_with(|| Box::new(BLANK_PAGE))[k] = now;
+            extend_runs(out, pg + k * CHUNK, CHUNK);
         }
-        return;
-    }
-    let mut chunks = page.chunks_exact(CHUNK).enumerate();
-    while let Some((k, c)) = chunks.next() {
-        let w = read_chunk_words(c);
-        if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0 {
-            continue;
-        }
-        let sent = slot.insert(Box::new(ZERO_HASHES));
-        sent[k] = hash_words(w);
-        push_run(out, pg + k * CHUNK, CHUNK);
-        for (k2, c2) in chunks {
-            let h2 = chunk_hash(c2);
-            if h2 != ZERO_HASH {
-                sent[k2] = h2;
-                push_run(out, pg + k2 * CHUNK, CHUNK);
-            }
-        }
-        break;
     }
 }
 
-/// Local (DILIH_TILED read-back): the 64-byte chunk hashes of title memory's 4 KiB pages
+/// Local (DILIH_TILED read-back): the 64-byte chunk fingerprints of title memory's 4 KiB pages
 /// `pages` (`None`: not readable), without the image's lock; on the wide threads
 /// (`crate::shadow::wide_run`) when there are many.
 fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
@@ -318,7 +343,7 @@ fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
         if !crate::host::read_into(pg as *const u8, &mut page) {
             return None;
         }
-        Some(std::array::from_fn(|c| chunk_hash(&page[c * CHUNK..(c + 1) * CHUNK])))
+        Some(std::array::from_fn(|c| fingerprint_of(&page[c * CHUNK..(c + 1) * CHUNK])))
     }
     const PER_JOB: usize = 128;
     let mut out: Vec<Option<[u64; CHUNKS]>> = vec![None; pages.len()];
@@ -346,49 +371,78 @@ fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
     out
 }
 
-fn plan_ring_chunk(ring_write: u64, want: usize, cap: usize) -> (u64, usize) {
-    let mut chunk = want.min(cap / 2);
-    let mut aligned = (ring_write + (RING_ALIGN as u64 - 1)) & !(RING_ALIGN as u64 - 1);
-    let off = (aligned as usize) % cap;
-    if off + chunk > cap {
-        let tail = cap - off;
-        if tail >= PAGE {
-            chunk = tail;
-        } else {
-            aligned += tail as u64;
-        }
+/// Where the next piece of at most `want` bytes goes in the upload ring of `cap` bytes whose
+/// write position (counting up for ever) is `at`: (position, bytes). A piece is at most half
+/// the ring, starts [`RING_ALIGN`]-aligned and never wraps: one that would run past the ring's
+/// end is cut there, unless less than a page is left before the end; then it starts at the
+/// ring's start instead.
+fn ring_place(at: u64, want: usize, cap: usize) -> (u64, usize) {
+    let start = at.next_multiple_of(RING_ALIGN as u64);
+    let len = want.min(cap / 2);
+    let room = cap - (start % cap as u64) as usize;
+    if len <= room {
+        (start, len)
+    } else if room >= PAGE {
+        (start, room)
+    } else {
+        (start + room as u64, len)
     }
-    (aligned, chunk)
 }
 
-/// Bit `i` set: 4 KiB page `i` of the tile at `tile` is not committed and readable.
-fn query_tile_holes(tile: usize) -> u16 {
+/// The 4 KiB pages of the tile at `tile` that cannot be read now, as a mask (bit `i`: page `i`):
+/// pages not committed, and committed pages with no access or a guard. Asked of Windows region
+/// by region (`VirtualQuery` describes the run of like pages from an address on).
+fn unreadable_pages(tile: usize) -> u16 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    let mut holes = 0xFFFFu16;
     let end = tile.saturating_add(TILE);
-    let mut cur = tile;
-    while cur < end {
-        // SAFETY: a query of address-space metadata into a local structure.
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let n = unsafe { VirtualQuery(cur as *const _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
-        if n == 0 || mbi.RegionSize == 0 {
+    let mut unreadable = u16::MAX;
+    let mut at = tile;
+    while at < end {
+        // SAFETY: plain data, valid as zeros; the query only describes the address space and
+        // writes into it.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.RegionSize == 0 {
             break;
         }
-        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
-        let readable = mbi.State == MEM_COMMIT && mbi.Protect != 0 && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
-        if readable {
-            let mut pg = cur;
-            while pg < region_end {
-                holes &= !(1u16 << ((pg - tile) / PAGE));
-                pg += PAGE;
+        let region_end = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        if region_end <= at {
+            break;
+        }
+        if info.State == MEM_COMMIT && info.Protect != 0 && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
+            for i in (at - tile) / PAGE..(region_end - tile).div_ceil(PAGE) {
+                unreadable &= !(1 << i);
             }
         }
-        if region_end <= cur {
-            break;
-        }
-        cur = region_end;
+        at = region_end;
     }
-    holes
+    unreadable
+}
+
+/// The calls that map `tiles` ((title address, (heap, tile in heap))) into the reserved buffer
+/// whose offset 0 is title address `res_base`: per heap, the buffer's tiles in order, cut into
+/// runs in which the buffer's tile and the heap's tile both go up by one, as
+/// heap -> [(first buffer tile, first heap tile, tiles)].
+fn mapping_runs(res_base: usize, tiles: &[(usize, (u32, u32))]) -> BTreeMap<u32, Vec<(u32, u32, u32)>> {
+    let mut per_heap: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+    for &(a, (heap, t)) in tiles {
+        per_heap.entry(heap).or_default().push((((a - res_base) / TILE) as u32, t));
+    }
+    per_heap
+        .into_iter()
+        .map(|(heap, mut pairs)| {
+            pairs.sort_unstable_by_key(|&(x, _)| x);
+            let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+            for (x, t) in pairs {
+                match runs.last_mut() {
+                    Some((x0, t0, n)) if *x0 + *n == x && *t0 + *n == t => *n += 1,
+                    _ => runs.push((x, t, 1)),
+                }
+            }
+            (heap, runs)
+        })
+        .collect()
 }
 
 fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
@@ -408,19 +462,19 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 // ---------------------------------------------------------------------------------------------
 // State.
 
-struct TileEntry {
-    /// the pool tile under it (kept for giving tiles back and for mirroring page mappings, both
-    /// still to come)
+/// What is known of one tile of the image that has video memory.
+struct TileState {
+    /// (heap, tile in heap) of its video memory (not read yet: kept for giving tiles back)
     #[allow(dead_code)]
     pool: (u32, u32),
-    /// bit `i`: 4 KiB page `i` was not readable when last looked at
+    /// bit `i`: 4 KiB page `i` could not be read when last looked at
     holes: u16,
-    /// the write-watch asking this tile was last scanned after (0: never)
+    /// the write-watch asking the tile was last scanned after (0: never)
     seen: u64,
     /// Local (DILIH_TILED read-back): the count of merges (`State::merges`) when a merge
     /// last wrote title memory here
     merged: u64,
-    /// per 4 KiB page: hashes of the 64-byte chunks the card holds (`None`: all zero)
+    /// per 4 KiB page: fingerprints of the 64-byte chunks the card holds (`None`: all zero)
     sent: [Option<Box<[u64; CHUNKS]>>; PAGES_PER_TILE],
 }
 
@@ -481,9 +535,11 @@ struct State {
     /// the value of `fence` the host's queue last waited for
     waited: u64,
     stretches: BTreeMap<usize, Stretch>,
-    pools: Vec<Option<ID3D12Heap>>,
-    free: Vec<(u32, u32)>,
-    mapped: FxHashMap<usize, TileEntry>,
+    /// video-memory heaps of [`POOL_TILES`] tiles each, in the order made
+    pools: Vec<ID3D12Heap>,
+    /// the next unused tile of the newest heap, if it has one left
+    fresh: Option<(u32, u32)>,
+    mapped: TileMap<TileState>,
     /// Local (DILIH_TILED fix): tiles taken but not mapped yet ([`State::flush_maps`]).
     pending_maps: Vec<(usize, (u32, u32))>,
     /// Local (DILIH_TILED fix): pages of a landed check still to read back, and its done value.
@@ -509,7 +565,7 @@ struct State {
     mask_pool: Vec<(ID3D12Resource, *mut u8, usize)>,
     /// merged pages still to write into title memory: (page, its bytes, runs changed)
     to_write: Vec<(usize, Box<[u8; PAGE]>, Box<[u8; PAGE]>, Vec<(usize, usize)>)>,
-    /// merges that wrote title memory so far (`TileEntry::merged`)
+    /// merges that wrote title memory so far (`TileState::merged`)
     merges: u64,
     checks: VecDeque<Check>,
     /// resources replaced while lists in the air may use them: dropped past the done value
@@ -650,8 +706,8 @@ fn make_state(dev: &ID3D12Device) -> windows::core::Result<State> {
             waited: 0,
             stretches: BTreeMap::new(),
             pools: Vec::new(),
-            free: Vec::new(),
-            mapped: FxHashMap::default(),
+            fresh: None,
+            mapped: TileMap::default(),
             pending_maps: Vec::new(),
             land_left: VecDeque::new(),
             to_zero: Vec::new(),
@@ -789,37 +845,32 @@ impl State {
         self.land_left.retain(|&(a, _, _)| a < base || a >= end);
     }
 
-    fn take_tile(&mut self) -> Option<((u32, u32), bool)> {
-        // Local (DILIH_TILED fix): the free list only ever holds tiles of fresh heaps (tiles of
-        // forgotten stretches are leaked, not given back), which the device zeroes: no clear.
-        if let Some(t) = self.free.pop() {
-            return Some((t, false));
+    /// A tile of video memory for one tile of a stretch: the next unused tile of the newest
+    /// heap, or the first tile of a new heap of [`POOL_TILES`] tiles. Tiles are never given
+    /// back (a forgotten stretch's tiles stay unused in their heap), so each tile handed out is
+    /// new, and a new heap's memory is zeroed when it is made: nothing to clear.
+    fn next_tile(&mut self) -> Option<(u32, u32)> {
+        if let Some((heap, t)) = self.fresh {
+            self.fresh = (t + 1 < POOL_TILES).then_some((heap, t + 1));
+            return Some((heap, t));
         }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: u64::from(POOL_TILES) * TILE as u64,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
+            // buffers only: tiles of reserved buffers
             Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
         };
-        let mut heap: Option<ID3D12Heap> = None;
+        let mut made: Option<ID3D12Heap> = None;
         // SAFETY: plain creation; the out pointer is ours.
-        if let Err(e) = unsafe { self.dev.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut heap) } {
+        if let Err(e) = unsafe { self.dev.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
             tracing::warn!(error = %e, "DILIH_TILED: no video memory for more tiles");
             return None;
         }
-        let heap = heap?;
-        let h = match self.pools.iter().position(Option::is_none) {
-            Some(i) => {
-                self.pools[i] = Some(heap);
-                i as u32
-            }
-            None => {
-                self.pools.push(Some(heap));
-                self.pools.len() as u32 - 1
-            }
-        };
-        self.free.extend((1..POOL_TILES).rev().map(|t| (h, t)));
-        Some(((h, 0), false))
+        self.pools.push(made?);
+        let heap = self.pools.len() as u32 - 1;
+        self.fresh = (POOL_TILES > 1).then_some((heap, 1));
+        Some((heap, 0))
     }
 
     /// The tiles of `[a, a + n)` get video memory, mapped in their stretch. With `skip_empty`
@@ -830,13 +881,10 @@ impl State {
         let mut new: Vec<(usize, (u32, u32))> = Vec::new();
         while t < end {
             if !self.mapped.contains_key(&t) && self.stretch_of(t).is_some() {
-                let holes = query_tile_holes(t);
+                let holes = unreadable_pages(t);
                 if !(skip_empty && holes == 0xFFFF) {
-                    let Some((tile, reused)) = self.take_tile() else { break };
-                    self.mapped.insert(t, TileEntry { pool: tile, holes, seen: 0, merged: 0, sent: std::array::from_fn(|_| None) });
-                    if reused {
-                        self.to_zero.push((t, TILE));
-                    }
+                    let Some(tile) = self.next_tile() else { break };
+                    self.mapped.insert(t, TileState { pool: tile, holes, seen: 0, merged: 0, sent: std::array::from_fn(|_| None) });
                     new.push((t, tile));
                 }
             }
@@ -864,48 +912,37 @@ impl State {
         }
         for (b, tiles) in by_stretch {
             let Some(res) = self.stretches.get(&b).map(|s| s.res.clone()) else { continue };
-            self.map_tiles(&res, b, &tiles);
+            self.map_runs(&res, b, &tiles);
         }
         self.signal();
         add(at::MAP_US, started.elapsed().as_micros() as u64);
     }
 
-    fn map_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[(usize, (u32, u32))]) {
-        let mut by_heap: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
-        for &(a, (h, t)) in tiles {
-            by_heap.entry(h).or_default().push((((a - res_base) / TILE) as u32, t));
-        }
-        for (h, mut pairs) in by_heap {
-            pairs.sort_unstable_by_key(|&(x, _)| x);
-            let (mut coords, mut regions, mut flags, mut offsets, mut counts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            let mut i = 0;
-            while i < pairs.len() {
-                let (x0, t0) = pairs[i];
-                let mut run = 1u32;
-                while i + (run as usize) < pairs.len() && pairs[i + run as usize] == (x0 + run, t0 + run) {
-                    run += 1;
-                }
-                coords.push(D3D12_TILED_RESOURCE_COORDINATE { X: x0, ..Default::default() });
-                regions.push(D3D12_TILE_REGION_SIZE { NumTiles: run, UseBox: false.into(), ..Default::default() });
-                flags.push(D3D12_TILE_RANGE_FLAG_NONE);
-                offsets.push(t0);
-                counts.push(run);
-                i += run as usize;
-            }
-            let Some(heap) = self.pools.get(h as usize).and_then(Option::as_ref) else { continue };
+    /// `tiles` mapped in the reserved buffer `res` (title address `res_base` at its offset 0),
+    /// one call per heap ([`mapping_runs`]).
+    fn map_runs(&self, res: &ID3D12Resource, res_base: usize, tiles: &[(usize, (u32, u32))]) {
+        for (heap, runs) in mapping_runs(res_base, tiles) {
+            let Some(heap) = self.pools.get(heap as usize) else { continue };
+            let starts: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
+                runs.iter().map(|&(x, _, _)| D3D12_TILED_RESOURCE_COORDINATE { X: x, ..Default::default() }).collect();
+            let sizes: Vec<D3D12_TILE_REGION_SIZE> =
+                runs.iter().map(|&(_, _, n)| D3D12_TILE_REGION_SIZE { NumTiles: n, UseBox: false.into(), ..Default::default() }).collect();
+            let firsts: Vec<u32> = runs.iter().map(|&(_, t, _)| t).collect();
+            let counts: Vec<u32> = runs.iter().map(|&(_, _, n)| n).collect();
+            let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
             add(at::MAPS, 1);
-            // SAFETY: a live reserved buffer and heap of ours; arrays of the lengths given that
-            // live through the call.
+            // SAFETY: a live reserved buffer and heap of ours; five arrays of `runs.len()`
+            // entries that live through the call.
             unsafe {
                 self.queue.UpdateTileMappings(
                     res,
-                    coords.len() as u32,
-                    Some(coords.as_ptr()),
-                    Some(regions.as_ptr()),
+                    starts.len() as u32,
+                    Some(starts.as_ptr()),
+                    Some(sizes.as_ptr()),
                     heap,
                     flags.len() as u32,
                     Some(flags.as_ptr()),
-                    Some(offsets.as_ptr()),
+                    Some(firsts.as_ptr()),
                     Some(counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
                 );
@@ -933,50 +970,84 @@ impl State {
         }
     }
 
+    /// Our queue has reached fence value `v` (0: nothing to wait for).
+    fn reached(&self, v: u64) -> bool {
+        // SAFETY: a plain query of our fence.
+        v == 0 || unsafe { self.fence.GetCompletedValue() } >= v
+    }
+
+    /// The upload ring's space of uploads the card has finished, made free.
     fn reclaim_ring(&mut self) {
-        // SAFETY: a plain query.
-        let completed = unsafe { self.fence.GetCompletedValue() };
-        while let Some(&(fv, end_pos)) = self.inflight.front() {
-            if fv > completed {
-                break;
-            }
-            self.ring_free = end_pos;
+        // SAFETY: a plain query of our fence.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        while let Some(&(v, end)) = self.inflight.front()
+            && v <= done
+        {
+            self.ring_free = end;
             self.inflight.pop_front();
         }
     }
 
-    fn begin_slot(&mut self) -> usize {
-        let idx = self.next_slot;
-        self.next_slot = (self.next_slot + 1) % self.slots.len();
-        let fv = self.slots[idx].fence_val;
-        // SAFETY: a plain query.
-        if fv > 0 && unsafe { self.fence.GetCompletedValue() } < fv {
-            self.wait_for(fv);
+    /// Room in the upload ring up to position `end`: space of finished uploads is freed; if
+    /// that is not enough, the list being recorded (`open`) is sent so its bytes are in flight,
+    /// and the oldest uploads are waited for, one by one, until there is room.
+    fn make_ring_room(&mut self, end: u64, open: &mut Option<usize>) {
+        let short = |s: &Self| end.saturating_sub(s.ring_free) > STAGING as u64;
+        if !short(self) {
+            return;
+        }
+        self.reclaim_ring();
+        if !short(self) {
+            return;
+        }
+        if let Some(i) = open.take() {
+            self.close_slot(i);
             self.reclaim_ring();
         }
-        let slot = &self.slots[idx];
-        // SAFETY: the slot's last work has finished (waited above).
+        while short(self) {
+            let Some(&(v, _)) = self.inflight.front() else { break };
+            self.wait_for(v);
+            self.reclaim_ring();
+        }
+    }
+
+    /// The next of the [`UPLOAD_SLOTS`] upload lists, taken in turn, reset and open for
+    /// recording. If the card has not finished what it carried last time, that is waited for
+    /// first (and the ring space it used freed).
+    fn open_slot(&mut self) -> usize {
+        let i = self.next_slot;
+        self.next_slot = (i + 1) % self.slots.len();
+        let last = self.slots[i].fence_val;
+        if !self.reached(last) {
+            self.wait_for(last);
+            self.reclaim_ring();
+        }
+        let slot = &self.slots[i];
+        // SAFETY: the card is done with the list and its allocator (checked or waited above).
         unsafe {
             let _ = slot.alloc.Reset();
             let _ = slot.list.Reset(&slot.alloc, None);
         }
-        idx
+        i
     }
 
-    fn submit_slot(&mut self, idx: usize) {
-        // SAFETY: a list of ours, recorded.
+    /// Upload list `i` closed and run on our queue. The fence value that marks its end is kept
+    /// with it, and the ring bytes written since the last list are freed once it is reached.
+    fn close_slot(&mut self, i: usize) {
+        let list = &self.slots[i].list;
+        // SAFETY: a list of ours, recorded since `open_slot`.
         unsafe {
-            if self.slots[idx].list.Close().is_ok()
-                && let Ok(l) = self.slots[idx].list.cast::<ID3D12CommandList>()
+            if list.Close().is_ok()
+                && let Ok(l) = list.cast::<ID3D12CommandList>()
             {
                 self.queue.ExecuteCommandLists(&[Some(l)]);
             }
         }
         self.signal();
-        self.slots[idx].fence_val = self.value;
+        self.slots[i].fence_val = self.value;
         if self.ring_write > self.ring_submitted {
-            self.inflight.push_back((self.value, self.ring_write));
             self.ring_submitted = self.ring_write;
+            self.inflight.push_back((self.value, self.ring_write));
         }
     }
 
@@ -1080,7 +1151,7 @@ impl State {
         if runs.is_empty() || !self.ensure_zero_buf() {
             return;
         }
-        let slot = self.begin_slot();
+        let slot = self.open_slot();
         let Some(zero) = self.zero_buf.clone() else { return };
         for &(a, n) in runs {
             let mut done = 0;
@@ -1093,7 +1164,7 @@ impl State {
                 done += chunk;
             }
         }
-        self.submit_slot(slot);
+        self.close_slot(slot);
     }
 
     /// Title memory is read through the kernel where a plain read would fault (`read_into`).
@@ -1106,31 +1177,18 @@ impl State {
             while done < n {
                 let cur = a + done;
                 let Some((b, len, _)) = self.stretch_of(cur) else { break };
-                let (aligned, chunk) = plan_ring_chunk(self.ring_write, (n - done).min(b + len - cur), STAGING);
-                if (aligned + chunk as u64).saturating_sub(self.ring_free) > STAGING as u64 {
-                    self.reclaim_ring();
-                    if (aligned + chunk as u64).saturating_sub(self.ring_free) > STAGING as u64 {
-                        if let Some(slot) = open.take() {
-                            self.submit_slot(slot);
-                            self.reclaim_ring();
-                        }
-                        while (aligned + chunk as u64).saturating_sub(self.ring_free) > STAGING as u64 {
-                            let Some(&(fv, _)) = self.inflight.front() else { break };
-                            self.wait_for(fv);
-                            self.reclaim_ring();
-                        }
-                    }
-                }
+                let (aligned, chunk) = ring_place(self.ring_write, (n - done).min(b + len - cur), STAGING);
+                self.make_ring_room(aligned + chunk as u64, &mut open);
                 let slot = match open {
                     Some(i) => i,
                     None => {
-                        let i = self.begin_slot();
+                        let i = self.open_slot();
                         open = Some(i);
                         i
                     }
                 };
                 let dst_off = (aligned as usize) % STAGING;
-                // SAFETY: inside the ring's mapping (`plan_ring_chunk` keeps the chunk whole).
+                // SAFETY: inside the ring's mapping (`ring_place` keeps the chunk whole).
                 let dst = unsafe { std::slice::from_raw_parts_mut(p.add(dst_off), chunk) };
                 if !crate::host::read_into(cur as *const u8, dst) {
                     // A page went away since it was scanned: zeros, as the GPU reads unmapped.
@@ -1146,7 +1204,7 @@ impl State {
         }
         add(at::UP_RUNS, runs.len() as u64);
         if let Some(slot) = open {
-            self.submit_slot(slot);
+            self.close_slot(slot);
         }
     }
 
@@ -1242,7 +1300,7 @@ impl State {
                     continue;
                 }
                 entry.holes &= !(1 << k);
-                scan_page(&page, pg, &mut entry.sent[k], &mut runs);
+                changed_chunks(&page, pg, &mut entry.sent[k], &mut runs);
                 continue;
             }
             let Some(h) = h else {
@@ -1252,16 +1310,16 @@ impl State {
             entry.holes &= !(1 << k);
             let slot = &mut entry.sent[k];
             if slot.is_none() {
-                if h.iter().all(|&x| x == ZERO_HASH) {
+                if h.iter().all(|&x| x == BLANK_CHUNK) {
                     continue;
                 }
-                *slot = Some(Box::new(ZERO_HASHES));
+                *slot = Some(Box::new(BLANK_PAGE));
             }
             let Some(sent) = slot.as_deref_mut() else { continue };
             for c in 0..CHUNKS {
                 if h[c] != sent[c] {
                     sent[c] = h[c];
-                    push_run(&mut runs, pg + c * CHUNK, CHUNK);
+                    extend_runs(&mut runs, pg + c * CHUNK, CHUNK);
                 }
             }
         }
@@ -1661,14 +1719,14 @@ impl State {
             return;
         }
         let was = cpu;
-        let sent = entry.sent[idx].get_or_insert_with(|| Box::new(ZERO_HASHES));
+        let sent = entry.sent[idx].get_or_insert_with(|| Box::new(BLANK_PAGE));
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for &(k, gp) in chunks {
             let (lo, hi) = (k * CHUNK, (k + 1) * CHUNK);
             // SAFETY: the caller's 64 bytes.
             let g = unsafe { std::slice::from_raw_parts(gp, CHUNK) };
             let c = &cpu[lo..hi];
-            if chunk_hash(c) != sent[k] {
+            if fingerprint_of(c) != sent[k] {
                 // The CPU changed it since it was sent: the CPU's stands.
                 if g != c {
                     add(at::CONFLICT_CHUNKS, 1);
@@ -1677,8 +1735,8 @@ impl State {
             }
             if g != c {
                 cpu[lo..hi].copy_from_slice(g);
-                sent[k] = chunk_hash(g);
-                push_run(&mut runs, lo, CHUNK);
+                sent[k] = fingerprint_of(g);
+                extend_runs(&mut runs, lo, CHUNK);
             }
         }
         if !runs.is_empty() {
@@ -1755,8 +1813,8 @@ impl State {
             self.stretches.len(),
             reserved_mb,
             self.mapped.len(),
-            (self.pools.iter().filter(|p| p.is_some()).count() * POOL_TILES as usize * TILE) >> 20,
-            self.pools.iter().filter(|p| p.is_some()).count(),
+            (self.pools.len() * POOL_TILES as usize * TILE) >> 20,
+            self.pools.len(),
             s[at::MAPS],
             d[at::UP_BYTES] as f64 / frames / (1 << 20) as f64,
             d[at::UP_RUNS] as f64 / frames,
@@ -1887,10 +1945,10 @@ pub(crate) fn placed(at: usize, len: usize) {
             && entry.holes & (1 << k) == 0
             && crate::host::read_into(pg as *const u8, &mut page)
         {
-            let sent = entry.sent[k].get_or_insert_with(|| Box::new(ZERO_HASHES));
+            let sent = entry.sent[k].get_or_insert_with(|| Box::new(BLANK_PAGE));
             let (a, b) = (from.max(pg) - pg, to.min(pg + PAGE) - pg);
             for c in a / CHUNK..b / CHUNK {
-                sent[c] = chunk_hash(&page[c * CHUNK..(c + 1) * CHUNK]);
+                sent[c] = fingerprint_of(&page[c * CHUNK..(c + 1) * CHUNK]);
             }
             add(at::PLACED_CHUNKS, ((b - a) / CHUNK) as u64);
         }
@@ -2020,3 +2078,7 @@ pub(crate) fn hand_back() {
     }
     add(at::LAND_US, started.elapsed().as_micros() as u64);
 }
+
+#[cfg(test)]
+#[path = "tiled_tests.rs"]
+mod tests;

@@ -22,7 +22,7 @@ this list and the licence to stay with every copy of DILIH and its source.
 | dakisback2/VIctory-Nvidia-Linux: hardware ray tracing (original) | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs`, `crates/dilih-hle/src/modules/xboxbvh.rs`, `crates/dilih-shader/src/emit/lift.rs`, `crates/dilih-shader/src/emit/lower.rs`, `crates/dilih-shader/src/emit/mod.rs`, `crates/dilih-shader/src/emit/shader.rs` |
 | Marvisak/VIctory: the original VIctory emulator | GPL-3.0-or-later | `README.md`, `apps/dilih/src/run.rs`, `crates/dilih-loader/src/lib.rs`, `docs/README-fxceless.md`, `docs/findings.md` |
 | HotScarlett: reflection miss rule, ambient tweaks | GPL-3.0-or-later | `crates/dilih-gpu/src/ambient.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/texture.rs` |
-| XCL: tiled-texture layout ideas (GPL-2.0-only; its code in tiled.rs was rewritten) | GPL-2.0-only | `crates/dilih-formats/src/texture.rs`, `crates/dilih-gpu/src/tiled.rs`, `crates/dilih-loader/src/console_insn.rs`, `docs/README-fxceless.md` |
+| XCL (ivall/xcl): the console-only instruction decoder and its emulation, used unchanged (GPL-2.0-only code); the texture tiler's test digests and pipe/packer findings; the design of the tile image (its code in `tiled.rs` was replaced by DILIH's own) | GPL-2.0-only | `crates/dilih-loader/src/console_insn_decode.rs`, `crates/dilih-loader/src/console_insn.rs` (`emulate_console_only`), `crates/dilih-formats/src/texture.rs`, `crates/dilih-gpu/src/tiled.rs` (design only) |
 | soldsawn: pixel ordered-section fix | GPL-3.0 | `crates/dilih-hle/src/modules/dstorage.rs`, `crates/dilih-shader/src/emit/container.rs`, `crates/dilih-shader/src/emit/lower.rs`, `crates/dilih-shader/src/emit/mod.rs` |
 | ToLIManl/VIctory-Hydra | GPL-3.0 | `crates/dilih-loader/src/engine.rs`, `crates/dilih-loader/src/lib.rs`, `crates/dilih-loader/src/site_patch.rs` |
 | vesper | GPL-3.0 | `crates/dilih-gpu/src/frame.rs`, `crates/dilih-gpu/src/host/send.rs`, `crates/dilih-hle/src/modules/gameinput.rs` |
@@ -48,6 +48,8 @@ this list and the licence to stay with every copy of DILIH and its source.
 | mrvdkpro/VIctory-NativeRT: safe structure inputs (index clamp, vertex sanitising) | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs` |
 | triippywhale | GPL-3.0 | `crates/dilih-gpu/src/list.rs` |
 | vitutu1/victory-perf | GPL-3.0 | `crates/dilih-loader/src/watchdog.rs` |
+| FFmpeg: the XMA (WMA Pro) frame decoder follows `wmaprodec.c`; its tables are converted from `wmaprodata.h` | LGPL-2.1-or-later | `crates/dilih-formats/src/xma.rs`, `crates/dilih-formats/src/xma/tables.rs` |
+| Mesa (AMD's address library, addrlib): the GFX10 texture tiling algorithm | MIT | `crates/dilih-formats/src/texture.rs` |
 
 Earlier versions of these files carried the notices in place; this file collects them. The full
 history of each change, with its source, is in the git log.
