@@ -105,6 +105,24 @@ pub(crate) struct Staging {
     /// and when the staging buffer was last detiled: a known write noted after that is not in it.
     fill_began: std::sync::atomic::AtomicU64,
     filled_at: std::sync::atomic::AtomicU64,
+    /// (`DILIH_GPU_DETILE`) Detiled on the card: the staging buffer then
+    /// holds the texture's memory as the title laid it out, and the tables
+    /// after it; the list copies from [`Card::rows`].
+    card: Option<Card>,
+}
+
+/// A staging buffer's detiling on the card ([`crate::gpu_detile`]).
+struct Card {
+    /// In the card's memory, laid out as the footprints (from 0); in the
+    /// common state between submissions.
+    rows: ID3D12Resource,
+    /// Where the tables lie in the staging buffer (from its `base`).
+    tables_at: u64,
+    jobs: Vec<crate::gpu_detile::Job>,
+    /// The submission whose prelude last recorded the detiling: one serves
+    /// every list of a submission, which all copy what the staging buffer
+    /// holds when it runs.
+    recorded: std::sync::atomic::AtomicU64,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -403,6 +421,49 @@ fn no_wait() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }
 
+/// Whether the CPU detile writes a staging buffer of [`WB_FROM`] bytes or
+/// more through cached memory of the thread's (`DILIH_DETILE_WB=1`; off
+/// until A/B'd): each part is detiled there and then copied into the upload
+/// memory in one sequential pass. Upload memory is write-combined: the
+/// detile's short scattered runs (16 to 256 bytes) each flush partial
+/// combining buffers, and reading it back is uncached. With the switch the
+/// check of a partly mapped texture also takes its digest and whether it is
+/// all zeros in one pass over the bytes ([`digest_and_any`]), not two.
+fn detile_wb() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DILIH_DETILE_WB") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_DETILE_WB"))
+}
+
+/// Staging buffers from this many bytes are detiled through cached memory
+/// ([`detile_wb`]); below it the staging buffer is written directly.
+const WB_FROM: u64 = 256 << 10;
+/// Parts larger than this are written directly all the same: each thread
+/// keeps a buffer as large as the largest part it detiled.
+const WB_MOST: usize = 32 << 20;
+
+/// Whether a refresh lets go of the lock on title memory's mappings
+/// (`crate::watch::title_memory_reading`) before it detiles
+/// (`DILIH_DETILE_UNLOCKED=1`; off until A/B'd). The lock is held while the
+/// texture's bytes are read in place; with it held across the detile too,
+/// the runtime's next remap waits for the slowest detile running on any
+/// thread, and every reader that comes after waits behind the remap. With
+/// the switch a changed texture is copied into the thread's read buffer
+/// under the lock (a plain copy, several times faster than the detile)
+/// and detiled from there with the lock let go. Not for levels on demand,
+/// whose detiling asks what is mapped and must find what was read.
+fn detile_unlocked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DILIH_DETILE_UNLOCKED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_DETILE_UNLOCKED"))
+}
+
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
 /// missing fills a staging buffer that was never filled from the pages that
 /// are there (`DILIH_TEXTURE_FILL=0`: it was left as it was made).
@@ -457,6 +518,9 @@ thread_local! {
     /// thread. Each texture kept its own, a second copy in memory of every
     /// write-watched or partly mapped texture ever sampled, for the run.
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Cached memory a part is detiled into before it goes to the staging
+    /// buffer in one copy ([`detile_wb`]).
+    static DETILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
@@ -722,6 +786,17 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    digest_of::<false>(bytes).0
+}
+
+/// [`digest`] of `bytes`, and whether any of them is not zero, in one pass
+/// over them ([`detile_wb`]).
+pub(crate) fn digest_and_any(bytes: &[u8]) -> (Digest, bool) {
+    digest_of::<true>(bytes)
+}
+
+/// [`digest`]; with `ANY`, also whether a byte is not zero (else `false`).
+fn digest_of<const ANY: bool>(bytes: &[u8]) -> (Digest, bool) {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -742,10 +817,15 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
         u64::from_le_bytes(w)
     };
     let mut lanes = [K[0], K[1], K[2], K[3]];
+    // (With `ANY`: every word of every block ORed together.)
+    let mut seen = 0u64;
     let mut step = |block: &[u8; 64]| {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let a = word(&block[16 * i..16 * i + 8]);
             let b = word(&block[16 * i + 8..16 * i + 16]);
+            if ANY {
+                seen |= a | b;
+            }
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
             *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
@@ -762,7 +842,7 @@ pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let len = bytes.len() as u64;
     let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
     let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+    (Digest(u128::from(low) << 64 | u128::from(high)), seen != 0)
 }
 
 /// See [`digest`].
@@ -796,7 +876,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
+    ahead::listed(&copy, list);
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
@@ -939,7 +1019,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.bytes.saturating_sub(left_out),
         );
     }
-    record_upload(list, resource, texture, &staging, &staging.buffer, staging.base);
+    let (source, base) = staging.copy_source();
+    record_upload(list, resource, texture, &staging, source, base);
+    // (`DILIH_GPU_DETILE`) The rows it copies are detiled in its prelude.
+    if staging.on_card() {
+        list.defer_detile(staging.clone());
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1032,7 +1117,7 @@ fn record_upload(
     // set at submission when the host wrote the texture since this list was
     // recorded.
     let predicate =
-        if prelude_recheck() && std::ptr::eq(source, &staging.buffer) { list.upload_predicate() } else { None };
+        if prelude_recheck() && std::ptr::eq(source, staging.copy_source().0) { list.upload_predicate() } else { None };
     if let Some((buffer, offset, at)) = &predicate {
         // SAFETY: an open list; the buffer is upload memory (its state takes
         // in predication) the list holds until it is reset.
@@ -1389,6 +1474,45 @@ impl Staging {
         (self.first + i as u32 % mips, i as u32 / mips)
     }
 
+    /// The buffer the lists copy the texture's parts from, and where in it
+    /// the footprints begin: the rows in the card's memory on the card's way
+    /// (`DILIH_GPU_DETILE`), else the staging buffer.
+    fn copy_source(&self) -> (&ID3D12Resource, u64) {
+        match &self.card {
+            Some(card) => (&card.rows, 0),
+            None => (&self.buffer, self.base),
+        }
+    }
+
+    /// Whether this staging buffer is detiled on the card (`DILIH_GPU_DETILE`).
+    pub(crate) fn on_card(&self) -> bool {
+        self.card.is_some()
+    }
+
+    /// On the card's way: whether a prelude of submission `submission` is to
+    /// record the detiling (no earlier one of it did). Notes that one does.
+    pub(crate) fn detile_due(&self, submission: u64) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|card| card.recorded.swap(submission, std::sync::atomic::Ordering::Relaxed) != submission)
+    }
+
+    /// Records in `list` the detiling on the card of what the staging
+    /// buffer holds when the list runs ([`Staging::detile_due`] said so).
+    ///
+    /// # Safety
+    /// `list` is an open prelude, and a list that holds this staging buffer
+    /// until it is reset runs after it.
+    pub(crate) unsafe fn record_detile(&self, list: &ID3D12GraphicsCommandList) {
+        let (Some(card), Some(detiler)) = (&self.card, crate::gpu_detile::detiler()) else {
+            return;
+        };
+        // SAFETY: the caller's; the jobs were planned for these buffers.
+        unsafe { crate::gpu_detile::record(list, detiler, (&self.buffer, self.base, card.tables_at), &card.rows, &card.jobs) };
+        crate::gpu_detile::count(2, 1);
+        crate::gpu_detile::count(3, card.jobs.len() as u64);
+    }
+
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
@@ -1552,7 +1676,7 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() && !exact {
+        let mapped = if no_wait() && !exact {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
@@ -1563,6 +1687,13 @@ impl Staging {
         } else {
             waited(2, || crate::watch::title_memory_reading_in(start, size))
         };
+        // (`DILIH_DETILE_UNLOCKED`) Let go once the bytes are the thread's
+        // own, before the detile. (The card's way only copies them: it reads
+        // them in place under the lock, as before.)
+        let mut mapped = Some(mapped);
+        let unlock = detile_unlocked() && !self.on_demand && self.card.is_none();
+        // (`DILIH_DETILE_WB`) Digest and "any byte not zero" in one pass.
+        let fused = detile_wb();
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -1580,13 +1711,16 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                let (hash, any) = if fused { digest_and_any(read) } else { (digest(read), true) };
                 if last.hash == Some(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if !any || !fused && read.iter().all(|&b| b == 0) {
                     return false;
+                }
+                if unlock {
+                    drop(mapped.take());
                 }
                 self.detile(read);
                 true
@@ -1603,7 +1737,7 @@ impl Staging {
         // (V2, `DILIH_SOFT_VIEWS`) A texture with pages in views the runtime
         // keeps in its books alone has no memory to read in place there: its
         // bytes come from the pages, through the copy ([`with_title`]).
-        // `_mapped` is held: no view becomes one of those before the read
+        // `mapped` is held: no view becomes one of those before the read
         // below is done.
         if through_copy() || crate::watch::soft_any(start, size) {
             return with_title(self.memory, size, |tiled| {
@@ -1615,6 +1749,9 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
+                if unlock {
+                    drop(mapped.take());
+                }
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1622,7 +1759,8 @@ impl Staging {
             });
         }
         // SAFETY: committed memory of the texture's layout size, and it
-        // stays committed while `_mapped` is held.
+        // stays committed while `mapped` is held (`tiled` is not touched
+        // after it is let go).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
@@ -1632,7 +1770,16 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        if unlock {
+            // A plain copy under the lock, the detile from it without.
+            with_read(size, |read| {
+                read.copy_from_slice(tiled);
+                drop(mapped.take());
+                self.detile(read);
+            });
+        } else {
+            self.detile(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1736,6 +1883,19 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // (`DILIH_GPU_DETILE`) The card's way: the bytes as they lie; the
+        // prelude's shader detiles them (no levels on demand, no delta
+        // plans: such staging buffers are not made for the card).
+        if self.card.is_some() {
+            let size = self.read.min(tiled.len());
+            // SAFETY: the staging buffer's mapping holds `read` bytes before
+            // its tables; written only here, under `last`'s lock.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), self.data, size) };
+            crate::gpu_detile::count(4, size as u64);
+            return;
+        }
+        // (`DILIH_DETILE_WB`) Through the thread's cached memory.
+        let wb = self.bytes >= WB_FROM && detile_wb();
         // (C3) `DILIH_PARTIAL_DELTA`: parts the list's copy leaves out are
         // judged, not detiled; the others' bytes are recorded.
         let mut plan = self.delta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1762,10 +1922,25 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
+            let detiled = if wb && len <= WB_MOST {
+                DETILED.with(|scratch| {
+                    let mut scratch = scratch.borrow_mut();
+                    if scratch.len() < len {
+                        scratch.resize(len, 0);
+                    }
+                    let scratch = &mut scratch[..len];
+                    let done = self.layout.detile(tiled, mip, slice, scratch, pitch, pitch * rows as usize);
+                    if done.is_ok() {
+                        // One sequential pass into the upload memory (the
+                        // padding of the rows too, which no copy reads).
+                        linear.copy_from_slice(scratch);
+                    }
+                    done
+                })
+            } else {
+                self.layout.detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+            };
+            if let Err(e) = detiled {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
@@ -2169,7 +2344,40 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             Some(&mut total),
         );
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    // (`DILIH_GPU_DETILE`) On the card's way: whole textures from their first
+    // level (the rows then begin where the footprints do, and the tiled bytes
+    // are the whole layout), not levels on demand nor delta uploads, and only
+    // if every part is of the shader's shape.
+    let card = if first == 0
+        && level0 == 0
+        && !on_demand
+        && !delta::on()
+        && crate::gpu_detile::on()
+        && crate::gpu_detile::detiler().is_some()
+    {
+        let per = mips - first;
+        let parts: Vec<(u32, u32)> = (0..count).map(|i| (first + i % per, i / per)).collect();
+        let places: Vec<(u64, u32, u32)> =
+            footprints.iter().zip(&rows).map(|(f, &r)| (f.Offset, f.Footprint.RowPitch, r)).collect();
+        let made = footprints
+            .iter()
+            .all(|f| f.Footprint.Depth == 1)
+            .then(|| crate::gpu_detile::plan(&layout, &parts, &places, read as u64, total))
+            .flatten()
+            .and_then(|plan| Some((plan, host.uav_buffer(total)?)));
+        if made.is_none() {
+            crate::gpu_detile::count(1, 1);
+        }
+        made
+    } else {
+        None
+    };
+    // The card's way holds the tiled bytes and the tables behind them.
+    let (tables_at, upload_bytes) = match &card {
+        Some((plan, _)) => crate::gpu_detile::upload_size(read as u64, plan.tables.len()),
+        None => (0, total),
+    };
+    let (piece, buffer, base, data) = match crate::pool::staging(host, upload_bytes) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
             let speculative = PICKING.get().is_some() && !BAKING.get();
@@ -2179,7 +2387,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = host.upload_buffer(upload_bytes)?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
@@ -2189,15 +2397,27 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
             (None, buffer, 0, data)
         }
     };
+    let card = card.map(|(plan, rows)| {
+        // SAFETY: the new staging buffer's mapping holds `upload_bytes`, the
+        // tables last; nothing else has it yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(plan.tables.as_ptr().cast::<u8>(), data.add(tables_at as usize), plan.tables.len() * 4);
+        }
+        crate::host::name(&rows, || {
+            format!("detiled rows of {resource:?} {}x{}x{} f{}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+        });
+        crate::gpu_detile::count(0, 1);
+        Card { rows, tables_at, jobs: plan.jobs, recorded: std::sync::atomic::AtomicU64::new(0) }
+    });
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
         base,
         _piece: piece,
         #[cfg(feature = "diagnostics")]
-        size: total,
+        size: upload_bytes,
         data,
         footprints,
         rows,
@@ -2209,7 +2429,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(once() && !on_demand && PICKING.get().is_some()),
-        bytes: total,
+        bytes: upload_bytes,
         memory,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
@@ -2224,6 +2444,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         delta: Mutex::new(None),
         fill_began: std::sync::atomic::AtomicU64::new(0),
         filled_at: std::sync::atomic::AtomicU64::new(0),
+        card,
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2428,6 +2649,22 @@ mod allocation_costs {
                 println!("{name}, {how}: {:.1} us a look", began.elapsed().as_secs_f64() * 1e6 / f64::from(N));
             }
             crate::inplace::views_gone(noted, blocks * BLOCK);
+        }
+    }
+
+    /// The one-pass digest is the digest, and finds a byte not zero
+    /// wherever it lies (in a whole block or the rest), at every length.
+    #[test]
+    fn the_one_pass_digest_is_the_digest_and_finds_any_byte() {
+        use super::{digest, digest_and_any};
+        let zeros = [0u8; 300];
+        for n in 0..300 {
+            assert_eq!(digest_and_any(&zeros[..n]), (digest(&zeros[..n]), false), "{n} zeros");
+            for at in (0..n).step_by(7).chain(n.checked_sub(1)) {
+                let mut bytes = zeros;
+                bytes[at] = 0x40;
+                assert_eq!(digest_and_any(&bytes[..n]), (digest(&bytes[..n]), true), "{n} bytes, one at {at}");
+            }
         }
     }
 
