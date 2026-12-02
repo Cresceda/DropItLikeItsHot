@@ -8850,6 +8850,15 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    if front_split() != 0 {
+        let c: Vec<f64> = FRONT_CUT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "long refreshes cut per frame (DILIH_FRONT_SPLIT, slices of {} MiB): {:.1} refreshes in {:.0} slices",
+            front_split() >> 20,
+            c[0],
+            c[1],
+        );
+    }
     crate::watch::ported_line(frames);
 }
 
@@ -9183,6 +9192,93 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("DILIH_REFRESH_FRONT")))
+}
+
+/// The bytes of a slice a long refresh is cut in (`DILIH_FRONT_SPLIT=1`; off
+/// by default, 0), and the length above which it is cut:
+/// `DILIH_FRONT_SPLIT_MB` (4).
+///
+/// A refresh of a whole heap's copy (174 MB) was one piece of work: one
+/// thread asked about all of it (the guards' walk, for view memory, block
+/// by block), compared it and took what changed, while the others had
+/// nothing left. In slices each is known to copy nothing, or asked about and
+/// brought up to date, on its own, on the threads beside the rest. Slices
+/// end on whole 64 KiB pages, so every page inside the refresh is noted as
+/// taken, as it was by the refresh whole.
+fn front_split() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if !crate::switch::on("DILIH_FRONT_SPLIT") {
+            return 0;
+        }
+        let mb = std::env::var("DILIH_FRONT_SPLIT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4);
+        mb.clamp(1, 1024) << 20
+    })
+}
+
+/// (`DILIH_FRONT_SPLIT`) Since the last frame line: refreshes cut, the
+/// slices they made.
+static FRONT_CUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `[from, to)` in slices of `slice` bytes (a multiple of 64 KiB) that end on
+/// 64 KiB pages, but for the last; the first is shorter by where `from` lies
+/// in its page.
+fn front_slices(from: usize, to: usize, slice: usize) -> Vec<(usize, usize)> {
+    const PAGE: usize = 64 << 10;
+    let mut out = Vec::with_capacity((to.saturating_sub(from)).div_ceil(slice.max(PAGE)) + 1);
+    let mut at = from;
+    while at < to {
+        let next = (at / PAGE * PAGE + slice.max(PAGE)).min(to);
+        out.push((at, next));
+        at = next;
+    }
+    out
+}
+
+/// (`DILIH_FRONT_SPLIT`) Refreshes longer than [`front_split`] cut in its
+/// slices.
+fn cut_long(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+    let slice = front_split();
+    if slice != 0 && spans.iter().any(|s| s.2 - s.1 > slice) {
+        let mut cut = Vec::with_capacity(spans.len() + 16);
+        for (shadow, from, to) in spans.drain(..) {
+            if to - from <= slice {
+                cut.push((shadow, from, to));
+                continue;
+            }
+            let parts = front_slices(from, to, slice);
+            FRONT_CUT[0].fetch_add(1, Ordering::Relaxed);
+            FRONT_CUT[1].fetch_add(parts.len() as u64, Ordering::Relaxed);
+            cut.extend(parts.into_iter().map(|(a, b)| (shadow.clone(), a, b)));
+        }
+        *spans = cut;
+    }
+}
+
+#[cfg(test)]
+mod front_slices_tests {
+    use super::front_slices;
+    const PAGE: usize = 64 << 10;
+    const MB4: usize = 4 << 20;
+
+    #[test]
+    fn slices_cover_the_range_and_end_on_pages() {
+        let (from, to) = (0x1234_5678, 0x1234_5678 + 13 * MB4 + 777);
+        let s = front_slices(from, to, MB4);
+        assert_eq!(s.first().map(|r| r.0), Some(from));
+        assert_eq!(s.last().map(|r| r.1), Some(to));
+        for w in s.windows(2) {
+            assert_eq!(w[0].1, w[1].0);
+            assert_eq!(w[0].1 % PAGE, 0);
+        }
+        assert!(s.iter().all(|r| r.0 < r.1 && r.1 - r.0 <= MB4));
+    }
+
+    #[test]
+    fn a_short_range_is_one_slice() {
+        assert_eq!(front_slices(PAGE, 2 * PAGE, MB4), vec![(PAGE, 2 * PAGE)]);
+        assert!(front_slices(5, 5, MB4).is_empty());
+    }
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -9526,7 +9622,9 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         // (`DILIH_CHUNK_FINAL`) Final chunks under it, as they are now.
         let numbers = crate::chunks::before(from, to);
-        let copied = shadow.update(from, to - from);
+        // (`DILIH_FRONT_SPLIT`) Slices of one copy may be in the same flush:
+        // what each takes stays on its thread (`crate::shadow::alone`).
+        let copied = if front_split() != 0 { crate::shadow::alone(|| shadow.update(from, to - from)) } else { shadow.update(from, to - from) };
         crate::chunks::taken(shadow.id(), from, to, numbers);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -9764,6 +9862,8 @@ impl Batch {
         if crate::chunks::final_on() {
             spans.retain(|(shadow, from, to)| !crate::chunks::known(shadow.id(), *from, *to));
         }
+        // (`DILIH_FRONT_SPLIT`) Long spans in slices.
+        cut_long(&mut spans);
         let many = spans.len() > FEW;
         if !many {
             #[cfg(feature = "diagnostics")]
@@ -10019,6 +10119,9 @@ impl Batch {
         if crate::chunks::final_on() {
             self.refreshes.retain(|(shadow, from, to)| !crate::chunks::known(shadow.id(), *from, *to));
         }
+        // (`DILIH_FRONT_SPLIT`) Long refreshes in slices (the index is
+        // cleared: `flush` empties it before this).
+        cut_long(&mut self.refreshes);
         #[cfg(feature = "diagnostics")]
         split.part(1);
         let light = crate::watch::light();

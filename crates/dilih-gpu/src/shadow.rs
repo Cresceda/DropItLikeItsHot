@@ -1793,6 +1793,30 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// (`DILIH_FRONT_SPLIT`) Set while [`alone`] runs on this thread.
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (`DILIH_FRONT_SPLIT`) Runs `f` with what a refresh takes kept on this
+/// thread ([`Shadow::take_all`] is not spread over the others).
+///
+/// With long refreshes in slices one flush holds several slices of the same
+/// copy. A take spread over the threads holds the copy's `copied` while this
+/// thread waits, and a thread that waits takes whatever work is queued: the
+/// flush's own, a slice of that same copy among it, whose refresh would wait
+/// for the `copied` this thread holds.
+pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ALONE.set(self.0);
+        }
+    }
+    let _back = Back(ALONE.replace(true));
+    f()
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -5034,7 +5058,10 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        // (`DILIH_FRONT_SPLIT`, [`alone`]) Not spread: this thread holds the
+        // copy's `copied`, and waiting on the threads it would take another
+        // slice of the same copy.
+        if bytes < LONG || !crate::watch::light() || ALONE.get() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
