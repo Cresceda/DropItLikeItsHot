@@ -8377,6 +8377,19 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    /// (`VICTORY_TWIN_OFFSET`) The bytes the raw twin of the buffer view `src` names begins
+    /// before the view: bits [`super::shader::VIEW_TWIN_SHIFT`] of its slot's word, in dwords.
+    fn twin_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let Some(word) = self.slot_word(src, true)? else {
+            return Ok(None);
+        };
+        let c = self.cur;
+        let (by, three, two) = (self.s.m.i32(super::shader::VIEW_TWIN_SHIFT), self.s.m.i32(3), self.s.m.i32(2));
+        let dwords = self.s.m.bin(c, Bin::LShr, word, by);
+        let dwords = self.s.m.bin(c, Bin::And, dwords, three);
+        Ok(Some(self.s.m.bin(c, Bin::Shl, dwords, two)))
+    }
+
     /// Whether the typed buffer view `src` names is one of an integer format,
     /// and whether a signed one (`ResourceHeap` or `Table`).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
@@ -12460,6 +12473,14 @@ impl<'a> Lower<'a> {
             if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
                 off = byte;
             }
+        }
+        // (`VICTORY_TWIN_OFFSET`) A raw access through a slot's raw twin: the dwords the host
+        // made the twin begin before the view are added back ([`super::shader::VIEW_TWIN_SHIFT`]).
+        if !typed
+            && super::twin_offset()
+            && let Some(shift) = self.twin_shift(src)?
+        {
+            off = self.s.m.bin(self.cur, Bin::Add, off, shift);
         }
         let c = self.cur;
         let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
