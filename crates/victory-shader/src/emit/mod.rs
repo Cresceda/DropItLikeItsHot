@@ -200,6 +200,7 @@ pub fn sign(container: &mut [u8]) {
 }
 pub use shader::{
     SLOT_HW_TLAS_FIRST, SLOT_HW_TLAS_LAST, is_tlas_slot,
+    SLOT_HW_RT_RECORDS_FIRST, SLOT_HW_RT_VERTS, hw_rt_records_slot, hw_rt_records_tlas_slot,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -320,6 +321,31 @@ pub fn hw_rt_lift() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_real_verts`], for its thread only.
+    pub(crate) static TEST_HW_RT_REAL_VERTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HW_RT_REAL_VERTS=1` (off by default until the host side lands: the host does not
+/// bind the store or the records yet, so this must stay off; with [`hw_rt`]): a lifted query's hit triangle
+/// has its real vertices. The title reads the three vertices of the triangle it hit out of the
+/// console structure's triangle node, which under RT v2 is never written; with this the lifted
+/// program reads them from the host's copy of the positions and indices its bottom level was
+/// built from (`SLOT_HW_RT_VERTS`, through the top level's instance records,
+/// `SLOT_HW_RT_RECORDS_FIRST`), by the hit's instance, geometry and primitive index. `=0` keeps
+/// the stand-in triangle facing back along the ray (every hit's normal faces the ray), also what
+/// a hit gets whose records are missing. Unset or anything but `1`: the stand-in. The host reads it too (`victory-gpu` `hwrt.rs`: the
+/// vertex store and the records). Part of the translation: the shader cache keys on it.
+pub fn hw_rt_real_verts() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_REAL_VERTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REAL_VERTS").is_some_and(|v| v == "1"))
 }
 
 /// What became of a compute program's ray queries with [`hw_rt`].
