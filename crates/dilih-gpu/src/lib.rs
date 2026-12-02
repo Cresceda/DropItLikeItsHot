@@ -23,7 +23,7 @@ mod capture;
 mod compose;
 mod ripsample; // where the presenting thread runs (DILIH_RIP_SAMPLE, diagnostics)
 pub mod console;
-mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE, step 1: the shader)
+mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
 pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

@@ -124,8 +124,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
+    // (A copy queue has no shaders: a texture detiled on the card,
+    // `DILIH_GPU_DETILE`, is the list's.)
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed) && !s.on_card()
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -168,18 +170,67 @@ pub(crate) fn drain() -> usize {
     waiting
 }
 
+/// Whether a list that records an upload into a texture whose upload is on
+/// its way here goes on recording (`DILIH_PRE_DETILE_NOWAIT=1`; off until
+/// A/B'd). Without it the recording thread, one of the title's, waits there
+/// for the read, the detile and the copy queue's run (up to a second); with
+/// it the list records its own upload too (once more than needed: it was
+/// not known to be there yet) and the wait moves to the list's submission,
+/// before its lists go to the card, by when the job has mostly run: the two
+/// queues never write the texture at once, and the list's copy, behind the
+/// job's, leaves the newer bytes.
+fn nowait() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DILIH_PRE_DETILE_NOWAIT") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_PRE_DETILE_NOWAIT"))
+}
+
+/// Since the start, with [`nowait`]: waits moved to the submission, of them
+/// those that found the job already run, and the microseconds they waited.
+static MOVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
+/// first, and no other is taken after it. That first is waited for here, or
+/// with [`nowait`] at `list`'s submission.
+pub(crate) fn listed(copy: &HostTexture, list: &crate::host::HostList) {
     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    if nowait() {
+        let serial = copy.serial;
+        list.defer_host(move || {
+            let started = std::time::Instant::now();
+            let ran = wait_landed(serial);
+            let n = MOVED[0].fetch_add(1, Relaxed) + 1;
+            MOVED[1].fetch_add(u64::from(ran), Relaxed);
+            MOVED[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(5000) {
+                tracing::info!(
+                    "uploads ahead waited for at submission, not while recording (DILIH_PRE_DETILE_NOWAIT=1), since the start: {n}, {} already there, {:.2} ms waited in all",
+                    MOVED[1].load(Relaxed),
+                    MOVED[2].load(Relaxed) as f64 / 1e3
+                );
+            }
+        });
+        return;
+    }
+    wait_landed(copy.serial);
+}
+
+/// Waits (a second at most) until the job of host copy `serial` has run;
+/// whether it had already.
+fn wait_landed(serial: u64) -> bool {
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let there = !way.iter().any(|(s, _)| *s == serial);
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    while way.iter().any(|(s, _)| *s == serial) && started.elapsed().as_millis() < 1000 {
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
     }
+    there
 }
 
 /// The copy queue and its threads, made on first use.

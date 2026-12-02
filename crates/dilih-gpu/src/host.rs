@@ -2799,6 +2799,10 @@ struct Deferred {
     /// Scratch buffers on the card the list holds until it is reset, then
     /// hands on ([`recycle`]), each with its width.
     recycled: Vec<(ID3D12Resource, u64)>,
+    /// (`DILIH_GPU_DETILE`) Staging buffers detiled on the card that the
+    /// list copies from: the first prelude of a submission among those that
+    /// name one records its detiling ([`HostList::prelude`]).
+    detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
 }
 
 impl Deferred {
@@ -6834,7 +6838,7 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            if let Some(prelude) = list.prelude(this_submission) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -7985,10 +7989,13 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, submission: u64) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        // (`DILIH_GPU_DETILE`) The detilings on the card this list's copies
+        // read, those no earlier prelude of the submission recorded.
+        let detiles: Vec<_> = self.deferred().detiles.iter().filter(|s| s.detile_due(submission)).cloned().collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -8046,7 +8053,7 @@ impl HostList {
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && detiles.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -8060,6 +8067,9 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                for staging in &detiles {
+                    staging.record_detile(list);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -8740,6 +8750,16 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// (`DILIH_GPU_DETILE`) The list copies from `staging`'s rows in the
+    /// card's memory: its prelude detiles them, unless an earlier prelude of
+    /// the same submission did.
+    pub(crate) fn defer_detile(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        let mut deferred = self.deferred();
+        if !deferred.detiles.iter().any(|s| std::sync::Arc::ptr_eq(s, &staging)) {
+            deferred.detiles.push(staging);
+        }
     }
 
     /// A copy source owned exclusively by this list until reset after its
