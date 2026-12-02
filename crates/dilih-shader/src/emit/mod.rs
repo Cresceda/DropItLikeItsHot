@@ -488,8 +488,8 @@ pub fn shader_opt() -> u32 {
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
-/// `DILIH_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// `DILIH_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex);
+/// [`RDNA_FLOAT_DEFAULT`] when it is unset, `0` none. Nothing on other hosts.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -502,9 +502,22 @@ pub fn rdna_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("DILIH_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+        parse_set(value.as_deref(), RDNA_FLOAT_DEFAULT, RDNA_FLOAT_ALL)
     })
 }
+
+/// What [`rdna_float`] may hold: the four host forms and [`rdna::ZERO_SIGN`].
+pub const RDNA_FLOAT_ALL: u32 = rdna::ALL | rdna::ZERO_SIGN;
+/// [`rdna_float`] when unset: every form, with the legacy product's zeros
+/// exact. Without [`rdna::ZERO_SIGN`] the shortened legacy product skipped
+/// its zero test where a factor was a finite constant other than 0, or where
+/// both were known to be numbers, so `2.0 x -0` stayed -0 where the console
+/// gives +0 (the legacy product is the title's most common float operation;
+/// a -0 that later meets a division or a sign test turns into the wrong
+/// infinity or side). With it the factor that can be 0 is always asked: one
+/// compare and one select more where none were. `DILIH_RDNA_FLOAT=15` gives
+/// back the short form.
+pub const RDNA_FLOAT_DEFAULT: u32 = RDNA_FLOAT_ALL;
 
 /// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
 /// same, each kept only where it gives the console's result to the bit on the
@@ -563,7 +576,7 @@ pub mod rdna {
     pub const ALL: u32 = 15;
     /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
     /// the product as it rounds elsewhere: no plain product of bounded
-    /// factors (only [`super::host_float`]).
+    /// factors ([`super::host_float`], and [`super::rdna_float`] by default).
     pub const ZERO_SIGN: u32 = 16;
 }
 
