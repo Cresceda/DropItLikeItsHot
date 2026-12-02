@@ -8850,6 +8850,12 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    if front_big_last() {
+        tracing::info!(
+            "flushes with their refreshes shortest first per frame (DILIH_FRONT_BIG_LAST): {:.1}",
+            BIG_LAST.swap(0, Ordering::Relaxed) as f64 / frames,
+        );
+    }
     if front_split() != 0 {
         let c: Vec<f64> = FRONT_CUT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -9235,9 +9241,34 @@ fn front_slices(from: usize, to: usize, slice: usize) -> Vec<(usize, usize)> {
     out
 }
 
+/// Whether a flush's refreshes are done shortest first, the long ones last
+/// (`DILIH_FRONT_BIG_LAST=1`; off by default: in the order they came).
+///
+/// The threads take the refreshes in order. A long one taken first holds a
+/// thread, and the copy's locks and its asked range, while the short ones
+/// that the submitting thread waits for queue behind what it holds.
+fn front_big_last() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_FRONT_BIG_LAST"))
+}
+
+/// (`DILIH_FRONT_BIG_LAST`) Since the last frame line: flushes put in order.
+static BIG_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (`DILIH_FRONT_SPLIT`) Refreshes longer than [`front_split`] cut in its
+/// slices; (`DILIH_FRONT_BIG_LAST`) then the shortest first.
+fn cut_long(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+    cut_in_slices(spans);
+    if front_big_last() && spans.len() > 1 {
+        // (Stable: those of one length stay in their order.)
+        spans.sort_by_key(|s| s.2 - s.1);
+        BIG_LAST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// (`DILIH_FRONT_SPLIT`) Refreshes longer than [`front_split`] cut in its
 /// slices.
-fn cut_long(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+fn cut_in_slices(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
     let slice = front_split();
     if slice != 0 && spans.iter().any(|s| s.2 - s.1 > slice) {
         let mut cut = Vec::with_capacity(spans.len() + 16);
