@@ -1457,6 +1457,9 @@ pub(crate) struct HostList {
     /// ([`passtimes`]).
     #[cfg(feature = "diagnostics")]
     passes: Mutex<Option<Option<passtimes::Passes>>>,
+    /// With `DILIH_PSO_PROF=1`: the stamps where its runs start
+    /// ([`psoprof`]).
+    prof: psoprof::Slot,
     /// With `DILIH_BVH_WALK=1`: the node-test counts its dispatches copied
     /// ([`walk`]).
     #[cfg(feature = "diagnostics")]
@@ -1480,6 +1483,24 @@ fn lazy_prelude() -> bool {
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
+
+/// (`DILIH_HEAP_HEATMAP`) A range of a copy in the card's memory was hashed
+/// on the card to find what shaders wrote.
+fn heat_compared(shadow: &crate::shadow::Shadow, span: &crate::shadow::CardSpan) {
+    if crate::heatmap::on() && span.from < span.to {
+        let at = shadow.span().0 as usize + span.from as usize;
+        crate::heatmap::add(crate::heatmap::Work::Compared, at, (span.to - span.from) as usize);
+    }
+}
+
+/// (`DILIH_HEAP_HEATMAP`) Offsets `[lo, hi)` of a copy in the card's memory
+/// were found changed (or not compared) and are fetched.
+fn heat_fetched(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) {
+    let at = shadow.span().0 as usize + lo;
+    let n = hi.saturating_sub(lo);
+    crate::heatmap::add(crate::heatmap::Work::Changed, at, n);
+    crate::heatmap::add(crate::heatmap::Work::Fetched, at, n);
+}
 
 /// `Host::card_before` in parts, nanoseconds: 0 what changed gathered
 /// (`card_dirty`), 1 "before" twins made, 2 the bytes taken (`send::take`), 3
@@ -4377,6 +4398,7 @@ pub(crate) use send::meter as send_meter;
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod passtimes;
+pub(crate) mod psoprof;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod walk;
 #[cfg(feature = "diagnostics")]
@@ -4833,6 +4855,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 passes: Mutex::new(None),
+                prof: Mutex::new(None),
                 #[cfg(feature = "diagnostics")]
                 walks: Mutex::new(Vec::new()),
             })
@@ -5450,6 +5473,9 @@ impl Host {
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                    if r.compared {
+                        heat_compared(&r.shadow, &r.span);
+                    }
                 }
             }
         }
@@ -5483,6 +5509,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         for (shadow, lo, hi, _) in &pieces {
             traffic::moved(traffic::FETCHED, shadow.span(), std::iter::once((*lo, *hi)));
+        }
+        if crate::heatmap::on() {
+            for (shadow, lo, hi, _) in &pieces {
+                heat_fetched(shadow, *lo, *hi);
+            }
         }
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
@@ -5815,6 +5846,14 @@ impl Host {
                 }
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+            if r.compared {
+                heat_compared(&r.shadow, &r.span);
+            }
+        }
+        if crate::heatmap::on() {
+            for &(i, lo, hi, _) in &pieces {
+                heat_fetched(&plan.ranges[i].shadow, lo, hi);
+            }
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
@@ -7330,6 +7369,9 @@ impl HostList {
         if passtimes::on() {
             passtimes::close(&self.passes, &self.list);
         }
+        if psoprof::on() {
+            psoprof::close(&self.prof, &self.list);
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7416,6 +7458,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         if passtimes::on() {
             passtimes::reset(&self.passes);
+        }
+        if psoprof::on() {
+            psoprof::reset(&self.prof);
         }
         #[cfg(feature = "diagnostics")]
         if walk::on() {
@@ -7854,6 +7899,27 @@ impl HostList {
     pub(crate) fn pass_begin(&self, kind: passtimes::Kind, name: impl FnOnce() -> std::sync::Arc<str>) {
         if passtimes::on() {
             passtimes::begin(&self.passes, &self.list, kind, name);
+        }
+    }
+
+    /// A draw or dispatch of the title pipeline `pipeline` is about to be
+    /// set up (`DILIH_PSO_PROF=1`; nothing without): a run of it starts
+    /// here unless the last run is its own.
+    #[inline]
+    pub(crate) fn prof_mark(&self, pipeline: usize, class: psoprof::Class) {
+        if psoprof::on() {
+            psoprof::mark(&self.prof, &self.list, pipeline, class, || crate::pipeline::prof_label(pipeline as crate::object::This));
+        }
+    }
+
+    /// A title copy, clear, resolve or wait named `name` is about to be
+    /// recorded (`DILIH_PSO_PROF=1`): a run of its own.
+    #[inline]
+    pub(crate) fn prof_title(&self, name: &'static str) {
+        if psoprof::on() {
+            psoprof::mark(&self.prof, &self.list, name.as_ptr() as usize, psoprof::Class::Title, || {
+                std::sync::Arc::from(format!("title {name}"))
+            });
         }
     }
 
@@ -10800,6 +10866,8 @@ impl Meter {
         spans::line(frames);
         #[cfg(feature = "diagnostics")]
         passtimes::line(frames);
+        psoprof::line(frames);
+        crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);
         #[cfg(feature = "diagnostics")]
         card_split_line(frames);

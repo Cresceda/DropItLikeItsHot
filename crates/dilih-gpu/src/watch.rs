@@ -4836,6 +4836,7 @@ pub(crate) fn install() {
             if port_guard() {
                 if open_shared(at) != 0 {
                     crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                    crate::heatmap::fault(at);
                     crate::lockmeter::fault(at, r.ExceptionAddress as usize);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
@@ -4853,6 +4854,7 @@ pub(crate) fn install() {
                 g.opened(block);
                 drop(g);
                 crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                crate::heatmap::fault(at);
                 crate::lockmeter::fault(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4877,6 +4879,8 @@ pub(crate) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
+        // (`DILIH_HEAP_HEATMAP`) Its switch read here, not in the handler.
+        let _ = crate::heatmap::on();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }

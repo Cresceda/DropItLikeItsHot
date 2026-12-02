@@ -70,6 +70,9 @@ pub(crate) struct Pending {
     /// made on first use ([`Pending::label`]).
     #[cfg(feature = "diagnostics")]
     label: OnceLock<Arc<str>>,
+    /// Its name for the pipeline profile (`DILIH_PSO_PROF`), made on first
+    /// use ([`Pending::prof_label`]).
+    prof_label: OnceLock<Arc<str>>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -207,6 +210,7 @@ impl Pending {
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             label: OnceLock::new(),
+            prof_label: OnceLock::new(),
         }
     }
 
@@ -225,6 +229,17 @@ impl Pending {
                     .collect();
                 let text = parts.join(" + ");
                 Arc::from(if builder { format!("bvh-builder {text}") } else { text })
+            })
+            .clone()
+    }
+
+    /// What the pipeline profile calls it ([`prof_text`]).
+    pub(crate) fn prof_label(&self, builder: bool) -> Arc<str> {
+        self.prof_label
+            .get_or_init(|| {
+                let parts: Vec<(&str, &str, Option<String>)> =
+                    self.shaders.iter().map(|s| (s.stage, s.hash.as_str(), program_name(&s.container))).collect();
+                Arc::from(prof_text(&parts, builder))
             })
             .clone()
     }
@@ -822,6 +837,23 @@ pub(crate) fn note_dropped(p: &Arc<Pending>) {
     }
 }
 
+/// The pipeline profile's name of a pipeline from its stages (stage, shader
+/// hash, program name if its container carries one): the program names
+/// joined by ` + `, then the stages and hashes in brackets
+/// (`group:CS_Name_1a2b3c4d [compute 0123456789abcdef]`); a pipeline whose
+/// shaders carry no name is its stages and hashes alone. `builder` puts
+/// `bvh-builder` in front (the console's structure builder's stages).
+fn prof_text(parts: &[(&str, &str, Option<String>)], builder: bool) -> String {
+    let hashes: Vec<String> = parts.iter().map(|(stage, hash, _)| format!("{stage} {hash}")).collect();
+    let names: Vec<&str> = parts.iter().filter_map(|(_, _, name)| name.as_deref()).collect();
+    let text = if names.is_empty() {
+        hashes.join(" + ")
+    } else {
+        format!("{} [{}]", names.join(" + "), hashes.join(", "))
+    };
+    if builder { format!("bvh-builder {text}") } else { text }
+}
+
 /// A program's name as its container carries it (`..._Wrapped`), if any.
 pub(super) fn program_name(container: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
@@ -1013,6 +1045,18 @@ mod tests {
         assert!(missing(&q).unwrap().contains("variant"));
         q.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(missing(&q).unwrap(), "being made");
+    }
+
+    #[test]
+    fn profile_names_carry_program_names_and_hashes() {
+        let compute = [("compute", "0123456789abcdef", Some("material:CS_RaytracingResolve_a56bfb9c".to_owned()))];
+        assert_eq!(super::prof_text(&compute, false), "material:CS_RaytracingResolve_a56bfb9c [compute 0123456789abcdef]");
+        let unnamed = [("vertex", "0602c2384acbb3b2", None), ("pixel", "a78d088fa55aa495", None)];
+        assert_eq!(super::prof_text(&unnamed, false), "vertex 0602c2384acbb3b2 + pixel a78d088fa55aa495");
+        let part = [("vertex", "1111111111111111", None), ("pixel", "2222222222222222", Some("PS_Sun_deadbeef".to_owned()))];
+        assert_eq!(super::prof_text(&part, false), "PS_Sun_deadbeef [vertex 1111111111111111, pixel 2222222222222222]");
+        let builder = [("compute", "052a2316a03b9ba1", None)];
+        assert_eq!(super::prof_text(&builder, true), "bvh-builder compute 052a2316a03b9ba1");
     }
 
     #[cfg(feature = "diagnostics")]
