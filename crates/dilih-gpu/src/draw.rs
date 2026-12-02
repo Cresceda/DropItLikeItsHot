@@ -5675,9 +5675,18 @@ impl State {
         let mut ts = TableSplit::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let cbv_direct = crate::heap_twin::cbv_direct();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            // (`DILIH_CBV_ALIGN`) A table whose constant buffers all bind in the
+            // graphics heap's mirror is used from the title's heap like others.
+            let cbvs_rebuilt = group.has_cbv
+                && !(cbv_direct
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_in_mirror(group, table)));
+            if group.has_cbv && cbv_direct {
+                crate::heap_twin::table_counted(cbvs_rebuilt);
+            }
+            let needs_snapshot = cbvs_rebuilt
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -7211,9 +7220,33 @@ impl RecordHash {
     }
 }
 
+/// (`DILIH_CBV_ALIGN`) A constant buffer view that binds where the title wrote
+/// it, in the graphics heap's mirror (`crate::heap_twin`): nothing to refresh
+/// and no 256-byte copy to make.
+fn constants_in_mirror(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    crate::heap_twin::constants_gpu(address, bytes).is_some()
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` binds in
+/// the mirror ([`constants_in_mirror`]).
+fn cbvs_in_mirror(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constants_in_mirror(&view))
+    })
+}
+
 /// `record`: the title descriptor the view is in (0: not known), for the
 /// texture detail meter (`DILIH_TEXTURE_DETAIL`).
 fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+    // (`DILIH_CBV_ALIGN`) Kept current by the mirror's passes.
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constants_in_mirror(view) {
+        return;
+    }
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     // (F11) The texture views draws bind, meter only.
