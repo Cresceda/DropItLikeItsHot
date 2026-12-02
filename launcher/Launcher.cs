@@ -668,6 +668,11 @@ namespace Dilih
                 // injection took the reflection walks too and they flickered (run L1).
                 env["VICTORY_DXR_STREAM"] = "1";
                 env["VICTORY_RT_INJECT"] = "1";
+                // The title's unordered access barriers on a resource as barriers on every resource:
+                // its passes reach title buffers through the layer's copies, so a barrier on the named
+                // resource ordered nothing and lighting patches faded in and out on still surfaces
+                // (runs F0 / UG1: fading score 9.65 -> 5.38, as with ray tracing off; 16.3 -> 15.9 fps).
+                env["VICTORY_UAV_GLOBAL"] = "1";
             }
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");

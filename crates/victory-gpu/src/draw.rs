@@ -465,6 +465,11 @@ enum GivenRoot {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// (`VICTORY_RT_BARRIER`) The last dispatch on this list was of a ray-tracing builder or
+    /// trace program: the next one waits for its writes.
+    after_tracer: bool,
+    /// (`VICTORY_DISPATCH_BARRIER=2|3`) A draw was recorded on this list since its last dispatch.
+    drew_since_dispatch: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1200,6 +1205,21 @@ impl Drop for State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
+}
+
+/// `VICTORY_RT_BARRIER=1`: UAV barriers around the title's ray-tracing builder and trace
+/// dispatches only ([`State::dispatch`]); the narrow form of [`dispatch_barrier`].
+fn rt_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_BARRIER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_DISPATCH_BARRIER` (a diagnostic; off): a UAV barrier before every compute dispatch
+/// (`1`), only before one that follows another dispatch (`2`), or only before the first after a
+/// draw (`3`) ([`State::dispatch`]).
+fn dispatch_barrier() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("VICTORY_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 impl State {
@@ -4607,6 +4627,25 @@ impl State {
         let [x, y, z] = self.wide_dispatch(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
+        // (`VICTORY_DISPATCH_BARRIER=1`, a diagnostic) Every earlier shader write of the list
+        // finished before this dispatch reads: tells a missing wait between passes (the ray
+        // tracing builder's output read half-written) from anything else.
+        // (`VICTORY_RT_BARRIER=1`) Only around the title's ray-tracing builder and trace
+        // programs: before each (the structures they walk finished), and before the dispatch
+        // after one (what they wrote finished): with these passes reading each other's
+        // unfinished writes, lighting patches faded in and out on still surfaces.
+        let tracer = rt_barrier() && crate::pipeline::counted_name(self.pipeline as This).is_some();
+        let after_draw = std::mem::replace(&mut self.drew_since_dispatch, false);
+        let every = match dispatch_barrier() {
+            1 => true,
+            2 => !after_draw,
+            3 => after_draw,
+            _ => false,
+        };
+        if every || tracer || std::mem::replace(&mut self.after_tracer, tracer) {
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[crate::dxr_decode::uav_barrier()]) };
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         // (#127, `VICTORY_DXR_SPLICE`) The host's top level of the same frame, right after the
@@ -5173,6 +5212,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        self.drew_since_dispatch = true;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -6179,6 +6219,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.drew_since_dispatch = true;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -6318,6 +6359,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        self.drew_since_dispatch = true;
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);

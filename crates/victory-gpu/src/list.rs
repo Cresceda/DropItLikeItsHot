@@ -875,6 +875,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
+        // (`VICTORY_UAV_GLOBAL=1`) The title's wait for a resource's shader writes, on every
+        // resource: shaders reach title buffers through the host's copies of title memory (and
+        // by address), not through the resource the barrier names, so the named one ordered
+        // nothing (or the barrier was dropped where the resource has no host one): passes read
+        // each other's unfinished writes, and lighting faded in and out on still surfaces.
+        2 if uav_global() => Some(UAV_BARRIER),
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -891,6 +897,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }),
         _ => None,
     }
+}
+
+/// `VICTORY_UAV_GLOBAL=1`: the title's unordered access barriers on a resource become barriers
+/// on every resource ([`host_barrier`]).
+fn uav_global() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UAV_GLOBAL").is_some_and(|v| v == "1"))
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
