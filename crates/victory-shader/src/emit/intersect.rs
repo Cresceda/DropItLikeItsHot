@@ -180,6 +180,21 @@ impl<'a> Lower<'a> {
             self.s.m.cmp(self.cur, pred::NE, flag, zero)
         });
         let whole_guard = guard;
+        // (`VICTORY_RT_INJECT`) A walk the host's ray query drives ([`super::rayquery`]): the lanes
+        // in its `EMULATE` mode test the node; the others take the query's answer or a miss, below.
+        let hw = if wide { self.hwrt_test_state(b, i) } else { None };
+        let guard = match hw {
+            Some((mode, _, _)) => {
+                let c = self.cur;
+                let emulate = self.s.m.i32(super::rayquery::EMULATE);
+                let emulate = self.s.m.cmp(c, pred::EQ, mode, emulate);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, emulate),
+                    None => emulate,
+                })
+            }
+            None => guard,
+        };
         let guard = match (empty, guard) {
             (Some(e), g) => {
                 let t = self.s.m.bool(true);
@@ -308,6 +323,25 @@ impl<'a> Lower<'a> {
                 let miss = self.s.m.i32(bvh::MISS[k].to_bits());
                 let answer = self.s.m.select(c, is_box, none, miss);
                 *r = self.s.m.select(c, e, answer, *r);
+            }
+        }
+        if let Some((mode, step, query)) = hw {
+            // `HW`: the candidate's answer; `MISS`: a box with no child, anything else the
+            // triangle miss, so the title's walk ends by itself.
+            let answer = self.hwrt_answer(mode, step, query, (b, i));
+            let c = self.cur;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let (hw_mode, miss_mode) = (self.s.m.i32(super::rayquery::HW), self.s.m.i32(super::rayquery::MISS));
+            let is_hw = self.s.m.cmp(c, pred::EQ, mode, hw_mode);
+            let is_miss = self.s.m.cmp(c, pred::EQ, mode, miss_mode);
+            let none = self.s.m.i32(bvh::NONE);
+            for (k, miss) in bvh::MISS.into_iter().enumerate() {
+                let miss = self.s.m.i32(miss.to_bits());
+                let miss = self.s.m.select(c, is_box, none, miss);
+                let r = self.s.m.select(c, is_miss, miss, results[k]);
+                results[k] = self.s.m.select(c, is_hw, answer[k], r);
             }
         }
         for (k, &r) in results.iter().enumerate() {
@@ -985,7 +1019,7 @@ impl<'a> Lower<'a> {
     /// makes it [`DXR_TRIS`](crate::emit::DXR_TRIS) long; an instance of the builder's own top level, whose id is the
     /// title's, names anything), and 0 where `hit` is false (before the host has bottom levels
     /// it binds a buffer of a few, and no ray hits).
-    fn tris_index(&mut self, block: usize, at: V, hit: Option<V>) -> V {
+    pub(super) fn tris_index(&mut self, block: usize, at: V, hit: Option<V>) -> V {
         let (i32t, last) = (self.s.t.i32, self.s.m.i32(crate::emit::DXR_TRIS - 1));
         let at = self.s.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[at, last]);
         match hit {

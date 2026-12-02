@@ -91,6 +91,8 @@ mod cube_lod_tests;
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(test)]
+mod rayquery_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod idiom;
@@ -118,6 +120,47 @@ mod wave64_tests;
 #[cfg(all(test, windows))]
 mod wide_tests;
 mod wave;
+mod hwrt_switch;
+pub use hwrt_switch::*;
+
+#[cfg(test)]
+thread_local! {
+    /// [`hwrt`] for the tests of one thread.
+    pub(crate) static HWRT_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_RT_INJECT=1` (off by default; ported from Prometheus 0.6's `VICTORY_HWRT`, its
+/// candidate injection): the title's 64-bit walk loops that no splice already replaces
+/// ([`crate::native::dxr_splice_on`]) are found in any compute program ([`crate::hwrt::find`])
+/// and driven by an inline ray query against the host's top levels of the splices
+/// ([`SLOT_DXR_TLAS`], [`SLOT_DXR_TLAS_B`], picked by [`USER_DXR_BASES`]); the title's own code
+/// still visits each candidate. A walk over a top level the host has none of walks in software
+/// as before.
+pub fn hwrt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HWRT_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_INJECT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`hwrt_skip`] for the tests of one thread.
+    pub(crate) static HWRT_SKIP_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_RT_INJECT_SKIP=1` (with [`hwrt`]; off by default): a walk's next candidate in the
+/// instance the title refused is skipped in the query, not offered to the title's code.
+pub fn hwrt_skip() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HWRT_SKIP_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_INJECT_SKIP").is_some_and(|v| v == "1"))
+}
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -678,7 +721,30 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let out = emit(&c, &native, &p, &st, &io, &res);
+    // (`VICTORY_RT_INJECT`) The census of the walks ([`crate::hwrt`]), one line a compute program
+    // with node tests: the run's totals so far.
+    if hwrt() && native.stage == HwStage::Cs {
+        let found = crate::hwrt::find(&p);
+        if !found.is_empty() {
+            let mut refused = lower::rayquery::take_refused();
+            // (what the last lowering said; the translation that took may be another try's)
+            let why = match &out {
+                Err(_) => Some("the program does not translate"),
+                Ok(_) if !lower::rayquery::take_took() => Some("the form the program translates in"),
+                Ok(_) => None,
+            };
+            if let Some(why) = why {
+                for (_, f) in &found {
+                    if let crate::hwrt::Found::Walk(w) = f {
+                        refused.entry(w.header).or_insert(why);
+                    }
+                }
+            }
+            eprintln!("{}", crate::hwrt::census(&found, &refused, 0));
+        }
+    }
+    out
 }
 
 /// Emits a program whose earlier stages already ran.

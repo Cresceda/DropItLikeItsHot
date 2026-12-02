@@ -24,6 +24,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+// (`VICTORY_RT_INJECT`, ported from Prometheus 0.6) Walk loops driven by inline ray queries.
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
 
 /// (fxceless #927 via trustno1 77e13a9) Format loads that move 16-bit halves without the
 /// d16 form, a child module so it shares the emitter's state.
@@ -555,6 +558,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The walks rewritten for the host's ray queries ([`rayquery`], `VICTORY_RT_INJECT`).
+    walks: Vec<rayquery::Run>,
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
@@ -1811,6 +1816,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            walks: Vec::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             spliced_more: None,
             spliced_query: None,
@@ -2577,6 +2583,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.hwrt_setup();
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2607,6 +2614,7 @@ impl<'a> Lower<'a> {
                 self.block_phis(b);
                 self.swap_lanes();
             }
+            self.hwrt_header(b);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -13183,6 +13191,7 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
+                self.hwrt_edge(t, self.cur, true);
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
@@ -13225,9 +13234,18 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 };
+                // The way out of a walk the host's ray query drives ([`rayquery`]).
+                let cond = self
+                    .hwrt_leave(b, cond, taken, not_taken)
+                    .map_err(|w| unsupported(offset, w))?;
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                for to in [taken, not_taken] {
+                    if back(self, to) {
+                        self.hwrt_edge(to, self.cur, true);
+                    }
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
@@ -13267,6 +13285,12 @@ impl<'a> Lower<'a> {
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
+        // (the exit's own code may have moved on to a new block: the way out of an injected walk,
+        // [`rayquery`]; the edges out, and the joins that name them, leave from there; only
+        // there, so programs without such a walk translate as before)
+        if !self.walks.is_empty() {
+            self.tail[b] = Some(self.cur);
+        }
         self.s.m.terminate(self.cur, term);
         Ok(())
     }
@@ -13278,6 +13302,7 @@ impl<'a> Lower<'a> {
             let z = self.s.m.i32(0);
             incoming.push((z, via));
         }
+        self.hwrt_edge(to, via, false);
     }
 
     /// A back edge to header `to` (a back edge keeps its block, no
@@ -13497,6 +13522,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.hwrt_fill();
         Ok(())
     }
 }
