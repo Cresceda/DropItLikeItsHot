@@ -508,29 +508,14 @@ namespace Dilih
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
-                new Opt("raytracing", "Ray tracing", false, "auto",
-                    new string[] { "auto", "off", "emulated", "native" },
-                    new string[] { "Auto: native DXR if the card supports it", "Off (lighting stand-in, fastest)", "On: the title's own (emulated)", "On: native DXR (hardware ray tracing)" },
-                    "The title's ray-traced lighting: global light from probes, reflections, sun, irradiance and laser shadows. Auto (the default): native DXR on a card with DirectX Raytracing 1.1, else off. Off: a lighting stand-in, the lightest. " +
-                    "The title's own: its ray casting run as written for the console, a software walk through its structures on the card (slow: about 16 ms a frame for the probes alone on an RTX 5080). " +
-                    "Native DXR: the same rays traced by the card's ray-tracing hardware against structures DILIH builds each frame (the rows below choose per element; about 4-5x less card time for the probes and reflections, run D50-D53). " +
-                    "Native needs a card with DirectX Raytracing 1.1. About three quarters of the scene's objects have native structures once an area has loaded (fewer while it streams in); rays miss the rest. Distant shadows stay the title's own."),
-                new Opt("rt_gi", "  Global light", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Light bouncing off walls, floors and objects, gathered by rays from probes over the screen (five walks a frame). Native: about 3 ms of card time a frame against 16 ms for the title's own (run D53/D51). Native only with Ray tracing set to native DXR."),
-                new Opt("rt_reflections", "  Reflections", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Ray-traced reflections on water, glass, cars and wet ground (seven walks a frame; leaves and other cut-out surfaces are tested by the title's own code for every candidate). Native: about 1.5 ms a frame against 6-9 ms with spikes to 50 ms for the title's own (run D53/D51)."),
-                new Opt("rt_shadows", "  Sun shadows", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Ray-traced shadows from the sun on half the pixels each frame (checkerboard), and the mixed shadow pass. Native: under 0.25 ms a frame against 0.5-1.3 ms for the title's own (run D53/D51)."),
-                new Opt("rt_irradiance", "  Irradiance shadows", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Shadow rays for the irradiance cache: whether light reaches the points the indirect lighting is kept for (near and far field). Native: under 0.4 ms a frame against 1.1 ms for the title's own (run D53/D51)."),
+                new Opt("raytracing", "Ray tracing", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "RTX On", "RTX Off" },
+                    "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
+                    "RTX On: on a card with DirectX Raytracing 1.1, native DXR with the settings measured best: the card's ray-tracing hardware traces the rays against structures decoded on the card each frame " +
+                    "(global light, sun and irradiance shadows native; reflections stay the title's own until their native walk is as fast). At Jason's house 14.0 fps against 7.3 for the title's own ray casting, with 8x fewer freezes (runs J1). " +
+                    "On a card without DirectX Raytracing 1.1, the title's own ray casting (slow). " +
+                    "RTX Off: a lighting stand-in, the lightest."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -581,12 +566,12 @@ namespace Dilih
             return null;
         }
 
-        /// The Ray tracing choice as it applies: Auto is native DXR where the card supports it, else off.
+        /// The Ray tracing switch as it applies: RTX On is native DXR where the card supports it, else the title's
+        /// own ray casting; RTX Off is off. (Values saved by earlier launchers, auto, native and emulated, are On.)
         public static string RayTracing(Store s)
         {
-            string rt = s.Get("raytracing", "auto");
-            if (rt == "auto") return Dxr.Native() ? "native" : "off";
-            return rt;
+            if (s.Get("raytracing", "on") == "off") return "off";
+            return Dxr.Native() ? "native" : "emulated";
         }
 
         static Dictionary<string, string> BaseSwitches(string game, string console, string mipDrop, bool rayTracing)
@@ -676,11 +661,10 @@ namespace Dilih
                 // Bottom levels decoded and built on the card at the title's builder call: coverage
                 // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
                 env["VICTORY_DXR_DECODE"] = "1";
-                if (s.Get("rt_reflections", "native") == "native") env["VICTORY_DXR_STREAM"] = "1";
-                foreach (string[] e in new string[][] {
-                    new string[] { "rt_gi", "VICTORY_RT_PROBES" }, new string[] { "rt_reflections", "VICTORY_RT_REFLECTIONS" },
-                    new string[] { "rt_shadows", "VICTORY_RT_SHADOWS" }, new string[] { "rt_irradiance", "VICTORY_RT_IRRADIANCE" } })
-                    if (s.Get(e[0], "native") != "native") env[e[1]] = "0";
+                // The measured-best set: global light, sun and irradiance shadows native; reflections the title's
+                // own walk (their native walk made the gathers 4x slower, 15.5 against 3.6 ms in pass times at the
+                // house, until VICTORY_DXR_STREAM_COMMIT is measured), so no candidate streams either.
+                env["VICTORY_RT_REFLECTIONS"] = "0";
             }
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");
@@ -1667,9 +1651,6 @@ namespace Dilih
             // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
             boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
-            // The ray-tracing elements choose only with native DXR.
-            bool native = Settings.RayTracing(store) == "native";
-            foreach (string k in new string[] { "rt_gi", "rt_reflections", "rt_shadows", "rt_irradiance" }) boxes[k].Enabled = native;
             filling = false;
         }
 
