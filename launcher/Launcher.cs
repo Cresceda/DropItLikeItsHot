@@ -689,6 +689,10 @@ namespace Dilih
                 // mesh build made a buffer of its own, a kernel allocation and a paging-fence wait on the
                 // recording threads, tens a frame (runs UB0 / UP1 at the house: 17.0 -> 18.7 fps).
                 env["VICTORY_DECODE_UPLOAD_POOL"] = "1";
+                // The title's waits for every shader write left out where nothing that can store ran
+                // since the last (each drained the card; runs UG2 / BM1: 19.6 -> 20.6 fps, the card's
+                // time 45.7 -> 41.9 ms; picture checked).
+                env["VICTORY_BARRIER_MERGE"] = "1";
             }
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");

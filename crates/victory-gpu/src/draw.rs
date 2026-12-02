@@ -470,6 +470,9 @@ pub(crate) struct State {
     after_tracer: bool,
     /// (`VICTORY_DISPATCH_BARRIER=2|3`) A draw was recorded on this list since its last dispatch.
     drew_since_dispatch: bool,
+    /// (`VICTORY_BARRIER_MERGE`) Nothing that can store through unordered access was recorded
+    /// since the title's last wait for every shader write ([`State::wait_needed`]).
+    uav_clean: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1217,6 +1220,16 @@ fn rt_barrier() -> bool {
 /// `VICTORY_DISPATCH_BARRIER` (a diagnostic; off): a UAV barrier before every compute dispatch
 /// (`1`), only before one that follows another dispatch (`2`), or only before the first after a
 /// draw (`3`) ([`State::dispatch`]).
+/// `VICTORY_BARRIER_MERGE=1`: the title's waits for every shader write left out where nothing
+/// that can store was recorded since the last ([`State::wait_needed`]).
+fn barrier_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BARRIER_MERGE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: the title's waits kept, and left out ([`State::wait_needed`]).
+pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// `VICTORY_BVH_BARRIER=1`: a UAV barrier before each of the structure builder's dispatches and
 /// before the dispatch after one ([`State::dispatch`]).
 fn bvh_barrier() -> bool {
@@ -4538,6 +4551,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        self.uav_clean = false;
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -5225,6 +5239,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.drew_since_dispatch = true;
+        self.stored_maybe();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -6234,6 +6249,7 @@ impl State {
         first_instance: u32,
     ) {
         self.drew_since_dispatch = true;
+        self.stored_maybe();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -6374,6 +6390,7 @@ impl State {
         first_instance: u32,
     ) {
         self.drew_since_dispatch = true;
+        self.stored_maybe();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -6426,6 +6443,32 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
+    }
+
+    /// (`VICTORY_BARRIER_MERGE`) A draw was recorded: its shaders may store.
+    fn stored_maybe(&mut self) {
+        if self.uav_clean
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
+        {
+            self.uav_clean = false;
+        }
+    }
+
+    /// (`VICTORY_BARRIER_MERGE=1`; from Neptune / victory-perf c3faf2a, GPL-3.0-or-later) Whether
+    /// the title's wait for every shader write has anything to wait for: not when nothing that can
+    /// store through unordered access was recorded since its last one in this list. Back-to-back
+    /// waits each drained the card.
+    pub(crate) fn wait_needed(&mut self) -> bool {
+        if !barrier_merge() {
+            return true;
+        }
+        if self.uav_clean {
+            WAITS_MERGED[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.uav_clean = true;
+        WAITS_MERGED[0].fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
@@ -6494,6 +6537,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // (`VICTORY_BARRIER_MERGE`) An indirect call may dispatch or store.
+        self.uav_clean = false;
         // (Coder W, diagnostics) Where a call's time goes (`crate::copystep::ei_split`).
         #[cfg(feature = "diagnostics")]
         let mut split = crate::copystep::EiSplit::begin();
