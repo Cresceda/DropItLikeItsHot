@@ -90,7 +90,9 @@ pub fn requested() -> bool {
 /// force full BLAS rebuilds).
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+    // Off by default (owner, 2026-12-02: run RV4b, the HW7 build with refits off, is the best RT v2
+    // picture; refits degraded it during runs). VICTORY_HW_RT_REFIT=1 turns them on.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_some_and(|v| v == "1"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
