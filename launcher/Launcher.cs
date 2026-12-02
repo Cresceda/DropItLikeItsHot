@@ -648,6 +648,13 @@ namespace Dilih
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
+        // The game save folder chosen in the launcher, if it is still there ("": the profile's own).
+        public static string SaveDir(Store s)
+        {
+            string dir = s.Get("save_dir", "");
+            return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
@@ -733,6 +740,9 @@ namespace Dilih
                 env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
+            // A game save folder chosen in the launcher: the game's saves and settings come from (and go to) it.
+            string saveDir = SaveDir(s);
+            if (saveDir.Length > 0) env["VICTORY_DATA_DIR"] = saveDir;
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             else
             {
@@ -2083,7 +2093,7 @@ namespace Dilih
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
+        readonly TextBox gameBox, streamlineBox, cacheBox, saveBox, extraBox;
         readonly Label status;
         readonly OptionsPanel panel;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
@@ -2142,7 +2152,8 @@ namespace Dilih
             gameBox = PathRow(folders, "Game folder", pad, 38, w, PickGame);
             streamlineBox = PathRow(folders, "Streamline folder", pad, 38 + 34, w, PickStreamline);
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 68, w, PickCache);
-            folders.SetBounds(m, top, leftW, 38 + 68 + 28 + 18);
+            saveBox = PathRow(folders, "Game save folder", pad, 38 + 102, w, PickSave);
+            folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
             Section rows = new Section("Settings");
@@ -2222,6 +2233,34 @@ namespace Dilih
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
+            string save = Settings.SaveDir(store);
+            saveBox.Text = save.Length > 0 ? save : "(the profile's own saves)";
+        }
+
+        // A folder of game saves to play from (a copy of a save kept for a scene, another player's): the game
+        // reads and writes its saves and settings there. Cancel, then Yes, goes back to the profile's own.
+        void PickSave()
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.Description = "A game save folder to play from (the game's saves and settings are read from and written to it; keep a copy if it matters). Cancel to keep the current one or go back to the profile's own saves.";
+                d.ShowNewFolderButton = false;
+                string current = Settings.SaveDir(store);
+                if (current.Length > 0) d.SelectedPath = current;
+                if (d.ShowDialog(this) != DialogResult.OK)
+                {
+                    if (current.Length > 0 && MessageBox.Show(this, "Go back to the profile's own saves?", "DILIH", MessageBoxButtons.YesNo) == DialogResult.Yes)
+                    {
+                        store.Set("save_dir", "");
+                        store.Save();
+                        ShowPaths();
+                    }
+                    return;
+                }
+                store.Set("save_dir", Path.GetFullPath(d.SelectedPath));
+                store.Save();
+                ShowPaths();
+            }
         }
 
         void FirstStart()
