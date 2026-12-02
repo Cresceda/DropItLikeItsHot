@@ -2625,6 +2625,71 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
     runs
 }
 
+/// Whether the title's bytes put in under flights' writes
+/// ([`Shadow::merge_under_writes`]) are looked at only in the 4 KiB parts of
+/// a page written since the copy took it (`DILIH_MERGE_PARTS=1`; off by
+/// default: the whole page, read and compared).
+///
+/// The journal keeps which parts of a page the kernel found written, and a
+/// refresh takes only those (`by_parts`); the pages under flights were read
+/// and compared whole, 64 KiB for a write of a few bytes, while the
+/// submitting thread waits. A page the copy never took is looked at whole.
+pub(crate) fn merge_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_MERGE_PARTS"))
+}
+
+/// (`DILIH_MERGE_PARTS`) Since the last frame line: pages looked at by
+/// their parts, bytes of them left out.
+static MERGE_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`MERGE_PARTS`], taken.
+pub(crate) fn merge_parts_stats() -> [u64; 2] {
+    [0, 1].map(|i| MERGE_PARTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Of the page at `base` (64 KiB), the spans of the 4 KiB parts in `mask`
+/// (joined where they meet), cut to `[lo, hi)`, in order.
+fn part_spans(base: usize, mask: u16, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    const PART: usize = PAGE / 16;
+    let mut out = Vec::new();
+    let mut parts = mask;
+    while parts != 0 {
+        let first = parts.trailing_zeros() as usize;
+        let past = first + (!(parts >> first)).trailing_zeros() as usize;
+        parts &= if past >= 16 { 0 } else { u16::MAX << past };
+        let (a, b) = ((base + first * PART).max(lo), (base + past.min(16) * PART).min(hi));
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod part_spans_tests {
+    use super::{PAGE, part_spans};
+    const PART: usize = PAGE / 16;
+
+    #[test]
+    fn parts_that_meet_are_one_span() {
+        let base = 10 * PAGE;
+        assert_eq!(part_spans(base, 0b0000_0000_0000_0110, base, base + PAGE), vec![(base + PART, base + 3 * PART)]);
+        assert_eq!(part_spans(base, u16::MAX, base, base + PAGE), vec![(base, base + PAGE)]);
+        assert_eq!(part_spans(base, 0b1000_0000_0000_0001, base, base + PAGE), vec![(base, base + PART), (base + 15 * PART, base + PAGE)]);
+        assert!(part_spans(base, 0, base, base + PAGE).is_empty());
+    }
+
+    #[test]
+    fn spans_are_cut_to_the_range() {
+        let base = 3 * PAGE;
+        // Parts 0..=3 written; the range begins inside part 1 and ends inside part 2.
+        assert_eq!(part_spans(base, 0b1111, base + PART + 8, base + 2 * PART + 16), vec![(base + PART + 8, base + 2 * PART + 16)]);
+        // A part outside the range gives nothing.
+        assert!(part_spans(base, 0b1, base + PART, base + PAGE).is_empty());
+    }
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`DILIH_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -4310,13 +4375,27 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            let (stale, took_at): (Vec<usize>, Vec<(usize, u64)>) = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                let stale = stale_pages_in(base, &copied, a, e, &written);
+                let took_at = if merge_parts() {
+                    stale.iter().map(|&p| (p, copied.get(p - base).copied().unwrap_or(0))).collect()
+                } else {
+                    Vec::new()
+                };
+                (stale, took_at)
             };
             if stale.is_empty() {
                 continue;
             }
+            // (`DILIH_MERGE_PARTS`) Of each page the copy took before, the
+            // 4 KiB parts written since; all of a page never taken.
+            let masks: Vec<u16> = if took_at.is_empty() {
+                Vec::new()
+            } else {
+                let parts = crate::watch::parts_written(&took_at);
+                took_at.iter().zip(parts).map(|(&(_, at), parts)| if at == 0 { u16::MAX } else { parts }).collect()
+            };
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -4351,7 +4430,13 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let mask = masks.get(i).copied().unwrap_or(u16::MAX);
+                    let runs = if mask == u16::MAX {
+                        unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) }
+                    } else {
+                        // SAFETY: as above, over parts of the same page.
+                        unsafe { self.merge_parts_under_writes(stale[i], lo, hi, mask, held as *mut u8, &left) }
+                    };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -4487,6 +4572,39 @@ impl Shadow {
             }
             Ok(Some(runs))
         })
+    }
+
+    /// (`DILIH_MERGE_PARTS`) [`Shadow::merge_page_under_writes`] of page
+    /// `page`'s part `[lo, hi)`, over only the 4 KiB parts in `mask` (those
+    /// written since the copy took the page): the others are as the copy
+    /// took them, and are neither read nor compared. The runs are from `lo`,
+    /// as there; none if a part cannot be read (the page is looked at again).
+    ///
+    /// # Safety
+    /// As [`Shadow::merge_page_under_writes`].
+    unsafe fn merge_parts_under_writes(
+        &self,
+        page: usize,
+        lo: usize,
+        hi: usize,
+        mask: u16,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        let mut all: Vec<(usize, usize)> = Vec::new();
+        let mut looked = 0;
+        for (a, b) in part_spans(page * PAGE, mask, lo, hi) {
+            looked += b - a;
+            // SAFETY: the caller's; `[a, b)` lies in `[lo, hi)`.
+            let got = unsafe { self.merge_page_under_writes(a, b - a, held, left) };
+            match got? {
+                Some(runs) => all.extend(runs.into_iter().map(|(r, m)| (a - lo + r, m))),
+                None => return Ok(None),
+            }
+        }
+        MERGE_PARTS[0].fetch_add(1, Ordering::Relaxed);
+        MERGE_PARTS[1].fetch_add((hi - lo - looked) as u64, Ordering::Relaxed);
+        Ok(Some(all))
     }
 
     /// At submission: copies what changed of `[address, address + len)`

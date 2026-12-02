@@ -4360,6 +4360,14 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    if crate::shadow::merge_parts() {
+        let [pages, skipped] = crate::shadow::merge_parts_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "title bytes put in under flights' writes by the parts written (DILIH_MERGE_PARTS), per frame: {pages:.0} pages, \
+             {:.2} MB of them not read or compared",
+            skipped / (1 << 20) as f64
+        );
+    }
 }
 
 pub(crate) mod aside;
