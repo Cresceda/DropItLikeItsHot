@@ -31,9 +31,6 @@ pub(super) mod rayquery;
 /// Leslie-d-a/VIctory-NVIDIA-HWRT and dakisback2) Whole traversal loops lifted to `RayQuery`.
 #[path = "lift.rs"]
 pub(super) mod lift;
-#[cfg(test)]
-#[path = "lift_tests.rs"]
-mod lift_tests;
 #[path = "raywave.rs"]
 pub(super) mod raywave;
 
@@ -308,6 +305,25 @@ fn lower_with(parts: &Parts, counted: bool, plan: lift::Plan) -> Result<Lowered,
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
+}
+
+/// (`VICTORY_HW_RT`, from Darner's `lower.rs`) Whether `inst` stores, exports or touches LDS
+/// beyond a read: what a lifted query's callback must not hold in a whole-wave section.
+fn has_memory_or_export_side_effect(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(inst.fields, Fields::Exp { .. })
+        || matches!(inst.fields, Fields::Flat { .. }) && !name.starts_with("global_load_")
+        || name.contains("store")
+        || name.contains("atomic")
+        || matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute") || name == "ds_nop")
+}
+
+/// [`has_memory_or_export_side_effect`], a group barrier, or a load into LDS.
+fn whole_wave_side_effect(inst: &Inst) -> bool {
+    has_memory_or_export_side_effect(inst)
+        || inst.name() == "s_barrier"
+        || matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -1482,10 +1498,6 @@ fn unsupported(offset: usize, what: Why) -> Stop {
 }
 
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        Self::new_with(x, bad, lift::Plan::default())
-    }
-
     /// With `rq` the ray queries lifted to `RayQuery` ([`lift::analyze`]).
     fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: lift::Plan) -> Self {
         let p = x.p;

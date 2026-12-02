@@ -2667,6 +2667,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// (`VICTORY_HW_RT`, from Darner) Objects kept alive until the list is reset (scratch leases,
+    /// read-backs of compacted sizes).
+    held: Vec<Box<dyn Send>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -8414,6 +8417,17 @@ impl HostList {
     }
 
     /// Keeps `object` alive until the list is reset.
+    /// (`VICTORY_HW_RT`, from Darner) Keeps `object` alive until the list is reset.
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// (`VICTORY_HW_RT`, from Darner) Runs `work` when the list is submitted (a step over no title
+    /// memory, so it waits for nothing).
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
+    }
+
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);

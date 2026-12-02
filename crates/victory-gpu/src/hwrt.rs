@@ -1940,7 +1940,7 @@ pub(crate) fn note_program(container: &[u8], q: &victory_shader::emit::RayQuerie
     let Some(class) = lift_class(q) else { return };
     PROGRAMS[class].fetch_add(1, Ordering::Relaxed);
     tracing::info!(
-        program = format_args!("{:08x}", victory_shader::emit::program_key(container)),
+        program = format_args!("{:08x}", program_key(container)),
         "ray queries lifted {} of {} (bvh64 {}/{}, bvh32 {}/{}), fell back: {}",
         q.lifted(),
         q.found(),
@@ -4642,6 +4642,7 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
 }
 
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
+#[allow(dead_code)] // (the heap path, not ported yet: `emit/lift.rs` `HEAP_TLAS_PORTED`)
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
@@ -4694,6 +4695,18 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     }
 }
 
+
+/// (DILIH) Darner's `dxr::note_answer` logs each distinct size answer once; here a trace line.
+#[allow(dead_code)] // (called from diagnostics-only paths)
+fn note_answer(builder: &'static str, what: &'static str, key: Option<u64>, sizes: [u64; 3]) {
+    tracing::trace!(builder, what, ?key, ?sizes, "hardware RT: size answer");
+}
+
+/// (DILIH) A short label for a program container in the log (Darner's `emit::program_key`): its
+/// FNV-1a hash.
+fn program_key(container: &[u8]) -> u32 {
+    container.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
 
 #[cfg(test)]
 mod tests {
@@ -5101,9 +5114,4 @@ mod tests {
         assert_eq!(wanted.len(), 1);
         assert_eq!(wanted[0].1.dest_va, 0xC);
     }
-}
-
-/// (DILIH) Darner's `dxr::note_answer` logs each distinct size answer once; here a trace line.
-fn note_answer(builder: &'static str, what: &'static str, key: Option<u64>, sizes: [u64; 3]) {
-    tracing::trace!(builder, what, ?key, ?sizes, "hardware RT: size answer");
 }

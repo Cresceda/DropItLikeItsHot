@@ -453,8 +453,8 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
-            root_indexed_views: vec![RootIndexedView {
             ray_queries: Default::default(),
+            root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,
                 constant_dword: 3,
