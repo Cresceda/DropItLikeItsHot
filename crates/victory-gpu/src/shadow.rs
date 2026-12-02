@@ -2324,7 +2324,13 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1");
+        // (`VICTORY_HW_RT`, as Darner's `wc_no_back`) With hardware ray tracing every shader
+        // write is copied back: left on the card, Darner's DXR lighting swapped between two
+        // states every frame. `VICTORY_WC_NO_BACK_RT=1` keeps it on with hardware RT.
+        asked && (!crate::hwrt::requested() || std::env::var_os("VICTORY_WC_NO_BACK_RT").is_some_and(|v| v == "1"))
+    })
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,

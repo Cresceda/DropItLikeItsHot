@@ -4418,7 +4418,7 @@ pub fn prebuild_info(
     note_answer(
         "hardware",
         "prebuild",
-        crate::dxr::shape_key(inputs as u64),
+        { let _ = inputs; None },
         [out.result_data_max_size, out.scratch_data_size, out.update_scratch_data_size],
     );
 }
