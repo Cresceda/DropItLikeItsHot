@@ -93,30 +93,6 @@ fn blas_refit_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
 }
 
-/// (DILIH, `VICTORY_HW_RT_FIND_ANY`, on unless `=0`) The host copy a structure's inputs
-/// (vertices, indices, boxes, transforms, instances) are read from: the one a draw of the same
-/// range binds (`shadow::find_any`), not a window named by our ask alone (`shadow::find`).
-/// With finer windows (`VICTORY_WINDOW_KB` < 4096, `VICTORY_WINDOW_TAILS=1`) the same title
-/// bytes are in several copies; the title's skinning writes the one its view found, and a
-/// copy of our own saw those writes only through title memory, after the copy-back landed
-/// (a frame or more late, never for ranges `VICTORY_GPU_BACK_MAX_KB` leaves on the card).
-fn input_copy(address: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_FIND_ANY").is_none_or(|v| v != "0")) {
-        crate::shadow::find_any(address, len)
-    } else {
-        crate::shadow::find(address, len)
-    }
-}
-
-/// (DILIH, `VICTORY_HW_RT_PRE_BARRIER`, on unless `=0`) A UAV barrier before our BLAS work:
-/// the console builder waited for the shaders that wrote its inputs (skinning) itself; its
-/// call is replaced whole, and the title's own wait may be merged away (`VICTORY_BARRIER_MERGE`).
-fn pre_barrier() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_PRE_BARRIER").is_none_or(|v| v != "0"))
-}
-
 /// Queries the host D3D12 device's DXR raytracing tier.
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
     let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -3438,11 +3414,6 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
-        if pre_barrier() && builds.iter().any(|b| b.dest_va != 0 && !b.is_tlas) {
-            let uav_barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-            // SAFETY: open list; a barrier on every unordered access before it.
-            unsafe { list4.ResourceBarrier(&[uav_barrier]) };
-        }
 
         for b in builds {
             if b.dest_va == 0 || b.is_tlas {
@@ -3531,7 +3502,7 @@ impl HwRtManager {
             return None;
         }
         let bytes = count.saturating_mul(stride);
-        let sh = input_copy(start_address, bytes)?;
+        let sh = crate::shadow::find(start_address, bytes)?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
         let host_aabb = sh.gpu(start_address);
@@ -3651,7 +3622,7 @@ impl HwRtManager {
                 .saturating_mul(vstride)
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
-            let sh = input_copy(vertex_buffer, vbytes)?;
+            let sh = crate::shadow::find(vertex_buffer, vbytes)?;
             sh.refresh(list, vertex_buffer, vbytes);
             list.keep(&sh.buffer);
             let host_vb = sh.gpu(vertex_buffer);
@@ -3710,7 +3681,7 @@ impl HwRtManager {
                 let icount = (index_count / 3) * 3;
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
-                let sh = input_copy(index_buffer, ibytes)?;
+                let sh = crate::shadow::find(index_buffer, ibytes)?;
                 sh.refresh(list, index_buffer, ibytes);
                 list.keep(&sh.buffer);
                 let host_ib = sh.gpu(index_buffer);
@@ -3763,7 +3734,7 @@ impl HwRtManager {
                         .saturating_mul(vstride)
                         .saturating_add(format_bytes(vfmt).max(vstride));
                     if !vb_staged
-                        && let Some(sh_exp) = input_copy(vertex_buffer, exp_bytes)
+                        && let Some(sh_exp) = crate::shadow::find(vertex_buffer, exp_bytes)
                         && sh_exp.gpu(vertex_buffer) == host_vb
                     {
                         sh_exp.refresh(list, vertex_buffer, exp_bytes);
@@ -3828,7 +3799,7 @@ impl HwRtManager {
         }
 
         let host_tx = if transform3x4 != 0 {
-            if let Some(sh) = input_copy(transform3x4, 48) {
+            if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
                 let tx = sh.gpu(transform3x4);
@@ -3908,7 +3879,7 @@ impl HwRtManager {
             let mut dst_inst_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 {
                 let ibytes = u64::from(n) * 64;
-                let Some(src_shadow) = input_copy(b.instance_descs_va, ibytes) else {
+                let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
                         va = format_args!("{:#x}", b.instance_descs_va),
                         n,

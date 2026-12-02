@@ -8096,13 +8096,6 @@ impl HostList {
         static MOST: OnceLock<Option<usize>> = OnceLock::new();
         let most = *MOST.get_or_init(|| {
             let most = std::env::var("VICTORY_GPU_BACK_MAX_KB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-            // (RT v2, as Darner's `unified_back`/`wc_no_back`) With hardware ray tracing every
-            // shader write is copied back and declared (no refresh lays title bytes over it):
-            // the structures are built from copies that see them through title memory.
-            // `VICTORY_GPU_BACK_MAX_KB_RT=1` keeps the cap.
-            let most = most.filter(|_| {
-                !crate::hwrt::requested() || std::env::var_os("VICTORY_GPU_BACK_MAX_KB_RT").is_some_and(|v| v == "1")
-            });
             if let Some(kb) = most {
                 tracing::info!("shader writes of ranges over {kb} KiB are not copied back into title memory (VICTORY_GPU_BACK_MAX_KB)");
             }
