@@ -70,6 +70,15 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// (`VICTORY_AMBIENT_ALPHA=<multiple>`; ported from HotScarlett v0.2.0,
+    /// after El1xr 0080268, ProjectLeonida/mandy 915f7654 / dc644c6 and
+    /// KyleS98/VIctory-Neo a6e85c6, GPL-3.0-or-later) `CS_SpatialFilterAlpha`:
+    /// filters the light transparent surfaces and particles get (glass, smoke,
+    /// spray, dust) in a 32x16x64 frustum volume of R11G11B10_FLOAT. With the
+    /// rays finding nothing it holds the sky's light indoors too: white specks
+    /// of dust in the air and glitter on floors. Right after it, the volume is
+    /// held to that multiple of the light around, as the air's is ([`alpha`]).
+    Alpha,
 }
 
 /// The program's part in this, by its name in the container.
@@ -81,6 +90,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -89,7 +100,7 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 }
 
 /// `CS_RayMiss_` and the eight hex digits of a variant's hash.
-fn is_miss(container: &[u8]) -> bool {
+pub(crate) fn is_miss(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_RayMiss_";
     container.windows(NAME.len() + 9).any(|w| {
         w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
@@ -104,6 +115,18 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where the alpha volume's filter writes its volume ([`Role::Alpha`]).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
+
+/// The most light transparent surfaces and particles get from their volume, as a multiple of the
+/// light around (`VICTORY_AMBIENT_ALPHA=<multiple>`; unset or 0: what the title has; [`Role::Alpha`]).
+pub(crate) fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    })
+}
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -731,6 +754,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
@@ -754,7 +780,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -779,7 +805,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air | Role::Alpha => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);

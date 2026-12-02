@@ -56,8 +56,9 @@ pub(crate) struct Shadow {
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
     /// (Coder W, `VICTORY_CLEAN_STAMP`) The last range [`Shadow::nothing_new`] found clean,
-    /// with `crate::watch::block_seq_now` read before it looked: (number, from, to); 0 = none.
-    clean: Mutex<(u64, usize, usize)>,
+    /// with `crate::watch::block_seq_now` read before it looked: (number, from, to, from the
+    /// journal); 0 = none. ([`clean_stamp_holds`])
+    clean: Mutex<(u64, usize, usize, bool)>,
     /// (Coder W, `VICTORY_REFRESH_STALE`) The copy's stale pages (a bit per 64 KiB page from the
     /// copy's first) and where it read the note log to, per region; `None` before its first use.
     stale: Mutex<Option<(Vec<u64>, std::collections::HashMap<usize, u64>)>>,
@@ -324,9 +325,65 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory, with the title range each holds
-/// (`[start, start + len)`), in order of `start`: [`send_copied`] looks at the ranges first.
+/// The copies in the card's memory, with the title range each holds as `(start, end)`, in
+/// order of `start`: [`send_copied`] looks at the ranges first.
 static CARDED: Mutex<Vec<(u64, u64, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
+
+/// (Task #34, after another developer's report of duplicate shadow buffers on 8 GB cards) Of
+/// the live copies in the card's memory: how many, their bytes, the bytes of title memory they
+/// cover between them (overlaps counted once), and how many overlap another live copy. Bytes
+/// well above the coverage are copies of the same title bytes held twice or more: what a
+/// dedup by byte range would give back.
+pub(crate) fn card_coverage() -> (u64, u64, u64, u64) {
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // (Entries are `(start, end)`.)
+    coverage_of(
+        carded
+            .iter()
+            .filter(|(start, end, copy)| end > start && copy.strong_count() > 0)
+            .map(|&(start, end, _)| (start, end - start)),
+    )
+}
+
+/// [`card_coverage`] of ranges `(start, len)` in order of start.
+fn coverage_of(ranges: impl Iterator<Item = (u64, u64)>) -> (u64, u64, u64, u64) {
+    let (mut count, mut total, mut covered, mut overlapping) = (0u64, 0u64, 0u64, 0u64);
+    let mut reach = 0u64;
+    let mut last_overlapped = false;
+    for (start, len) in ranges {
+        count += 1;
+        total += len;
+        let end = start + len;
+        if count > 1 && start < reach {
+            // (The copy it overlaps counts too, once.)
+            overlapping += if last_overlapped { 1 } else { 2 };
+            last_overlapped = true;
+            if end > reach {
+                covered += end - reach;
+                reach = end;
+            }
+        } else {
+            last_overlapped = false;
+            covered += len;
+            reach = end;
+        }
+    }
+    (count, total, covered, overlapping)
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    #[test]
+    fn overlaps_are_covered_once_and_counted() {
+        // Three apart: no overlap.
+        assert_eq!(super::coverage_of([(0, 10), (20, 5), (30, 5)].into_iter()), (3, 20, 20, 0));
+        // [0,100) holds [10,20) and [50,60); [200,210) twice.
+        let ranges = [(0, 100), (10, 10), (50, 10), (200, 10), (200, 10)];
+        assert_eq!(super::coverage_of(ranges.into_iter()), (5, 140, 110, 5));
+        // A chain reaching further each time.
+        assert_eq!(super::coverage_of([(0, 10), (5, 10), (12, 10)].into_iter()), (3, 30, 22, 3));
+    }
+}
 
 /// The longest range ever in [`CARDED`]: how far before a title copy one there may start and
 /// still reach into it.
@@ -470,15 +527,71 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    let big_room = card_big_room();
+    let most_here = if big_room > 0 && size >= BIG_COPY { most + big_room } else { most };
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most_here {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        // Said (this refusal was silent): it is what kept UranusT's upscaler network in the
+        // PC's memory. The first 64, then every 32nd.
+        let n = CARD_REFUSED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 64 || n.is_multiple_of(32) {
+            tracing::info!(
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB of at most {} MB (big copies' room {} MB, \
+                 VICTORY_CARD_BIG_ROOM); {} buffers turned down so far, frame {}",
+                size >> 10,
+                CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+                most_here >> 20,
+                big_room >> 20,
+                n,
+                crate::frame::current()
+            );
+        }
         return None;
+    }
+    if most_here > most && CARD_BYTES[0].load(Ordering::Relaxed) > most {
+        tracing::info!(
+            "card copy of a big title buffer made past the copies' cap (VICTORY_CARD_BIG_ROOM): {} MB, copies now {} MB of {} MB \
+             + {} MB for big ones, frame {}",
+            size >> 20,
+            CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+            most >> 20,
+            big_room >> 20,
+            crate::frame::current()
+        );
     }
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Title buffers of this size or more may use [`card_big_room`].
+const BIG_COPY: u64 = 16 << 20;
+
+/// (`VICTORY_CARD_BIG_ROOM=<MB>`, `1`: 256; default 0, off. After UranusT's
+/// `URANUST_CARD_BIG_ROOM`, GPL-3.0, on by default there since its 0.5.0) Bytes of card copies
+/// past [`card_limits`]' cap that only title buffers of 16 MiB or more may take.
+///
+/// Copies are made first come, first served. With small copies allowed
+/// (`VICTORY_CARD_BUFFERS_MIN_KB=64`) UranusT's world load made 891 copies that took the
+/// 512 MB cap (our default on cards of 12 GB or less) before the upscaler's buffers were made,
+/// and its 24 MB network stayed in the PC's memory: three convolutions read it over the bus,
+/// 31-41 ms each against 0.2-0.9 ms in the card's memory (RTX 3060). A copy made through this
+/// room is an ordinary card copy, and the budget rule above (four fifths of the card) holds.
+fn card_big_room() -> u64 {
+    static ROOM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let mb = match std::env::var("VICTORY_CARD_BIG_ROOM").ok().as_deref().map(str::trim) {
+            None | Some("" | "0") => 0,
+            Some("1") => 256,
+            Some(s) => s.parse::<u64>().unwrap_or(0).min(4096),
+        };
+        if mb > 0 {
+            tracing::info!(big_room_mb = mb, least_mb = BIG_COPY >> 20, "room for big card copies past the cap (VICTORY_CARD_BIG_ROOM)");
+        }
+        mb << 20
+    })
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -3446,6 +3559,21 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// (Coder W, `VICTORY_CLEAN_STAMP`) Whether the stamp `(number, from, to, journal)` still
+/// answers `[from, to)` clean: inside it, and no block of it changed since the number; a stamp
+/// the journal gave also needs an asking that still covers the range
+/// (`VICTORY_CLEAN_STAMP_JOURNAL`, [`crate::watch::journal_still_clean`]).
+fn clean_stamp_holds(c: (u64, usize, usize, bool), from: usize, to: usize) -> bool {
+    c.0 != 0
+        && c.1 <= from
+        && to <= c.2
+        && if c.3 {
+            crate::watch::journal_still_clean(from, to, c.0)
+        } else {
+            crate::watch::blocks_unchanged_since(from, to, c.0)
+        }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -3579,7 +3707,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
-            clean: Mutex::new((0, 0, 0)),
+            clean: Mutex::new((0, 0, 0, false)),
             stale: Mutex::new(None),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -3681,7 +3809,7 @@ impl Shadow {
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // (Coder W) Shaders may write it now: what was found clean is not known any more.
-        *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
+        *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, false);
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -4415,10 +4543,7 @@ impl Shadow {
         // on changed since: clean, with no other lock, no walk.
         let stamp = crate::copystep::clean_stamp();
         let generation = crate::watch::block_seq_now();
-        let stamped = stamp != 0 && {
-            let c = *self.clean.lock().unwrap_or_else(|e| e.into_inner());
-            c.0 != 0 && c.1 <= from && to <= c.2 && crate::watch::blocks_unchanged_since(from, to, c.0)
-        };
+        let stamped = stamp != 0 && clean_stamp_holds(*self.clean.lock().unwrap_or_else(|e| e.into_inner()), from, to);
         if stamped && stamp == 1 {
             crate::copystep::stamp_count(crate::copystep::S_HIT, 1);
             return true;
@@ -4433,13 +4558,22 @@ impl Shadow {
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         drop(copied);
         crate::copystep::stamp_looked(stamped, same, looked);
-        // (Only an answer the blocks' bits gave: one the submission's asking gave can change
-        // with the asking, which no block number follows.)
-        if same && stamp != 0 && crate::watch::known_by_bits(from, to) {
-            let mut c = self.clean.lock().unwrap_or_else(|e| e.into_inner());
-            // (A wider range still clean is kept.)
-            if !(c.0 != 0 && c.1 <= from && to <= c.2 && crate::watch::blocks_unchanged_since(from, to, c.0)) {
-                *c = (generation, from, to);
+        // (`VICTORY_CLEAN_STAMP=verify`) Of a stamped answer: are the copy's bytes title memory's?
+        #[cfg(feature = "diagnostics")]
+        if stamped && stamp == 2 {
+            self.stamp_bytes_check(from, to, same);
+        }
+        // An answer the blocks' bits gave; with `VICTORY_CLEAN_STAMP_JOURNAL=1` also one the
+        // submission's asking gave, which is trusted again only while an asking still covers
+        // the range (`watch::journal_still_clean`).
+        if same && stamp != 0 {
+            let bits = crate::watch::known_by_bits(from, to);
+            if bits || crate::copystep::clean_stamp_journal() {
+                let mut c = self.clean.lock().unwrap_or_else(|e| e.into_inner());
+                // (A wider range still clean is kept.)
+                if !clean_stamp_holds(*c, from, to) {
+                    *c = (generation, from, to, !bits);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4449,6 +4583,35 @@ impl Shadow {
             add(C::Unchanged, (to - from) as u64);
         }
         same
+    }
+
+    /// (Diagnostics, `VICTORY_CLEAN_STAMP=verify`) Every stamped answer the look disagreed with,
+    /// and every 8th of the others: whether the copy's
+    /// CPU side holds what title memory holds over `[from, to)` (its first 256 KiB), counted by
+    /// whether the look agreed (`look`). A stamp is sound if it finds bytes that differ no more
+    /// often where the look disagreed than where it agreed: a look can say "ask" for want of a
+    /// note (`ranged` keeps two ranges) while nothing was written.
+    #[cfg(feature = "diagnostics")]
+    fn stamp_bytes_check(&self, from: usize, to: usize, look: bool) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // (Every answer the look disagreed with; every 8th of the others.)
+        if (look && !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8)) || self.data.is_null() || !crate::safecopy::on() {
+            return;
+        }
+        let start = self.start as usize;
+        let to = to.min(from + (256 << 10));
+        if from < start || to <= from {
+            return;
+        }
+        let mut title = vec![0u8; to - from];
+        // SAFETY: our own buffer; title memory read through the safe copy, which fails on a
+        // page it cannot read.
+        if !unsafe { crate::safecopy::copy(title.as_mut_ptr(), from as *const u8, to - from) } {
+            return;
+        }
+        // SAFETY: inside the copy's mapping (`[from, to)` is cut to the copy by the caller).
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(from - start).cast_const(), to - from) };
+        crate::copystep::stamp_bytes(look, held != &title[..]);
     }
 
     /// The latest asking after which a range that holds `[from, to)` was

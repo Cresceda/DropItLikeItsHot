@@ -22,18 +22,23 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+mod gpu_detile; // detiling on the card (VICTORY_GPU_DETILE, step 1: the shader)
+pub mod lazy; // VICTORY_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) VICTORY_REFRESH_ACCOUNT=1 (per-copy refresh account)
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
+// DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling (ported from foxhound)
+#[cfg(windows)]
+mod external;
 pub mod fence;
 pub mod frame;
 pub mod chunks; // (fox port A) F21 arena chunk meter (VICTORY_CHUNK_METER)
@@ -92,6 +97,13 @@ mod dxr;
 #[allow(dead_code)] // (#127) nothing calls the build from the game path yet
 mod dxr_build;
 #[cfg(windows)]
+pub mod dxr_decode; // (#127) bottom levels decoded and built on the card at the title's builder call (VICTORY_DXR_DECODE; ported from Prometheus 0.6)
+#[cfg(windows)]
+mod dxr_load; // (#127) the title's bottom levels written from their inputs in place of its builder (VICTORY_DXR_NATIVE_BUILD; ported from Prometheus 0.6)
+#[cfg(windows)]
+mod dxr_frame;
+mod dxr_leaves;
+#[cfg(windows)]
 #[allow(dead_code)] // (#127 DXR-3) nothing dispatches the kernel from the game path yet
 mod dxr_trace;
 #[cfg(windows)]
@@ -110,6 +122,10 @@ mod tiles;
 #[cfg(windows)]
 pub mod tiled;
 pub mod signature;
+// NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation (ported from foxhound;
+// VICTORY_DLSS / VICTORY_FRAMEGEN / VICTORY_FSR_FRAMEGEN, all off by default)
+#[cfg(windows)]
+pub mod streamline;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

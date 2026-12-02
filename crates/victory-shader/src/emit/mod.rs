@@ -115,6 +115,8 @@ mod valu_tests;
 mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
+#[cfg(all(test, windows))]
+mod wide_tests;
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -124,7 +126,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
@@ -136,7 +138,7 @@ pub fn sign(container: &mut [u8]) {
 }
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, SLOT_NAN, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -322,14 +324,17 @@ pub fn builder_bounds() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| {
-        let passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
+        let mut passes = parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref());
         // (portB) `VICTORY_HOIST_LOADS=1`: reads reused across blocks and
         // loop-invariant work before the loop, in modules that write no memory.
-        if std::env::var_os("VICTORY_HOIST_LOADS").is_some_and(|v| v == "1") {
-            passes | bitcode::opt::HOIST
-        } else {
-            passes
+        // `VICTORY_GUARD_SINK=1` (after UranusT's `URANUST_GUARD_SINK`): one select per run
+        // of guarded writes (`bitcode::opt::GUARDS`).
+        for (name, bit) in [("VICTORY_HOIST_LOADS", bitcode::opt::HOIST), ("VICTORY_GUARD_SINK", bitcode::opt::GUARDS)] {
+            if std::env::var_os(name).is_some_and(|v| v == "1") {
+                passes |= bit;
+            }
         }
+        passes
     })
 }
 
@@ -355,6 +360,46 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
+///
+/// Measured on an RTX 4070 SUPER (city1, the night drive, replayed turn by
+/// turn with the CPU's writes as recorded, `--no-merge`; the replay is 2 GB
+/// over the card's budget, as the game runs near it). In two of four replays
+/// the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four
+/// bits: `CS_GatherRaymarchedLocalLightsClassified30` (`1ac5f63486c4698b`)
+/// 5.0 -> 1.2 and 3.3 -> 0.9 ms (MAX_MIN and MED3 alone: 4.6 -> 0.8), the
+/// tiled lighting `TL_PS_NoDir` (`48e74d16cbfa45e3`) 4.1 -> 0.2 and 2.6 ->
+/// 0.2 ms (LEGACY with ZERO_SIGN, its own code alone); in the other two the
+/// old forms ran fast too (30.8 -> 31.5 and 32.1 -> 30.7 ms, no pipeline off
+/// by more than its noise): the cost of the old forms depends on where the
+/// system put memory, as a spilling program's would. The outputs of both
+/// differ between translations no more than between two runs of one with a
+/// full wait after every command (`--wait-all`); without it the faster
+/// lighting read unfinished inputs in two of five replays (a band without
+/// light), the capture lacking the frame's 80 enhanced barriers. (An
+/// earlier ZERO_SIGN that turned a -0 product to +0 also turned an underflow
+/// of two numbers to +0; one replay of the lighting had 18 texels of 2,300.)
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -370,6 +415,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -589,13 +638,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod water_light_writers;
+mod water_tile_append;
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -607,6 +659,18 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
+    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
+        if water_tile_append::on() {
+            water_tile_append::rewrite(&mut native)?;
+        }
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -885,6 +949,19 @@ fn emit_forms(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    // VolumePortalsOnly (a10179ab7eda0dc3), from trustno1-coder/VIctory-NVIDIA#101
+                    // (ported from readmet3xt-lab/foxhound).
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
+                    // The GPU particle emitters from models (`GpuParticleEmit:CS_Emit_Dynamic_Model_Skinned`
+                    // ae0deeafe219c15c, `_AttachMesh_Skinned` 5e3dd99e0f067aee, `_EdgeHashGrid`
+                    // 57f1b81de55c2842, `_AttachMesh` 407eca669212d400; groups of 64): refused
+                    // otherwise ("no wave32 lowering"), their dispatches dropped every frame; widened
+                    // they translate (5, 4, 6 and 2 branches taken wave-wide). VIctory-NVIDIA widens
+                    // the first three by default as well.
+                    | [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e]
+                    | [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2]
+                    | [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33]
+                    | [0x37, 0x0e, 0x87, 0xce, 0x06, 0x2b, 0x9a, 0x4d, 0xed, 0x2a, 0xa7, 0x90, 0xf9, 0xea, 0x6b, 0xfd]
             );
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A single guest wave can iterate an active-lane loop until both host
@@ -1700,8 +1777,9 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST);
-        assert_eq!(parse_shader_opt(Some("255")), all);
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS);
+        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

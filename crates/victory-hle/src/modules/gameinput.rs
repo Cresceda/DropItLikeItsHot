@@ -82,6 +82,169 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
+/// `VICTORY_PRESS_FILE=<path>`: names appended to that file while the title
+/// runs ("A", "DOWN,DOWN,A"; pad buttons A B X Y UP DOWN LEFT RIGHT MENU VIEW
+/// LB RB, sticks LSUP LSDOWN LSLEFT LSRIGHT RSUP RSDOWN RSLEFT RSRIGHT, stick
+/// clicks LS RS, triggers LT RT) are pressed in order, each held 200 ms (or
+/// `NAME:MS`, e.g. `LSUP:3000`, up to 10 s) with a 150 ms release, through
+/// the stand-in pad's keys - a harness steering the menus and the character
+/// live, with or without focus, in release builds too. `+NAME` keeps a key
+/// held under the presses after it until `-NAME` (hold LT, then press A).
+/// Only whole lines are read; the file is checked every 50 ms.
+struct LivePresses {
+    offset: u64,
+    last_poll: Option<Instant>,
+    queue: VecDeque<Live>,
+    /// (since, key, hold)
+    current: Option<(Instant, u8, Duration)>,
+    /// Keys held by `+NAME` until `-NAME`.
+    latched: Vec<u8>,
+}
+
+/// One entry of the press file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Live {
+    /// Held this long, then released 150 ms.
+    Press(u8, Duration),
+    /// Held from now on, under later presses.
+    Latch(u8),
+    Unlatch(u8),
+}
+
+impl LivePresses {
+    const fn new() -> Self {
+        LivePresses {
+            offset: 0,
+            last_poll: None,
+            queue: VecDeque::new(),
+            current: None,
+            latched: Vec::new(),
+        }
+    }
+
+    /// The key held at `now`: the current press, then the release gap, then the next one.
+    fn step(&mut self, now: Instant) -> Option<u8> {
+        if let Some((at, vk, hold)) = self.current {
+            let held = now.saturating_duration_since(at);
+            if held < hold {
+                return Some(vk);
+            }
+            if held < hold + Duration::from_millis(150) {
+                return None;
+            }
+            self.current = None;
+        }
+        loop {
+            match self.queue.pop_front()? {
+                Live::Press(vk, hold) => {
+                    self.current = Some((now, vk, hold));
+                    return Some(vk);
+                }
+                Live::Latch(vk) if !self.latched.contains(&vk) => self.latched.push(vk),
+                Live::Latch(_) => {}
+                Live::Unlatch(vk) => self.latched.retain(|&k| k != vk),
+            }
+        }
+    }
+}
+
+/// A press name to the stand-in pad's key (see `FALLBACK_BUTTONS`).
+fn live_key(name: &str) -> Option<u8> {
+    Some(match name.to_ascii_uppercase().as_str() {
+        "A" | "ENTER" => 0x0D,
+        "B" | "BACK" => 0x08,
+        "X" => b'X',
+        "Y" => b'Y',
+        "UP" => 0x26,
+        "DOWN" => 0x28,
+        "LEFT" => 0x25,
+        "RIGHT" => 0x27,
+        "MENU" | "ESC" => 0x1B,
+        "VIEW" | "TAB" => 0x09,
+        "LB" => b'Q',
+        "RB" => b'E',
+        "LS" => b'F',
+        "RS" => b'H',
+        "LT" => b'Z',
+        "RT" => b'C',
+        "LSUP" => b'W',
+        "LSDOWN" => b'S',
+        "LSLEFT" => b'A',
+        "LSRIGHT" => b'D',
+        "RSUP" => b'I',
+        "RSDOWN" => b'K',
+        "RSLEFT" => b'J',
+        "RSRIGHT" => b'L',
+        _ => return None,
+    })
+}
+
+/// `NAME` or `NAME:MS` (held 200 ms by default, 10 s at most), `+NAME`, `-NAME`.
+fn parse_live(text: &str) -> Vec<Live> {
+    text.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            if let Some(name) = s.strip_prefix('+') {
+                return live_key(name).map(Live::Latch);
+            }
+            if let Some(name) = s.strip_prefix('-') {
+                return live_key(name).map(Live::Unlatch);
+            }
+            let (name, ms) = match s.split_once(':') {
+                Some((name, ms)) => (name, ms.parse::<u64>().ok().filter(|&ms| ms > 0)),
+                None => (s, Some(200)),
+            };
+            let got = live_key(name).zip(ms);
+            if got.is_none() {
+                tracing::warn!("VICTORY_PRESS_FILE: {s:?} is not a button (or NAME:MS)");
+            }
+            got.map(|(vk, ms)| Live::Press(vk, Duration::from_millis(ms.min(10_000))))
+        })
+        .collect()
+}
+
+/// The keys `VICTORY_PRESS_FILE` holds down now.
+fn live_pressed() -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    static PATH: LazyLock<Option<std::path::PathBuf>> =
+        LazyLock::new(|| std::env::var_os("VICTORY_PRESS_FILE").map(Into::into));
+    static STATE: Mutex<LivePresses> = Mutex::new(LivePresses::new());
+    let Some(path) = PATH.as_ref() else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    let mut st = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    if st
+        .last_poll
+        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(50))
+    {
+        st.last_poll = Some(now);
+        if let Ok(mut f) = std::fs::File::open(path) {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            if len < st.offset {
+                st.offset = 0; // replaced or truncated
+            }
+            let mut buf = Vec::new();
+            if len > st.offset
+                && f.seek(SeekFrom::Start(st.offset)).is_ok()
+                && f.take(len - st.offset).read_to_end(&mut buf).is_ok()
+                && let Some(end) = buf.iter().rposition(|&c| c == b'\n')
+            {
+                st.offset += end as u64 + 1;
+                let new = parse_live(&String::from_utf8_lossy(&buf[..=end]));
+                if !new.is_empty() {
+                    tracing::info!("VICTORY_PRESS_FILE: {} press(es) queued", new.len());
+                }
+                st.queue.extend(new);
+            }
+        }
+    }
+    let press = st.step(now);
+    let mut down = st.latched.clone();
+    down.extend(press.filter(|vk| !down.contains(vk)));
+    down
+}
+
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -138,6 +301,105 @@ fn mouse_delta(
     (current, delta)
 }
 
+/// Mouse look (`VICTORY_MOUSE_LOOK`): the mouse's motion turns the stand-in
+/// pad's right stick, its buttons the triggers. The title (an Xbox build)
+/// reads pads, not the mouse device: without this the camera only turned with
+/// I/J/K/L. Unset: on, at [`LOOK_SENSITIVITY`]; `0`: off; a number: the
+/// sensitivity (stick travel per pixel a poll).
+fn look_sensitivity() -> f32 {
+    static SET: LazyLock<f32> = LazyLock::new(|| look_setting(std::env::var("VICTORY_MOUSE_LOOK").ok().as_deref()));
+    *SET
+}
+
+/// Stick travel per pixel moved in one poll (8 ms; 0.06 at first, 25 % up
+/// after a try): 1,000 pixels a second
+/// is about 0.6 of it, a fast flick all of it.
+const LOOK_SENSITIVITY: f32 = 0.075;
+
+/// The least travel a moving mouse gives the stick: titles leave out about
+/// a fifth of the stick's travel around the middle, and slow motion would
+/// otherwise not turn the camera at all.
+const LOOK_DEAD: f32 = 0.2;
+
+fn look_setting(set: Option<&str>) -> f32 {
+    match set.map(str::trim) {
+        None | Some("") | Some("1") | Some("on") => LOOK_SENSITIVITY,
+        Some(v) => v.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0).unwrap_or(0.0),
+    }
+}
+
+/// The right stick for mouse motion `(dx, dy)` in pixels since the last
+/// poll (y down), smoothed with the poll before (`smooth`, kept by the
+/// caller): `(x, y)` with y up, as a stick's.
+fn look_stick(delta: (i64, i64), sensitivity: f32, smooth: &mut (f32, f32)) -> (f32, f32) {
+    let raw = (delta.0 as f32 * sensitivity, -(delta.1 as f32) * sensitivity);
+    *smooth = ((smooth.0 + raw.0) * 0.5, (smooth.1 + raw.1) * 0.5);
+    let (x, y) = *smooth;
+    let m = (x * x + y * y).sqrt();
+    if m < 0.01 {
+        *smooth = (0.0, 0.0);
+        return (0.0, 0.0);
+    }
+    let to = LOOK_DEAD + (1.0 - LOOK_DEAD) * m.min(1.0);
+    (x / m * to, y / m * to)
+}
+
+/// Whether mouse look holds the cursor now: the title's window procedure
+/// then hides it (`lifecycle`, `WM_SETCURSOR`).
+static CURSOR_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether mouse look holds (and hides) the cursor.
+pub(crate) fn cursor_held() -> bool {
+    CURSOR_HELD.load(Ordering::Relaxed)
+}
+
+/// Draws per frame from which the title is taken to show the world
+/// (`VICTORY_MOUSE_LOOK_DRAWS`, 1,500 unless given): below it (menus, the
+/// pause menu at ~330, loading screens) mouse look lets the cursor go and
+/// shows it. The world drew 3,000-11,000.
+fn look_draws() -> u32 {
+    static SET: LazyLock<u32> =
+        LazyLock::new(|| std::env::var("VICTORY_MOUSE_LOOK_DRAWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1500));
+    *SET
+}
+
+/// When mouse look holds the cursor, from what is seen each poll.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Hold {
+    /// Let go by Esc / the pad's Menu (the pause menu opened), until a click,
+    /// another press, or the world coming back after a menu.
+    let_go: bool,
+    /// A menu (few draws) was seen since `let_go` was set.
+    menu_seen: bool,
+    escape_was: bool,
+    click_was: bool,
+}
+
+impl Hold {
+    /// One poll: `world` (the title draws the world), Esc or Menu held,
+    /// the left button held. Whether the cursor is held now.
+    fn step(&mut self, world: bool, escape: bool, click: bool) -> bool {
+        if escape && !self.escape_was {
+            self.let_go = !self.let_go;
+            self.menu_seen = false;
+        }
+        if !world {
+            self.menu_seen = true;
+        } else if self.let_go && self.menu_seen {
+            // The menu Esc opened is closed again.
+            self.let_go = false;
+            self.menu_seen = false;
+        }
+        let held = world && !self.let_go;
+        if world && self.let_go && click && !self.click_was {
+            self.let_go = false;
+        }
+        self.escape_was = escape;
+        self.click_was = click;
+        held
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -146,6 +408,10 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     fn mouse(&mut self) -> Option<MouseState> {
         None
+    }
+    /// Mouse look's share of the stand-in pad ([`look_sensitivity`]).
+    fn look(&mut self) -> PadState {
+        PadState::default()
     }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
@@ -197,6 +463,28 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
     std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+}
+
+/// `pad` with the stand-in pad's key `vk` held on top: its button, or its
+/// stick direction or trigger at full travel.
+fn overlay(pad: &mut PadState, vk: u8) {
+    let add = fallback(&[KeyState {
+        virtual_key: vk,
+        ..Default::default()
+    }]);
+    pad.buttons |= add.buttons;
+    for (to, from) in [
+        (&mut pad.left_trigger, add.left_trigger),
+        (&mut pad.right_trigger, add.right_trigger),
+        (&mut pad.left_x, add.left_x),
+        (&mut pad.left_y, add.left_y),
+        (&mut pad.right_x, add.right_x),
+        (&mut pad.right_y, add.right_y),
+    ] {
+        if from != 0.0 {
+            *to = from;
+        }
+    }
 }
 
 #[repr(C)]
@@ -869,14 +1157,17 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, look) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse())
+            let (keys, mouse) = (source.keys(), source.mouse());
+            (pads, keys, mouse, source.look())
         };
+        // (`VICTORY_INPUT_RECORD` / `VICTORY_INPUT_PLAY`) Recorded, or replaced by a recording.
+        let (pads, look) = replay::apply(pads, &keys, look);
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, look);
         self.deliver(events);
     }
 
@@ -923,12 +1214,13 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: Option<MouseState>,
+        look: PadState,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(fallback(&keys), look), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -937,7 +1229,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(fallback(&keys), look)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1582,7 +1874,7 @@ mod host {
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1593,8 +1885,9 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
     };
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 
     use super::*;
 
@@ -1640,6 +1933,14 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         previous_cursor: Option<(i32, i32)>,
         mouse: MouseState,
+        /// Mouse look: the smoothed stick, and whether the cursor was held
+        /// in the middle at the last poll (the first poll after focus came
+        /// back only puts it there).
+        look_smooth: (f32, f32),
+        looking: bool,
+        hold: super::Hold,
+        /// A pad's Menu button held at the last poll of the pads.
+        menu_down: bool,
     }
 
     impl Source for Host {
@@ -1656,6 +1957,10 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            if slot == 0 {
+                self.menu_down = false;
+            }
+            self.menu_down |= pad.buttons & MENU != 0;
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1673,11 +1978,23 @@ mod host {
             {
                 pad.buttons |= super::auto_buttons();
             }
+            // `VICTORY_PRESS_FILE` likewise presses the first pad's buttons,
+            // sticks and triggers.
+            if slot == 0 {
+                for vk in super::live_pressed() {
+                    super::overlay(&mut pad, vk);
+                }
+            }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
+            for vk in super::live_pressed() {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
             if focused_window().is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1744,6 +2061,52 @@ mod host {
                 }
             }
             Some(self.mouse)
+        }
+
+        fn look(&mut self) -> PadState {
+            let sensitivity = super::look_sensitivity();
+            let window = focused_window().filter(|_| sensitivity > 0.0);
+            // SAFETY: virtual-key state queries.
+            let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
+            let world = victory_gpu::shell::recent_draws() >= super::look_draws();
+            let hold = window.is_some() && self.hold.step(world, held(VK_ESCAPE) || self.menu_down, held(VK_LBUTTON));
+            super::CURSOR_HELD.store(hold, std::sync::atomic::Ordering::Relaxed);
+            let Some(window) = window.filter(|_| hold) else {
+                self.looking = false;
+                self.look_smooth = (0.0, 0.0);
+                return PadState::default();
+            };
+            let (mut point, mut rect) = (POINT::default(), RECT::default());
+            // SAFETY: local outputs, one window's coordinates.
+            let ok = unsafe { GetClientRect(window, &mut rect) != 0 && GetCursorPos(&mut point) != 0 };
+            if !ok || rect.right <= 0 || rect.bottom <= 0 {
+                return PadState::default();
+            }
+            let mut middle = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+            let client_middle = (middle.x, middle.y);
+            // SAFETY: as above.
+            if unsafe { ClientToScreen(window, &mut middle) } == 0 {
+                return PadState::default();
+            }
+            let delta = if self.looking {
+                (i64::from(point.x - middle.x), i64::from(point.y - middle.y))
+            } else {
+                (0, 0)
+            };
+            // SAFETY: screen coordinates of our own focused window's middle.
+            unsafe { SetCursorPos(middle.x, middle.y) };
+            self.looking = true;
+            // The mouse device's next motion counts from the middle.
+            self.previous_cursor = Some(client_middle);
+            let (right_x, right_y) = super::look_stick(delta, sensitivity, &mut self.look_smooth);
+            PadState {
+                buttons: if held(VK_MBUTTON) { RIGHT_STICK } else { 0 },
+                left_trigger: if held(VK_RBUTTON) { 1.0 } else { 0.0 },
+                right_trigger: if held(VK_LBUTTON) { 1.0 } else { 0.0 },
+                right_x,
+                right_y,
+                ..Default::default()
+            }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1828,6 +2191,240 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+/// (`VICTORY_INPUT_RECORD=<file>` / `VICTORY_INPUT_PLAY=<file>`, after vesper's
+/// `VESPER_INPUT_RECORD` / `VESPER_INPUT_PLAY`, monte-alt/vesper a8fd1d4, GPL-3.0) The pad the
+/// title sees, written to a file as it changes or read back from one in its place, so that
+/// test runs follow the same route. Times are milliseconds since the process started for the
+/// menus (`menu`), and since the gameplay clock started (`play`,
+/// `victory_gpu::frame::gameplay_ms`) for the world: a replay follows the scene, not the frame
+/// rate. A line: `menu|play <ms> <buttons hex> <left trigger> <right trigger> <left x> <left y>
+/// <right x> <right y>`. While a recording plays, the PC's own pads and mouse look are left
+/// out; past its last line (and 3 s) nothing is held.
+mod replay {
+    use super::{PadState, fallback, merged};
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Phase {
+        Menu,
+        Play,
+    }
+
+    impl Phase {
+        fn word(self) -> &'static str {
+            match self {
+                Phase::Menu => "menu",
+                Phase::Play => "play",
+            }
+        }
+    }
+
+    /// Axes to three decimals: a stick at rest jitters below that.
+    fn rounded(p: PadState) -> PadState {
+        let r = |v: f32| (v * 1000.0).round() / 1000.0;
+        PadState {
+            buttons: p.buttons,
+            left_trigger: r(p.left_trigger),
+            right_trigger: r(p.right_trigger),
+            left_x: r(p.left_x),
+            left_y: r(p.left_y),
+            right_x: r(p.right_x),
+            right_y: r(p.right_y),
+        }
+    }
+
+    pub(super) fn line(phase: Phase, ms: u64, p: PadState) -> String {
+        format!(
+            "{} {ms} {:x} {} {} {} {} {} {}",
+            phase.word(),
+            p.buttons,
+            p.left_trigger,
+            p.right_trigger,
+            p.left_x,
+            p.left_y,
+            p.right_x,
+            p.right_y
+        )
+    }
+
+    pub(super) fn parse(text: &str) -> Result<Vec<(Phase, u64, PadState)>, String> {
+        let mut events = Vec::new();
+        for (n, l) in text.lines().enumerate() {
+            let l = l.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let bad = || format!("line {}: {l:?}", n + 1);
+            if w.len() != 9 {
+                return Err(bad());
+            }
+            let phase = match w[0] {
+                "menu" => Phase::Menu,
+                "play" => Phase::Play,
+                _ => return Err(bad()),
+            };
+            let ms = w[1].parse().map_err(|_| bad())?;
+            let buttons = u32::from_str_radix(w[2], 16).map_err(|_| bad())?;
+            let f = |i: usize| w[i].parse::<f32>().map_err(|_| bad());
+            let p = PadState {
+                buttons,
+                left_trigger: f(3)?,
+                right_trigger: f(4)?,
+                left_x: f(5)?,
+                left_y: f(6)?,
+                right_x: f(7)?,
+                right_y: f(8)?,
+            };
+            events.push((phase, ms, p));
+        }
+        Ok(events)
+    }
+
+    /// The pad a recording holds at `ms` of `phase` (its events in order), and whether it has
+    /// ended there (3 s past its last line of that phase; at once if it has none).
+    pub(super) fn sample(events: &[(Phase, u64, PadState)], phase: Phase, ms: u64) -> (PadState, bool) {
+        let mut held = PadState::default();
+        let mut last = None;
+        for &(_, at, pad) in events.iter().filter(|e| e.0 == phase) {
+            last = Some(at);
+            if at > ms {
+                break;
+            }
+            held = pad;
+        }
+        match last {
+            None => (PadState::default(), true),
+            Some(at) if ms > at + 3000 => (PadState::default(), true),
+            _ => (held, false),
+        }
+    }
+
+    /// `VICTORY_INPUT_PLAY_MENUS=1`: a recording's menu lines are played too.
+    fn play_menus() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_INPUT_PLAY_MENUS").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    enum Mode {
+        Record { file: std::io::BufWriter<std::fs::File>, last: Option<PadState>, flushed: Instant },
+        Play { events: Vec<(Phase, u64, PadState)>, ended: bool },
+    }
+
+    struct Script {
+        start: Instant,
+        mode: Mode,
+    }
+
+    fn script() -> Option<&'static Mutex<Script>> {
+        static SCRIPT: OnceLock<Option<Mutex<Script>>> = OnceLock::new();
+        SCRIPT
+            .get_or_init(|| {
+                let start = Instant::now();
+                if let Some(path) = std::env::var_os("VICTORY_INPUT_PLAY") {
+                    let read = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&t));
+                    return match read {
+                        Ok(events) => {
+                            tracing::info!(path = ?path, events = events.len(), "replaying the pad (VICTORY_INPUT_PLAY)");
+                            Some(Mutex::new(Script { start, mode: Mode::Play { events, ended: false } }))
+                        }
+                        Err(e) => {
+                            tracing::error!(path = ?path, error = %e, "VICTORY_INPUT_PLAY: not read; the pad is the PC's own");
+                            None
+                        }
+                    };
+                }
+                let path = std::env::var_os("VICTORY_INPUT_RECORD")?;
+                match std::fs::File::create(&path) {
+                    Ok(f) => {
+                        tracing::info!(path = ?path, "recording the pad (VICTORY_INPUT_RECORD)");
+                        let mut file = std::io::BufWriter::new(f);
+                        let _ = writeln!(file, "# victory input v1: menu|play ms buttons lt rt lx ly rx ry");
+                        Some(Mutex::new(Script { start, mode: Mode::Record { file, last: None, flushed: start } }))
+                    }
+                    Err(e) => {
+                        tracing::error!(path = ?path, error = %e, "VICTORY_INPUT_RECORD: no file made");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// The pads and the mouse look the title is given: as read, noted when recording; a
+    /// recording's in their place when one plays.
+    pub(super) fn apply(
+        pads: [Option<PadState>; super::PADS],
+        keys: &[super::KeyState],
+        look: PadState,
+    ) -> ([Option<PadState>; super::PADS], PadState) {
+        let Some(script) = script() else {
+            return (pads, look);
+        };
+        let mut s = script.lock().unwrap_or_else(|e| e.into_inner());
+        let start = s.start;
+        let (phase, ms) = match victory_gpu::frame::gameplay_ms() {
+            Some(ms) => (Phase::Play, ms),
+            None => (Phase::Menu, start.elapsed().as_millis() as u64),
+        };
+        match &mut s.mode {
+            // The menus are left to the PC's own inputs (a boot's timing varies with what is
+            // cached) unless `VICTORY_INPUT_PLAY_MENUS=1`: the world, timed by the gameplay
+            // clock, is what repeats.
+            Mode::Play { .. } if phase == Phase::Menu && !play_menus() => (pads, look),
+            Mode::Play { events, ended } => {
+                let (pad, done) = sample(events, phase, ms);
+                if done && !*ended && phase == Phase::Play {
+                    *ended = true;
+                    tracing::info!(ms, "VICTORY_INPUT_PLAY: the recording has ended");
+                }
+                let mut out = [None; super::PADS];
+                out[0] = Some(pad);
+                (out, PadState::default())
+            }
+            Mode::Record { file, last, flushed } => {
+                let seen = rounded(pads.iter().flatten().fold(merged(fallback(keys), look), |a, &b| merged(a, b)));
+                if *last != Some(seen) {
+                    *last = Some(seen);
+                    let _ = writeln!(file, "{}", line(phase, ms, seen));
+                }
+                if flushed.elapsed().as_millis() >= 500 {
+                    let _ = file.flush();
+                    *flushed = Instant::now();
+                }
+                (pads, look)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::PadState;
+    use super::replay::{Phase, line, parse, sample};
+
+    #[test]
+    fn lines_round_trip_and_sample_by_phase() {
+        let a = PadState { buttons: 0x10, left_y: 1.0, ..Default::default() };
+        let b = PadState { buttons: 0, right_x: -0.5, left_trigger: 0.25, ..Default::default() };
+        let text = [line(Phase::Menu, 100, a), line(Phase::Play, 0, b), line(Phase::Play, 2000, a)].join("\n");
+        let events = parse(&format!("# header\n{text}\n")).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1], (Phase::Play, 0, b));
+        // Menus: nothing before the first line, then it.
+        assert_eq!(sample(&events, Phase::Menu, 50), (PadState::default(), false));
+        assert_eq!(sample(&events, Phase::Menu, 150), (a, false));
+        // The world: by the gameplay clock.
+        assert_eq!(sample(&events, Phase::Play, 1999), (b, false));
+        assert_eq!(sample(&events, Phase::Play, 2500), (a, false));
+        // 3 s past the last line: released, ended.
+        assert_eq!(sample(&events, Phase::Play, 5001), (PadState::default(), true));
+        assert!(parse("play x 0 0 0 0 0 0 0").is_err());
     }
 }
 
@@ -1993,6 +2590,58 @@ mod tests {
             Some(Provenance::Hle)
         );
         assert_eq!(r.classify("GameInput.dll", &ImportSymbol::Ordinal(2)), None);
+    }
+
+    #[test]
+    fn mouse_look_turns_the_right_stick_past_the_dead_zone() {
+        let mut smooth = (0.0, 0.0);
+        // Still: the stick rests.
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+        // Slow motion to the right still clears the title's dead zone.
+        let (x, y) = look_stick((2, 0), LOOK_SENSITIVITY, &mut smooth);
+        assert!(x >= LOOK_DEAD && y == 0.0, "{x} {y}");
+        // Up on the screen (y down) is up on the stick; a flick is full travel.
+        let mut smooth = (0.0, 0.0);
+        let (_, y) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
+        let (_, y2) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
+        assert!(y > 0.0 && (y2 - 1.0).abs() < 1e-6, "{y} {y2}");
+        // Stopping comes to rest within a few polls.
+        for _ in 0..12 {
+            look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth);
+        }
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_look_lets_the_cursor_go_in_menus() {
+        let mut h = Hold::default();
+        // The world: held.
+        assert!(h.step(true, false, false));
+        // A menu by its draws: let go, and held again when the world is back.
+        assert!(!h.step(false, false, false));
+        assert!(h.step(true, false, false));
+        // Esc opens the pause menu: let go at once, before the draws drop.
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(false, false, false));
+        // Closing it (the world drawn again) holds it again.
+        assert!(h.step(true, false, false));
+        // Esc where the draws stay high: a second Esc or a click takes it back.
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(true, false, false));
+        assert!(!h.step(true, false, true));
+        assert!(h.step(true, false, false));
+        assert!(!h.step(true, true, false));
+        assert!(!h.step(true, false, false));
+        assert!(h.step(true, true, false));
+    }
+
+    #[test]
+    fn mouse_look_setting() {
+        assert_eq!(look_setting(None), LOOK_SENSITIVITY);
+        assert_eq!(look_setting(Some("on")), LOOK_SENSITIVITY);
+        assert_eq!(look_setting(Some("0")), 0.0);
+        assert_eq!(look_setting(Some("off")), 0.0);
+        assert_eq!(look_setting(Some("0.1")), 0.1);
     }
 
     #[test]
@@ -2398,5 +3047,95 @@ mod tests {
         // No further presses.
         assert_eq!(s.advance(GIVE_UP_MS + 5000, 100), 0);
         assert_eq!(s.tapped.len(), 1);
+    }
+
+    #[test]
+    fn press_file_names_map_to_stand_in_keys() {
+        let keys = |text: &str| {
+            parse_live(text)
+                .into_iter()
+                .map(|l| match l {
+                    Live::Press(vk, _) | Live::Latch(vk) | Live::Unlatch(vk) => vk,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys("A\nDOWN,down , LEFT\n\nmenu\n"),
+            vec![0x0D, 0x28, 0x28, 0x25, 0x1B]
+        );
+        assert_eq!(keys("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
+        // every name lands on a key the stand-in pad turns into a button
+        for vk in keys("A B X Y UP DOWN LEFT RIGHT MENU VIEW LB RB LS RS") {
+            assert!(
+                FALLBACK_BUTTONS.iter().any(|&(key, _)| key == vk),
+                "{vk:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn press_file_holds_sticks_and_triggers() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            parse_live("LSUP:3000,rsleft,RT:99999,LT:x,B:0,+LT,-lt,+NOPE\n"),
+            vec![
+                Live::Press(b'W', ms(3000)),
+                Live::Press(b'J', ms(200)),
+                Live::Press(b'C', ms(10_000)),
+                Live::Latch(b'Z'),
+                Live::Unlatch(b'Z'),
+            ]
+        );
+        let mut pad = PadState {
+            left_x: 0.5,
+            ..Default::default()
+        };
+        for vk in [b'W', b'C', 0x0D] {
+            overlay(&mut pad, vk);
+        }
+        assert_eq!(
+            pad,
+            PadState {
+                buttons: A,
+                left_x: 0.5,
+                left_y: 1.0,
+                right_trigger: 1.0,
+                ..Default::default()
+            }
+        );
+        // a long hold stays down, then releases
+        let t0 = Instant::now();
+        let mut l = LivePresses::new();
+        l.queue.push_back(Live::Press(b'W', ms(3000)));
+        assert_eq!(l.step(t0), Some(b'W'));
+        assert_eq!(l.step(t0 + ms(2900)), Some(b'W'));
+        assert_eq!(l.step(t0 + ms(3050)), None);
+        // a latched trigger stays down under the press after it
+        l.queue.extend(parse_live("+LT A -LT"));
+        assert_eq!(l.step(t0 + ms(3200)), Some(0x0D));
+        assert_eq!(l.latched, [b'Z']);
+        assert_eq!(l.step(t0 + ms(3600)), None, "unlatched after the press");
+        assert!(l.latched.is_empty());
+    }
+
+    #[test]
+    fn live_presses_are_held_then_released_before_the_next() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut l = LivePresses::new();
+        assert_eq!(l.step(at(0)), None);
+        l.queue.extend([0x0D, 0x28].map(|vk| Live::Press(vk, Duration::from_millis(200))));
+        assert_eq!(l.step(at(0)), Some(0x0D));
+        assert_eq!(l.step(at(190)), Some(0x0D));
+        assert_eq!(
+            l.step(at(250)),
+            None,
+            "released between presses, so the title sees two presses"
+        );
+        assert_eq!(l.step(at(360)), Some(0x28));
+        assert_eq!(l.step(at(500)), Some(0x28));
+        assert_eq!(l.step(at(600)), None);
+        assert_eq!(l.step(at(1000)), None);
+        assert!(l.current.is_none() && l.queue.is_empty());
     }
 }

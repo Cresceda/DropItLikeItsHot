@@ -670,6 +670,13 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS
+                            || slot == victory_shader::emit::SLOT_DXR_TRIS
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_B
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_C
+                            || slot == victory_shader::emit::SLOT_DXR_NODES
+                            || slot == victory_shader::emit::SLOT_DXR_MAP
+                            || slot == victory_shader::emit::SLOT_DXR_MAP_B
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
@@ -736,6 +743,12 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // (`VICTORY_SAMPLERS_FIXED`) The samplers written down get their places first, in one
+        // order in every process; this root signature's are written down for the next run.
+        if !samplers.is_empty() {
+            super::samplers::register(&host.device);
+            super::samplers::note(&samplers);
+        }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -744,8 +757,9 @@ impl HostPipeline {
             }
         };
         // (Fox T, `VICTORY_SAMPLERS_MADE`) Whether it has static samplers
-        // (`library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // (`library::with_static_samplers`); (`VICTORY_SAMPLERS_FIXED`) not when every one of
+        // them had its place from the start: then it is stored and loaded as any other.
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty() && !super::samplers::all_placed(&samplers));
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

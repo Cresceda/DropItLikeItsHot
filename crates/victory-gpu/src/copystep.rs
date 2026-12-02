@@ -151,6 +151,17 @@ pub(crate) fn clean_stamp() -> u8 {
     })
 }
 
+/// `VICTORY_CLEAN_STAMP_JOURNAL=1` (with `VICTORY_CLEAN_STAMP`; default off): a range the
+/// journal answered clean is stamped too, not only one its blocks' bits answered, and trusted
+/// again while the submission's asking still covers it and no block of it changed
+/// (`watch::journal_still_clean`, after UranusT's `URANUST_REFRESH_GEN`, GPL-3.0). Write-watched
+/// copies (the 174 MB constants ring among them) are answered by the journal: 13,592 looks a
+/// frame, 12,358 clean, 6.5-6.8 ms of the submitting thread in the cell (run B2-refreshfront).
+pub(crate) fn clean_stamp_journal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clean_stamp() != 0 && std::env::var("VICTORY_CLEAN_STAMP_JOURNAL").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub(crate) const S_HIT: usize = 0;
 const S_LOOKS: usize = 1;
 const S_LOOK_NS: usize = 2;
@@ -180,6 +191,21 @@ pub(crate) fn stamp_looked(stamped: bool, same: bool, at: std::time::Instant) {
     }
 }
 
+/// (`VICTORY_CLEAN_STAMP=verify`, diagnostics) Stamped answers whose bytes were compared with
+/// title memory: [look agreed: checked, bytes differed], [look disagreed: checked, differed],
+/// since the start.
+static STAMP_BYTES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A stamped answer's bytes compared ([`STAMP_BYTES`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stamp_bytes(look: bool, differs: bool) {
+    let i = if look { 0 } else { 2 };
+    STAMP_BYTES[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if differs {
+        STAMP_BYTES[i + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Per kind (0 known clean, 1 known by final chunks, 2 refreshed): count, nanoseconds.
 static FLUSHED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -203,6 +229,16 @@ pub(crate) fn flushed(kind: usize, at: std::time::Instant) {
         *last = Some((now, frame));
         (frame.saturating_sub(f)).max(1) as f64
     };
+    let b: [u64; 4] = std::array::from_fn(|i| STAMP_BYTES[i].load(Relaxed));
+    if b[0] + b[2] > 0 {
+        tracing::info!(
+            "clean stamps' bytes against title memory since the start (VICTORY_CLEAN_STAMP=verify): where the look agreed {}              checked, {} differed; where the look disagreed {} checked, {} differed",
+            b[0],
+            b[1],
+            b[2],
+            b[3]
+        );
+    }
     let f: [u64; 6] = std::array::from_fn(|i| FLUSHED[i].swap(0, Relaxed));
     let s: [u64; 6] = std::array::from_fn(|i| STAMPS[i].swap(0, Relaxed));
     let per = |n: u64| n as f64 / frames;

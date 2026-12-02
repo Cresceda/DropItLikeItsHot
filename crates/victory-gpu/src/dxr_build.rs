@@ -92,6 +92,146 @@ pub(crate) struct Tlas {
     pub(crate) instances: u32,
 }
 
+/// (#127, `VICTORY_DXR_SPLICE`) The address of the last top level whose run is known finished, for
+/// title programs a splice traces through (`victory_shader::emit::SLOT_DXR_TLAS`); 0 for none.
+static PUBLISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`PUBLISHED`].
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// (#127, hit identity) Triangles the triangle buffer holds (8 bytes each: 64 MiB): what spliced
+/// traces clamp their reads to (victory_shader's `TRIS`).
+const TRIS: u32 = victory_shader::emit::DXR_TRIS;
+
+/// The triangle buffer's address once made (0 before): what a spliced trace reads a hit
+/// triangle's object word and primitive index from (`victory_shader::emit::SLOT_DXR_TRIS`).
+static TRIS_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (#127, candidate stream, `VICTORY_DXR_STREAM`) The buffer of title triangle node pointers,
+/// one per triangle of the triangle buffer (same places), once made (0 before).
+static NODES_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the builder keeps each triangle's title node pointer (`VICTORY_DXR_STREAM=1`): a
+/// candidate stream names the hit triangle to the title's own code by it (32 MiB of VRAM).
+fn stream_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DXR_STREAM"))
+}
+
+/// (#127, hit identity) The triangle buffer and the node pointers' buffer (made once asked),
+/// shared by the builder's bottom levels, placed from the start up ([`Builder`]), and the
+/// decode pass's ([`crate::dxr_decode`]), placed from the end down: triangles used at each end.
+struct Identity {
+    tris: ID3D12Resource,
+    nodes: Option<ID3D12Resource>,
+    low: u32,
+    high: u32,
+    /// (The end's ranges given back: free (first, triangles), and waiting out the grace with the
+    /// frame they were given back in: title work in flight may still read them.)
+    free: Vec<(u32, u32)>,
+    waiting: std::collections::VecDeque<(u64, u32, u32)>,
+}
+
+/// Gives the end's range `[first, first + n)` back ([`identity_room`] places there again once
+/// [`GRACE`] frames have passed).
+pub(crate) fn identity_free(first: u32, n: u32) {
+    if let Some(id) = IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        id.waiting.push_back((crate::frame::current(), first, n));
+    }
+}
+
+static IDENTITY: std::sync::Mutex<Option<Identity>> = std::sync::Mutex::new(None);
+
+/// The identity buffers (made at the first call; the node pointers' too where `nodes`), and
+/// room for `n` triangles from the start (`high`: from the end): their first triangle, `None`
+/// when made but full, or not made.
+pub(crate) fn identity_room(device: &ID3D12Device5, n: u32, nodes: bool, high: bool) -> Option<(ID3D12Resource, Option<ID3D12Resource>, u32)> {
+    let mut g = IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let tris = buffer(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 8, D3D12_RESOURCE_STATE_COMMON).ok()?;
+        // SAFETY: a live buffer.
+        TRIS_AT.store(unsafe { tris.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
+        *g = Some(Identity { tris, nodes: None, low: 0, high: TRIS, free: Vec::new(), waiting: Default::default() });
+    }
+    let id = g.as_mut()?;
+    if nodes && id.nodes.is_none() {
+        let made = buffer(device, D3D12_HEAP_TYPE_DEFAULT, u64::from(TRIS) * 4, D3D12_RESOURCE_STATE_COMMON).ok()?;
+        // SAFETY: a live buffer.
+        NODES_AT.store(unsafe { made.GetGPUVirtualAddress() }, std::sync::atomic::Ordering::Release);
+        id.nodes = Some(made);
+    }
+    if n == 0 {
+        return None;
+    }
+    if high {
+        let now = crate::frame::current();
+        while id.waiting.front().is_some_and(|w| now.saturating_sub(w.0) > GRACE as u64) {
+            let (_, f, k) = id.waiting.pop_front().expect("just looked");
+            id.free.push((f, k));
+        }
+        // The smallest free range that fits, the rest of it kept free.
+        if let Some(at) = id.free.iter().enumerate().filter(|(_, r)| r.1 >= n).min_by_key(|(_, r)| r.1).map(|(k, _)| k) {
+            let (f, k) = id.free.swap_remove(at);
+            if k > n {
+                id.free.push((f + n, k - n));
+            }
+            return Some((id.tris.clone(), id.nodes.clone(), f));
+        }
+    }
+    if id.high - id.low < n {
+        return None;
+    }
+    let first = if high {
+        id.high -= n;
+        id.high
+    } else {
+        id.low += n;
+        id.low - n
+    };
+    Some((id.tris.clone(), id.nodes.clone(), first))
+}
+
+/// The identity buffers once made: the triangle buffer and the node pointers' (if made).
+pub(crate) fn identity_buffers() -> Option<(ID3D12Resource, Option<ID3D12Resource>)> {
+    IDENTITY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|i| (i.tris.clone(), i.nodes.clone()))
+}
+
+/// See [`NODES_AT`]; the triangle buffer's small stand-in before it is made.
+pub(crate) fn nodes_at() -> u64 {
+    match NODES_AT.load(std::sync::atomic::Ordering::Acquire) {
+        0 => tris_at(),
+        at => at,
+    }
+}
+
+/// See [`TRIS_AT`]; before the builder has made it, a small zeroed buffer of its own (no ray hits
+/// then, and a miss reads triangle 0): a root view at address 0 would be read anyway (run D32:
+/// the device was removed during loading).
+pub(crate) fn tris_at() -> u64 {
+    match TRIS_AT.load(std::sync::atomic::Ordering::Acquire) {
+        0 => {
+            static SMALL: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+            SMALL
+                .get_or_init(|| {
+                    use windows::core::Interface;
+                    let device = crate::host::host()?.device.cast::<ID3D12Device5>().ok()?;
+                    buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_STATE_COMMON).ok()
+                })
+                .as_ref()
+                // SAFETY: a live buffer.
+                .map_or(0, |b| unsafe { b.GetGPUVirtualAddress() })
+        }
+        at => at,
+    }
+}
+
+/// Builder runs a replaced result is kept for (see `Builder::graveyard`): runs come with the
+/// mirror's lines (seconds apart), or each frame with `VICTORY_DXR_SPLICE`: 32 frames is still
+/// many more than the title's frames in flight.
+const GRACE: usize = 32;
+
 /// Records the build of a top level from instance descriptions (64 bytes
 /// each, bottom levels already the host's addresses), then a UAV barrier.
 /// None: `Ok(None)`.
@@ -320,6 +460,17 @@ pub(crate) struct Builder {
     pending: Vec<Pending>,
     /// Results replaced in the last run (compacted or rebuilt), kept until it is done.
     retired: Vec<ID3D12Resource>,
+    /// (#127, `VICTORY_DXR_SPLICE`) Results replaced in the last [`GRACE`] runs (bottom levels and
+    /// top levels): a published top level ([`published`]) may still be traced by title work in
+    /// flight on another queue, naming them.
+    graveyard: std::collections::VecDeque<Vec<ID3D12Resource>>,
+    /// (#127) The table of built bottom levels changed (a new one, a compaction): published at
+    /// the start of the next run, once what it names is whole.
+    table_stale: bool,
+    /// (#127, hit identity) Each built bottom level's first triangle in the identity buffers
+    /// ([`identity_room`]: 8 bytes a triangle, its node's dword at byte 48 and its primitive
+    /// index; with `VICTORY_DXR_STREAM` its title node pointer too), by title address.
+    bases: std::collections::HashMap<u64, u32>,
     /// The compacted sizes of the last run's new bottom levels.
     sizes: Option<Sizes>,
     /// Bottom levels compacted, and the bytes that saved, in all.
@@ -354,7 +505,7 @@ impl Builder {
                 list.Close()?;
                 let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 let query = crate::dxr_trace::Shadows::new(&device);
-                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
+                Ok(Self { device, queue, allocator, list, fence, signalled: 0, pending: Vec::new(), retired: Vec::new(), graveyard: Default::default(), table_stale: false, bases: Default::default(), sizes: None, compacted: (0, 0), built: Default::default(), top: None, query, check: None, checked: None, fetch: None, lost: 0 })
             }
         };
         make().inspect_err(|e| tracing::info!("dxr: no host builds ({e})")).ok()
@@ -369,10 +520,11 @@ impl Builder {
     /// still on the card (try again later); else `(built, failed)`.
     pub(crate) fn build<'a>(
         &mut self,
-        lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]])>,
+        lists: impl IntoIterator<Item = (u64, &'a [[[f32; 3]; 3]], &'a [u32], &'a [u32], &'a [(u32, u8)])>,
         instances: &[crate::dxr::Instance],
         rays: &[(u64, crate::dxr_trace::Ray)],
         fetch: Vec<(u64, Vec<Piece>)>,
+        top: bool,
     ) -> Option<(u64, u64)> {
         // SAFETY: a live fence.
         if unsafe { self.fence.GetCompletedValue() } < self.signalled {
@@ -383,7 +535,24 @@ impl Builder {
         }
         let sizes = self.sizes.take().and_then(|s| s.read().ok()).unwrap_or_default();
         self.pending.clear();
-        self.retired.clear();
+        // (#127) The last run is done: its top level is whole, and title work may trace it from
+        // now on; what it replaced waits out the grace.
+        PUBLISHED.store(self.top.as_ref().map_or(0, |t| t.address), std::sync::atomic::Ordering::Release);
+        self.graveyard.push_back(std::mem::take(&mut self.retired));
+        while self.graveyard.len() > GRACE {
+            self.graveyard.pop_front();
+        }
+        // (#127, same-frame top level) The table of built bottom levels for the title queue's
+        // pass, now that every run that built or moved one is done; the table it replaces
+        // waits out the grace.
+        if self.table_stale {
+            let entries: Vec<(u64, u64, u32)> =
+                self.built.iter().map(|(&t, b)| (t, b.address, self.bases.get(&t).copied().unwrap_or(0))).collect();
+            if let Some(old) = crate::dxr_frame::publish(&self.device, &entries) {
+                self.retired.push(old);
+            }
+            self.table_stale = false;
+        }
         let (mut built, mut failed) = (0, 0);
         // SAFETY: the last run is done (fence above), so its allocator and list are free.
         let ok = unsafe { self.allocator.Reset().and_then(|()| self.list.Reset(&self.allocator, None)) };
@@ -400,10 +569,11 @@ impl Builder {
                 if let Some(old) = self.built.insert(title, new) {
                     self.retired.push(old.result);
                 }
+                self.table_stale = true;
             }
         }
         let mut new = Vec::new();
-        for (address, vertices) in lists {
+        for (address, vertices, objects, prims, ids) in lists {
             match build_blas(&self.device, &self.list, vertices) {
                 Ok(Some((blas, pending))) => {
                     new.push((address, blas.address));
@@ -412,6 +582,10 @@ impl Builder {
                     }
                     self.pending.push(pending);
                     built += 1;
+                    if let Some(base) = self.add_tris(vertices.len(), objects, prims, ids) {
+                        self.bases.insert(address, base);
+                    }
+                    self.table_stale = true;
                 }
                 Ok(None) => {}
                 Err(_) => failed += 1,
@@ -421,19 +595,27 @@ impl Builder {
             self.sizes = Sizes::record(&self.device, &self.list, new).ok();
         }
         // After the bottom levels' barriers, so it reads them built.
-        let descs: Vec<[u64; 8]> = instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect();
+        // (#127) Without `top` (a run between the mirror's lines while the same-frame top level
+        // is what traces read) no top level: the last one stays.
+        let descs: Vec<[u64; 8]> = if top {
+            instances.iter().filter_map(|i| self.built.get(&i.bottom).map(|b| i.desc(b.address))).collect()
+        } else {
+            Vec::new()
+        };
         let mut top_ok = true;
-        match build_tlas(&self.device, &self.list, &descs) {
+        match if top { build_tlas(&self.device, &self.list, &descs) } else { Ok(None) } {
             Ok(Some((top, pending))) => {
                 let aimed: Vec<_> = rays.iter().filter(|(b, _)| self.built.contains_key(b)).map(|&(_, r)| r).collect();
                 if let (Ok(q), false) = (&self.query, aimed.is_empty()) {
                     self.check = q.check(&self.device, &self.list, top.address, &aimed).ok();
                 }
-                self.top = Some(top);
+                if let Some(old) = self.top.replace(top) {
+                    self.retired.push(old.result);
+                }
                 self.pending.push(pending);
             }
             // The last top level may name results retired in this run.
-            Ok(None) => top_ok = self.retired.is_empty(),
+            Ok(None) => top_ok = !top || self.retired.is_empty(),
             Err(_) => top_ok = false,
         }
         if !fetch.is_empty() {
@@ -457,10 +639,34 @@ impl Builder {
             self.lost += self.fetch.take().map_or(0, |f| f.of.len() as u64);
         }
         if !top_ok {
-            self.top = None;
+            if let Some(old) = self.top.take() {
+                self.retired.push(old.result);
+            }
             self.check = None;
         }
         Some((built, failed))
+    }
+
+    /// (#127, hit identity) Appends `n` triangles' (node dword at byte 48, primitive index) to
+    /// the triangle buffer by a copy in this run: where the first lies, `None` once full.
+    fn add_tris(&mut self, n: usize, objects: &[u32], prims: &[u32], ids: &[(u32, u8)]) -> Option<u32> {
+        let n32 = u32::try_from(n).ok().filter(|&k| k > 0)?;
+        let (tris, nodes, base) = identity_room(&self.device, n32, stream_on(), false)?;
+        let words: Vec<u32> = (0..n).flat_map(|k| [objects.get(k).copied().unwrap_or(0), prims.get(k).copied().unwrap_or(0)]).collect();
+        let up = upload(&self.device, &words).ok()?;
+        // SAFETY: an open list; the upload buffer waits out the grace in `retired`.
+        unsafe { self.list.CopyBufferRegion(&tris, u64::from(base) * 8, &up, 0, u64::from(n32) * 8) };
+        self.retired.push(up);
+        // (#127, candidate stream) Their title node pointers at the same places.
+        if let Some(nodes) = nodes {
+            let words: Vec<u32> = (0..n).map(|k| ids.get(k).map_or(0, |i| i.0)).collect();
+            if let Ok(up) = upload(&self.device, &words) {
+                // SAFETY: an open list; the upload buffer waits out the grace in `retired`.
+                unsafe { self.list.CopyBufferRegion(&nodes, u64::from(base) * 4, &up, 0, u64::from(n32) * 4) };
+                self.retired.push(up);
+            }
+        }
+        Some(base)
     }
 
     /// The structures the last run copied from the card, with their bytes
@@ -559,7 +765,7 @@ mod tests {
             return;
         }
         let one: &[[[f32; 3]; 3]] = &[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]];
-        assert_eq!(b.build([(0x1_0000_0000, one), (0x1_0000_0100, &[][..])], &[], &[], Vec::new()), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0000, one, &[][..], &[][..], &[][..]), (0x1_0000_0100, &[][..], &[][..], &[][..], &[][..])], &[], &[], Vec::new(), true), Some((1, 0)));
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         assert!(b.top.is_none());
@@ -570,7 +776,7 @@ mod tests {
         // Self-check rays: one down onto the triangle, one beside it, one for a bottom level not built (left out).
         let ray = |x: f32, bottom| (bottom, crate::dxr_trace::Ray { origin: [x, 0.25, 1.0], tmin: 0.0, direction: [0.0, 0.0, -1.0], tmax: 2.0 });
         let rays = [ray(0.25, 0x1_0000_0000), ray(5.0, 0x1_0000_0200), ray(0.25, 0x1_0000_0100)];
-        assert_eq!(b.build([(0x1_0000_0200, one)], &named, &rays, Vec::new()), Some((1, 0)));
+        assert_eq!(b.build([(0x1_0000_0200, one, &[][..], &[][..], &[][..])], &named, &rays, Vec::new(), true), Some((1, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         let top = b.top.as_ref().unwrap();
         assert_eq!(top.instances, 2);
@@ -583,7 +789,7 @@ mod tests {
         let whole = b.bytes() + b.compacted.1;
         // The next call reads the self-check (where the kernel compiled).
         assert_eq!(b.checked, None);
-        assert_eq!(b.build([], &[], &[], Vec::new()), Some((0, 0)));
+        assert_eq!(b.build([], &[], &[], Vec::new(), true), Some((0, 0)));
         if b.query.is_ok() {
             assert_eq!(b.checked, Some((1, 2)));
         }
@@ -593,7 +799,7 @@ mod tests {
         assert_eq!(b.bytes() + b.compacted.1, whole);
         assert_eq!(b.top.is_none(), b.compacted.0 > 0);
         // A top level over the compacted ones.
-        assert_eq!(b.build([], &named, &[], Vec::new()), Some((0, 0)));
+        assert_eq!(b.build([], &named, &[], Vec::new(), true), Some((0, 0)));
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
         unsafe { b.device.GetDeviceRemovedReason() }.unwrap();
         assert_eq!(b.top.as_ref().map(|t| t.instances), Some(2));
@@ -608,7 +814,7 @@ mod tests {
         let (one, two) = (upload(&b.device, &bytes).unwrap(), upload(&b.device, &bytes).unwrap());
         assert_eq!(b.fetched(), Some(Vec::new()));
         let fetch = vec![(0x1_0000_0000, vec![(one, 4, 8), (two, 60, 4)])];
-        assert_eq!(b.build([], &[], &[], fetch), Some((0, 0)));
+        assert_eq!(b.build([], &[], &[], fetch, true), Some((0, 0)));
         assert!(b.fetching());
         // SAFETY: a live fence; no event: returns when the value is there.
         unsafe { b.fence.SetEventOnCompletion(b.signalled, windows::Win32::Foundation::HANDLE::default()) }.unwrap();

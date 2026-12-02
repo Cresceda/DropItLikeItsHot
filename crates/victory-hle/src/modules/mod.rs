@@ -19,6 +19,8 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
@@ -36,6 +38,7 @@ pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
+pub(crate) mod prefetch; // (UranusT) VICTORY_PREFETCH: boot read-ahead
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;

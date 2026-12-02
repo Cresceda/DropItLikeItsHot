@@ -89,7 +89,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count.is_multiple_of(1000) {
+                            if count.is_multiple_of(report_every(all.len())) || count == all.len() {
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
@@ -207,4 +207,27 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+/// How often the "N of M" progress line is printed: about every 1% of the
+/// pipelines to make, at most every 1,000 (the launcher's progress bar reads
+/// these lines; a few hundred to make would otherwise show nothing until the
+/// end).
+fn report_every(total: usize) -> usize {
+    (total / 100).clamp(1, 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report_every;
+
+    #[test]
+    fn progress_is_reported_about_every_percent_and_at_most_every_thousand() {
+        assert_eq!(report_every(0), 1);
+        assert_eq!(report_every(50), 1);
+        assert_eq!(report_every(300), 3);
+        assert_eq!(report_every(25_000), 250);
+        assert_eq!(report_every(83_579), 835);
+        assert_eq!(report_every(500_000), 1000);
+    }
 }

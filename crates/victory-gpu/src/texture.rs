@@ -1022,6 +1022,48 @@ fn record_upload(
         unsafe { list.list.ResourceBarrier(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
+    // (`VICTORY_PRELUDE_RECHECK`, ported from HotScarlett v0.2.0, after
+    // VIctory-NVIDIA 3f6ba01, "confetti faces") The title records lists on
+    // several threads: a list that samples a texture can be recorded just
+    // before the list whose copy writes it on the card (the title's bake of a
+    // character's skin into a 1024x1024 BC3 texture) and be submitted after
+    // it. Its upload then copied the title's memory, which the title never
+    // fills (the console's copy does), over the baked contents, and nothing
+    // uploads a host-written texture again: the skin as coloured specks (or
+    // flat colour: the prison guard's forearms) for the whole scene. The
+    // copies are predicated on a slot of the list's, set at submission when
+    // the host wrote the texture since this list was recorded.
+    let predicate =
+        if prelude_recheck() && std::ptr::eq(source, &staging.buffer) { list.upload_predicate() } else { None };
+    if let Some((buffer, offset, at)) = &predicate {
+        // SAFETY: an open list; the buffer is upload memory (its state takes
+        // in predication) the list holds until it is reset.
+        unsafe { list.list.SetPredication(buffer, *offset, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) };
+        let (at, key) = (*at, resource as usize);
+        // SAFETY: a live texture.
+        let size = unsafe { texture.GetDesc() };
+        list.defer_host(move || {
+            if host_wrote(key) {
+                // SAFETY: the slot of the list's own chunk, written before
+                // the card runs the list.
+                unsafe { (at as *mut u64).write_volatile(1) };
+                let n = RECHECK_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::warn!(
+                        width = size.Width,
+                        height = size.Height,
+                        format = size.Format.0,
+                        skipped = n,
+                        "an upload of a texture the host wrote after its list was recorded left out at submission \
+                         (VICTORY_PRELUDE_RECHECK=0: copied as before)"
+                    );
+                }
+            } else {
+                // SAFETY: as above (a list submitted again resets the slot).
+                unsafe { (at as *mut u64).write_volatile(0) };
+            }
+        });
+    }
     // The staging/plane upload buffer lives until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
         if skip.get(i).copied().unwrap_or(false) {
@@ -1076,6 +1118,20 @@ fn record_upload(
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if predicate.is_some() {
+        // SAFETY: an open list; predication off again.
+        unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
+}
+
+/// Uploads left out at submission ([`record_upload`]).
+static RECHECK_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_PRELUDE_RECHECK=0`: a texture upload is not checked again at
+/// submission for a host write made after its list was recorded (as before).
+fn prelude_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_RECHECK").is_none_or(|v| v != "0"))
 }
 
 fn fill_plane(

@@ -47,6 +47,7 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+WIDE_RECORD
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -64,6 +65,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
+    uint4 wide = uint4(0, 0, 0, 0);
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
@@ -90,12 +92,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             record[1] = kept;
             cost = record[0] * record[1];
         } else if (kind == 2) {
-            uint3 g = uint3(record[0], record[1], record[2]);
+            uint3 asked_g = uint3(record[0], record[1], record[2]);
+            uint3 g = asked_g;
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
             }
-            cost = g.x * g.y * g.z * 64u;
+            wide = wide_record(asked_g, g);
+            cost = (wide.x != 0 ? wide.x : g.x * g.y * g.z) * 64u;
             record[0] = g.x;
             record[1] = g.y;
             record[2] = g.z;
@@ -106,8 +110,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            // MESH_X (`super::mesh_x`): y and z are not read where groups are asked
+            // (the title leaves them 0 in some records it means to run).
+            bool x_only = MESH_X != 0 && record[0] != 0u;
+            record[1] = x_only ? 1u : min(record[1], 1u);
+            record[2] = x_only ? 1u : min(record[2], 1u);
             cost = record[0] * record[1] * record[2] * 128u;
         }
         cost *= job.x >> 16;
@@ -178,9 +185,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (kind > 1) {
             record[2] = 0;
         }
+        wide = uint4(0, 0, 0, 0);
     }
     for (uint s = 0; s < words; s++) {
         dst_args.Store(job.z + s * 4, record[s]);
+    }
+    // A dispatch's wide form after it in its slot (`super::WIDE_AT`).
+    if (SPLIT != 0 && kind == 2) {
+        dst_args.Store4(job.z + WIDE_AT, wide);
     }
 }
 "#;

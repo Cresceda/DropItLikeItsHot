@@ -1287,6 +1287,9 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// (`VICTORY_TEXTURE_RETRY`) When a texture the card had no memory for may
+    /// be asked for again (`crate::host::coarse_ms`; 0: not waiting).
+    retry_at: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1658,6 +1661,128 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA, GPL-3.0-or-later;
+/// `VICTORY_SWEEP_WRAP`, off unless set; the launcher's `-Whip` sets it)
+/// Whether the idle sweep's part starts again from the first texture when
+/// nothing is left after where the last part ended. Without it a part that
+/// ended on the last texture, or past textures let go since, finds nothing,
+/// never stores a new start, and the sweep of idle copies stops for the rest
+/// of the run.
+#[cfg(windows)]
+fn sweep_wraps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SWEEP_WRAP"))
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_TEXTURE_RETRY`,
+/// off unless set; `-Whip` sets it) A texture the card had no memory for
+/// (an out-of-memory refusal) is asked for again after [`RETRY_MS`] instead
+/// of never: without it one refused once in a full moment stayed missing for
+/// the rest of the run.
+#[cfg(windows)]
+fn texture_retry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_RETRY"))
+}
+
+/// How long a texture the card had no memory for waits before it is asked
+/// for again.
+#[cfg(windows)]
+const RETRY_MS: u64 = 500;
+
+/// Since the start: textures [`texture_retry`] left to ask for again.
+pub(crate) static TEXTURE_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether title texture `this` has no host copy because the card had no
+/// memory for it, and will be asked for again ([`texture_retry`]).
+#[cfg(windows)]
+pub(crate) fn retrying(this: This) -> bool {
+    !this.is_null()
+        && resource(this).desc.dimension != BUFFER
+        && resource(this).host.retry_at.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Whether the host will not make `r`'s copy now: refused for good, or
+/// waiting after an out-of-memory refusal.
+#[cfg(windows)]
+fn refused(r: &Resource) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    r.host.refused.load(Relaxed) || crate::host::coarse_ms() < r.host.retry_at.load(Relaxed)
+}
+
+
+/// Since the start: sweeps [`sweep_wraps`] started again from the first texture.
+pub(crate) static SWEEP_WRAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The textures one part of the idle sweep looks at: up to `limit` from
+/// `from` on; with `wrap`, from the first if none is left after `from`.
+fn sweep_batch_with(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize, wrap: bool) -> impl Iterator<Item = usize> + '_ {
+    let tail = all.range(from..);
+    let batch = if wrap && from != 0 && tail.clone().next().is_none() {
+        SWEEP_WRAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        all.range(..)
+    } else {
+        tail
+    };
+    batch.take(limit).copied()
+}
+
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -1668,7 +1793,7 @@ pub(crate) fn host_waits(this: This) -> bool {
     }
     let r = resource(this);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !refused(r)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
@@ -1683,9 +1808,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make || refused(r) {
             return None;
         }
+        if texture_retry() {
+            // A refusal from before this attempt is not this one's.
+            let _ = crate::residency::take_out_of_memory();
+        }
+
         let clear = r
             .host
             .clear
@@ -1794,9 +1924,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // (`VICTORY_TEXTURE_RETRY`) Out of memory: asked again once the card
+            // may have room; any other refusal is for good.
+            if texture_retry() && crate::residency::take_out_of_memory() {
+                r.host.retry_at.store(crate::host::coarse_ms().saturating_add(RETRY_MS).max(1), Relaxed);
+                TEXTURE_RETRIES.fetch_add(1, Relaxed);
+            } else {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
+        r.host.retry_at.store(0, Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1915,7 +2053,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // used.
         Some([budget, used, ..]) => {
             used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+                < room_limit(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2019,6 +2157,28 @@ pub(crate) fn room_lately() -> bool {
 /// textures wait (runs 170-174); the card copies of title buffers from
 /// 1 MiB up take 449 MB more of the card than before (941 against 492),
 /// and 94 gives the textures about that much back.
+/// The card memory up to which [`room`] lets texture copies be made: the
+/// budget less `VICTORY_TEXTURE_MARGIN_MB` when that is set (a fixed margin,
+/// as another fork streams against the live budget less 400 MB), else
+/// [`room_percent`] of it.
+#[cfg(windows)]
+fn room_limit(budget: u64) -> u64 {
+    static MARGIN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let margin = *MARGIN.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20)
+    });
+    limit_of(budget, margin, room_percent())
+}
+
+/// [`room_limit`] without the environment: a margin (bytes) wins over the
+/// share; a margin above half the budget is taken as half.
+fn limit_of(budget: u64, margin: Option<u64>, percent: u64) -> u64 {
+    match margin {
+        Some(m) => budget - m.min(budget / 2),
+        None => budget / 100 * percent,
+    }
+}
+
 #[cfg(windows)]
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2451,7 +2611,7 @@ pub(crate) fn let_go_idle() {
     // (coder K2, `VICTORY_GPU_ONLY_HOLD=1`) Idle copies under the rule the room rule passed over, in its
     // order (least recently used first): taken only when the others did not make the room.
     let mut last: Vec<usize> = Vec::new();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in sweep_batch_with(&all, from, part, sweep_wraps()).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -3748,6 +3908,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_at: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -4038,7 +4199,10 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// a buffer or a texture with planes. An `R32_FLOAT` texture at a 64 KiB
+/// boundary in `SW_64KB_R_X` (the ocean's height map) is addressed with the
+/// console's pipes and packers
+/// ([`victory_formats::texture::Layout::configure_render_xor`]).
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -4049,10 +4213,18 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4086,6 +4258,42 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
     *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// (Render-target aliasing, step 1: measure) Placed textures made over
+/// memory another placed texture already shows: starting at the same
+/// address with another description, or inside an earlier one (a view of
+/// its later levels, another format of the same memory); and their bytes.
+/// Each is a host texture of its own today. Counted at each making; a line
+/// at powers of two.
+#[cfg(windows)]
+static PLACED_OVERLAPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn note_placed_overlap(map: &std::collections::BTreeMap<(u64, [u32; 14]), usize>, address: u64, desc: &[u32; 14]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let same = map.range((address, [0; 14])..=(address, [u32::MAX; 14])).any(|(k, _)| &k.1 != desc);
+    let inside = !same
+        && map
+            .range(..(address, [0; 14]))
+            .rev()
+            .take(64)
+            .any(|((at, d), _)| placed_bytes(d).is_some_and(|len| at + len > address));
+    if !same && !inside {
+        return;
+    }
+    let bytes = placed_bytes(desc).unwrap_or(0);
+    PLACED_OVERLAPS[if same { 0 } else { 1 }].fetch_add(1, Relaxed);
+    let mb = PLACED_OVERLAPS[2].fetch_add(bytes, Relaxed) + bytes;
+    let n = PLACED_OVERLAPS[0].load(Relaxed) + PLACED_OVERLAPS[1].load(Relaxed);
+    if n.is_power_of_two() {
+        tracing::info!(
+            same_start = PLACED_OVERLAPS[0].load(Relaxed),
+            inside_another = PLACED_OVERLAPS[1].load(Relaxed),
+            mb = mb >> 20,
+            "placed textures made over memory another placed texture shows, since the start (render-target aliasing candidates: each its own host texture)"
+        );
+    }
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -4144,6 +4352,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
+    note_placed_overlap(&map, address, desc);
     map.insert((address, *desc), out as usize);
     // (Fox port C2, F11) A description seen at another address: a level change moved it.
     #[cfg(feature = "diagnostics")]
@@ -4368,6 +4577,25 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_idle_sweep_starts_again_from_the_first_texture_when_it_ran_off_the_end() {
+        let all: std::collections::BTreeSet<usize> = [10, 20, 30].into_iter().collect();
+        // A part that ended past the last texture: nothing, unless it wraps.
+        assert_eq!(sweep_batch_with(&all, 31, 2, false).count(), 0);
+        assert_eq!(sweep_batch_with(&all, 31, 2, true).collect::<Vec<_>>(), [10, 20]);
+        // With textures left after the start, as before.
+        assert_eq!(sweep_batch_with(&all, 15, 5, true).collect::<Vec<_>>(), [20, 30]);
+    }
+
+    #[test]
+    fn texture_room_is_the_budget_less_a_margin_when_one_is_set() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(limit_of(14_800 * MB, None, 94), 14_800 * MB / 100 * 94);
+        assert_eq!(limit_of(14_800 * MB, Some(400 * MB), 94), 14_400 * MB);
+        // A margin past half the budget is half of it.
+        assert_eq!(limit_of(1_000 * MB, Some(900 * MB), 94), 500 * MB);
+    }
     use crate::object::slot;
 
     #[test]
@@ -4414,6 +4642,34 @@ mod tests {
         }
     }
 
+    /// The terrain's page table (unordered access alone, 175 KiB with its
+    /// levels) is made with its view; a target, a depth texture, a texture
+    /// the title fills, a buffer and a big unordered-access texture wait
+    /// for their first use, and a limit of 0 leaves all to wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        // Named by the lists that bind them: target, depth, target with unordered access.
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        // Filled by the title: the texture pass makes it.
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -4423,6 +4679,26 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_ocean_height_map_layout_is_addressed_at_a_64_kib_boundary() {
+        // SW_4KB_S always; SW_64KB_R_X only at a 64 KiB boundary; SW_64KB_S_X
+        // not (no XOR mode but that one has addresses yet).
+        for (swizzle, bias, addressable) in [(0x105, 0, true), (0x11b, 0, true),
+            (0x11b, 256, false), (0x119, 0, false)] {
+            let desc = ResourceDesc { layout: swizzle, flags: 4, ..texture(256, 256, 41, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), at as u64, &desc, 0,
+                std::ptr::null(), &PAGEABLE_IIDS[0], &mut r), object::S_OK);
+            let destination = title_texture(r).map(|(layout, base, extent)| (layout.addressable(), base, extent));
+            assert_eq!(destination, Some((addressable, at, bytes)), "layout {swizzle:#x}, {bias} bytes off");
+            assert_eq!(resource_release(r), 0);
         }
     }
 

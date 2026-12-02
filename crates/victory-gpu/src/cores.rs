@@ -71,6 +71,15 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    // (`VICTORY_AFFINITY=spread`) The submitting thread gets the core kept for it.
+    if what == "victory-submit"
+        && let Some(map) = spread_map()
+    {
+        // SAFETY: our own thread and a list of the system's own set ids.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), map.reserved_sets.as_ptr(), map.reserved_sets.len() as u32) };
+        tracing::info!(what, ok = ok != 0, mask = format_args!("{:#x}", map.reserved), "the submitting thread is kept on its own core (VICTORY_AFFINITY=spread)");
+        return;
+    }
     if stage() < from {
         return;
     }
@@ -141,9 +150,179 @@ impl Priority {
     }
 }
 
+/// One processor set: id, efficiency class, logical processor, core (group 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Set {
+    id: u32,
+    class: u8,
+    processor: u8,
+    core: u8,
+}
+
+fn sets_of_group0() -> Vec<Set> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet.
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 && set.LogicalProcessorIndex < 64 {
+            sets.push(Set { id: set.Id, class: set.EfficiencyClass, processor: set.LogicalProcessorIndex, core: set.CoreIndex });
+        }
+        at += info.Size as usize;
+    }
+    sets
+}
+
+/// `VICTORY_AFFINITY=spread`: where the title's threads and ours go.
+///
+/// The title pins its threads to the console's cores (16 logical processors,
+/// two to a core): its five command-list recorders to 0x1f00, logical
+/// processors 8-12. Passed on as they are, on an 8-core processor with two
+/// threads to a core those are the hyperthreads of 2.5 cores, while our
+/// submitting thread runs wherever there is room. With the masks lifted
+/// (`free`) the write faults cost half (18 -> 11 ms a frame) but the frame
+/// rate fell 2 fps (RTX 5080, 9800X3D, Series X native 1440p: 33.5-34.7
+/// against 35-37 fps): the submitting thread then shared its core.
+///
+/// Here each console core the title names gets a host core of its own (both
+/// of its logical processors), over the fast cores but the last; that last
+/// one is kept for the submitting thread; a mask of most of the console's
+/// cores (a pool) gets every core but the kept one, the slow cores of a
+/// hybrid processor too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpreadMap {
+    /// Per host core the title's cores go to: its logical processors' mask.
+    title: Vec<usize>,
+    /// The slow cores' logical processors (a hybrid processor's).
+    slow: usize,
+    /// The core kept for the submitting thread.
+    reserved: usize,
+    reserved_sets: Vec<u32>,
+}
+
+impl SpreadMap {
+    fn of(sets: &[Set]) -> Option<SpreadMap> {
+        let best = sets.iter().map(|s| s.class).max()?;
+        let mut cores: std::collections::BTreeMap<u8, (u8, usize, Vec<u32>)> = std::collections::BTreeMap::new();
+        for s in sets {
+            let c = cores.entry(s.core).or_insert((s.class, 0, Vec::new()));
+            c.1 |= 1usize << s.processor;
+            c.2.push(s.id);
+        }
+        let fast: Vec<_> = cores.values().filter(|c| c.0 == best).collect();
+        // Too few to keep one aside.
+        if fast.len() < 4 {
+            return None;
+        }
+        let (reserved, reserved_sets) = fast.last().map(|c| (c.1, c.2.clone()))?;
+        let title = fast[..fast.len() - 1].iter().map(|c| c.1).collect();
+        let slow = cores.values().filter(|c| c.0 != best).fold(0, |m, c| m | c.1);
+        Some(SpreadMap { title, slow, reserved, reserved_sets })
+    }
+
+    /// The host mask for a console mask the title asked for.
+    pub fn map(&self, console: usize) -> usize {
+        // Console core k is logical processors 2k and 2k+1.
+        let cores: std::collections::BTreeSet<usize> = (0..usize::BITS as usize).filter(|b| console >> b & 1 != 0).map(|b| b / 2).collect();
+        if cores.len() >= 6 {
+            return self.title.iter().fold(self.slow, |m, c| m | c);
+        }
+        let mask = cores.iter().fold(0, |m, k| m | self.title[k % self.title.len()]);
+        if mask == 0 { console } else { mask }
+    }
+}
+
+/// [`SpreadMap`], when `VICTORY_AFFINITY=spread` and the processor has enough cores.
+pub fn spread_map() -> Option<&'static SpreadMap> {
+    static MAP: std::sync::OnceLock<Option<SpreadMap>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        if std::env::var("VICTORY_AFFINITY").ok().as_deref().map(str::trim) != Some("spread") {
+            return None;
+        }
+        let map = SpreadMap::of(&sets_of_group0());
+        match &map {
+            Some(m) => tracing::info!(
+                title = ?m.title.iter().map(|c| format!("{c:#x}")).collect::<Vec<_>>(),
+                slow = format_args!("{:#x}", m.slow),
+                reserved = format_args!("{:#x}", m.reserved),
+                "thread affinity: the title's cores one to a host core, the last fast core kept for the submitting thread (VICTORY_AFFINITY=spread)"
+            ),
+            None => tracing::warn!("VICTORY_AFFINITY=spread: fewer than 4 fast cores, the title's masks are passed on as they are"),
+        }
+        map
+    })
+    .as_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `n` cores of `class`, two logical processors each, from core `first`.
+    fn cores(first: u8, n: u8, class: u8, smt: bool) -> Vec<Set> {
+        let per = if smt { 2 } else { 1 };
+        (first..first + n)
+            .flat_map(|core| {
+                (0..per).map(move |t| {
+                    let processor = if smt { core * 2 + t } else { core + 8 };
+                    Set { id: 256 + u32::from(processor), class, processor, core }
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spread_gives_each_console_core_a_host_core_and_keeps_the_last_for_us() {
+        // 8 cores, 16 threads, all alike (a 9800X3D).
+        let map = SpreadMap::of(&cores(0, 8, 0, true)).unwrap();
+        assert_eq!(map.reserved, 0xC000);
+        assert_eq!(map.reserved_sets, [270, 271]);
+        // One console logical processor: its host core, both threads.
+        assert_eq!(map.map(1 << 0), 0x3);
+        assert_eq!(map.map(1 << 13), 0x3000);
+        // The recorders' 0x1f00 (console cores 4, 5, 6): three host cores, not 2.5.
+        assert_eq!(map.map(0x1f00), 0x3F00);
+        // A pool: every core but the kept one.
+        assert_eq!(map.map(0x3fff), 0x3FFF);
+        // Console core 7 wraps onto core 0 rather than the kept one.
+        assert_eq!(map.map(1 << 14), 0x3);
+        // Never the kept core.
+        for console in [1usize, 0x1f00, 0x3fff, 0xffff, 0xc000] {
+            assert_eq!(map.map(console) & map.reserved, 0, "{console:#x}");
+        }
+    }
+
+    #[test]
+    fn spread_puts_pools_on_the_slow_cores_of_a_hybrid_processor_too() {
+        // 8 fast cores with two threads, 8 slow ones (an i9-12900K).
+        let mut sets = cores(0, 8, 1, true);
+        sets.extend(cores(8, 8, 0, false));
+        let map = SpreadMap::of(&sets).unwrap();
+        assert_eq!(map.reserved, 0xC000);
+        assert_eq!(map.slow, 0xFF_0000);
+        assert_eq!(map.map(0x3fff), 0xFF_3FFF);
+        assert_eq!(map.map(1 << 2), 0xC);
+    }
+
+    #[test]
+    fn spread_needs_four_fast_cores() {
+        assert!(SpreadMap::of(&cores(0, 3, 0, true)).is_none());
+        assert!(SpreadMap::of(&[]).is_none());
+        assert!(!sets_of_group0().is_empty());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

@@ -738,3 +738,141 @@ fn page_reuse_off_translates_as_before() {
     crate::emit::TEST_BVH_PAGE_REUSE.set(was);
     assert_ne!(off, on, "the switch changes nothing");
 }
+
+#[test]
+fn a_spliced_trace_lowers_to_one_ray_query_and_validates() {
+    // (#127, `VICTORY_DXR_SPLICE`) The node test with `unorm` clear: the whole traversal as one
+    // hardware ray query against the host's top level, not a node read.
+    let mut words = program(true, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    words[at] = 0xF19C_8F07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}
+
+#[test]
+fn a_spliced_trace_in_the_32_bit_form_validates() {
+    let mut words = program(false, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF198_9F07).expect("the node test");
+    words[at] = 0xF198_8F07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}
+
+#[test]
+fn spliced_traces_of_modes_1_and_2_validate_and_read_the_triangles() {
+    // (#127, hit identity) `dim` 1: hit, distance, object index, instance index; 2: primitive
+    // index, barycentrics, hit. Both read the host's triangles beside its top level.
+    for mode in [1u32, 2] {
+        let mut words = program(true, WHOLE);
+        let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+        words[at] = 0xF19C_8F07 | mode << 3;
+        let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    }
+}
+
+#[test]
+fn a_spliced_walk_with_material_rules_and_its_followers_validate() {
+    // (#127, probes) Mode 3 (the title's material rules, its table's descriptor words in the
+    // pointer operands) then modes 4 and 5 reading what it left: one traversal for all three.
+    let mut words = program(true, WHOLE);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    let test: Vec<u32> = words[at..at + 5].to_vec();
+    words[at] = 0xF19C_8F07 | 3 << 3;
+    let mut after = Vec::new();
+    for mode in [4u32, 5] {
+        let mut t = test.clone();
+        t[0] = 0xF19C_8F07 | mode << 3;
+        after.extend(t);
+    }
+    words.splice(at + 5..at + 5, after);
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    assert!(shader.root_srvs.contains(&super::SLOT_MEMORY), "the material table through title memory");
+}
+
+#[test]
+fn a_spliced_trace_over_a_descriptor_from_a_table_translates() {
+    // (#127, run D30) The title's walks name their top level by a descriptor loaded from a
+    // table, whose words the translation will not read as data: a spliced trace takes the
+    // base from its last two operands instead, so it translates over such a descriptor too.
+    for (wide, test) in [(true, 0xF19C_9F07u32), (false, 0xF198_9F07)] {
+        for mode in [0u32, 3] {
+            if mode == 3 && !wide {
+                continue;
+            }
+            let mut words = program(wide, Descriptor::Table);
+            let at = words.iter().position(|&w| w == test).expect("the node test");
+            words[at] = (test & !0x1000) | mode << 3;
+            let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+            assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+        }
+    }
+}
+
+#[test]
+fn the_near_and_far_walks_and_their_followers_validate() {
+    // (#127, probes) Modes 6 (near walk) and 7 (far walk), each followed by modes 4, 5 and 4 with
+    // glc (the third page: 0x1000 and 0x800 distances, the transparent identity).
+    for walk in [6u32, 7] {
+        let mut words = program(true, Descriptor::Table);
+        let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+        let test: Vec<u32> = words[at..at + 5].to_vec();
+        words[at] = 0xF19C_8F07 | walk << 3;
+        let mut after = Vec::new();
+        for (mode, glc) in [(4u32, 0u32), (5, 0), (4, 1 << 13)] {
+            let mut t = test.clone();
+            t[0] = 0xF19C_8F07 | mode << 3 | glc;
+            after.extend(t);
+        }
+        words.splice(at + 5..at + 5, after);
+        let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+        assert!(shader.root_srvs.contains(&super::SLOT_DXR_TRIS));
+    }
+}
+
+#[test]
+fn the_back_face_walk_validates() {
+    // (#127, probes) Mode 0 with glc: back faces commit, the nearest front face is kept.
+    let mut words = program(true, Descriptor::Table);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    words[at] = 0xF19C_AF07;
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+}
+
+#[test]
+fn a_candidate_stream_validates_across_a_loop() {
+    // (#127) Mode 1 + glc begins a stream at the node test's place; then a loop: mode 2 + glc
+    // (next candidate) into v[13:16], the distances summed into v18, round again while any lane
+    // had one. The query made before the loop is used in its body: the validator checks it.
+    let mut words = program(true, Descriptor::Table);
+    let at = words.iter().position(|&w| w == 0xF19C_9F07).expect("the node test");
+    let test: Vec<u32> = words[at..at + 5].to_vec();
+    words[at] = 0xF19C_AF0F; // mode 1, glc
+    let mut next = test.clone();
+    next[0] = 0xF19C_AF17; // mode 2, glc
+    let mut body = vec![0x7E24_0280]; // v_mov_b32 v18, 0
+    let head = body.len();
+    body.extend(next.clone());
+    // Mode 4 after it: barycentrics, kind, instance index.
+    let mut follower = next;
+    follower[0] = 0xF19C_8F27;
+    body.extend(follower);
+    body.extend([
+        0x0624_2512, // v_add_f32 v18, v18, v18 (keeps it live; the sum's value is not checked)
+        0x7D8A_1A80, // v_cmp_ne_u32 vcc, 0, v13
+    ]);
+    // s_cbranch_vccnz back to the next marker.
+    let back = -((body.len() - head + 1) as i32) as u16;
+    body.push(0xBF87_0000 | u32::from(back));
+    words.splice(at + 5..at + 5, body);
+    let (shader, _) = build_compute_shader(&native(&words)).expect("lowers and validates");
+    assert!(shader.root_srvs.contains(&super::SLOT_DXR_TLAS));
+    for slot in [super::SLOT_DXR_NODES, super::SLOT_DXR_MAP, super::SLOT_DXR_MAP_B] {
+        assert!(shader.root_srvs.contains(&slot), "{slot}");
+    }
+}

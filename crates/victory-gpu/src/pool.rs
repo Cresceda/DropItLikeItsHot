@@ -123,10 +123,34 @@ fn staging_spares() -> Option<usize> {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
+    spares_of(memory, keep, by_headroom())
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_SPARES_BY_HEADROOM`,
+/// off unless set; `-Whip` sets it) Whether the empty blocks kept follow the
+/// card's room below 85 % of its budget (at most half of it) instead of
+/// jumping to [`SPARE_KEPT`], 4 GiB, as soon as the card is below that line.
+/// Staging blocks take the same number unless `VICTORY_STAGING_SPARE_BLOCKS`
+/// says less, and they are the PC's memory.
+fn by_headroom() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SPARES_BY_HEADROOM"))
+}
+
+/// [`spares`], the choice made for it.
+fn spares_of(memory: Option<[u64; 4]>, keep: bool, by_headroom: bool) -> usize {
+    let Some([budget, used, ..]) = memory else {
+        return SPARE;
+    };
+    if !keep {
+        return SPARE;
     }
+    if !by_headroom {
+        return if u128::from(used) * 100 < u128::from(budget) * 85 { SPARE_KEPT } else { SPARE };
+    }
+    let ceiling = u128::from(budget) * 85 / 100;
+    let headroom = ceiling.saturating_sub(u128::from(used));
+    ((headroom / 2 / u128::from(BLOCK)) as usize).clamp(SPARE, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -1469,11 +1493,44 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
 
 fn made_now(texture: &ID3D12Resource) {
     let now = now();
-    let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-    while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-        recent.pop_front();
+    let raw = texture.as_raw() as usize;
+    {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
+            recent.pop_front();
+        }
+        recent.push_back((raw, now));
     }
-    recent.push_back((texture.as_raw() as usize, now));
+    if !crate::descriptor::host::show_new_later() {
+        return;
+    }
+    let (begun, finished) = crate::host::submissions();
+    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
+    let mut unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Those every submission begun before them has left behind are no one's concern any
+    // more (and a raw pointer may come again).
+    unseen.retain(|_, b| *b > finished);
+    unseen.insert(raw, begun);
+}
+
+/// (`VICTORY_SHOW_NEW_LATER`, UranusT via foxhound, from Belobug/VIctory-Belobug-AMD 4cd2d13)
+/// Pooled textures made while submissions begun before them may still run: the submissions
+/// begun when each was made.
+static UNSEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, u64>>> = std::sync::LazyLock::new(Default::default);
+/// The newest of those numbers (nothing to look up once it has finished).
+static NEWEST_BEGUN: AtomicU64 = AtomicU64::new(0);
+
+/// The submissions begun when `texture` was made in a block, if one of those may still be on
+/// the card: lists already sent then must not find it in a slot they read by index
+/// (`crate::descriptor::host::show_new_later`).
+pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
+    let finished = crate::host::submissions().1;
+    if NEWEST_BEGUN.load(Ordering::Relaxed) <= finished {
+        return None;
+    }
+    let raw = texture.as_raw() as usize;
+    let unseen = UNSEEN.lock().unwrap_or_else(|e| e.into_inner());
+    unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
@@ -1624,6 +1681,20 @@ pub(crate) unsafe fn texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_blocks_follow_the_cards_room_when_asked() {
+        const GB: u64 = 1 << 30;
+        let m = |used: u64| Some([16 * GB, used, 0, 0]);
+        // As before: all of SPARE_KEPT below 85 %, SPARE above.
+        assert_eq!(spares_of(m(8 * GB), true, false), SPARE_KEPT);
+        assert_eq!(spares_of(m(14 * GB), true, false), SPARE);
+        // By headroom: half the room under 85 %, in blocks, within the bounds.
+        let near = spares_of(m(13 * GB), true, true);
+        assert!((SPARE..SPARE_KEPT).contains(&near), "{near}");
+        assert_eq!(spares_of(m(14 * GB), true, true), SPARE);
+        assert!(spares_of(m(GB), true, true) <= SPARE_KEPT);
+    }
 
     /// Tests that set the card's figures ([`CARD`]) one at a time.
     pub(super) static CARD_TEST: Mutex<()> = Mutex::new(());

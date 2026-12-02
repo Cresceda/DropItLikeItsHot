@@ -115,6 +115,81 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// (`VICTORY_HOLD_FOR_PIPELINES=1`, after UranusT's `URANUST_HOLD_FOR_PIPELINES`, GPL-3.0; off
+/// by default) At the first frame wait after the gameplay clock started ([`gameplay_ms`]), the
+/// title's thread is held, once, until no host pipeline has been waiting to be made for 1 s, at
+/// most `VICTORY_HOLD_FOR_PIPELINES_S` seconds (180 unless given). The title builds its world's
+/// pipelines while it loads, and UranusT found 200-1,000 still queued when the world appeared:
+/// their draws were dropped (black and broken) for the first 30-60 s. Held, the screen stays on
+/// that first frame, and the world shows with its pipelines made. (Pipelines that are never
+/// made, "0 being made" on the frame-rate line, are another matter.)
+fn hold_at_first_world_frame() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !*ON.get_or_init(|| std::env::var("VICTORY_HOLD_FOR_PIPELINES").is_ok_and(|v| v.trim() == "1"))
+        || gameplay_ms().is_none()
+        || HELD.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let cap = std::env::var("VICTORY_HOLD_FOR_PIPELINES_S").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(180.0);
+    let started = std::time::Instant::now();
+    let first = crate::pipeline::making();
+    tracing::info!(waiting = first, at_most_s = cap, "holding the title at its first world frame until the pipeline queue is empty (VICTORY_HOLD_FOR_PIPELINES)");
+    let mut empty_since: Option<std::time::Instant> = None;
+    loop {
+        let waiting = crate::pipeline::making();
+        if waiting == 0 {
+            if empty_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64() >= 1.0 {
+                break;
+            }
+        } else {
+            empty_since = None;
+        }
+        if started.elapsed().as_secs_f64() >= cap {
+            tracing::warn!(waiting, "VICTORY_HOLD_FOR_PIPELINES: the pipeline queue did not empty in time; the title goes on");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    tracing::info!(
+        held_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+        waiting_at_start = first,
+        "released the title: the world's pipelines are made (VICTORY_HOLD_FOR_PIPELINES)"
+    );
+}
+
+/// (`VICTORY_LOAD_UNPACED=1`, after UranusT's `URANUST_LOAD_UNPACED`, GPL-3.0; off by default)
+/// Until the gameplay clock starts ([`gameplay_ms`]: boot, logos, menus, loading screens) the
+/// title's frame waits end at once, so those frames are not held to its interval. UranusT
+/// booted cleanly with it; its load-time gain was inside the boot-to-boot spread there.
+fn load_unpaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LOAD_UNPACED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// When the first frame of 500 draws or more was presented: the gameplay clock's zero
+/// ([`gameplay_ms`]).
+static GAMEPLAY_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// At a present: the draws run on the host so far ([`gameplay_ms`]).
+pub(crate) fn gameplay_drew(drawn: u64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let before = LAST.swap(drawn, Ordering::Relaxed);
+    if GAMEPLAY_START.get().is_none() && drawn.saturating_sub(before) >= 500 {
+        let _ = GAMEPLAY_START.set(std::time::Instant::now());
+        tracing::info!(frame = current(), "gameplay clock started (the first frame of 500 draws or more)");
+    }
+}
+
+/// (After vesper's `gameplay_elapsed_ms`, monte-alt/vesper a8fd1d4, GPL-3.0) Milliseconds since
+/// the first frame of 500 draws or more, `None` before it: what `VICTORY_INPUT_RECORD` and
+/// `VICTORY_INPUT_PLAY` time the world's inputs by, so a replay follows the scene, not the
+/// frame rate.
+pub fn gameplay_ms() -> Option<u64> {
+    GAMEPLAY_START.get().map(|t| t.elapsed().as_millis() as u64)
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {
@@ -168,6 +243,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // (`VICTORY_HOLD_FOR_PIPELINES=1`) Once, at the first world frame, until its pipelines are made.
+    if origin {
+        hold_at_first_world_frame();
+    }
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -185,7 +264,15 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
+    // (`VICTORY_LOAD_UNPACED=1`) Before the world: no wait, and no tick taken, so pacing goes
+    // on from the clock when the world shows.
+    let unpaced = load_unpaced() && gameplay_ms().is_none();
+    if unpaced {
+        wait = Duration::ZERO;
+    }
+    let hr = if unpaced {
+        S_OK
+    } else if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
     } else {
@@ -209,6 +296,9 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        // Frame generation's latency markers: the simulation begins.
+        #[cfg(windows)]
+        crate::streamline::title_frame_begins(crate::queue::presents_so_far());
         // (#75) The frame log's frame ends here, as its doc says (it was
         // never called: `VICTORY_FRAME_LOG=1` printed nothing).
         #[cfg(windows)]

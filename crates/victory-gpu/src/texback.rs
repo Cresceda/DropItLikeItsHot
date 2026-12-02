@@ -127,6 +127,10 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// The buffer's size (its pool's key), and whether [`land`] read it: the list that wrote it
+    /// has run, so it can go back to the pool when the list is reset.
+    size: u64,
+    landed: AtomicBool,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -137,6 +141,64 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+}
+
+/// (`VICTORY_TEXBACK_POOL=1`; after the Kryogenik CPU investigation of 2026-12-01, written from
+/// its description: there destroying these buffers when a list was reset cost 16.5 ms a frame
+/// summed over the resetting threads, 65,863 of 65,954 requests were then served from the pool,
+/// and outdoor frames at 7,500-7,999 draws went from 68.9 to 62.4 ms median) A landed buffer goes
+/// back to a pool when its list is reset, and a later read-back of the same size takes it instead
+/// of making one: exact sizes only (footprints and the copy-destination state stay as made), at
+/// most [`POOL_BYTES`] idle, counted in 64 KiB units.
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXBACK_POOL"))
+}
+
+const POOL_BYTES: u64 = 16 << 20;
+
+fn charge(size: u64) -> u64 {
+    size.div_ceil(64 << 10) * (64 << 10)
+}
+
+/// Idle buffers by size, and the bytes they are charged.
+static IDLE: Mutex<(Vec<(u64, ID3D12Resource)>, u64)> = Mutex::new((Vec::new(), 0));
+/// Since the start: taken from the pool, made new, given back, turned away (the pool full).
+static POOL_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn take_idle(size: u64) -> Option<ID3D12Resource> {
+    if !pool_on() {
+        return None;
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = idle.0.iter().position(|(s, _)| *s == size);
+    let found = at.map(|k| idle.0.swap_remove(k).1);
+    if found.is_some() {
+        idle.1 -= charge(size);
+    }
+    let k = if found.is_some() { 0 } else { 1 };
+    POOL_COUNTS[k].fetch_add(1, Ordering::Relaxed);
+    if (POOL_COUNTS[0].load(Ordering::Relaxed) + POOL_COUNTS[1].load(Ordering::Relaxed)).is_multiple_of(4096) {
+        let c = POOL_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        tracing::info!("texture read-back pool since the start: {} taken from it, {} made new, {} given back, {} turned away (full); {} idle, {} KiB (VICTORY_TEXBACK_POOL=1)", c[0], c[1], c[2], c[3], idle.0.len(), idle.1 >> 10);
+    }
+    found
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if !pool_on() || !self.landed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.1 + charge(self.size) > POOL_BYTES {
+            POOL_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        idle.1 += charge(self.size);
+        idle.0.push((self.size, self.buffer.clone()));
+        POOL_COUNTS[2].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -177,7 +239,10 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = match take_idle(total) {
+        Some(b) => b,
+        None => host.read_back_buffer(total)?,
+    };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +259,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, landed: AtomicBool::new(false), footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
 /// Whether texture read-backs are written into title memory by a thread of
@@ -252,6 +317,8 @@ pub(crate) fn land(back: &Back) {
         back.buffer.Unmap(0, None);
         data
     };
+    // (The list that wrote it has run and its texels are out: the buffer may be used again.)
+    back.landed.store(true, Ordering::Release);
     let landing = Landing {
         footprints: back.footprints.clone(),
         rows: back.rows.clone(),

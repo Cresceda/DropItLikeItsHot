@@ -684,7 +684,7 @@ pub(crate) fn save_due() {
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let (Some(_), Some(_)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
@@ -692,6 +692,53 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    if !now && async_save() {
+        if SAVING_NOW.swap(true, Ordering::AcqRel) {
+            ASYNC_SAVES[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let work = || {
+            /// The flag is let go however the save ends.
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    SAVING_NOW.store(false, Ordering::Release);
+                }
+            }
+            let _done = Done;
+            write_now();
+        };
+        if std::thread::Builder::new().name("victory-library-save".into()).spawn(work).is_ok() {
+            ASYNC_SAVES[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        SAVING_NOW.store(false, Ordering::Release);
+    }
+    write_now();
+}
+
+/// (Ported from Kryogenik 7c, after Whiplash NVIDIA; `VICTORY_ASYNC_PSO_SAVE`,
+/// off unless set; `-Whip` sets it) Whether a save that is not forced runs
+/// on a thread of its own instead of the pipeline worker that asked for it:
+/// the serialisation holds the library's store lock for as long as it
+/// writes (a second and more for a 1 GB library), and the worker's other
+/// pipelines wait behind it.
+fn async_save() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASYNC_PSO_SAVE"))
+}
+
+/// Saves [`async_save`] sent to a thread of their own, and those left out
+/// because one was still writing.
+pub(crate) static ASYNC_SAVES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`save`]'s writing, at once.
+fn write_now() {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // One writer at a time: the thread of [`async_save`], a worker's, the
+    // exit's; they share the staging file.
+    let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;

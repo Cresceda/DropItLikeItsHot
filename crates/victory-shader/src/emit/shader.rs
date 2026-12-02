@@ -115,12 +115,58 @@ pub const USER_NAN_SLOT: u32 = 0x107;
 /// built (the structure builder is off). A node test then answers as for a
 /// structure with nothing in it.
 pub const USER_BVH_EMPTY: u32 = 0x108;
+/// (`VICTORY_WIDE_SPLIT`, [`super::wide_split`]) `RootType::Other` code of a user-data
+/// dword the host sets: 0, or the groups along X the title asked of a dispatch the host
+/// runs as rows of [`WIDE_ROW`] groups (D3D12 runs at most 65,535 a dimension; the
+/// console's counts are 32 bits). The program then takes `x + y * WIDE_ROW` for its group
+/// along X and 0 along Y, and a group from there on past the count leaves at once. Asked
+/// for by every compute program that reads its group along X.
+pub const USER_WIDE_GROUPS_X: u32 = 0x109;
+/// The groups along X of a row of a wide dispatch ([`USER_WIDE_GROUPS_X`]).
+pub const WIDE_ROW: u32 = 65_535;
 /// (Fox T, `VICTORY_NAN_METER=1`) The root UAV `u<SLOT_NAN>` in
 /// [`ROOT_CBV_SPACE`]: per program ([`USER_NAN_SLOT`]) four dwords: NaNs and
 /// infinities stored through typed views (images, typed buffers), NaNs and
 /// infinities exported to float colour targets. Counted where they are made,
 /// before any guard.
 pub const SLOT_NAN: u8 = 250;
+/// (#127, `VICTORY_DXR_SPLICE=1`) The root SRV `t<SLOT_DXR_TLAS>` in [`ROOT_CBV_SPACE`]: the
+/// host's top-level acceleration structure (a `RaytracingAccelerationStructure`) mirroring the
+/// title's, which a spliced traversal ([`crate::native::dxr_splice`]) traces with one hardware
+/// ray query. Address 0 when the host has none: every ray misses.
+pub const SLOT_DXR_TLAS: u8 = 249;
+/// (#127, hit identity) The root SRV `t<SLOT_DXR_TRIS>` in [`ROOT_CBV_SPACE`]: per triangle of the
+/// host's bottom levels, 8 bytes (the title's triangle node's dword at byte 48, the triangle's
+/// primitive index), a bottom level's from the first its instances name as their id. A spliced
+/// trace in mode 1 or 2 reads its hit triangle's there.
+pub const SLOT_DXR_TRIS: u8 = 248;
+/// (#127) The root SRV `t<SLOT_DXR_TLAS_B>` in [`ROOT_CBV_SPACE`]: the host's top level of the
+/// frame's second big title top level ([`SLOT_DXR_TLAS`] the first's). A spliced trace picks
+/// one by its own descriptor's base ([`USER_DXR_BASES`]).
+pub const SLOT_DXR_TLAS_B: u8 = 247;
+/// (#127, candidate stream) The root SRV `t<SLOT_DXR_NODES>` in [`ROOT_CBV_SPACE`]: per triangle
+/// of [`SLOT_DXR_TRIS`] (same places), the title's node pointer of it, as its walk names a hit
+/// triangle (`VICTORY_DXR_STREAM`; zeros without).
+pub const SLOT_DXR_NODES: u8 = 246;
+/// (#127, candidate stream) The root SRV `t<SLOT_DXR_MAP>` in [`ROOT_CBV_SPACE`]: per instance
+/// index of the frame's first big title top level ([`SLOT_DXR_TLAS`]'s), its leaf's node pointer
+/// in the title's top level, as its walk names an instance.
+pub const SLOT_DXR_MAP: u8 = 245;
+/// (#127, candidate stream) As [`SLOT_DXR_MAP`], for the second ([`SLOT_DXR_TLAS_B`]'s).
+pub const SLOT_DXR_MAP_B: u8 = 244;
+/// (#127) The root SRV `t<SLOT_DXR_TLAS_C>` in [`ROOT_CBV_SPACE`]: the host's top level of the
+/// frame's third biggest title top level (the near field, run D52), picked as [`SLOT_DXR_TLAS_B`].
+pub const SLOT_DXR_TLAS_C: u8 = 243;
+/// Instances a map of [`SLOT_DXR_MAP`] holds: a spliced trace reads no further.
+pub const DXR_MAP_INSTANCES: u32 = 1 << 14;
+/// (#127) User data of seven dwords: the title addresses (low, high) of the frame's two big top
+/// levels the host has its own of ([`SLOT_DXR_TLAS`]'s, then [`SLOT_DXR_TLAS_B`]'s), 1 if the host
+/// has a top level bound at all (else no spliced trace traces), then the third's
+/// ([`SLOT_DXR_TLAS_C`]'s) address (low, high).
+pub const USER_DXR_BASES: u32 = 0x10A;
+/// (#127) Triangles the host's triangle buffer ([`SLOT_DXR_TRIS`]) holds, 8 bytes each: a spliced
+/// trace reads no further (a root view bounds nothing).
+pub const DXR_TRIS: u32 = 8 << 20;
 /// Programs the [`SLOT_NAN`] buffer has room for.
 pub const NAN_SLOTS: u32 = 1 << 14;
 /// (Fox T, `VICTORY_NAN_ORIGIN`) After the programs' counts, per program named
@@ -147,6 +193,8 @@ pub(crate) mod flags {
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
+    /// Ray queries (`SFI0` raytracing tier 1.1).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
 }
 
@@ -421,8 +469,14 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, 11, 0);
-        self.flags |= flags::RAW_BUFFERS;
+        // (#127) Ours, the host's top level: an acceleration structure (kind 16), not a raw buffer.
+        let h = if slot == SLOT_DXR_TLAS || slot == SLOT_DXR_TLAS_B {
+            self.flags |= flags::RAYTRACING_1_1;
+            self.annotate(block, h, 16, 0)
+        } else {
+            self.flags |= flags::RAW_BUFFERS;
+            self.annotate(block, h, 11, 0)
+        };
         self.root_srvs.push((slot, h));
         h
     }
@@ -685,6 +739,17 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // (#127) The host's top level: an acceleration structure (kind 16, its
+                    // extended properties as DXC writes them: element type 4).
+                    let tlas = slot == SLOT_DXR_TLAS || slot == SLOT_DXR_TLAS_B;
+                    let (u, kind, extra) = if tlas {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let props = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(props)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -692,16 +757,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, kind)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: kind,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -949,6 +1014,9 @@ impl Shader {
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
+        }
+        if self.flags & flags::RAYTRACING_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::SAMPLER_HEAP != 0 {
             features |= 0x400_0000;

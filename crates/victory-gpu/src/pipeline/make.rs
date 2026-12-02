@@ -702,18 +702,31 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
+/// 64), else as many as the PC can take ([`worker_count_for`]). They run below
+/// the title's own threads, and a cold cache queues hundreds at once.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
+    worker_count_for(asked, processors, None)
 }
 
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
-    match asked {
-        Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
-        None => (processors * 2 / 3).clamp(2, 16),
+/// RAM kept for the title while pipelines are made, and what one worker's
+/// driver compile may take beside it.
+const RAM_RESERVE: u64 = 6 << 30;
+const RAM_PER_WORKER: u64 = 400 << 20;
+
+/// `asked`, else one worker per logical processor (the compiles come while the
+/// title loads, when its own threads leave most of them idle) and no more than
+/// the free RAM (`free`, bytes) holds beside [`RAM_RESERVE`] at
+/// [`RAM_PER_WORKER`] each; 2 to 32. Without the free RAM: two thirds of the
+/// processors. On the development PC (16 threads, ~20 GB free) 16: a cold queue
+/// of ~1,300 was empty 155 s into a run, against 5-6 minutes with the 8 the old
+/// rule gave every PC of 32 GB or less (runs S1, S3, 2026-12-01).
+fn worker_count_for(asked: Option<usize>, processors: usize, free: Option<u64>) -> usize {
+    if let Some(n) = asked {
+        return n.clamp(1, 64);
     }
+    let by_ram = free.map_or(processors * 2 / 3, |f| usize::try_from(f.saturating_sub(RAM_RESERVE) / RAM_PER_WORKER).unwrap_or(usize::MAX));
+    let by_cpu = if free.is_some() { processors } else { processors * 2 / 3 };
+    by_cpu.min(by_ram).clamp(2, 32)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -726,9 +739,9 @@ fn workers() -> bool {
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+            crate::host::available_physical_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        tracing::info!(workers, free_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
         for i in 0..workers + screens {
@@ -955,13 +968,20 @@ mod tests {
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
         assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
+        assert_eq!(worker_count(None, 64), 32);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        const GB: u64 = 1 << 30;
+        // One per thread while free RAM allows (the development PC: 16 threads, ~20 GB free).
+        assert_eq!(worker_count_for(None, 16, Some(20 * GB)), 16);
+        assert_eq!(worker_count_for(None, 8, Some(30 * GB)), 8);
+        // Free RAM short: (8 - 6) GB at 400 MB each.
+        assert_eq!(worker_count_for(None, 16, Some(8 * GB)), 5);
+        // Nearly none free: still 2.
+        assert_eq!(worker_count_for(None, 16, Some(5 * GB)), 2);
+        // Many threads, much RAM: at most 32.
+        assert_eq!(worker_count_for(None, 64, Some(128 * GB)), 32);
+        assert_eq!(worker_count_for(Some(12), 8, Some(8 * GB)), 12);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

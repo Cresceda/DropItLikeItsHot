@@ -6,6 +6,10 @@ param(
     [int]$CardWindowsMB = 512,
     [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
     [switch]$NoThin,
+    # (Kryogenik 7c, after Whiplash NVIDIA) The stutter set, on by default: idle sweep wrap, out-of-memory
+    # texture retry, async pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal
+    # priority, a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
+    [switch]$NoWhip,
     [switch]$NoWcBar,
     [switch]$NoTiled,
     [switch]$Tiled,
@@ -29,8 +33,10 @@ param(
     [string]$DxrReplace = '',
     # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
     [switch]$BackAll,
-    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place.
+    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place (the default now).
     [switch]$NoPort,
+    # The title's 32-bit graphics heap in place in the PC's memory (renderer port #1), as before.
+    [switch]$Port,
     # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
     [switch]$UavRetry,
     # (#135) Frame-time diagnostics into the log: the per-frame log (VICTORY_FRAME_LOG) and the per-second lines
@@ -55,7 +61,11 @@ param(
     # scratch, pool pages discarded from 8 GB free RAM on, no windows on the card (unless -CardWindowsMB is
     # given) and texture blocks packed. Not -ListIdle (#138).
     [switch]$LowRam,
+    # Shaders are translated before the start whenever this build, the game folder or the switches changed since
+    # the last translation (a stamp in %LOCALAPPDATA%\dilih), and the pipelines earlier runs asked for are
+    # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
     [switch]$Prewarm,
+    [switch]$NoPrewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
     # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
@@ -63,6 +73,25 @@ param(
     [switch]$PrintEnv
 )
 $ErrorActionPreference = 'Stop'
+
+# Card copies and windows sized by the card's memory unless given: the 1024 / 512 MB above are for 8 GB cards.
+# With 12 GB or more, 4096 / 4096: RTX 5080 16 GB, Series X (4K output), prison cell, port off: 1024 / 512 MB
+# 14-16 fps (the card waiting on title memory read over the bus), 4096 / 4096 MB 34-37 fps (27-29 ms a frame).
+$cardMB = 0
+try {
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $bytes = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+            if ($bytes -and [int64]($bytes / 1MB) -gt $cardMB) { $cardMB = [int64]($bytes / 1MB) }
+        }
+} catch { $cardMB = 0 }
+if ($cardMB -ge 12000) {
+    if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
+}
+# Cards under 12 GB (8 GB measured, VIctory-NVIDIA and an 8 GB RTX 4070 Mobile report): windows of title memory
+# off the card leave ~1 GB to textures (distant buildings no longer black, +3-4 fps in the city there).
+elseif ($cardMB -gt 0 -and -not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 0 }
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
@@ -133,7 +162,22 @@ $set = [ordered]@{
     VICTORY_SHOW_AFTER           = '1'
     VICTORY_JOIN_PARTS           = '8'
     VICTORY_UPLOAD_AHEAD         = '1'
+    # 64 KiB, as before: 4 (tried with the graphics heap in place) let shading read stale small buffers - black
+    # shade outdoors and a black patch on the cell wall in 3 of 7 runs - and with renderer port #1 off it is not
+    # needed for speed (64 KiB, port off: 36.6-37.6 fps, no patch in 5 of 5 runs).
     VICTORY_CARD_BUFFERS_MIN_KB  = '64'
+    # (VICTORY_CARD_BIG_ROOM is set on cards under 12 GB only, below. VICTORY_SEND_WARM_MB stays off: with both on
+    # an RTX 5080 ran the open world at 23.0-25.7 fps against 26.1-28.0 with both off, runs W1 and W2.)
+    # Windows of title memory cut on a 1 MiB grid instead of 4 MiB, longer tails taking over shorter ones, and
+    # windows wholly inside a live one let go: RTX 5080, Series X native 1440p, cell: windows 3,548 -> 2,906 MB,
+    # card memory in use 12,050 -> 11,427 MB, 35.3-36.7 fps (32.1-35.9 with 4 MiB).
+    VICTORY_WINDOW_KB            = '1024'
+    VICTORY_WINDOW_TAILS         = '1'
+    VICTORY_WINDOW_COVERED       = '1'
+    # Variable rate shading off by default (owner's call, 2026-11-30: it made no fps difference in the open world,
+    # 16-20 fps either way, and softens the picture). VRS=auto in Further switches turns it on by need: full rate
+    # while the CPU is the limit, coarser on the HDR lighting and forward passes only while the card is.
+    VICTORY_VRS                  = '0'
     VICTORY_POOL_DISCARD         = '1'
     VICTORY_FILL_TITLE           = '1'
     VICTORY_PARTIAL_DELTA        = '1'
@@ -159,7 +203,11 @@ $set = [ordered]@{
     VICTORY_SAMPLERS_MADE        = '1'   # 0 loads them from the saved library (faster starts) but colour grading comes out posterized: dark, banded light
     VICTORY_TABLE_NAMED_ONLY     = '1'
     VICTORY_QUEUE_MARKS          = '1'
-    VICTORY_PORT_CONSTANTS       = '1'
+    # Renderer port #1 off: the title's 32-bit graphics heap (its ring of constants, 174 MB) gets a copy in the
+    # card's memory instead of being read in place from the PC's memory over the bus. RTX 5080, Series S, prison
+    # cell: in place, runs came out at 22-24 or 10.5-12 fps by chance (every pass 2-4x slower in the slow ones);
+    # a copy, 3 of 3 runs at 31.9-34.1 fps (29-31 ms a frame), characters posed. -Port puts it back in place.
+    VICTORY_PORT_CONSTANTS       = '0'
     VICTORY_EARLY_DEPTH          = '1'
 
     # Merged build (scarlett 80 ms changes on this fork) + 7800X3D / RTX 4080 open-world tuning
@@ -194,8 +242,24 @@ if ($ParkUnmapped) {
 if ($NarrowWrites) {
     $set.VICTORY_NARROW_WRITES = '1'
 }
+# Windows of title memory in the card's memory the CPU maps (Resizable BAR) have no CPU's side in the PC's
+# memory: with 12 GB or more of card memory, up to 4096 MB of them (1024 for smaller cards). RTX 5080, Series X,
+# native 1440p: 36.6-37.9 fps as before, 2.3 GB more RAM free while playing (5.8 against 3.4 GB), peak commit
+# 27.2 against 29.6 GB.
+if ($cardMB -ge 12000) { $set.VICTORY_WINDOWS_BAR_MB = '4096' }
+# The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on Series S
+# (VIctory-NVIDIA docs/windows-memory.md): on cards under 12 GB 768 MB, the rest to textures.
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.VICTORY_CARD_ROOM_FOR_TARGETS_MB = '768' }
+# With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or less) before the
+# upscaler's 24 MB network is made, which then runs from PC memory (UranusT: 31-41 ms a pass on an RTX 3060 against
+# 0.2-0.9). 256 MB past the cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.VICTORY_CARD_BIG_ROOM = '256' }
 if ($Dxr) {
     $set.VICTORY_DXR = '1'
+    # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
+    # logged at info by these modules; VICTORY_LOG=error left them all out of the report.
+    $dxrLog = 'victory_gpu::dxr=info,victory_gpu::dxr_build=info,victory_gpu::pipeline=info,victory_gpu::host=info'
+    $set.VICTORY_LOG = if ($set.Contains('VICTORY_LOG') -and $set.VICTORY_LOG) { "$($set.VICTORY_LOG),$dxrLog" } else { $dxrLog }
 }
 if ($DxrReplace) {
     $set.VICTORY_DXR_REPLACE = $DxrReplace
@@ -203,6 +267,9 @@ if ($DxrReplace) {
 if ($BackAll) {
     $set.Remove('VICTORY_GPU_BACK_MAX_KB')
     $set.VICTORY_WC_NO_BACK = '0'
+}
+if ($Port -and -not $NoPort) {
+    $set.VICTORY_PORT_CONSTANTS = '1'
 }
 if ($NoPort) {
     $set.VICTORY_PORT_CONSTANTS = '0'
@@ -242,7 +309,19 @@ if ($LowRam) {
         VICTORY_HEAP_PACK             = '1'
     }
     foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
-    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
+    # (Windows on the card stay when the card's memory sized them: 12 GB or more, see above.)
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB') -and $cardMB -lt 12000) { $set.VICTORY_CARD_WINDOWS_MB = '0' }
+}
+if (-not $NoWhip) {
+    # Kryogenik's same-session A/B: frame-time jumps over 30 ms 38 -> 19 a minute, long frames 63 -> 24.
+    $set.VICTORY_SWEEP_WRAP = '1'
+    $set.VICTORY_TEXTURE_RETRY = '1'
+    $set.VICTORY_ASYNC_PSO_SAVE = '1'
+    $set.VICTORY_TABLED_REREAD = '1'
+    $set.VICTORY_SPARES_BY_HEADROOM = '1'
+    $set.VICTORY_HELPER_PRIORITY = '0'
+    $set.VICTORY_TEXTURE_STAGE_MS = '16'
+    $set.VICTORY_STAGING_SPARE_BLOCKS = '8'
 }
 if ($NoThin) {
     $set.Remove('VICTORY_THIN')
@@ -259,6 +338,7 @@ if ($ProbeRays -and -not $RayTracing) {
 } elseif (-not $RayTracing) {
     $set.VICTORY_AMBIENT = '0.8'
     $set.VICTORY_AMBIENT_AIR = '0.6'       # trimmed from 1.5 to reduce washed-out haze and deepen blacks
+    $set.VICTORY_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors (HotScarlett v0.2.0)
     $set.VICTORY_AMBIENT_SHADE = '0.5,0.4' # contact-shadow crease contrast
     $set.VICTORY_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
     $set.VICTORY_AMBIENT_SPECULAR = '1'    # reflections stand-in (from trustno1-coder/VIctory-NVIDIA)
@@ -274,10 +354,59 @@ if ($PrintEnv) {
 
 foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 
-if ($Prewarm) {
-    Write-Host "Prewarming shaders and pipelines..." -ForegroundColor Cyan
-    & $exe shaders $gameDir
-    & $exe warm
+if (-not $NoPrewarm) {
+    # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
+    $notOfShaders = 'VICTORY_GAME_DIR', 'VICTORY_LOG', 'VICTORY_FRAME_INTERVAL_MS', 'VICTORY_AUTO_A', 'VICTORY_DLSS',
+        'VICTORY_DLSS_MODE', 'VICTORY_DLSS_PRESET', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_FRAMES', 'VICTORY_FSR_FRAMEGEN',
+        'VICTORY_STREAMLINE_DIR', 'VICTORY_AMBIENT', 'VICTORY_AMBIENT_AIR', 'VICTORY_AMBIENT_ALPHA', 'VICTORY_VRS', 'VICTORY_AMBIENT_SHADE', 'VICTORY_AMBIENT_FLOOR',
+        'VICTORY_AMBIENT_SPECULAR', 'VICTORY_LEVELS_ON_DEMAND', 'VICTORY_DATA_DIR'
+    $layer = Get-Item -LiteralPath $exe
+    $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
+    $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
+    $stampDir = Join-Path $env:LOCALAPPDATA 'dilih'
+    $stampFile = Join-Path $stampDir 'prepared-script.txt'
+    $before = if (Test-Path -LiteralPath $stampFile) { Get-Content -LiteralPath $stampFile -Raw } else { '' }
+    if ($Prewarm -or $before.Trim() -ne $stamp) {
+        Write-Host "Translating the title's shaders (this build or its switches changed: a few minutes, once)..." -ForegroundColor Cyan
+        # The last pass's count (the title 1.0.2.1 has 25,758) for the progress bar.
+        $totalFile = Join-Path $stampDir 'shader-total.txt'
+        $total = 25758
+        if (Test-Path -LiteralPath $totalFile) { [int]::TryParse((Get-Content -LiteralPath $totalFile -Raw).Trim(), [ref]$total) | Out-Null }
+        $began = Get-Date
+        $last = 0
+        & $exe shaders $gameDir 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($line -match '^(\d+) shaders in the cache') {
+                $last = [int]$Matches[1]
+                $pct = [Math]::Min(100, [int](100 * $last / [Math]::Max(1, $total)))
+                Write-Progress -Id 1 -Activity "Translating the title's shaders" -Status ("{0:N0} of about {1:N0}" -f $last, $total) -PercentComplete $pct
+            }
+        }
+        $shadersExit = $LASTEXITCODE
+        Write-Progress -Id 1 -Activity "Translating the title's shaders" -Completed
+        Write-Host ("{0:N0} shaders in the cache, {1:N0} s" -f $last, ((Get-Date) - $began).TotalSeconds)
+        if ($shadersExit -eq 0) {
+            New-Item -ItemType Directory -Force -Path $stampDir | Out-Null
+            Set-Content -LiteralPath $stampFile -Value $stamp -Encoding utf8
+            if ($last -gt 0) { Set-Content -LiteralPath $totalFile -Value $last -Encoding utf8 }
+        } else {
+            Write-Host "Shader translation exited with $LASTEXITCODE; the game translates the rest while it plays." -ForegroundColor Yellow
+        }
+    }
+    Write-Host "Compiling the pipelines earlier runs asked for (seconds; longer after a driver or build update)..." -ForegroundColor Cyan
+    $began = Get-Date
+    & $exe warm 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^(\d+) of (\d+), ') {
+            $done = [int]$Matches[1]; $all = [int]$Matches[2]
+            $spent = ((Get-Date) - $began).TotalSeconds
+            $left = if ($done -gt 0) { $spent * ($all - $done) / $done } else { 0 }
+            Write-Progress -Id 2 -Activity 'Compiling pipelines' -Status ("{0:N0} of {1:N0}" -f $done, $all) -PercentComplete ([Math]::Min(100, [int](100 * $done / [Math]::Max(1, $all)))) -SecondsRemaining ([int]$left)
+        } elseif ($line -match 'pipelines known|made in') {
+            Write-Host $line
+        }
+    }
+    Write-Progress -Id 2 -Activity 'Compiling pipelines' -Completed
 }
 
 $runsDir = Join-Path $root 'runs'

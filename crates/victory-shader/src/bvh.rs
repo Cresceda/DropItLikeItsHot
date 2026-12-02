@@ -297,6 +297,14 @@ pub struct TriangleList {
     /// index in the node), which is what a program's walk knows a hit by,
     /// and its id byte from the node's dword at byte 60.
     pub ids: Vec<(u32, u8)>,
+    /// (#127, hit identity) For each triangle, its node's dword at byte 48: the title's
+    /// programs add it, shifted down 8, to the instance node's dword at byte 52 (low 24 bits)
+    /// for the hit object's index.
+    pub objects: Vec<u32>,
+    /// (#127, hit identity) For each triangle, its primitive index as the title's programs read
+    /// it: the node's dword at byte 52 for the first triangle of a node, 56 for the second, 52
+    /// for others.
+    pub prims: Vec<u32>,
     /// Pointers not followed: instances, procedural primitives, and nodes
     /// `read` did not give.
     pub skipped: usize,
@@ -350,6 +358,8 @@ pub fn triangle_list(
         } else {
             out.vertices.push(triangle_vertices(&words, k));
             out.ids.push((pointer, (words[15] >> (8 * k)) as u8));
+            out.objects.push(words[12]);
+            out.prims.push(words[if k == 1 { 14 } else { 13 }]);
         }
     }
     out
@@ -975,6 +985,10 @@ pub(crate) mod tests {
         place(&mut w, 3, triangles(&[[0.0; 3]; 3], 9));
         let list = triangle_list(structure, at(0, 5), 100, reader(structure, &w));
         assert_eq!(list.ids, [(at(2, 0), 9)]);
+        // (Hit identity) The triangle's node's dword at byte 48, beside its id.
+        let node = triangles(&[[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 1.0, 1.0]], 9);
+        assert_eq!(list.objects, [node[12]]);
+        assert_eq!(list.prims, [node[13]]);
         assert_eq!((list.skipped, list.truncated), (2, false));
         let cut = triangle_list(structure, at(0, 5), 1, reader(structure, &w));
         assert_eq!((cut.vertices.len(), cut.truncated), (0, true));

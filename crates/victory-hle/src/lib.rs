@@ -29,6 +29,12 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+/// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`; ported from foxhound).
+#[cfg(windows)]
+pub use victory_gpu::streamline;
+/// (#127) Bottom levels built on the card at the title's builder call (`VICTORY_DXR_DECODE`).
+#[cfg(windows)]
+pub use victory_gpu::dxr_decode;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

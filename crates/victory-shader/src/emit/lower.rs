@@ -183,8 +183,26 @@ pub fn counted_halves() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_COUNT32").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_WIDE_SPLIT` (on unless `0`): every compute program that reads its group along X
+/// asks for [`super::shader::USER_WIDE_GROUPS_X`], with which the host runs a dispatch of
+/// more than 65,535 groups along X (the most D3D12 runs in a dimension; the console's
+/// counts are 32 bits) as rows of 65,535: the title's tile lists ask for 67,440 at
+/// 2560x1440, and their last tiles, the lowest of the picture, were not drawn. Off: no
+/// program asks for it, and such dispatches are cut to 65,535 as before. A translation
+/// switch: the shader cache keys every `VICTORY_*` name of this crate.
+pub fn wide_split() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_SPLIT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_SPLIT").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
+    /// A test's choice for [`wide_split`], for its thread only.
+    pub(super) static TEST_WIDE_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`counted_halves`], for its thread only.
     pub(super) static TEST_COUNTED_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// (Coder W) Tests' choices for [`fault_note_once`] and [`base_reuse`].
@@ -507,6 +525,9 @@ struct Lower<'a> {
     /// cannot leave at entry; this says which threads the console launched, and memory,
     /// EXEC's ballots and the wave's reductions leave the others out.
     partial_active: Option<V>,
+    /// A compute program's groups along X and Y as the title numbers them, made in the
+    /// entry block from the host's ([`super::shader::USER_WIDE_GROUPS_X`]).
+    wide_ids: Option<(V, V)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -537,6 +558,20 @@ struct Lower<'a> {
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
+    /// (#127) What a spliced trace in mode 3 left for the markers after it (modes 4 and 5):
+    /// primitive index, barycentrics, hit kind; nearest "bit 9" distance, its material, nearest
+    /// transparent distance, 0.
+    spliced_more: Option<[V; 12]>,
+    /// (#127) A candidate stream's ray query (mode 1 with glc began it), for the stream's next
+    /// markers (mode 2 with glc) in the loop after it.
+    spliced_query: Option<V>,
+    /// (#127) Whether that stream's trace took the frame's second big top level (its map then
+    /// names its instances' leaves).
+    spliced_second: Option<V>,
+    /// (#127) The title top level's descriptor base a spliced trace was over (set by the node
+    /// test, taken by [`Self::spliced_start`]), and the block its traces left from.
+    spliced_base: Option<(V, V)>,
+    spliced_from: Option<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// The paired form ([`with_paired_lanes`]): what the lowering keeps per lane for the other
@@ -1093,6 +1128,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -1105,7 +1148,13 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1730,6 +1779,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             partial_active: None,
+            wide_ids: None,
             wave_base: None,
             flat: None,
             sums64: HashMap::new(),
@@ -1762,6 +1812,11 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
+            spliced_more: None,
+            spliced_query: None,
+            spliced_second: None,
+            spliced_base: None,
+            spliced_from: None,
             abort: None,
             twin: paired.then(Box::default),
             upper: false,
@@ -2466,13 +2521,15 @@ impl<'a> Lower<'a> {
         // (Fox T) The paired form (one host thread runs two console lanes) has no
         // per-lane form of the partial group: such a program is lowered as before.
         let counted = counted && (self.twin.is_none() || !self.x.native.wave64 || host_max_wave() >= 64);
+        // Before anything else too (the counted lanes below number their groups so).
+        self.wide_groups();
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
             let original = self.s.entry;
             let width = self.s.threads.expect("compute thread count")[0];
             let limit = self.host_word(RootType::Other(super::shader::USER_DISPATCH_THREADS_X), 0, width);
-            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+            let Val::I32(group) = self.group_id(0) else {
                 unreachable!()
             };
             let Val::I32(thread) = self.thread_id(0) else {
@@ -2759,7 +2816,7 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => return self.group_id(c),
             // Bits 0-5 the group's console waves, 6-11 this wave's index
             // among them (as Mesa reads `tg_size`).
             Input::GroupInfo => {
@@ -2841,6 +2898,49 @@ impl<'a> Lower<'a> {
     }
 
     /// A component of a compute thread or group id, read in the entry block.
+    /// The program's group along `c` as the title numbers it ([`Self::wide_groups`]).
+    fn group_id(&mut self, c: u8) -> Val {
+        match (self.wide_ids, c) {
+            (Some((x, _)), 0) => Val::I32(x),
+            (Some((_, y)), 1) => Val::I32(y),
+            _ => self.compute_id("groupId.i32", 94, c),
+        }
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, [`wide_split`]) A compute program that reads its group along X
+    /// may be dispatched as rows of [`super::shader::WIDE_ROW`] groups standing for one row
+    /// of the title's: when the host's word ([`super::shader::USER_WIDE_GROUPS_X`]) is not 0
+    /// it is the title's count along X, the group along X is `x + y * WIDE_ROW` and along Y
+    /// 0, and the groups at or past the count (the last row's tail) leave at once, all of a
+    /// group's threads together (no barrier is left waiting). Made in the entry block,
+    /// before anything else; the program's entry moves past the test.
+    fn wide_groups(&mut self) {
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return;
+        };
+        if !wide_split() || cs.system_sgprs().0[0].is_none() {
+            return;
+        }
+        let original = self.s.entry;
+        let count = self.host_word(RootType::Other(super::shader::USER_WIDE_GROUPS_X), 0, 0);
+        let (Val::I32(x), Val::I32(y)) = (self.compute_id("groupId.i32", 94, 0), self.compute_id("groupId.i32", 94, 1)) else {
+            unreachable!()
+        };
+        let (zero, row) = (self.s.m.i32(0), self.s.m.i32(super::shader::WIDE_ROW));
+        let rows = self.s.m.bin(original, Bin::Mul, y, row);
+        let flat = self.s.m.bin(original, Bin::Add, x, rows);
+        let wide = self.s.m.cmp(original, pred::NE, count, zero);
+        let past = self.s.m.cmp(original, pred::IUGE, flat, count);
+        let leaves = self.s.m.bin(original, Bin::And, wide, past);
+        let x = self.s.m.select(original, wide, flat, x);
+        let y = self.s.m.select(original, wide, zero, y);
+        let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(original, Term::CondBr(leaves, done, body));
+        self.s.m.terminate(done, Term::Ret);
+        self.s.entry = body;
+        self.wide_ids = Some((x, y));
+    }
+
     fn compute_id(&mut self, name: &str, opcode: u32, c: u8) -> Val {
         let (entry, c) = (self.s.entry, self.s.m.i32(u32::from(c)));
         Val::I32(
@@ -4272,20 +4372,31 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // With the hardware's zero kept, +0 exactly where a factor is 0:
+            // asked of the factors, not of the product (a product of two
+            // numbers that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)

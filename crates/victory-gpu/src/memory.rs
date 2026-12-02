@@ -181,6 +181,9 @@ struct Memory {
     stats: Stats,
     /// (#127) `VICTORY_DXR=1`: the instances of top-level builds.
     dxr: Option<crate::dxr::Mirror>,
+    /// (#127) The title's top-level builds have named their instance arrays (read whole from
+    /// there): the upload blocks' reads are then left out.
+    top_arrays: bool,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
@@ -257,6 +260,7 @@ impl Memory {
             refused: Default::default(),
             stats: Stats::default(),
             dxr: crate::switch::on("VICTORY_DXR").then(Default::default),
+            top_arrays: false,
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -716,7 +720,7 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
-        if let Some(dxr) = self.dxr.as_mut() {
+        if let Some(dxr) = self.dxr.as_mut().filter(|_| !self.top_arrays) {
             // What the CPU sees there: the card's unpacking and builds are not in it.
             let read = |at: u64| {
                 let mut w = [0u32; 28];
@@ -809,26 +813,35 @@ impl Memory {
             s.came[3],
             self.faulted
         );
-        if let Some(dxr) = self.dxr.as_mut() {
-            let (directory, copies) = (self.directory.0, &self.copies);
-            // Where the card's shaders read a byte address (the directory's
-            // entry of its page): the copy, the offset there, bytes to the page's end.
-            let locate = |at: u64| {
-                let page = at / PAGE;
-                if page >= u64::from(MEMORY_PAGES) {
-                    return None;
-                }
-                // SAFETY: an entry of the directory, under the mutex.
-                let (n, offset) = unsafe {
-                    let entry = directory.add(page as usize * 2);
-                    (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
-                };
-                let copy = copies.get((n as usize).checked_sub(1)?)?;
-                Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
-            };
-            dxr.report(frames, self.frame, locate);
-        }
+        self.dxr_run(Some(frames));
         self.stats.from = Some((now, self.frame));
+    }
+
+    /// (#127, `VICTORY_DXR`) The mirror's builder run: with the line (`frames` since the last),
+    /// which it also says; or each frame (`None`) when spliced traversals trace its top level
+    /// (`VICTORY_DXR_SPLICE`), so moving instances are where the title has them.
+    fn dxr_run(&mut self, frames: Option<f64>) {
+        let Some(dxr) = self.dxr.as_mut() else { return };
+        let (directory, copies) = (self.directory.0, &self.copies);
+        // Where the card's shaders read a byte address (the directory's
+        // entry of its page): the copy, the offset there, bytes to the page's end.
+        let locate = |at: u64| {
+            let page = at / PAGE;
+            if page >= u64::from(MEMORY_PAGES) {
+                return None;
+            }
+            // SAFETY: an entry of the directory, under the mutex.
+            let (n, offset) = unsafe {
+                let entry = directory.add(page as usize * 2);
+                (entry.read() & !MEMORY_READ_ONLY, entry.add(1).read())
+            };
+            let copy = copies.get((n as usize).checked_sub(1)?)?;
+            Some((copy.buffer.clone(), u64::from(offset) + at % PAGE, PAGE - at % PAGE))
+        };
+        match frames {
+            Some(frames) => dxr.report(frames, self.frame, locate),
+            None => dxr.run(locate),
+        }
     }
 }
 
@@ -927,6 +940,120 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// (#127, same-frame top level) Title memory `[address, address + len)` page by page (64 KiB
+/// pages, as the title's shaders read it through the directory): the GPU address where each
+/// page starts in the host copy holding it, and the byte of `address` in the first. `None` if
+/// a page has no copy, or more than `most` pages.
+pub(crate) fn pages_at(address: u64, len: u64, most: usize) -> Option<(Vec<u64>, u64)> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.as_ref()?;
+    let directory = m.directory.0;
+    let (first, last) = (address / PAGE, (address + len.max(1) - 1) / PAGE);
+    if (last - first + 1) as usize > most || last >= u64::from(MEMORY_PAGES) {
+        return None;
+    }
+    let mut pages = Vec::new();
+    for page in first..=last {
+        // SAFETY: an entry of the directory, under the mutex.
+        let (n, offset) = unsafe {
+            let e = directory.add(page as usize * 2);
+            (e.read() & !MEMORY_READ_ONLY, e.add(1).read())
+        };
+        let copy = m.copies.get((n as usize).checked_sub(1)?)?;
+        // SAFETY: a live buffer.
+        pages.push(unsafe { copy.buffer.GetGPUVirtualAddress() } + u64::from(offset));
+    }
+    Some((pages, address % PAGE))
+}
+
+/// (#127, `VICTORY_DXR_NATIVE_BUILD`; Prometheus 0.6's `memory::take`) Title memory
+/// `[start, start + len)` that a pass of ours writes as a structure on the card in `list`, where
+/// the title's builder no longer does: its pages get places in the arenas, as a builder dispatch's
+/// written views do, and the copies are brought up to date when `list` is submitted (once a list).
+pub(crate) fn take(list: &HostList, start: u64, len: u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else { return };
+    if crate::shadow::in_buffer(start, 1).is_none() && m.possible(start / PAGE) {
+        m.ready(start, len);
+    }
+    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+        m.bring_up(list);
+    }
+}
+
+/// (#127, `VICTORY_DXR_DECODE`; after Prometheus 0.6's `memory::on_card`) Where the card's shaders
+/// read title memory `[address, address + len)`: the GPU addresses of the host copies holding it
+/// (at most `most`, each named once), and per 64 KiB page from the first a table entry of 8 bytes
+/// (the copy's slot among those, the page's byte offset in that copy; slot 0xff where the page has
+/// no copy), and the pages without one. `None` past the memory's pages or past `most` copies.
+pub(crate) fn on_card(address: u64, len: u64, most: usize) -> Option<(Vec<u64>, Vec<u8>, u32)> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.as_ref()?;
+    let directory = m.directory.0;
+    let (first, last) = (address / PAGE, (address + len.max(1) - 1) / PAGE);
+    if last >= u64::from(MEMORY_PAGES) {
+        return None;
+    }
+    let (mut copies, mut slots, mut table, mut missing) = (Vec::new(), Vec::<usize>::new(), Vec::new(), 0u32);
+    for page in first..=last {
+        // SAFETY: an entry of the directory, under the mutex.
+        let (n, offset) = unsafe {
+            let e = directory.add(page as usize * 2);
+            (e.read() & !MEMORY_READ_ONLY, e.add(1).read())
+        };
+        let slot = match (n as usize).checked_sub(1).filter(|&k| k < m.copies.len()) {
+            Some(k) => match slots.iter().position(|&s| s == k) {
+                Some(at) => at as u32,
+                None if slots.len() < most => {
+                    slots.push(k);
+                    // SAFETY: a live buffer.
+                    copies.push(unsafe { m.copies[k].buffer.GetGPUVirtualAddress() });
+                    (slots.len() - 1) as u32
+                }
+                None => return None,
+            },
+            None => {
+                missing += 1;
+                0xff
+            }
+        };
+        table.extend(slot.to_le_bytes());
+        table.extend(offset.to_le_bytes());
+    }
+    Some((copies, table, missing))
+}
+
+/// (#127, `VICTORY_DXR`) A top-level build of the title's (its ComputeInstanceBounds step)
+/// over `count` instance descriptions at `address` (run D16: its constant dwords 2-3 and 6):
+/// they are read whole, from the CPU's view, for the mirror.
+pub(crate) fn note_top_instances(address: u64, count: u32) {
+    // (Up to 64 Ki descriptions, 4 MiB.)
+    let len = (count.min(1 << 16) as usize) * 64;
+    if len == 0 || !crate::texture::committed(address as *const u8, len) {
+        return;
+    }
+    let mut words = vec![0u64; len / 8];
+    crate::host::copy_mapped(words.as_mut_ptr().cast(), address as *const u8, len, false);
+    crate::dxr::descs_compared(&words);
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    m.top_arrays = true;
+    let frame = m.frame;
+    if let Some(dxr) = m.dxr.as_mut() {
+        let read = |at: u64| {
+            let mut w = [0u32; 28];
+            crate::texture::committed(at as *const u8, 112).then(|| {
+                crate::host::copy_mapped(w.as_mut_ptr().cast(), at as *const u8, 112, false);
+                w
+            })
+        };
+        dxr.note(&words, frame, read);
+    }
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -954,6 +1081,10 @@ pub(crate) fn ready(
         m.take_faults();
         m.look_again();
         m.report();
+        // (#127) Spliced traversals trace the mirror's top level: built each frame.
+        if victory_shader::native::dxr_splice_on() {
+            m.dxr_run(None);
+        }
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }

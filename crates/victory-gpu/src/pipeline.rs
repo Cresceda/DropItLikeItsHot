@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// The reflections' miss program (`crate::ambient::is_miss`).
+    #[cfg(windows)]
+    pub(crate) sky_miss: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -115,6 +118,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                sky_miss: stage == "compute" && crate::ambient::is_miss(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -303,6 +308,12 @@ fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
     if shader.stage != "compute" || !crate::switch::on("VICTORY_DXR") {
         return None;
     }
+    // (#127) The structure builder's programs are counted too, by hash: whether the ones that
+    // rehydrate the title's compressed bottom levels (LeafRehydration, DecompressHeader) run.
+    if of_builder(shaders) {
+        let name = make::program_name(&shader.container).or_else(|| builder_kernel(&shader.container).map(str::to_owned));
+        return Some(Arc::from(format!("builder {} {}", name.as_deref().unwrap_or("?"), shader.hash)));
+    }
     let c = Container::parse(&shader.container).ok()?;
     let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     let p = programs.iter().find(|p| crate::dxr::traces(&p.code))?;
@@ -315,6 +326,46 @@ fn tracer(shaders: &[Arc<Shader>]) -> Option<Arc<str>> {
         p.used
     );
     Some(name)
+}
+
+/// (#127) The structure builder's kernel a container is, by the entry names its bitcode keeps
+/// (the builder's own names, as `XboxBvhBuilder` carries them), longest first so a name is
+/// not taken for one it contains.
+#[cfg(windows)]
+fn builder_kernel(container: &[u8]) -> Option<&'static str> {
+    const KERNELS: [&str; 24] = [
+        "ValidateRehydrateAccelerationStructureBuildDesc",
+        "InitPartitionedHeaders",
+        "ComputeInstanceBounds",
+        "BuildNodeGraphLBVH",
+        "RearrangeTriangles",
+        "BuildApexPointMap",
+        "PT_WriteInstances",
+        "CopyAndCompactBVH",
+        "PT_ConstructBVH4",
+        "PT_LoadInstances",
+        "CopyForBVHUpdate",
+        "DecompressHeader",
+        "BuildBVHSplits64",
+        "LeafRehydration",
+        "ReloadTriangles",
+        "SplitInstances",
+        "BuildBVHSplits",
+        "ConstructBVH4",
+        "LoadInstances",
+        "LoadTriangles",
+        "RearrangeBVHs",
+        "InitHeaders",
+        "RefitBVH4",
+        "BuildKDOP",
+    ];
+    KERNELS.iter().copied().find(|k| container.windows(k.len()).any(|w| w == k.as_bytes()))
+}
+
+/// (#127) The name a pipeline's dispatches are counted under (`VICTORY_DXR`), if any.
+#[cfg(windows)]
+pub(crate) fn counted_name(this: This) -> Option<Arc<str>> {
+    (!this.is_null()).then(|| pipeline(this).tracer.clone()).flatten()
 }
 
 /// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
@@ -875,6 +926,8 @@ pub(crate) mod host;
 pub mod known;
 #[cfg(windows)]
 pub(crate) mod library;
+/// Static samplers in one order in every process (`VICTORY_SAMPLERS_FIXED`).
+mod samplers;
 #[cfg(windows)]
 mod make;
 

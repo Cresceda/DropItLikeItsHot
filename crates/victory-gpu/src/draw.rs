@@ -2101,6 +2101,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        vrs_apply(list, &formats);
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -2237,9 +2238,26 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
-        // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        // All of every group, unless the dispatch says otherwise. The groups as the host
+        // numbers them, unless a wide dispatch says otherwise (`wide_dispatch`).
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X || kind == victory_shader::emit::USER_WIDE_GROUPS_X {
             return 0;
+        }
+        // (#127, `VICTORY_DXR_SPLICE`) The title addresses of the frame's two big top levels the
+        // host has its own of (low, high; the first's, then the second's).
+        if kind == victory_shader::emit::USER_DXR_BASES {
+            let ((a, a_host), (b, _)) = crate::dxr_frame::pair();
+            // Dword 4: a top level is bound (the slots' fallback is the builder's last).
+            if dword == 4 {
+                return u32::from(a_host != 0 || crate::dxr_build::published() != 0);
+            }
+            // Dwords 5, 6: the third's (the near field).
+            let at = match dword {
+                0 | 1 => a,
+                2 | 3 => b,
+                _ => crate::dxr_frame::third().0,
+            };
+            return if matches!(dword, 0 | 2 | 5) { at as u32 } else { (at >> 32) as u32 };
         }
         // (Fox T, `VICTORY_PROBE_RAYS`) The structures are empty: never built.
         if kind == victory_shader::emit::USER_BVH_EMPTY {
@@ -2677,7 +2695,7 @@ impl State {
     /// for the indirect light, or are the structure builder's; nor when the
     /// host list does not hold this pipeline, root signature and heaps.
     fn bind_key(&self, list: &HostList, p: &HostPipeline, compute: bool) -> Option<BindKey> {
-        use victory_shader::emit::{SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+        use victory_shader::emit::{SLOT_DXR_MAP, SLOT_DXR_MAP_B, SLOT_DXR_NODES, SLOT_DXR_TLAS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_TRIS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
         if crate::pipeline::is_builder(self.pipeline as This) || crate::ambient::on() {
             return None;
         }
@@ -2692,7 +2710,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let h = &t.host;
-            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES)
+            if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B || s == SLOT_DXR_TLAS_C || s == SLOT_DXR_NODES || s == SLOT_DXR_MAP || s == SLOT_DXR_MAP_B)
                 || h.root_uavs.contains(&SLOT_WALK)
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
@@ -2946,6 +2964,61 @@ impl State {
             let step = LayerStep::begin(list, "root views (buffers brought up to date)");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    // (#127, `VICTORY_DXR_SPLICE`) Ours: the host's last finished top level, for a
+                    // spliced traversal's ray query (0 before the first: every ray misses).
+                    if srv
+                        && (slot == victory_shader::emit::SLOT_DXR_TLAS
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_B
+                            || slot == victory_shader::emit::SLOT_DXR_TLAS_C)
+                    {
+                        // The frame's biggest title top level's (B: its second's, C: its third's,
+                        // else the biggest's again), else the builder's last.
+                        let ((_, a), (_, b)) = crate::dxr_frame::pair();
+                        let (_, c) = crate::dxr_frame::third();
+                        let at = match (slot, a) {
+                            (s, _) if s == victory_shader::emit::SLOT_DXR_TLAS_B && b != 0 => b,
+                            (s, _) if s == victory_shader::emit::SLOT_DXR_TLAS_C && c != 0 => c,
+                            (_, 0) => crate::dxr_build::published(),
+                            (_, a) => a,
+                        };
+                        crate::dxr::spliced_bind(at != 0);
+                        if !self.same_root(compute, param, GivenRoot::View(1, at)) {
+                            // SAFETY: an open list; the top level outlives the title's frames in
+                            // flight (the builder's grace).
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, at);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, at);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // (#127, hit identity) Ours: the host bottom levels' triangles (0 before any), their
+                    // title nodes, and the frame's maps from instance index to the title's leaf node.
+                    let ours = match slot {
+                        s if s == victory_shader::emit::SLOT_DXR_TRIS => Some(crate::dxr_build::tris_at()),
+                        s if s == victory_shader::emit::SLOT_DXR_NODES => Some(crate::dxr_build::nodes_at()),
+                        s if s == victory_shader::emit::SLOT_DXR_MAP => Some(crate::dxr_leaves::map_at(false)),
+                        s if s == victory_shader::emit::SLOT_DXR_MAP_B => Some(crate::dxr_leaves::map_at(true)),
+                        _ => None,
+                    };
+                    if srv && let Some(at) = ours {
+                        // (A map before ours is made: the small zeroed buffer, every node 0.)
+                        let at = if at == 0 { crate::dxr_build::tris_at() } else { at };
+                        if !self.same_root(compute, param, GivenRoot::View(1, at)) {
+                            // SAFETY: an open list; the buffer lives as long as the builder.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, at);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, at);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4447,6 +4520,8 @@ impl State {
             return;
         }
         crate::pipeline::note_trace(self.pipeline as This);
+        self.note_rehydration();
+        self.note_top_build(Some([x, y, z]));
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4476,6 +4551,20 @@ impl State {
         crate::pipeline::note_family(self.pipeline as This, false, true);
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            return;
+        }
+        // (#127, `VICTORY_DXR_SPLICE`) Before a spliced program's first dispatch of a frame: the
+        // maps from instance index to the title's leaf node of the frame's top levels (built by
+        // now); then the title's root signature and pipeline are set again.
+        if victory_shader::native::dxr_splice_on()
+            && p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_DXR_TLAS))
+            && crate::dxr_leaves::record(&list.list)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
             return;
         }
         if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
@@ -4515,10 +4604,17 @@ impl State {
                 }
             }
         }
+        let [x, y, z] = self.wide_dispatch(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         list.pass_begin(crate::host::passtimes::Kind::Dispatch, || crate::pipeline::label(self.pipeline as This));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        // (#127, `VICTORY_DXR_SPLICE`) The host's top level of the same frame, right after the
+        // title's top-level step; then the title's root signature and pipeline are set again.
+        if victory_shader::native::dxr_splice_on() && self.same_frame_top(list) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_end();
         #[cfg(feature = "diagnostics")]
@@ -4537,6 +4633,31 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
+    }
+
+    /// (`VICTORY_WIDE_SPLIT`, `crate::indirect::splits`) The groups to dispatch for the
+    /// title's `groups`: more than 65,535 along X (the most D3D12 runs in a dimension) and 1
+    /// along Y and Z run as rows of 65,535, the program told the title's count
+    /// (`victory_shader::emit::USER_WIDE_GROUPS_X`) to number them as the title does. Else
+    /// as asked.
+    fn wide_dispatch(&mut self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> [u32; 3] {
+        let [x, y, z] = groups;
+        if x <= victory_shader::emit::WIDE_ROW {
+            return groups;
+        }
+        WIDE_DIRECT[0].fetch_add(1, Ordering::Relaxed);
+        let word = compute_word(p, victory_shader::emit::USER_WIDE_GROUPS_X);
+        let (Some((param, word)), [1, 1]) = (word.filter(|_| crate::indirect::splits()), [y, z]) else {
+            return groups;
+        };
+        WIDE_DIRECT[1].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: an open list; the root signature has the word.
+        unsafe { list.list.SetComputeRoot32BitConstant(param, x, word) };
+        // (`VICTORY_BIND_FILTER`) Set outside the record.
+        if let Some(g) = self.given[1].get_mut(param as usize) {
+            *g = GivenRoot::None;
+        }
+        wide_rows(x)
     }
 
     // (Port of trustno1-coder/VIctory-NVIDIA 7c04c61's `ambient`, GPL-3.0: the reflections stand-in's views.)
@@ -4607,6 +4728,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => crate::ambient::ALPHA,
             Role::Miss => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
@@ -4715,7 +4837,7 @@ impl State {
                         })
                 })
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::Alpha => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4777,7 +4899,7 @@ impl State {
             }
             _ => (seen.Width, seen.Height) == (of.Width, of.Height),
         };
-        if of.Format.0 != format || !sizes || volume != (role == Role::Air) {
+        if of.Format.0 != format || !sizes || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -5157,6 +5279,101 @@ impl State {
             let r = self.scissors.first().map_or([0; 4], |r| [r.left, r.top, r.right, r.bottom]);
             *census.1.entry(r).or_insert(0) += 1;
         }
+    }
+
+    /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first
+    /// root constant (`crate::ambient::MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if
+    /// unknown. (Ported from HotScarlett v0.2.0, after VIctory-NVIDIA e2d7854.)
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for opaque or transparent
+    /// surfaces, which is left out (`VICTORY_RAYMISS_KEEP=1`: run, as before). With the rays
+    /// answered as misses, nearly every ray the screen-space march does not resolve reaches it,
+    /// and it gives each the sky's light: on floors seen at a grazing angle, a white grain or a
+    /// frosted gloss the title's denoiser cannot smooth (the house's parquet). Left out, those
+    /// rays keep what the screen-space passes found. Water's are kept: without them its
+    /// reflections hold earlier frames' bytes. (Ported from HotScarlett v0.2.0, after
+    /// VIctory-NVIDIA e2d7854, GPL-3.0-or-later.)
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        p.stages.first().is_some_and(|s| s.shader.sky_miss)
+            && !crate::pipeline::builder_runs()
+            && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+    }
+
+    /// (#127, `VICTORY_DXR`) A dispatch of the builder's rehydration (LeafRehydration,
+    /// DecompressHeader): the root views it reads and writes, for the mirror.
+    fn note_rehydration(&self) {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return };
+        if !name.starts_with("builder") {
+            return;
+        }
+        let views: Vec<(usize, u64)> =
+            self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
+        // Every builder program's views, by kernel, for the mirror's unreadable ones.
+        crate::dxr::builder_views(&name, &views);
+        if !(name.contains("LeafRehydration") || name.contains("DecompressHeader")) {
+            return;
+        }
+        crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
+        // (LeafRehydration reads its buffers' addresses at user-data byte 0x4c, past its 19
+        // constants: its first two root views, which name one buffer, rewritten in place.)
+        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
+        crate::dxr::rehydration_constants(name.contains("LeafRehydration"), &constants, &views);
+    }
+
+    /// (#127, `VICTORY_DXR`) A dispatch of the builder's top-level steps (ComputeInstanceBounds,
+    /// SplitInstances): its constants, views and groups (`None`: indirect), for the
+    /// instance count the mirror reads the instance block by.
+    fn note_top_build(&self, groups: Option<[u32; 3]>) {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return };
+        if !(name.contains("ComputeInstanceBounds") || name.contains("SplitInstances")) {
+            return;
+        }
+        let views: Vec<(usize, u64)> =
+            self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
+        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
+        crate::dxr::top_build_dispatch(&name, &constants, &views, groups);
+        // (Run D16: ComputeInstanceBounds' constant dwords 2-3 name the instance descriptions,
+        // dword 6 counts them.)
+        // (#127) With the same-frame top level on the title's queue, the mirror reads them only
+        // to find bottom levels to list: every 8th frame is enough.
+        let seldom = victory_shader::native::dxr_splice_on() && !crate::frame::current().is_multiple_of(8);
+        if name.contains("ComputeInstanceBounds")
+            && !seldom
+            && let (Some(&lo), Some(&hi), Some(&count)) = (constants.get(2), constants.get(3), constants.get(6))
+        {
+            crate::memory::note_top_instances(u64::from(lo) | u64::from(hi) << 32, count);
+        }
+    }
+
+    /// (#127) After a dispatch of the builder's ComputeInstanceBounds: the host's top level of
+    /// the same descriptions ([`crate::dxr_frame::record`], constant dwords 2-3 and 6). Whether
+    /// it recorded anything.
+    fn same_frame_top(&self, list: &HostList) -> bool {
+        let Some(name) = crate::pipeline::counted_name(self.pipeline as This) else { return false };
+        if !name.contains("ComputeInstanceBounds") {
+            return false;
+        }
+        let Some(c) = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c) } else { None }) else { return false };
+        let (Some(&b0), Some(&b1), Some(&lo), Some(&hi), Some(&count)) = (c.first(), c.get(1), c.get(2), c.get(3), c.get(6)) else {
+            return false;
+        };
+        // (Its view 0: where its leaves start; dword 7 their budget, split instances included.)
+        let leaves = self.compute.iter().find_map(|r| if let Root::View(a) = r { Some(*a) } else { None }).unwrap_or(0);
+        let budget = c.get(7).copied().unwrap_or(count);
+        crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count, leaves, budget)
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -5965,6 +6182,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
@@ -6000,6 +6220,29 @@ impl State {
 
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
+    /// With frame generation (`crate::streamline`), before a draw into one
+    /// colour target without depth: if the target is one the title presents,
+    /// the draw is told there, where the colour without the interface is
+    /// copied in front of the title's interface composite. `triangle`: one
+    /// triangle, one instance (the composite's shape). Only copies and
+    /// barriers are recorded; the target is moved back to a render target by
+    /// the draw's own preparation.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::streamline::before_target_draw(list, target as This, p, triangle);
+    }
+
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
@@ -6078,6 +6321,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        if crate::streamline::hudless_wanted() {
+            self.before_shown_target(list, false);
+        }
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
         let lost = self.topology == RECTANGLES && !self.completes_rects();
@@ -6202,6 +6448,8 @@ impl State {
             return false;
         }
         crate::pipeline::note_trace(self.pipeline as This);
+        self.note_rehydration();
+        self.note_top_build(None);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
@@ -6225,6 +6473,10 @@ impl State {
         crate::pipeline::note_family(self.pipeline as This, true, true);
         #[cfg(feature = "diagnostics")]
         split.part(0);
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
@@ -6254,6 +6506,16 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        // (#127, `VICTORY_DXR_SPLICE`) As in `dispatch`: the frame's leaf maps before a spliced
+        // program's first indirect dispatch (the ray-binned passes run so).
+        if kind == DISPATCH
+            && victory_shader::native::dxr_splice_on()
+            && p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_DXR_TLAS))
+            && crate::dxr_leaves::record(&list.list)
+        {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
@@ -6294,7 +6556,8 @@ impl State {
         } else {
             None
         };
-        if batch.is_some() {
+        let batched = batch.is_some();
+        if batched {
             self.window = None;
         }
         // A window of records clamped in one pass (`windows`): for single
@@ -6406,6 +6669,19 @@ impl State {
             why("prepare failed");
             return false;
         }
+        // (`VICTORY_WIDE_SPLIT`) The record's wide form, for a program that numbers its groups
+        // as the title does (`crate::indirect::WIDE_AT`): a record of more than 65,535 groups
+        // along X runs as rows of 65,535.
+        let wide = (kind == DISPATCH && max == 1 && (batched || crate::indirect::wide_slot((kind, stride, max))) && crate::indirect::splits())
+            .then(|| {
+                WIDE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
+                compute_word(p, victory_shader::emit::USER_WIDE_GROUPS_X)
+            })
+            .flatten()
+            .and_then(|(param, word)| {
+                WIDE_INDIRECT[1].fetch_add(1, Ordering::Relaxed);
+                Some((crate::indirect::wide_signature(&p.root, param, word)?, param))
+            });
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -6428,14 +6704,21 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                wide.as_ref().map_or(&signature, |w| &w.0),
                 max,
                 &bounded,
-                at,
+                at + wide.as_ref().map_or(0, |_| u64::from(crate::indirect::WIDE_AT)),
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        if let Some((_, param)) = wide {
+            WIDE_INDIRECT[2].fetch_add(1, Ordering::Relaxed);
+            // The signature set the word: the next bind sets it again (`VICTORY_BIND_FILTER`).
+            if let Some(g) = self.given[1].get_mut(param as usize) {
+                *g = GivenRoot::None;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_end();
         #[cfg(feature = "diagnostics")]
@@ -6554,6 +6837,21 @@ mod thread_tests {
     use super::*;
 
     #[test]
+    fn wide_dispatches_run_as_rows_of_65535() {
+        assert_eq!(wide_rows(65_536), [65_535, 2, 1]);
+        assert_eq!(wide_rows(67_440), [65_535, 2, 1]);
+        assert_eq!(wide_rows(131_070), [65_535, 2, 1]);
+        assert_eq!(wide_rows(131_071), [65_535, 3, 1]);
+        assert_eq!(wide_rows(1 << 20), [65_535, 17, 1]);
+        // Every group of the title's once, numbered `x + y * 65,535`, the rest past it.
+        for x in [65_536u32, 67_440, 131_071] {
+            let [w, h, _] = wide_rows(x);
+            assert!(u64::from(w) * u64::from(h) >= u64::from(x));
+            assert!(u64::from(w) * u64::from(h - 1) < u64::from(x), "a whole row past {x}");
+        }
+    }
+
+    #[test]
     fn threads_are_counted_in_the_programs_groups() {
         assert_eq!(dispatch_groups([8847, 1, 1], [64, 1, 1]), [139, 1, 1]);
         assert_eq!(dispatch_groups([74, 1, 1], [64, 1, 1]), [2, 1, 1]);
@@ -6561,6 +6859,20 @@ mod thread_tests {
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
     }
 }
+
+/// The groups that run the title's `x` groups along X (more than 65,535) as rows of 65,535
+/// (`victory_shader::emit::USER_WIDE_GROUPS_X`; the rows' last groups past `x` leave).
+fn wide_rows(x: u32) -> [u32; 3] {
+    let row = victory_shader::emit::WIDE_ROW;
+    [row, x.div_ceil(row), 1]
+}
+
+/// (`VICTORY_WIDE_SPLIT`) Direct dispatches of more than 65,535 groups along X, and those
+/// of them run as rows (`State::wide_dispatch`).
+pub(crate) static WIDE_DIRECT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// (`VICTORY_WIDE_SPLIT`) Indirect dispatches of one record with a wide form, those whose
+/// program asks for the title's count, and those that read the wide form.
+pub(crate) static WIDE_INDIRECT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
@@ -7186,5 +7498,193 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// (`VICTORY_VRS`, off by default; it changes the picture) Coarse shading
+/// on the colour passes it costs least in, full rate everywhere else: the
+/// lit scene into its HDR target with its R32_UINT mask (two targets,
+/// RGBA16F and R32_UINT; ~1.9 ms of the card's time at 2x2 in the VRS study,
+/// RTX 5080, Series X native 1440p) and forward/transparent colour into the
+/// HDR target alone with depth (~0.4 ms). The G-buffer (normals, materials,
+/// motion vectors), post-processing, the interface and our composite stay
+/// 1x1. The title's own shading-rate calls (list slot 0x3f0, always 1x1 with
+/// passthrough) are ignored, so nothing undoes this. Needs VRS tier 1.
+///
+/// - `1` or `2x2` (also `2x1`, `1x2`, `4x2`, `2x4`, `4x4`): that rate.
+/// - `auto`: by need ([`vrs_next_level`]): full rate while the card keeps up
+///   (the CPU is the limit: coarse shading would cost picture for nothing),
+///   coarser a step at a time while the card is the limit, finer again when
+///   it has room.
+fn vrs_pass_allowed(formats: &[u32; 9]) -> bool {
+    const RGBA16F: u32 = 10;
+    const R32_UINT: u32 = 42;
+    let colour: Vec<u32> = formats[..8].iter().copied().filter(|&f| f != 0).collect();
+    let depth = formats[8] != 0;
+    matches!(colour.as_slice(), [RGBA16F, R32_UINT]) || (colour.as_slice() == [RGBA16F] && depth)
+}
+
+/// The rates `auto` steps through, finest first ([`vrs_next_level`]).
+const VRS_LEVELS: [D3D12_SHADING_RATE; 5] =
+    [D3D12_SHADING_RATE_1X1, D3D12_SHADING_RATE_2X1, D3D12_SHADING_RATE_2X2, D3D12_SHADING_RATE_4X2, D3D12_SHADING_RATE_4X4];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum VrsMode {
+    Off,
+    Fixed(D3D12_SHADING_RATE),
+    Auto,
+}
+
+fn vrs_mode_of(set: Option<&str>) -> VrsMode {
+    match set.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "2x2") => VrsMode::Fixed(D3D12_SHADING_RATE_2X2),
+        Some("2x1") => VrsMode::Fixed(D3D12_SHADING_RATE_2X1),
+        Some("1x2") => VrsMode::Fixed(D3D12_SHADING_RATE_1X2),
+        Some("4x2") => VrsMode::Fixed(D3D12_SHADING_RATE_4X2),
+        Some("2x4") => VrsMode::Fixed(D3D12_SHADING_RATE_2X4),
+        Some("4x4") => VrsMode::Fixed(D3D12_SHADING_RATE_4X4),
+        Some("auto") => VrsMode::Auto,
+        _ => VrsMode::Off,
+    }
+}
+
+/// The level `auto` goes to from `level` (an index into [`VRS_LEVELS`], up
+/// to `most`): `busy` the card's busy share of the frames sampled, `waited`
+/// the share of them the submitting thread stood waiting for the card. The
+/// card is the limit when the submitting thread waits for it (5 % of the
+/// time or more) or it is busy nearly all the time (97 %): a step coarser.
+/// With room (busy under 85 % and almost no waiting): a step finer.
+fn vrs_next_level(level: usize, busy: f64, waited: f64, most: usize) -> usize {
+    if waited >= 0.05 || busy >= 0.97 {
+        (level + 1).min(most)
+    } else if busy < 0.85 && waited < 0.01 {
+        level.saturating_sub(1)
+    } else {
+        level
+    }
+}
+
+/// The mode, and the coarsest level the card has (4x2 and 4x4 are its
+/// additional rates); `None` when off or the card has no VRS.
+fn vrs_setup() -> Option<(VrsMode, usize)> {
+    static SETUP: std::sync::OnceLock<Option<(VrsMode, usize)>> = std::sync::OnceLock::new();
+    *SETUP.get_or_init(|| {
+        let mode = vrs_mode_of(std::env::var("VICTORY_VRS").ok().as_deref());
+        if mode == VrsMode::Off {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: a query into our own structure of its size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32)
+        }
+        .is_ok();
+        let tier = if ok { o.VariableShadingRateTier.0 } else { 0 };
+        let extra = ok && o.AdditionalShadingRatesSupported.as_bool();
+        tracing::info!(
+            ?mode,
+            tier,
+            additional_rates = extra,
+            tile = o.ShadingRateImageTileSize,
+            "VICTORY_VRS: coarse shading on the HDR lighting and forward passes, 1x1 elsewhere"
+        );
+        (tier >= 1).then_some((mode, if extra { 4 } else { 2 }))
+    })
+}
+
+/// `auto`'s level now: judged again every 8 frames from the card's clock.
+fn vrs_auto_level(most: usize) -> usize {
+    use std::sync::Mutex;
+    const EVERY: u64 = 8;
+    // (frame, when, card idle us, waited us, level) at the last judgement.
+    static STATE: Mutex<Option<(u64, std::time::Instant, u64, u64, usize)>> = Mutex::new(None);
+    let frame = crate::frame::current();
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let totals = [0, 1].map(|i| crate::host::CARD_TOTAL_US[i].load(Ordering::Relaxed));
+    let Some((at, when, idle, waited, level)) = *state else {
+        *state = Some((frame, std::time::Instant::now(), totals[0], totals[1], 0));
+        return 0;
+    };
+    if frame < at + EVERY {
+        return level;
+    }
+    let wall = when.elapsed().as_micros().max(1) as f64;
+    let busy = (1.0 - totals[0].saturating_sub(idle) as f64 / wall).clamp(0.0, 1.0);
+    let share = (totals[1].saturating_sub(waited) as f64 / wall).clamp(0.0, 1.0);
+    let next = vrs_next_level(level, busy, share, most);
+    if next != level {
+        tracing::info!(from = ?VRS_LEVELS[level], to = ?VRS_LEVELS[next], busy, waited = share, "VICTORY_VRS=auto: shading rate changed");
+    }
+    *state = Some((frame, std::time::Instant::now(), totals[0], totals[1], next));
+    next
+}
+
+/// The rate for the targets just bound, set on the list.
+fn vrs_apply(list: &HostList, formats: &[u32; 9]) {
+    let Some((mode, most)) = vrs_setup() else {
+        return;
+    };
+    let rate = if !vrs_pass_allowed(formats) {
+        D3D12_SHADING_RATE_1X1
+    } else {
+        match mode {
+            VrsMode::Fixed(rate) => rate,
+            VrsMode::Auto => VRS_LEVELS[vrs_auto_level(most)],
+            VrsMode::Off => return,
+        }
+    };
+    if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
+        // SAFETY: an open list; no combiners (passthrough: the rate as set).
+        unsafe { l5.RSSetShadingRate(rate, None) };
+        if rate != D3D12_SHADING_RATE_1X1 {
+            VRS_COARSE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Target bindings shaded coarse since the start ([`vrs_apply`]).
+pub(crate) static VRS_COARSE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod vrs_tests {
+    use super::*;
+
+    #[test]
+    fn coarse_shading_only_on_the_hdr_lighting_and_forward_passes() {
+        let f = |c: &[u32], depth: bool| {
+            let mut a = [0u32; 9];
+            a[..c.len()].copy_from_slice(c);
+            a[8] = if depth { 45 } else { 0 };
+            vrs_pass_allowed(&a)
+        };
+        assert!(f(&[10, 42], true));
+        assert!(f(&[10], true));
+        // The G-buffer (5 x RGBA8 + R16G16F), a full-screen pass, HDR without depth.
+        assert!(!f(&[28, 28, 28, 28, 28, 34], true));
+        assert!(!f(&[24], false));
+        assert!(!f(&[10], false));
+    }
+
+    #[test]
+    fn auto_shading_rate_follows_the_card() {
+        // The CPU is the limit (card 70 % busy, no waiting): back to full rate.
+        assert_eq!(vrs_next_level(2, 0.70, 0.0, 4), 1);
+        assert_eq!(vrs_next_level(0, 0.70, 0.0, 4), 0);
+        // The card is the limit: coarser, up to the card's coarsest.
+        assert_eq!(vrs_next_level(0, 0.99, 0.0, 4), 1);
+        assert_eq!(vrs_next_level(1, 0.90, 0.10, 4), 2);
+        assert_eq!(vrs_next_level(2, 0.99, 0.2, 2), 2);
+        // In between: as it is.
+        assert_eq!(vrs_next_level(2, 0.90, 0.02, 4), 2);
+    }
+
+    #[test]
+    fn vrs_settings() {
+        assert_eq!(vrs_mode_of(None), VrsMode::Off);
+        assert_eq!(vrs_mode_of(Some("1")), VrsMode::Fixed(D3D12_SHADING_RATE_2X2));
+        assert_eq!(vrs_mode_of(Some("4x4")), VrsMode::Fixed(D3D12_SHADING_RATE_4X4));
+        assert_eq!(vrs_mode_of(Some("Auto")), VrsMode::Auto);
+        assert_eq!(vrs_mode_of(Some("0")), VrsMode::Off);
     }
 }
