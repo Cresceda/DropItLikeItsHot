@@ -830,12 +830,28 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The bytes title memory holds at this address then (a buffer copy out of a structure-size
+    /// slot put behind the list, `VICTORY_SLOT_COPY_LATE`; after Prometheus 0.6 / Whiplash AMD
+    /// #66, GPL-3.0).
+    From(u64),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::From(src) => {
+                // As a copy at submission is done (`Step::Copy`): pages that are not there are
+                // skipped, written pages are told.
+                #[cfg(windows)]
+                crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                // SAFETY: without a host GPU nothing else maps title memory.
+                #[cfg(not(windows))]
+                unsafe {
+                    std::ptr::copy(src as *const u8, at, bytes)
+                };
+                return;
+            }
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();

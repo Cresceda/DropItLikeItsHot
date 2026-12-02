@@ -538,10 +538,85 @@ fn answer_bound(n: u32, posts: u64, bound: u64) {
     for k in 0..n as usize {
         // D3D12_..._POSTBUILD_INFO_DESC: the answer's address, then its kind: COMPACTED_SIZE (0)
         // or CURRENT_SIZE (3), 8 bytes each.
+        let slot = qword(&b, 16 * k);
         if matches!(dword(&b, 16 * k + 8), 0 | 3) {
-            answer_now(qword(&b, 16 * k), bound);
+            answer_now(slot, bound);
+            note_slot(slot);
+        } else {
+            free_slot(slot);
         }
     }
+}
+
+/// (`VICTORY_DXR_KEEP_ANSWERS=1`, with `VICTORY_DXR_POST_EARLY=1`; after Prometheus 0.6's
+/// `keep_answers`, GPL-3.0) The answer slots written at the title's call ([`answer_now`]), and
+/// their span. The builder's own store of a compacted size comes back with what shaders wrote,
+/// frames later, by when the slot may hold the answer for another structure; and its size stage
+/// can answer from a header the build stage had not stored yet (too small). Kept out of title
+/// memory where it lands on a slot of ours.
+static SLOTS: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+static SPAN: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+
+fn keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| post_early() && std::env::var_os("VICTORY_DXR_KEEP_ANSWERS").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_SLOT_COPY_LATE=1` (with `VICTORY_DXR_POST_EARLY=1`): a title buffer copy out of an
+/// answer slot ([`is_size_slot`]) is made once its list has run, behind the builder's answer, not
+/// at submission (Prometheus 0.6 / Whiplash AMD #66, GPL-3.0: with the builder barrier, copies
+/// longer than their target 56 of 975 -> 0).
+fn slot_copy_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| post_early() && std::env::var_os("VICTORY_SLOT_COPY_LATE").is_some_and(|v| v == "1"))
+}
+
+/// Whether `len` bytes at `at` touch an answer slot of ours, with [`slot_copy_late`].
+pub(crate) fn is_size_slot(at: u64, len: u64) -> bool {
+    if len == 0 || len > 4096 || !slot_copy_late() {
+        return false;
+    }
+    if at >= SPAN[1].load(Ordering::Relaxed) || at + len <= SPAN[0].load(Ordering::Relaxed) {
+        return false;
+    }
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner()).range(at.saturating_sub(7)..at + len).next().is_some()
+}
+
+fn note_slot(slot: u64) {
+    if keep_on() || slot_copy_late() {
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(slot);
+        SPAN[0].fetch_min(slot, Ordering::Relaxed);
+        SPAN[1].fetch_max(slot + 8, Ordering::Relaxed);
+    }
+}
+
+fn free_slot(slot: u64) {
+    if (keep_on() || slot_copy_late()) && slot < SPAN[1].load(Ordering::Relaxed) {
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+    }
+}
+
+/// Before what shaders wrote goes into title memory at `at` (`title` what was read there,
+/// `merged` the same with their bytes in): the bytes of slots holding an answer of ours stay as
+/// they are. `None` if `merged` is right as it is.
+pub(crate) fn keep_answers(at: usize, title: &[u8], merged: &[u8]) -> Option<Vec<u8>> {
+    if !keep_on() {
+        return None;
+    }
+    let (from, to) = (at as u64, (at + merged.len().min(title.len())) as u64);
+    if from >= SPAN[1].load(Ordering::Relaxed) || to <= SPAN[0].load(Ordering::Relaxed) {
+        return None;
+    }
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept: Option<Vec<u8>> = None;
+    for &slot in slots.range(from.saturating_sub(7)..to) {
+        let (a, b) = ((slot.max(from) - from) as usize, ((slot + 8).min(to) - from) as usize);
+        if merged[a..b] == title[a..b] {
+            continue;
+        }
+        kept.get_or_insert_with(|| merged.to_vec())[a..b].copy_from_slice(&title[a..b]);
+    }
+    kept
 }
 
 /// Stores `size` at title address `at` (a postbuild answer: 8 bytes), if that memory is there.

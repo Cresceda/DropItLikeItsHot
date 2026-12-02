@@ -2628,6 +2628,10 @@ fn under_wide() -> bool {
 /// shortcut: a piece with very many runs has them joined over small gaps,
 /// where the old race is left.
 fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
+    // A size answered at the builder's call stays: the builder's own store lands frames later and
+    // may be too small (`crate::dxr_decode::keep_answers`, `VICTORY_DXR_KEEP_ANSWERS`).
+    let kept = crate::dxr_decode::keep_answers(at, title, merged);
+    let merged = kept.as_deref().unwrap_or(merged);
     let put = put_changed_noted(at, title, merged);
     // (Coder J, `VICTORY_KNOWN_WRITES`) Noted again once the bytes are in:
     // `watch::landing` notes before them.

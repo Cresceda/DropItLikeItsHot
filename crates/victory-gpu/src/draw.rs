@@ -1217,6 +1217,13 @@ fn rt_barrier() -> bool {
 /// `VICTORY_DISPATCH_BARRIER` (a diagnostic; off): a UAV barrier before every compute dispatch
 /// (`1`), only before one that follows another dispatch (`2`), or only before the first after a
 /// draw (`3`) ([`State::dispatch`]).
+/// `VICTORY_BVH_BARRIER=1`: a UAV barrier before each of the structure builder's dispatches and
+/// before the dispatch after one ([`State::dispatch`]).
+fn bvh_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1"))
+}
+
 fn dispatch_barrier() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| std::env::var("VICTORY_DISPATCH_BARRIER").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
@@ -4634,7 +4641,12 @@ impl State {
         // programs: before each (the structures they walk finished), and before the dispatch
         // after one (what they wrote finished): with these passes reading each other's
         // unfinished writes, lighting patches faded in and out on still surfaces.
-        let tracer = rt_barrier() && crate::pipeline::counted_name(self.pipeline as This).is_some();
+        // (`VICTORY_BVH_BARRIER=1`; from Prometheus 0.6 / Whiplash AMD #66, GPL-3.0) The same
+        // around the structure builder's stages: a stage reads what the one before it stored (the
+        // header's node count, scratch counters), and with no wait the size stage answered from a
+        // header not yet written, too small, and the copy sized by it ran over its neighbours.
+        let tracer = (rt_barrier() && crate::pipeline::counted_name(self.pipeline as This).is_some())
+            || (bvh_barrier() && crate::pipeline::is_builder(self.pipeline as This));
         let after_draw = std::mem::replace(&mut self.drew_since_dispatch, false);
         let every = match dispatch_barrier() {
             1 => true,
