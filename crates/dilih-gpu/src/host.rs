@@ -4365,6 +4365,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod fetchstep;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -5501,11 +5502,24 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (DILIH_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            // (The one too small goes first: its memory may be what the new one needs. The
+            // last fetch through it was waited for by this thread.)
+            f.buffer = None;
+            f.buffer = self.fetch_buffer(total);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, DILIH_RELAY=1)"));
+            if !fetchstep::on() {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, DILIH_RELAY=1)"));
+            }
+            // Left out, as when there is nothing to fetch: the pieces stay as they are in title
+            // memory until a later fetch of them ([`fetchstep`]).
+            fetchstep::left_out("relay", total, pieces.len());
+            let after = match f.queue.is_some() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
+            return;
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -5819,11 +5833,21 @@ impl Host {
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                // (The one too small goes first; its last fetch was waited for.)
+                work.fetched = None;
+                work.fetched = self.fetch_buffer(total);
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                if !fetchstep::on() {
+                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                }
+                // Left out: nothing is merged, the pieces stay as they are in title memory, and
+                // a later plan of this settling may fetch them after all ([`fetchstep`]).
+                fetchstep::left_out("card back", total, pieces.len());
+                for &(i, lo, hi, _) in &pieces {
+                    seen.remove(&(std::sync::Arc::as_ptr(&plan.ranges[i].shadow) as usize, lo, hi));
+                }
+                return;
             };
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
@@ -11760,6 +11784,19 @@ impl Host {
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// A [`Host::shared_buffer`] to fetch `bytes` into, its mapping and its
+    /// size: smaller sizes when the first is turned down, `None` only when
+    /// none could be made ([`fetchstep`]).
+    fn fetch_buffer(&self, bytes: u64) -> Option<(ID3D12Resource, usize, u64)> {
+        fetchstep::make(
+            bytes,
+            crate::residency::pressured(),
+            |size| self.shared_buffer(size),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .map(|((buffer, data), size)| (buffer, data as usize, size))
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
