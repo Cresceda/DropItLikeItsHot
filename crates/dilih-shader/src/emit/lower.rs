@@ -6152,8 +6152,22 @@ impl<'a> Lower<'a> {
                     Ok(l.first_lane(x, guard))
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
-                let hi = self.s.m.select(c, in_hi, hi, lo);
-                let r = self.s.m.select(c, in_lo, lo, hi);
+                //
+                // `DILIH_FLAT_FIRST_LANE=1` (off by default; a test for one card's compiler):
+                // the same answer as one select on a joined condition (the upper value only
+                // where no lower lane is in EXEC and an upper one is) instead of a select
+                // whose operand is another select. Part of the translation: the shader cache
+                // keys on every `DILIH_*` switch the translator reads.
+                static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let r = if *FLAT.get_or_init(|| std::env::var_os("DILIH_FLAT_FIRST_LANE").is_some_and(|v| v == "1")) {
+                    let yes = self.s.m.bool(true);
+                    let no_lo = self.s.m.bin(c, Bin::Xor, in_lo, yes);
+                    let upper = self.s.m.bin(c, Bin::And, no_lo, in_hi);
+                    self.s.m.select(c, upper, hi, lo)
+                } else {
+                    let hi = self.s.m.select(c, in_hi, hi, lo);
+                    self.s.m.select(c, in_lo, lo, hi)
+                };
                 self.write_i(inst, r, None)?;
             }
             _ => {
