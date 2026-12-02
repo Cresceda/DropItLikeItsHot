@@ -143,6 +143,8 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod askfit; // DILIH_ASK_COST: write-watch calls joined by their fitted cost
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 pub mod loadmeter; // (coder G) DILIH_LOAD_READ_METER
