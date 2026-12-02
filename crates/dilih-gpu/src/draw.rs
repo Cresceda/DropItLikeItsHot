@@ -472,6 +472,9 @@ pub(crate) struct State {
     /// (`DILIH_BARRIER_MERGE`) Nothing that can store through unordered access was recorded
     /// since the title's last wait for every shader write ([`State::wait_needed`]).
     uav_clean: bool,
+    /// (`DILIH_QUIET_WAITS`) A full wait was recorded in this host list, and nothing that may
+    /// write since ([`State::full_wait_kept`]).
+    quiet_since_wait: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -683,8 +686,35 @@ fn memo_count(i: usize) {
     });
 }
 
+/// `DILIH_TABLE_SAME=1` (off by default): a table entry made readable earlier in the same list,
+/// from the same descriptor bytes read the same way, with nothing changed in the list since, is
+/// left as it is: not looked up, made or brought up to date again. Entries read as unordered
+/// access are always done again. It is the memo of `DILIH_TABLE_MEMO` for those entries alone,
+/// for measuring by itself; with `DILIH_TABLE_MEMO` set, that switch's own rules hold.
+fn table_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_TABLE_SAME").is_some_and(|v| v == "1"))
+}
+
 /// For the frame lines.
 pub(crate) fn table_memo_line(frames: f64) {
+    if table_memo() == 0 && table_same() {
+        let v: [u64; 13] = std::array::from_fn(|i| MEMO[i].swap(0, Ordering::Relaxed));
+        let f = frames.max(1.0);
+        tracing::info!(
+            "table entries per frame (DILIH_TABLE_SAME): {:.0} looked at, {:.0} skipped as made readable earlier in the list with \
+             nothing changed since ({:.1} %); misses: first in the list {:.0}, list changed since {:.0}, texture copy changed {:.0}, \
+             not to be remembered {:.0}",
+            v[0] as f64 / f,
+            v[1] as f64 / f,
+            100.0 * v[1] as f64 / v[0].max(1) as f64,
+            v[9] as f64 / f,
+            v[10] as f64 / f,
+            v[11] as f64 / f,
+            v[12] as f64 / f,
+        );
+        return;
+    }
     if table_memo() == 0 {
         return;
     }
@@ -1225,6 +1255,44 @@ fn barrier_merge() -> bool {
 
 /// Since the start: the title's waits kept, and left out ([`State::wait_needed`]).
 pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `DILIH_QUIET_WAITS=1` (off by default): a full wait (the one we add for a title barrier on
+/// buffers, a pipeline sync, a barrier group) is left out when nothing that may write was
+/// recorded in the same host list since the last full wait there; and the one we add for
+/// buffers is folded into a wait on every resource that the same barrier call already holds.
+///
+/// Each full wait drains the card. The title waits after its compute passes, often twice or
+/// three times with only bindings between, and its barrier calls name buffers beside a wait on
+/// every resource. What counts as writing: dispatches, indirect executions, draws whose shaders
+/// can store, copies, clears, resolves, query resolves, and work of ours put in the list. Draws
+/// that write only render targets and depth do not count: their textures change state where
+/// they are next used, and no full wait orders those. The first full wait in each host list is
+/// always kept. With `DILIH_BARRIER_MERGE` on too, a wait either leaves out is left out.
+pub(crate) fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_some_and(|v| v == "1"))
+}
+
+/// (`DILIH_QUIET_WAITS`) A key of [`HostList::first_use`]: true when the host list is new to us,
+/// or was reset, since we last asked.
+const QUIET_USE: usize = usize::MAX - 0x76;
+
+/// (`DILIH_QUIET_WAITS`) Since the last frame line: full waits kept, left out as nothing wrote
+/// since the last, and our waits for buffers folded into the title's wait on every resource in
+/// the same call.
+static QUIET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame lines (`DILIH_QUIET_WAITS`).
+pub(crate) fn quiet_waits_line(frames: f64) {
+    if !quiet_waits() {
+        return;
+    }
+    let [kept, quiet, folded] = std::array::from_fn(|i| QUIET[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!(
+        "full waits per frame (DILIH_QUIET_WAITS): {kept:.0} kept, {quiet:.0} left out with nothing written since the last \
+         in the list, {folded:.0} waits for buffers folded into a wait on every resource in the same barrier call"
+    );
+}
 
 /// `DILIH_BVH_BARRIER=1`: a UAV barrier before each of the structure builder's dispatches and
 /// before the dispatch after one ([`State::dispatch`]).
@@ -4573,6 +4641,7 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         self.uav_clean = false;
+        self.quiet_since_wait = false;
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -5486,7 +5555,9 @@ impl State {
     /// what it does then (its views, refreshes, texture states, twins) is
     /// all done, and every change bumps the epoch.
     fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
-        if table_memo() == 0 {
+        // (`DILIH_TABLE_SAME` alone: entries not read as unordered access only.)
+        let same_only = table_memo() == 0 && table_same() && kind != ResourceType::Uav;
+        if table_memo() == 0 && !same_only {
             return EntryMemo::Off;
         }
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
@@ -5512,7 +5583,7 @@ impl State {
         };
         if hit {
             memo_count(1);
-            if table_memo() == 1 {
+            if table_memo() == 1 || same_only {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -6482,12 +6553,52 @@ impl State {
         }
     }
 
-    /// (`DILIH_BARRIER_MERGE`) A draw was recorded: its shaders may store.
+    /// (`DILIH_BARRIER_MERGE`, `DILIH_QUIET_WAITS`) A draw was recorded: its shaders may store.
     fn stored_maybe(&mut self) {
-        if self.uav_clean
+        if (self.uav_clean || self.quiet_since_wait)
             && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
         {
             self.uav_clean = false;
+            self.quiet_since_wait = false;
+        }
+    }
+
+    /// (`DILIH_QUIET_WAITS`) Something that may write was recorded: the next full wait has
+    /// something to wait for.
+    pub(crate) fn wrote(&mut self) {
+        self.quiet_since_wait = false;
+    }
+
+    /// Whether a full wait about to be recorded in `list` is kept (`DILIH_QUIET_WAITS`, and with
+    /// `merge` [`State::wait_needed`]); if it is, it is counted as recorded.
+    pub(crate) fn full_wait_kept(&mut self, list: &HostList, merge: bool) -> bool {
+        let quiet = quiet_waits();
+        if quiet {
+            if list.first_use(QUIET_USE) {
+                self.quiet_since_wait = false;
+            }
+            if self.quiet_since_wait {
+                QUIET[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        let kept = !merge || self.wait_needed();
+        if kept && quiet {
+            self.quiet_since_wait = true;
+            QUIET[0].fetch_add(1, Ordering::Relaxed);
+        }
+        kept
+    }
+
+    /// (`DILIH_QUIET_WAITS`) A wait on every resource of the title's own was recorded in `list`:
+    /// it counts as our full wait. `ours_folded`: the one we would have added for buffers in
+    /// the same call was left out for it.
+    pub(crate) fn title_waited(&mut self, list: &HostList, ours_folded: bool) {
+        // (Asked here too, so that a later ask does not take the list for new.)
+        let _ = list.first_use(QUIET_USE);
+        self.quiet_since_wait = true;
+        if ours_folded {
+            QUIET[2].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -6511,6 +6622,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.quiet_since_wait = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -6573,8 +6685,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // (`DILIH_BARRIER_MERGE`) An indirect call may dispatch or store.
+        // (`DILIH_BARRIER_MERGE`, `DILIH_QUIET_WAITS`) An indirect call may dispatch or store.
         self.uav_clean = false;
+        self.quiet_since_wait = false;
         // (Coder W, diagnostics) Where a call's time goes (`crate::copystep::ei_split`).
         #[cfg(feature = "diagnostics")]
         let mut split = crate::copystep::EiSplit::begin();
