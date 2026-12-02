@@ -48,6 +48,12 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Left out only for want of ray-tracing structures (one of [`FAMILIES`]:
+    /// a material's `CS_RaytracingResolve`, the probes' ray activation), not
+    /// by `DILIH_LEAVE_OUT`: a request for it is listed as a use all the same
+    /// ([`ready`]), so that `dilih warm --used` makes it and a run with RT v2
+    /// starts it early instead of compiling ~1,000 of them at their first hits.
+    for_rays: bool,
     /// Which of the programs left out by name ([`FAMILIES`]) it is
     /// one of, made or not: for the per-frame counters.
     #[cfg(feature = "diagnostics")]
@@ -70,6 +76,9 @@ pub(crate) struct Pending {
     /// made on first use ([`Pending::label`]).
     #[cfg(feature = "diagnostics")]
     label: OnceLock<Arc<str>>,
+    /// Its name for the pipeline profile (`DILIH_PSO_PROF`), made on first
+    /// use ([`Pending::prof_label`]).
+    prof_label: OnceLock<Arc<str>>,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -105,8 +114,13 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Whether one of `shaders` is named in `DILIH_LEAVE_OUT`.
+fn listed(shaders: &[Arc<Shader>]) -> bool {
+    !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash))
+}
+
 fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
+    if listed(shaders) {
         return Some("named in DILIH_LEAVE_OUT, left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
@@ -134,7 +148,8 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
         if builder {
             return std::env::var_os("DILIH_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
-        // `DILIH_PROBE_RAYS=1`: made, against empty structures.
+        // `DILIH_PROBE_RAYS` (on by default here, with no ray tracing asked for): made, against
+        // empty structures, so the probes' buffers are written each frame and not left stale.
         if dilih_shader::emit::probe_rays() {
             return false;
         }
@@ -184,6 +199,7 @@ impl Pending {
             || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
+        let for_rays = family.is_some() && left_out.is_some() && !listed(&shaders);
         Pending {
             #[cfg(feature = "diagnostics")]
             family,
@@ -198,6 +214,7 @@ impl Pending {
             screen,
             scene_input,
             left_out,
+            for_rays,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -207,6 +224,7 @@ impl Pending {
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             label: OnceLock::new(),
+            prof_label: OnceLock::new(),
         }
     }
 
@@ -225,6 +243,17 @@ impl Pending {
                     .collect();
                 let text = parts.join(" + ");
                 Arc::from(if builder { format!("bvh-builder {text}") } else { text })
+            })
+            .clone()
+    }
+
+    /// What the pipeline profile calls it ([`prof_text`]).
+    pub(crate) fn prof_label(&self, builder: bool) -> Arc<str> {
+        self.prof_label
+            .get_or_init(|| {
+                let parts: Vec<(&str, &str, Option<String>)> =
+                    self.shaders.iter().map(|s| (s.stage, s.hash.as_str(), program_name(&s.container))).collect();
+                Arc::from(prof_text(&parts, builder))
             })
             .clone()
     }
@@ -442,6 +471,11 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
+        // Asked for though left out for want of ray-tracing structures: a
+        // use for the next warm-up and the next run with them ([`Pending::for_rays`]).
+        if p.for_rays && !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+            super::library::note_used(&p.key);
+        }
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -470,6 +504,8 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    // (For the watch over the library's saves: many in a second is loading.)
+    super::library::CREATED.fetch_add(1, Ordering::Relaxed);
     if p.left_out.is_some() {
         return;
     }
@@ -822,6 +858,23 @@ pub(crate) fn note_dropped(p: &Arc<Pending>) {
     }
 }
 
+/// The pipeline profile's name of a pipeline from its stages (stage, shader
+/// hash, program name if its container carries one): the program names
+/// joined by ` + `, then the stages and hashes in brackets
+/// (`group:CS_Name_1a2b3c4d [compute 0123456789abcdef]`); a pipeline whose
+/// shaders carry no name is its stages and hashes alone. `builder` puts
+/// `bvh-builder` in front (the console's structure builder's stages).
+fn prof_text(parts: &[(&str, &str, Option<String>)], builder: bool) -> String {
+    let hashes: Vec<String> = parts.iter().map(|(stage, hash, _)| format!("{stage} {hash}")).collect();
+    let names: Vec<&str> = parts.iter().filter_map(|(_, _, name)| name.as_deref()).collect();
+    let text = if names.is_empty() {
+        hashes.join(" + ")
+    } else {
+        format!("{} [{}]", names.join(" + "), hashes.join(", "))
+    };
+    if builder { format!("bvh-builder {text}") } else { text }
+}
+
 /// A program's name as its container carries it (`..._Wrapped`), if any.
 pub(super) fn program_name(container: &[u8]) -> Option<String> {
     const END: &[u8] = b"_Wrapped";
@@ -945,7 +998,8 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The workers ran out of work: logged after a batch of 10 or more, and
-/// the cache saved (at most every 20 s).
+/// the cache saved (at most every 20 s, with `DILIH_PSO_SAVE_PLAY=1`; without
+/// it the library saves only while the title is idle or loading, and at the end).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
@@ -1015,6 +1069,18 @@ mod tests {
         assert_eq!(missing(&q).unwrap(), "being made");
     }
 
+    #[test]
+    fn profile_names_carry_program_names_and_hashes() {
+        let compute = [("compute", "0123456789abcdef", Some("material:CS_RaytracingResolve_a56bfb9c".to_owned()))];
+        assert_eq!(super::prof_text(&compute, false), "material:CS_RaytracingResolve_a56bfb9c [compute 0123456789abcdef]");
+        let unnamed = [("vertex", "0602c2384acbb3b2", None), ("pixel", "a78d088fa55aa495", None)];
+        assert_eq!(super::prof_text(&unnamed, false), "vertex 0602c2384acbb3b2 + pixel a78d088fa55aa495");
+        let part = [("vertex", "1111111111111111", None), ("pixel", "2222222222222222", Some("PS_Sun_deadbeef".to_owned()))];
+        assert_eq!(super::prof_text(&part, false), "PS_Sun_deadbeef [vertex 1111111111111111, pixel 2222222222222222]");
+        let builder = [("compute", "052a2316a03b9ba1", None)];
+        assert_eq!(super::prof_text(&builder, true), "bvh-builder compute 052a2316a03b9ba1");
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn program_names_are_read_from_the_container() {
@@ -1071,6 +1137,28 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// A program left out only for want of ray-tracing structures is listed
+    /// as used when asked for (the next warm-up makes it); one left out by
+    /// name is not.
+    #[test]
+    fn rays_left_out_pipelines_are_listed_as_used() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "left-out-for-rays-test".to_owned();
+        p.left_out = Some("test");
+        p.for_rays = true;
+        let p = Arc::new(p);
+        assert!(!super::super::library::wanted_early(&p.key));
+        assert!(ready(&p).is_none());
+        assert!(super::super::library::wanted_early(&p.key));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "still never made");
+        let mut q = Pending::new(Vec::new(), None);
+        q.key = "left-out-by-name-test".to_owned();
+        q.left_out = Some("test");
+        let q = Arc::new(q);
+        assert!(ready(&q).is_none());
+        assert!(!super::super::library::wanted_early(&q.key));
     }
 
     #[test]

@@ -178,6 +178,18 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("DILIH_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
+/// Whether the stand-in for reflections is set (`DILIH_AMBIENT_SPECULAR`).
+pub(crate) fn specular_on() -> bool {
+    specular().is_some()
+}
+
+/// `DILIH_AMBIENT_SPECULAR_ALPHA=1`: the stand-in for reflections follows the miss program's
+/// dispatches for the alpha layer too, not only for opaque surfaces.
+pub(crate) fn specular_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DILIH_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `DILIH_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///

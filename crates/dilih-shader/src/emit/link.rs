@@ -83,6 +83,35 @@ pub fn link_mesh(
     if ms.stage != HwStage::Ms || ps.stage != HwStage::Ps || mesh_fits(&ms.dxil)? {
         return Ok(None);
     }
+    Ok(link(ms_container, ms, ps_container, ps)?.map(|(ms, ps, _)| (ms, ps)))
+}
+
+/// Interface liveness for any pipeline of a vertex or mesh program and a pixel program
+/// (`DILIH_LINK_STAGES=1` in `dilih-gpu`): as [`link_mesh`], whether or not the first program
+/// fits. The first program then neither computes nor hands on an output the pixel program
+/// never reads (an interpolated attribute the host would otherwise carry to every pixel), and
+/// the pixel program declares only the inputs it reads. With the number of output elements
+/// left out. `None` (the pipeline as it is) when the pixel program reads every output, or
+/// under the conditions of [`link_mesh`].
+pub fn link_stages(
+    first_container: &[u8],
+    first: &HostShader,
+    ps_container: &[u8],
+    ps: &HostShader,
+) -> Result<Option<(HostShader, HostShader, usize)>, ShaderError> {
+    if !matches!(first.stage, HwStage::Vs | HwStage::Ms) || ps.stage != HwStage::Ps {
+        return Ok(None);
+    }
+    link(first_container, first, ps_container, ps)
+}
+
+/// [`link_stages`] without its test of the stages.
+fn link(
+    ms_container: &[u8],
+    ms: &HostShader,
+    ps_container: &[u8],
+    ps: &HostShader,
+) -> Result<Option<(HostShader, HostShader, usize)>, ShaderError> {
     let named = |e: &Element| (e.name.clone(), e.index);
     let inputs = elements(&ps.dxil, FourCC::ISG1)?;
     let read = |e: &Element| {
@@ -98,6 +127,7 @@ pub fn link_mesh(
     if outputs.is_empty() {
         return Ok(None);
     }
+    let cut = outputs.len();
     let unread: Vec<(String, u32)> = inputs.iter().filter(|i| i.arbitrary() && i.used == 0).map(named).collect();
     let linked_ms = with_linked(
         Linked {
@@ -118,10 +148,11 @@ pub fn link_mesh(
         )?
     };
     let same = |a: &HostShader, b: &HostShader| HostShader { dxil: Vec::new(), ..a.clone() } == HostShader { dxil: Vec::new(), ..b.clone() };
+    // (a program of another stage than mesh fits)
     if !mesh_fits(&linked_ms.dxil)? || !same(ms, &linked_ms) || !same(ps, &linked_ps) {
         return Ok(None);
     }
-    Ok(Some((linked_ms, linked_ps)))
+    Ok(Some((linked_ms, linked_ps, cut)))
 }
 
 /// Whether an emitted mesh program's outputs fit D3D12's 32 KiB (a program of another stage

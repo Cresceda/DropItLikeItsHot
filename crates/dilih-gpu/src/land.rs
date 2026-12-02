@@ -603,7 +603,9 @@ pub(crate) unsafe fn piece(
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    let put = unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) };
+    crate::heatmap::add(crate::heatmap::Work::Written, title, put as usize);
+    put
 }
 
 /// [`piece`], and whether a view of ours is looked for.

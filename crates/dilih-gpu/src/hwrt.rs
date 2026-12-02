@@ -745,7 +745,8 @@ const LEASE_MIN: u64 = 64 << 10;
 const LEASE_SPARE: u64 = 256 << 20;
 
 /// Pieces of card memory for the structure builds' scratch, instances and
-/// sanitised copies, by size (powers of two from [`LEASE_MIN`]). A piece
+/// sanitised copies, by size ([`LeasePool::bucket`]: powers of two from
+/// [`LEASE_MIN`] up to 16 MiB, whole 16 MiB steps above). A piece
 /// taken is the taker's alone until it is given back, which happens when the
 /// list that used it is reset after its last execution ([`HostList::hold`]):
 /// two lists, or two executions in flight, never share one. Before, one
@@ -760,9 +761,12 @@ impl<T> LeasePool<T> {
         Self { free: Vec::new(), free_bytes: 0 }
     }
 
-    /// The size of the piece that holds `bytes`.
+    /// The size of the piece that holds `bytes` ([`crate::growth::stepped`]):
+    /// by powers of two a build's scratch of just over 256 MiB took a piece
+    /// of 512 MiB of card memory, and one past the spare bound
+    /// ([`LEASE_SPARE`]) was made anew at that size for every build.
     fn bucket(bytes: u64) -> u64 {
-        bytes.max(LEASE_MIN).next_power_of_two()
+        crate::growth::stepped(bytes, LEASE_MIN)
     }
 
     /// A free piece of size `bucket`, if one was given back.
@@ -4026,6 +4030,12 @@ impl HwRtManager {
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
+                // A top level with no instances to remap has had no wait yet: the structure is
+                // reused at its title address, and a trace earlier in this list may still read
+                // it (with instances, the barrier before the remap is that wait).
+                if dst_inst_used.is_none() {
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                }
                 list4.BuildRaytracingAccelerationStructure(
                     &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: dest_as.gpu_va,
@@ -4919,6 +4929,9 @@ mod tests {
         assert_eq!(LeasePool::<u32>::bucket(1), LEASE_MIN);
         assert_eq!(LeasePool::<u32>::bucket(LEASE_MIN + 1), LEASE_MIN * 2);
         assert_eq!(LeasePool::<u32>::bucket(3 << 20), 4 << 20);
+        // Above 16 MiB by 16 MiB steps, not to the next power of two.
+        assert_eq!(LeasePool::<u32>::bucket((16 << 20) + 1), 32 << 20);
+        assert_eq!(LeasePool::<u32>::bucket(257 << 20), 272 << 20);
         let b = LeasePool::<u32>::bucket(1 << 20);
         // Two builds in flight (two lists): neither finds a spare, both make
         // their own.

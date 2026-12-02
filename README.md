@@ -48,7 +48,7 @@ Add these to the start command.
 |---|---|
 | `-Console series-x` | Runs the title as an Xbox Series X: better picture, more work for the card. The default is Series S. The optimisations work in both; on a higher-end GPU choose Series X. |
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
-| `-MipDrop 0` | Full texture detail. The default (`1`) drops the top level of large textures to fit 8 GB cards; use `0` with 12 GB or more. |
+| `-MipDrop N` | Top levels left out of large textures (0 to 3; `DILIH_TEXTURE_MIP_DROP`). Not given, the layer decides by the card's memory: full detail (`0`) with 12 GB or more, `1` on smaller cards. |
 | `-RayTracing` | The title's own ray tracing. Best light, much slower. |
 | `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
@@ -71,6 +71,7 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
 | `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`DILIH_DXR`). Costs some card time. |
+| `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 ## Launcher
@@ -104,6 +105,25 @@ Nothing changes unless one of these is set:
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
 plain present in place, with a warning in the log. Do not combine with outside tools that hook DLSS or the
 swap chain (OptiScaler, a Streamline DLL in the game folder).
+
+## Card memory and driver compiles
+
+- Texture detail: without `DILIH_TEXTURE_MIP_DROP` (the start command no longer sets it unless `-MipDrop` is
+  given) host copies keep every level on cards with 12 GB or more and leave the top level of textures of
+  1024 texels and more out on smaller cards. `DILIH_TEXTURE_MIP_DROP=0..3` overrides it.
+- The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, off until measured): the card's line is the live budget
+  the system gives (read once a second) less `DILIH_VRAM_KEEP_FREE_MB` (512), and at most 80 % of the budget
+  with frame generation (`DILIH_VRAM_CEILING_PERCENT` sets that share for every run). New texture blocks and
+  page heaps are made on the card only under the line; a texture that fits no hole then is made whole in the
+  PC's memory ("parked", never made smaller; at most `DILIH_VRAM_PARK_MAX_MB`, 4096, and never past the PC's
+  free memory and commit floors). While the card is over the line, title slots a draw's table showed but has
+  not for `DILIH_SLOT_RELEASE_FRAMES` (900) frames are released and the idle copies only they showed let go;
+  slots only shaders pick by index are never released. Its line in the log (`dilih_gpu::governor`, every
+  10 s): budget, in use, line, parked textures and MB, released slots.
+- Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
+  while the commit left and the free memory, less what the running compiles are expected to take (learned),
+  stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
+  none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
 
 ## What is different from earlier builds
 

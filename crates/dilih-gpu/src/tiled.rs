@@ -74,6 +74,23 @@ const OUT_HEAD: usize = 256;
 /// The most changed chunks one compare hands back through its output (4 MiB of bytes); past
 /// it the compared ranges are read back by page, as before.
 const OUT_MOST: usize = 1 << 16;
+/// The largest compare scratch ("bytes before") kept from one submission to the next. One
+/// grown past it for a big submission is let go once that submission's lists are done
+/// ([`retires_compare_scratch`]): kept, it held up to the whole compare bound
+/// ([`before_most`], 1 GiB) of card memory for the rest of the run.
+const BEFORE_KEPT: usize = 64 << 20;
+
+/// The size of the compare scratch made for `total` bytes: 16 MiB at least, by powers of two
+/// up to 16 MiB and whole 16 MiB steps above ([`crate::growth::stepped`]; by powers of two a
+/// compare of 520 MiB made a scratch of 1 GiB).
+fn compare_scratch_size(total: usize) -> usize {
+    crate::growth::stepped(total as u64, 16 << 20) as usize
+}
+
+/// Whether a compare scratch of `size` bytes is let go after the submission that used it.
+fn retires_compare_scratch(size: usize) -> bool {
+    size > BEFORE_KEPT
+}
 
 /// Whether the image is on (`DILIH_TILED=1`). Read once.
 pub fn on() -> bool {
@@ -1452,7 +1469,7 @@ impl State {
         // The scratch buffers: replaced by bigger ones when needed; the old ones kept until the
         // lists that may still use them are done.
         if total > 0 && self.before.as_ref().is_none_or(|b| b.1 < total) {
-            let size = total.next_power_of_two().max(16 << 20);
+            let size = compare_scratch_size(total);
             let buf = self.device_buffer(size)?;
             crate::host::name(&buf, || "tiled image compare: bytes before".into());
             if let Some((old, _)) = self.before.replace((buf, size)) {
@@ -1548,6 +1565,13 @@ impl State {
             check.Close().ok()?;
         }
         add(at::CHECKS, 1);
+        // A scratch grown past what is kept goes once this submission's lists are done (the
+        // graveyard drops it past `done`); the next big compare makes one of its own size.
+        if self.before.as_ref().is_some_and(|b| retires_compare_scratch(b.1))
+            && let Some((old, _)) = self.before.take()
+        {
+            self.graveyard.push((done, old));
+        }
         self.checks.push_back(Check { done, out, ranges, whole });
         self.to_signal = Some(done);
         Some((pre.cast().ok()?, check.cast().ok()?))

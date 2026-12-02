@@ -933,7 +933,9 @@ fn upload_pool() -> bool {
 }
 
 /// An upload buffer of at least `bytes`, mapped: one given back long enough ago, else a new one
-/// (with the pool: of a power-of-two size, at least 64 KiB). Its bytes come back.
+/// (with the pool: at least 64 KiB, by powers of two up to 16 MiB and by 16 MiB steps above,
+/// [`crate::growth::stepped`]; by powers of two alone a table just past 64 MiB took 128). Its
+/// bytes come back.
 fn upload_take(bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     if upload_pool() {
         let frame = crate::frame::current();
@@ -943,7 +945,7 @@ fn upload_take(bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
             return Some((buffer, data as *mut u8, cap));
         }
     }
-    let cap = if upload_pool() { bytes.max(64 << 10).next_power_of_two() } else { bytes };
+    let cap = if upload_pool() { crate::growth::stepped(bytes, 64 << 10) } else { bytes };
     let (buffer, data) = crate::host::host().and_then(|h| h.upload_buffer(cap))?;
     Some((buffer, data, cap))
 }

@@ -403,6 +403,17 @@ pub(crate) fn label(this: This) -> Arc<str> {
     p.host.label(p.builder)
 }
 
+/// The name the pipeline profile (`DILIH_PSO_PROF`) gives the title
+/// pipeline `this`: its programs' names and its shaders' hashes. Any build.
+#[cfg(windows)]
+pub(crate) fn prof_label(this: This) -> Arc<str> {
+    if this.is_null() {
+        return Arc::from("no pipeline");
+    }
+    let p = pipeline(this);
+    p.host.prof_label(p.builder)
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {

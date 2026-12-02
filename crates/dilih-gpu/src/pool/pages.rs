@@ -252,6 +252,11 @@ impl Pages {
         if now < self.retry_at {
             return None;
         }
+        // (`DILIH_VRAM_GOVERNOR`) Not over the card's line: the copy goes to
+        // the placed pool, which parks it if no hole there takes it.
+        if !super::card_may_grow() {
+            return None;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: HEAP_BYTES,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },

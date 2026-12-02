@@ -215,9 +215,26 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    made(host, size.max(8 << 20).next_power_of_two())
+    let made_size = made_size(size);
+    let memory = made(host, made_size);
+    if memory.is_none() {
+        // (The caller sends from the copies' CPU sides instead, as with `DILIH_SEND_OWN=0`.)
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::warn!(bytes = size, made = made_size, times = n, "send buffer: none made; this submission sends from the copies' CPU sides");
+        }
+    }
+    memory
+}
+
+/// The size of a send buffer made for `size` bytes ([`crate::growth::stepped`]). Up to
+/// 16 MiB by doubles (8 MiB at least), so that the next send of about this size finds it:
+/// what submissions send differs from frame to frame. Above it, to whole 16 MiB steps: by
+/// doubles a send of 2.1 GiB asked for a 4 GiB upload buffer, nearly twice what it needs,
+/// which the PC may not have.
+fn made_size(size: u64) -> u64 {
+    crate::growth::stepped(size, 8 << 20)
 }
 
 /// A send buffer of `size` bytes, made now.
@@ -405,5 +422,25 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::made_size;
+
+    #[test]
+    fn send_buffers_double_up_to_16_mib_then_grow_by_16_mib_steps() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(made_size(1), 8 * MIB);
+        assert_eq!(made_size(8 * MIB + 1), 16 * MIB);
+        assert_eq!(made_size(16 * MIB), 16 * MIB);
+        assert_eq!(made_size(16 * MIB + 1), 32 * MIB);
+        assert_eq!(made_size(100 * MIB), 112 * MIB);
+        // (By doubles this was 4 GiB.)
+        assert_eq!(made_size(2150 * MIB), 2160 * MIB);
+        for size in [1, 5 * MIB, 17 * MIB, 999 * MIB + 3] {
+            assert!(made_size(size) >= size);
+        }
     }
 }

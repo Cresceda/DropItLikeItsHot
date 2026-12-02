@@ -102,6 +102,66 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// (`DILIH_HEAP_TWIN=1`, with the heap's shape given to `dilih_gpu`) The
+/// title's graphics heap, `[start, end)` (end 0: none): one block of private
+/// memory below 4 GiB, committed at once and write-watched by the kernel, in
+/// place of a placeholder the title splits into parts and maps physical pages
+/// into. Its splits, joins and page mappings inside it are accepted and do
+/// nothing; the physical pages it gives for it stay unused. `dilih_gpu`'s
+/// `heap_twin` mirrors it in card memory and says what this relies on.
+/// Without the switch nothing here runs.
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private graphics heap.
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// Makes the private graphics heap of `size` bytes ([`PRIVATE_HEAP`]); `None`
+/// if the host refuses (the heap is then reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation at an address of the host's choice; the
+    // parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "graphics heap as private memory refused: reserved as always (DILIH_HEAP_TWIN)"
+        );
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    dilih_gpu::title_memory_allocated(at, size);
+    dilih_gpu::title_heap_private(at, size);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        "graphics heap: private memory the kernel write-watches, in place of physical-page views (DILIH_HEAP_TWIN)"
+    );
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -109,6 +169,22 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // (`DILIH_HEAP_TWIN`) The graphics heap's reservation, matched by its
+    // allocation type and size: private memory ([`private_heap`]).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = dilih_gpu::heap_twin_wanted()
+        && kind == heap_kind
+        && size == heap_size
+        && let Some(at) = private_heap(size)
+    {
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts given its protection: it is there already.
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        return base;
+    }
     // (V2, `DILIH_SOFT_VIEWS`) The host acts on what it has mapped there.
     if !base.is_null() {
         soft::title_asks(base as usize, size);
@@ -1656,6 +1732,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // (`DILIH_HEAP_TWIN`) In the private graphics heap: its memory stays, the
+    // physical pages given for it stay unused.
+    if in_private_heap(base, n.saturating_mul(PAGE)) {
+        return address;
+    }
     let _timed = soft::Timed::title();
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
@@ -1743,6 +1824,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // (`DILIH_HEAP_TWIN`) All in the private graphics heap: nothing to map.
+    // SAFETY: the title passes `n` addresses.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 && (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE)) {
+        return 1;
     }
     let _timed = soft::Timed::title();
     lift_thread();
@@ -4486,6 +4572,11 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // (`DILIH_HEAP_TWIN`) Splitting or joining the private graphics heap:
+    // it is no placeholder, nothing to do.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         dilih_gpu::title_memory_freed(address as usize, size);

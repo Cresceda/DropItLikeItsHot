@@ -254,6 +254,27 @@ pub fn run(
         // each site compared byte for byte first: another build of the title is left alone.
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { dilih_loader::engine::apply_asked(image.base(), size) };
+        // The graphics heap's shape, for `DILIH_HEAP_TWIN=1` (off by default; without the
+        // switch nothing changes). The heap is recognised by its exact allocation type and size.
+        let heap = dilih_game::graphics::GRAPHICS_HEAP;
+        dilih_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+        // `DILIH_CBV_ALIGN=1` with `DILIH_HEAP_TWIN=1` (off by default): the title's transient-pool
+        // constant buffers placed at 256 bytes, so they bind where it writes them. Each site is
+        // compared byte for byte first and left alone if it differs.
+        if dilih_hle::cbv_align_on() {
+            use dilih_loader::site_patch::{Patched, Site, write};
+            let sites = dilih_game::graphics::CBV_POOL_SITES;
+            let mut done = 0;
+            for s in sites {
+                let site = Site { at: s.rva as usize, what: s.name, bytes: s.expect };
+                // SAFETY: the image stays mapped, and nothing of it has run yet.
+                match unsafe { write(image.base(), size, &site, s.write) } {
+                    Patched::Done => done += 1,
+                    other => println!("constants      {} (+{:#x}) left as it is: {other:?}", s.name, s.rva),
+                }
+            }
+            println!("constants      at 256 bytes (DILIH_CBV_ALIGN=1): {done} of {} pool sites", sites.len());
+        }
     }
     // Descriptor heap hooks (DILIH_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its

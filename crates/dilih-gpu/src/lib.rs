@@ -23,7 +23,7 @@ mod capture;
 mod compose;
 mod ripsample; // where the presenting thread runs (DILIH_RIP_SAMPLE, diagnostics)
 pub mod console;
-mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE, step 1: the shader)
+mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
 pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touched
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -55,6 +55,7 @@ mod book;
 mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
 mod memline; // (#163) the -Diag memory line, in every build
+mod growth; // buffer sizes: doubling up to 16 MiB, then 16 MiB steps
 #[cfg(windows)]
 mod heap_marks;
 #[cfg(windows)]
@@ -67,6 +68,43 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+// The graphics heap as private write-watched memory mirrored in card memory
+// (DILIH_HEAP_TWIN; DILIH_CBV_ALIGN on top of it), both off by default.
+#[cfg(windows)]
+mod heap_twin;
+
+/// The shape of the title's graphics heap (`dilih-game`), given before the
+/// title runs: with `DILIH_HEAP_TWIN=1` the reservation of `total` bytes with
+/// allocation type `kind` becomes private write-watched memory, and its bytes
+/// after `prefix` are mirrored in card memory (`heap_twin`). Without this
+/// call the switch does nothing.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+/// With `DILIH_HEAP_TWIN=1` and the heap's shape given: the allocation type
+/// and size of the reservation `xmem` makes private memory (`None`: the heap
+/// is reserved as always).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// `xmem` made the title's graphics heap private write-watched memory at
+/// `[at, at + len)` ([`heap_twin_wanted`]): its mirror is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// `DILIH_CBV_ALIGN=1` with `DILIH_HEAP_TWIN=1` (else false, said once): the
+/// app moves the title's transient-pool constant buffers to 256-byte
+/// placement, and those in the heap's mirror bind where the title wrote them.
+#[cfg(windows)]
+pub fn cbv_align_on() -> bool {
+    heap_twin::cbv_align_on()
+}
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -76,6 +114,12 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+// The card-memory governor (DILIH_VRAM_GOVERNOR=1): parked textures, released slots.
+#[cfg(windows)]
+mod governor;
+// Driver compiles started only while the PC's commit has room (DILIH_COMPILE_ADMIT).
+#[cfg(windows)]
+mod compileadmit;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -119,6 +163,8 @@ mod memory;
 mod shadow;
 // DILIH_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
 mod stalecheck;
+// DILIH_HEAP_HEATMAP=1: compares, read-backs and uploads over title memory by 1 MiB bucket
+mod heatmap;
 // DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
@@ -142,6 +188,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod askfit; // DILIH_ASK_COST: write-watch calls joined by their fitted cost
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

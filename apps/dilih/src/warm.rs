@@ -60,7 +60,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(|| default_jobs(cores)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -209,6 +209,13 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     std::process::exit(0)
 }
 
+/// Processes at once without `--jobs`: every logical core but two, which
+/// stay for the system and whatever else runs (each process compiles one
+/// pipeline at a time, at idle priority); at least one.
+fn default_jobs(cores: usize) -> usize {
+    cores.saturating_sub(2).max(1)
+}
+
 /// How often the "N of M" progress line is printed: about every 1% of the
 /// pipelines to make, at most every 1,000 (the launcher's progress bar reads
 /// these lines; a few hundred to make would otherwise show nothing until the
@@ -219,7 +226,7 @@ fn report_every(total: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::report_every;
+    use super::{default_jobs, report_every};
 
     #[test]
     fn progress_is_reported_about_every_percent_and_at_most_every_thousand() {
@@ -229,5 +236,14 @@ mod tests {
         assert_eq!(report_every(25_000), 250);
         assert_eq!(report_every(83_579), 835);
         assert_eq!(report_every(500_000), 1000);
+    }
+
+    #[test]
+    fn processes_default_to_the_cores_less_two() {
+        assert_eq!(default_jobs(16), 14);
+        assert_eq!(default_jobs(8), 6);
+        assert_eq!(default_jobs(3), 1);
+        assert_eq!(default_jobs(2), 1);
+        assert_eq!(default_jobs(1), 1);
     }
 }

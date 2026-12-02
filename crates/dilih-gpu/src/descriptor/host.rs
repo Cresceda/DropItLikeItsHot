@@ -104,6 +104,15 @@ impl Made {
         self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// [`Made::lock`] if no other thread holds it now.
+    fn try_lock(&self, index: u32) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.locks[index as usize % Self::LOCKS].try_lock() {
+            Ok(held) => Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -3025,6 +3034,72 @@ impl HostHeap {
         flipped + late_flipped
     }
 
+    /// For a release pass of the card-memory governor (`crate::governor`,
+    /// `DILIH_VRAM_GOVERNOR`): the title slots made and showing one of the
+    /// host textures `raws` (pointers), as (index, pointer, the record it was
+    /// made from, whether it may be released). It may when a draw's table
+    /// showed it once (that draw makes it again when it reads it,
+    /// [`HostHeap::mirror_after`]) but not in the last `frames` frames before
+    /// `frame`. A slot no table ever showed is one only shaders pick by index:
+    /// nothing would make it again, so the copy it shows stays.
+    pub(crate) fn slots_showing(
+        &self,
+        raws: &std::collections::HashSet<usize>,
+        frame: u64,
+        frames: u64,
+    ) -> Vec<(u32, usize, u64, bool)> {
+        use windows::core::Interface;
+        if self.sampler || raws.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for index in 0..self.count {
+            // Not made (null, or showing the neutral texture): nothing here.
+            let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
+                continue;
+            };
+            let raw = self
+                .kept
+                .get(index as usize)
+                .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.as_raw() as usize));
+            let Some(raw) = raw.filter(|raw| raws.contains(raw)) else {
+                continue;
+            };
+            let old = tabled_out() && crate::governor::stamp_older(self.tabled_stamp(index), !TABLED_READ, frame, frames);
+            out.push((index, raw, key, old));
+        }
+        out
+    }
+
+    /// Makes title slot `index` null for a release pass, if it is still made
+    /// from the record `key`, still shows the host texture `raw` and still
+    /// went `frames` frames without a draw's table showing it; then nothing
+    /// reads the copy through it any more. Never waits for the slot's lock: a
+    /// slot being made is in use (and a thread making one may wait for locks
+    /// the caller's caller holds).
+    pub(crate) fn release_slot(&self, index: u32, key: u64, raw: usize, frame: u64, frames: u64) -> bool {
+        use windows::core::Interface;
+        if self.sampler || index >= self.count || key == 0 {
+            return false;
+        }
+        let Some(_made) = self.made.try_lock(index) else {
+            return false;
+        };
+        let shows = self.kept.get(index as usize).is_some_and(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.as_raw() as usize) == Some(raw)
+        });
+        if self.made.get(index) != Some(key)
+            || !shows
+            || !crate::governor::stamp_older(self.tabled_stamp(index), !TABLED_READ, frame, frames)
+        {
+            return false;
+        }
+        // (A wait of `texture_slot_gone` begun for this slot is over.)
+        self.texture_slot_here(index);
+        self.unmake(index);
+        true
+    }
+
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
@@ -5010,6 +5085,24 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // (`DILIH_CBV_ALIGN`) Constants at 256 bytes in the graphics
+            // heap's mirror: viewed where the title wrote them.
+            if crate::heap_twin::cbv_direct()
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the mirror.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {

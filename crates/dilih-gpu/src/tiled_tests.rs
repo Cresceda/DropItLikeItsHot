@@ -352,3 +352,21 @@ fn unreadable_pages_match_the_earlier_query() {
     let got: Vec<u16> = tile_layouts(&reserve, &commit, &protect).into_iter().map(unreadable_pages).collect();
     assert_eq!(got, HOLES);
 }
+
+/// The compare scratch is sized by 16 MiB steps past 16 MiB, and one past the kept size goes
+/// after its submission instead of staying for the run.
+#[test]
+fn a_big_compare_scratch_is_sized_by_steps_and_not_kept() {
+    const MIB: usize = 1 << 20;
+    assert_eq!(compare_scratch_size(1), 16 * MIB);
+    assert_eq!(compare_scratch_size(16 * MIB), 16 * MIB);
+    assert_eq!(compare_scratch_size(16 * MIB + 1), 32 * MIB);
+    assert_eq!(compare_scratch_size(520 * MIB), 528 * MIB);
+    for total in [1, 64 * MIB, 64 * MIB + 1, 1000 * MIB] {
+        assert!(compare_scratch_size(total) >= total);
+    }
+    assert!(!retires_compare_scratch(16 * MIB));
+    assert!(!retires_compare_scratch(BEFORE_KEPT));
+    assert!(retires_compare_scratch(BEFORE_KEPT + 1));
+    assert!(retires_compare_scratch(compare_scratch_size(64 * MIB + 1)));
+}

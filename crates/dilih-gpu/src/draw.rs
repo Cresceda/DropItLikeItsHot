@@ -455,7 +455,8 @@ enum GivenRoot {
     None,
     /// Root constants, all the parameter's words.
     Words(Vec<u32>),
-    /// A root view: constant buffer 0, shader resource 1; its GPU address.
+    /// A root view: constant buffer 0, shader resource 1, unordered access 2;
+    /// its GPU address.
     View(u8, u64),
     /// A descriptor table's first host descriptor.
     Table(u64),
@@ -472,6 +473,9 @@ pub(crate) struct State {
     /// (`DILIH_BARRIER_MERGE`) Nothing that can store through unordered access was recorded
     /// since the title's last wait for every shader write ([`State::wait_needed`]).
     uav_clean: bool,
+    /// (`DILIH_QUIET_WAITS`) A full wait was recorded in this host list, and nothing that may
+    /// write since ([`State::full_wait_kept`]).
+    quiet_since_wait: bool,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -683,8 +687,35 @@ fn memo_count(i: usize) {
     });
 }
 
+/// `DILIH_TABLE_SAME=1` (off by default): a table entry made readable earlier in the same list,
+/// from the same descriptor bytes read the same way, with nothing changed in the list since, is
+/// left as it is: not looked up, made or brought up to date again. Entries read as unordered
+/// access are always done again. It is the memo of `DILIH_TABLE_MEMO` for those entries alone,
+/// for measuring by itself; with `DILIH_TABLE_MEMO` set, that switch's own rules hold.
+fn table_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_TABLE_SAME").is_some_and(|v| v == "1"))
+}
+
 /// For the frame lines.
 pub(crate) fn table_memo_line(frames: f64) {
+    if table_memo() == 0 && table_same() {
+        let v: [u64; 13] = std::array::from_fn(|i| MEMO[i].swap(0, Ordering::Relaxed));
+        let f = frames.max(1.0);
+        tracing::info!(
+            "table entries per frame (DILIH_TABLE_SAME): {:.0} looked at, {:.0} skipped as made readable earlier in the list with \
+             nothing changed since ({:.1} %); misses: first in the list {:.0}, list changed since {:.0}, texture copy changed {:.0}, \
+             not to be remembered {:.0}",
+            v[0] as f64 / f,
+            v[1] as f64 / f,
+            100.0 * v[1] as f64 / v[0].max(1) as f64,
+            v[9] as f64 / f,
+            v[10] as f64 / f,
+            v[11] as f64 / f,
+            v[12] as f64 / f,
+        );
+        return;
+    }
     if table_memo() == 0 {
         return;
     }
@@ -1226,6 +1257,44 @@ fn barrier_merge() -> bool {
 /// Since the start: the title's waits kept, and left out ([`State::wait_needed`]).
 pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// `DILIH_QUIET_WAITS=1` (off by default): a full wait (the one we add for a title barrier on
+/// buffers, a pipeline sync, a barrier group) is left out when nothing that may write was
+/// recorded in the same host list since the last full wait there; and the one we add for
+/// buffers is folded into a wait on every resource that the same barrier call already holds.
+///
+/// Each full wait drains the card. The title waits after its compute passes, often twice or
+/// three times with only bindings between, and its barrier calls name buffers beside a wait on
+/// every resource. What counts as writing: dispatches, indirect executions, draws whose shaders
+/// can store, copies, clears, resolves, query resolves, and work of ours put in the list. Draws
+/// that write only render targets and depth do not count: their textures change state where
+/// they are next used, and no full wait orders those. The first full wait in each host list is
+/// always kept. With `DILIH_BARRIER_MERGE` on too, a wait either leaves out is left out.
+pub(crate) fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_some_and(|v| v == "1"))
+}
+
+/// (`DILIH_QUIET_WAITS`) A key of [`HostList::first_use`]: true when the host list is new to us,
+/// or was reset, since we last asked.
+const QUIET_USE: usize = usize::MAX - 0x76;
+
+/// (`DILIH_QUIET_WAITS`) Since the last frame line: full waits kept, left out as nothing wrote
+/// since the last, and our waits for buffers folded into the title's wait on every resource in
+/// the same call.
+static QUIET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame lines (`DILIH_QUIET_WAITS`).
+pub(crate) fn quiet_waits_line(frames: f64) {
+    if !quiet_waits() {
+        return;
+    }
+    let [kept, quiet, folded] = std::array::from_fn(|i| QUIET[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    tracing::info!(
+        "full waits per frame (DILIH_QUIET_WAITS): {kept:.0} kept, {quiet:.0} left out with nothing written since the last \
+         in the list, {folded:.0} waits for buffers folded into a wait on every resource in the same barrier call"
+    );
+}
+
 /// `DILIH_BVH_BARRIER=1`: a UAV barrier before each of the structure builder's dispatches and
 /// before the dispatch after one ([`State::dispatch`]).
 fn bvh_barrier() -> bool {
@@ -1397,6 +1466,58 @@ fn heap_parts() -> u64 {
             .unwrap_or(HEAP_ROUND)
     })
 }
+
+/// The least milliseconds between two of the sweeps the pass over the
+/// heap's views runs when it finds the card full (`heap_textures`):
+/// `DILIH_FULL_SWEEP_MS`, 250 by default; 0 runs them at every such pass,
+/// as before.
+fn full_sweep_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("DILIH_FULL_SWEEP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
+}
+
+/// When the pass last ran its full-card sweeps (`crate::host::now_ms`;
+/// `u64::MAX`: never).
+static FULL_SWEEP_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the full-card sweeps run at `now`: never run yet, or `every` ms
+/// or more after the last time (`every` 0: always). Of several threads
+/// asking at once one gets it.
+fn full_sweep_due(last: &AtomicU64, now: u64, every: u64) -> bool {
+    if every == 0 {
+        return true;
+    }
+    let was = last.load(Ordering::Relaxed);
+    if was != u64::MAX && now < was.saturating_add(every) {
+        return false;
+    }
+    last.compare_exchange(was, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// `DILIH_HEAP_WRITTEN_FIRST` (on unless `0`): with [`heap_spread`], a pass of
+/// the heap's buffer views looks at the slots written since the last pass
+/// first, oldest first, and fills what room [`pass_limit`] leaves with its part
+/// of the others; only those it looks at forget their ranges.
+///
+/// Before, the part came first and the written slots after it, and what went
+/// past the limit was put back sorted by slot number. The part of a heap of
+/// 72,000 buffer views is some 4,500 slots, more than the limit (2,048; the
+/// launcher's 4,096): the written slots then waited pass after pass (the
+/// lowest numbers first), and the part's slots past the limit had forgotten
+/// their ranges, so the buffers they show were not brought up to date for a
+/// frame or more. A slot written that frame (the title writes views of each
+/// frame's data) showed its old buffer, and a part's slot showed bytes the
+/// title had since rewritten: parts of things drawn with them could come and
+/// go from frame to frame (thought to be why a standing car's doors and boot
+/// flickered). `=0`: as before.
+fn written_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HEAP_WRITTEN_FIRST").is_none_or(|v| v != "0"))
+}
+
+/// (`DILIH_HEAP_WRITTEN_FIRST`) Passes whose part of the heap's buffer views
+/// did not fit in the room the written ones left, since the last line.
+pub(crate) static HEAP_PART_CUT: AtomicU64 = AtomicU64::new(0);
 
 fn changed_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1723,11 +1844,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let spread = heap_spread();
     let parts = heap_parts();
     let changed = host.buffer_changes();
+    let first = written_first();
     let changed = if spread {
         let pending = &mut kept.pending;
-        pending.extend(changed);
-        pending.sort_unstable();
-        pending.dedup();
+        if first {
+            // Oldest first: what earlier passes did not get to, then this
+            // pass's writes that are not among them.
+            let mut known: std::collections::HashSet<u32> = pending.iter().copied().collect();
+            pending.extend(changed.into_iter().filter(|slot| known.insert(*slot)));
+        } else {
+            pending.extend(changed);
+            pending.sort_unstable();
+            pending.dedup();
+        }
         let limit = changed_limit();
         let take = if limit == 0 { pending.len() } else { pending.len().min(limit) };
         pending.drain(..take).collect()
@@ -1739,6 +1868,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let slots = if all {
         ranges.0.clear();
         host.buffer_slots()
+    } else if spread && first {
+        // (`DILIH_HEAP_WRITTEN_FIRST`) The written ones first, then as much
+        // of this pass's part of the others as the limit leaves room for;
+        // only the slots looked at now forget their ranges.
+        let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
+        let limit = pass_limit();
+        let mut slots = changed;
+        if limit > 0 && slots.len() > limit {
+            let later = slots.split_off(limit);
+            let rest = std::mem::take(pending);
+            pending.extend(later);
+            pending.extend(rest);
+        }
+        let room = if limit == 0 { usize::MAX } else { limit - slots.len() };
+        let mut others = host.buffer_slots_of(part, parts_u32);
+        if others.len() > room {
+            // A part bigger than the room: another stretch of it each round,
+            // the rest keeping the ranges they had until their turn.
+            let start = ((*passes / parts) as usize).wrapping_mul(room.max(1)) % others.len();
+            others.rotate_left(start);
+            others.truncate(room);
+            HEAP_PART_CUT.fetch_add(1, Ordering::Relaxed);
+        }
+        for &slot in &others {
+            ranges.set(slot, None);
+        }
+        slots.extend(others);
+        slots
     } else if spread {
         // The written ones, and this pass's part of the others.
         let (part, parts_u32) = ((*passes % parts) as u32, parts as u32);
@@ -3228,6 +3385,10 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
+                        // (`DILIH_BIND_FILTER`) Set outside the record.
+                        if let Some(g) = self.given[usize::from(compute)].get_mut(param as usize) {
+                            *g = GivenRoot::None;
+                        }
                     }
                     continue;
                 }
@@ -3316,6 +3477,11 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            // (`DILIH_BIND_FILTER`) A root UAV the host list already holds is
+            // not given again (its refresh above is done all the same).
+            if self.same_root(compute, param, GivenRoot::View(2, gpu)) {
+                return true;
+            }
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
@@ -3514,6 +3680,18 @@ impl State {
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
+        }
+        // (`DILIH_PICKED_ALIAS`) Textures picked by index in the memory of a
+        // texture the host writes: copied from it, once a frame, before this
+        // list's draws pick them (`crate::texture::PICKED_ALIASES`).
+        if crate::texture::picked_alias_on() {
+            crate::texture::picked_aliases_due(crate::frame::current(), |resource| {
+                if crate::resource::alias_of(resource).is_none() {
+                    return false;
+                }
+                readable(list, ResourceType::Srv, &View::Shader(resource as usize, None), 0);
+                true
+            });
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -4005,8 +4183,14 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
+        // The sweeps walk every host copy (100,000 and more textures; with
+        // `DILIH_UNMAP_EXACT` / `DILIH_WINDOW_UNMAP` also the copies under
+        // memory the title unmapped, each asked of the kernel): run at every
+        // pass while the card was full, they made the heap pass spike. At
+        // most once in `full_sweep_ms` here; the housekeeping sweep runs
+        // once a second besides.
         let mut room = crate::resource::room(memory);
-        if !room {
+        if !room && full_sweep_due(&FULL_SWEEP_AT, crate::host::now_ms(), full_sweep_ms()) {
             crate::shadow::let_go_idle();
             crate::resource::let_go_idle();
             room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
@@ -4334,6 +4518,13 @@ impl State {
                 host.texture_slot_done(index, write, None);
                 continue;
             }
+            // (`DILIH_PICKED_ALIAS`) One in the memory of a texture the host
+            // writes is copied from it once a frame from now on
+            // (`crate::texture::PICKED_ALIASES`): this slot is due again only
+            // when its title memory changes, which the card's writes never do.
+            if crate::texture::picked_alias_on() && crate::resource::alias_of(resource).is_some() {
+                crate::texture::note_picked_alias(resource);
+            }
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
@@ -4573,6 +4764,7 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         self.uav_clean = false;
+        self.quiet_since_wait = false;
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -4615,6 +4807,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // (`DILIH_PSO_PROF`) Before the layer's work for it.
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Compute);
         // (#127, `DILIH_DXR_SPLICE`) Before a spliced program's first dispatch of a frame: the
         // maps from instance index to the title's leaf node of the frame's top levels (built by
         // now); then the title's root signature and pipeline are set again.
@@ -4778,7 +4972,7 @@ impl State {
         // depth read is the opaque one behind them; outdoors on water that is
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("DILIH_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        let alpha_too = crate::ambient::specular_alpha();
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -5266,6 +5460,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Mesh);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -5395,17 +5590,37 @@ impl State {
     /// frosted gloss the title's denoiser cannot smooth (the house's parquet). Left out, those
     /// rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// (`DILIH_RAYMISS_STANDIN=1`, off by default) Not left out where the stand-in for
+    /// reflections follows it (`DILIH_AMBIENT_SPECULAR` set; opaque surfaces, and the alpha
+    /// layer with `DILIH_AMBIENT_SPECULAR_ALPHA=1`): the stand-in runs right after the miss
+    /// program's dispatch (`State::ambient`), so leaving that out left it out too, and the rays
+    /// the screen-space march does not resolve kept whatever the reflections' image held
+    /// before, earlier frames' bytes or memory never written. With the stand-in after it, the
+    /// sky the miss program puts in is replaced by the estimate (its sky share, 0 unless
+    /// given), so the frosted grain does not come back.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static STANDIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // Left out with ray tracing on too (2026-12-02, run FL1): the frosted parquet showed with
         // the title's structures as well (the title's own walk, LV5): indoor reflection rays its
         // walk does not resolve reach the miss program and take the sky's light. Without it the
         // house's floor is plain wood again.
-        p.stages.first().is_some_and(|s| s.shader.sky_miss)
+        if !(p.stages.first().is_some_and(|s| s.shader.sky_miss)
             // With RT v2 the rays hit real structures, so a miss is a real miss: run it there.
             && !crate::hwrt::active()
-            && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP"))
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP")))
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if !matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA) {
+            return false;
+        }
+        let followed = *STANDIN.get_or_init(|| crate::switch::on("DILIH_RAYMISS_STANDIN"))
+            && crate::ambient::specular_on()
+            && (layer == crate::ambient::MISS_OPAQUE || crate::ambient::specular_alpha());
+        !followed
     }
 
     /// (#127, `DILIH_DXR`) A dispatch of the builder's rehydration (LeafRehydration,
@@ -5486,7 +5701,9 @@ impl State {
     /// what it does then (its views, refreshes, texture states, twins) is
     /// all done, and every change bumps the epoch.
     fn entry_begin(&mut self, list: &HostList, handle: u64, kind: ResourceType) -> EntryMemo {
-        if table_memo() == 0 {
+        // (`DILIH_TABLE_SAME` alone: entries not read as unordered access only.)
+        let same_only = table_memo() == 0 && table_same() && kind != ResourceType::Uav;
+        if table_memo() == 0 && !same_only {
             return EntryMemo::Off;
         }
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
@@ -5512,7 +5729,7 @@ impl State {
         };
         if hit {
             memo_count(1);
-            if table_memo() == 1 {
+            if table_memo() == 1 || same_only {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
@@ -5680,9 +5897,18 @@ impl State {
         let mut ts = TableSplit::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let cbv_direct = crate::heap_twin::cbv_direct();
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            // (`DILIH_CBV_ALIGN`) A table whose constant buffers all bind in the
+            // graphics heap's mirror is used from the title's heap like others.
+            let cbvs_rebuilt = group.has_cbv
+                && !(cbv_direct
+                    && matches!(self.roots_ref(compute).get(usize::from(slot)), Some(&Root::Table(table)) if cbvs_in_mirror(group, table)));
+            if group.has_cbv && cbv_direct {
+                crate::heap_twin::table_counted(cbvs_rebuilt);
+            }
+            let needs_snapshot = cbvs_rebuilt
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -6279,6 +6505,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Draw);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -6420,6 +6647,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Draw);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -6473,12 +6701,52 @@ impl State {
         }
     }
 
-    /// (`DILIH_BARRIER_MERGE`) A draw was recorded: its shaders may store.
+    /// (`DILIH_BARRIER_MERGE`, `DILIH_QUIET_WAITS`) A draw was recorded: its shaders may store.
     fn stored_maybe(&mut self) {
-        if self.uav_clean
+        if (self.uav_clean || self.quiet_since_wait)
             && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
         {
             self.uav_clean = false;
+            self.quiet_since_wait = false;
+        }
+    }
+
+    /// (`DILIH_QUIET_WAITS`) Something that may write was recorded: the next full wait has
+    /// something to wait for.
+    pub(crate) fn wrote(&mut self) {
+        self.quiet_since_wait = false;
+    }
+
+    /// Whether a full wait about to be recorded in `list` is kept (`DILIH_QUIET_WAITS`, and with
+    /// `merge` [`State::wait_needed`]); if it is, it is counted as recorded.
+    pub(crate) fn full_wait_kept(&mut self, list: &HostList, merge: bool) -> bool {
+        let quiet = quiet_waits();
+        if quiet {
+            if list.first_use(QUIET_USE) {
+                self.quiet_since_wait = false;
+            }
+            if self.quiet_since_wait {
+                QUIET[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        let kept = !merge || self.wait_needed();
+        if kept && quiet {
+            self.quiet_since_wait = true;
+            QUIET[0].fetch_add(1, Ordering::Relaxed);
+        }
+        kept
+    }
+
+    /// (`DILIH_QUIET_WAITS`) A wait on every resource of the title's own was recorded in `list`:
+    /// it counts as our full wait. `ours_folded`: the one we would have added for buffers in
+    /// the same call was left out for it.
+    pub(crate) fn title_waited(&mut self, list: &HostList, ours_folded: bool) {
+        // (Asked here too, so that a later ask does not take the list for new.)
+        let _ = list.first_use(QUIET_USE);
+        self.quiet_since_wait = true;
+        if ours_folded {
+            QUIET[2].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -6502,6 +6770,7 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.quiet_since_wait = false;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -6564,8 +6833,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
-        // (`DILIH_BARRIER_MERGE`) An indirect call may dispatch or store.
+        // (`DILIH_BARRIER_MERGE`, `DILIH_QUIET_WAITS`) An indirect call may dispatch or store.
         self.uav_clean = false;
+        self.quiet_since_wait = false;
         // (Coder W, diagnostics) Where a call's time goes (`crate::copystep::ei_split`).
         #[cfg(feature = "diagnostics")]
         let mut split = crate::copystep::EiSplit::begin();
@@ -6635,6 +6905,15 @@ impl State {
             ));
             return false;
         }
+        // (`DILIH_PSO_PROF`) Before the layer's work for it (the clamp included).
+        list.prof_mark(
+            self.pipeline,
+            match kind {
+                DISPATCH => crate::host::psoprof::Class::Compute,
+                MESH => crate::host::psoprof::Class::Mesh,
+                _ => crate::host::psoprof::Class::Draw,
+            },
+        );
         // (#127, `DILIH_DXR_SPLICE`) As in `dispatch`: the frame's leaf maps before a spliced
         // program's first indirect dispatch (the ray-binned passes run so).
         if kind == DISPATCH
@@ -7216,9 +7495,33 @@ impl RecordHash {
     }
 }
 
+/// (`DILIH_CBV_ALIGN`) A constant buffer view that binds where the title wrote
+/// it, in the graphics heap's mirror (`crate::heap_twin`): nothing to refresh
+/// and no 256-byte copy to make.
+fn constants_in_mirror(view: &View) -> bool {
+    let &View::Constant(address, size) = view else {
+        return false;
+    };
+    let bytes = u64::from(size).next_multiple_of(256).max(256);
+    crate::heap_twin::constants_gpu(address, bytes).is_some()
+}
+
+/// Whether every constant buffer view of `group`'s table at `table` binds in
+/// the mirror ([`constants_in_mirror`]).
+fn cbvs_in_mirror(group: &TableGroup, table: u64) -> bool {
+    group.entries.iter().filter(|u| u.kind == ResourceType::Cbv).all(|u| {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        crate::descriptor::view(handle).is_some_and(|view| constants_in_mirror(&view))
+    })
+}
+
 /// `record`: the title descriptor the view is in (0: not known), for the
 /// texture detail meter (`DILIH_TEXTURE_DETAIL`).
 fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
+    // (`DILIH_CBV_ALIGN`) Kept current by the mirror's passes.
+    if kind == ResourceType::Cbv && crate::heap_twin::cbv_direct() && constants_in_mirror(view) {
+        return;
+    }
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     // (F11) The texture views draws bind, meter only.
@@ -7543,6 +7846,27 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// The full-card sweeps run at the first ask, then not again until the
+    /// interval has passed; with 0, at every ask.
+    #[test]
+    fn full_card_sweeps_run_at_most_once_an_interval() {
+        use super::full_sweep_due;
+        use std::sync::atomic::AtomicU64;
+        let last = AtomicU64::new(u64::MAX);
+        assert!(full_sweep_due(&last, 1_000, 250), "never run: now");
+        assert!(!full_sweep_due(&last, 1_000, 250));
+        assert!(!full_sweep_due(&last, 1_249, 250));
+        assert!(full_sweep_due(&last, 1_250, 250));
+        assert!(!full_sweep_due(&last, 1_300, 250));
+        // The clock's first moments (0 ms) are no "never".
+        let early = AtomicU64::new(u64::MAX);
+        assert!(full_sweep_due(&early, 0, 250));
+        assert!(!full_sweep_due(&early, 10, 250));
+        // 0: as before, every pass.
+        assert!(full_sweep_due(&last, 1_300, 0));
+        assert!(full_sweep_due(&last, 1_300, 0));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

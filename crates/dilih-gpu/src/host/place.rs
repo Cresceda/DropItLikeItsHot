@@ -93,6 +93,8 @@ impl Placed {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        // (`DILIH_HEAP_TWIN`) Into the graphics heap's mirror too, if it holds them.
+        crate::heap_twin::wrote_through(self.dst, self.len);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
@@ -311,11 +313,14 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone, handed on to a later
+    /// list once this one is reset (`super::recycle`): the copy into it
+    /// writes every byte the copy out of it reads.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = super::recycle::take(host, size)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().recycled.push((buffer.clone(), size));
         Some(buffer)
     }
 }
