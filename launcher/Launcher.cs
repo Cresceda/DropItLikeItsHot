@@ -155,22 +155,44 @@ namespace Dilih
         public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
+        // The keys this launcher set since it last read or wrote the file, and the file's time then. When another
+        // program wrote the file meanwhile (a package's Apply-<card>-Settings.cmd run while the launcher is open),
+        // Save reads it again and puts only these keys over it, so what the other program wrote stays (before,
+        // the launcher's copy, read at its start, replaced it when the window closed).
+        readonly Dictionary<string, bool> changed = new Dictionary<string, bool>();
+        DateTime written = DateTime.MinValue;
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
         public static Store Load()
         {
             Store s = new Store();
+            s.written = WriteTime();
+            Read(s.values);
+            return s;
+        }
+
+        // The file's last write (MinValue: no file).
+        static DateTime WriteTime()
+        {
+            try { return File.Exists(File_) ? File.GetLastWriteTimeUtc(File_) : DateTime.MinValue; }
+            catch (Exception) { return DateTime.MinValue; }
+        }
+
+        // The file's keys into `into`; false when it could not be read.
+        static bool Read(Dictionary<string, string> into)
+        {
             try
             {
                 foreach (string line in File.ReadAllLines(File_, Encoding.UTF8))
                 {
                     int eq = line.IndexOf('=');
-                    if (eq > 0) s.values[line.Substring(0, eq)] = Unescape(line.Substring(eq + 1));
+                    if (eq > 0) into[line.Substring(0, eq)] = Unescape(line.Substring(eq + 1));
                 }
+                return true;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            return s;
+            return false;
         }
 
         // \\ is a backslash, \n a line break (a path may hold "\n" itself).
@@ -193,17 +215,34 @@ namespace Dilih
 
         public bool Has(string key) { return values.ContainsKey(key); }
 
-        public void Set(string key, string value) { values[key] = value ?? ""; }
+        public void Set(string key, string value)
+        {
+            value = value ?? "";
+            string was;
+            if (values.TryGetValue(key, out was) && was == value) return;
+            values[key] = value;
+            changed[key] = true;
+        }
 
         public void Save()
         {
             try
             {
                 Directory.CreateDirectory(Dir);
+                Dictionary<string, string> disk = new Dictionary<string, string>();
+                DateTime now = WriteTime();
+                if (now != written && now != DateTime.MinValue && Read(disk))
+                {
+                    foreach (string key in changed.Keys) disk[key] = values[key];
+                    values.Clear();
+                    foreach (KeyValuePair<string, string> p in disk) values[p.Key] = p.Value;
+                }
                 List<string> lines = new List<string>();
                 foreach (KeyValuePair<string, string> p in values) lines.Add(p.Key + "=" + p.Value.Replace("\r", "").Replace("\\", "\\\\").Replace("\n", "\\n"));
                 lines.Sort(StringComparer.Ordinal);
                 File.WriteAllLines(File_, lines.ToArray(), new UTF8Encoding(false));
+                written = WriteTime();
+                changed.Clear();
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -263,8 +302,88 @@ namespace Dilih
         // The PC's RAM in GB (0: not known).
         public static double RamGb()
         {
+            double test = Test("DILIH_TEST_RAM_GB");
+            if (test >= 0) return test;
             Status s = new Status();
             return GlobalMemoryStatusEx(s) ? s.TotalPhys / 1073741824.0 : 0;
+        }
+
+        // Test switches: DILIH_TEST_RAM_GB (installed RAM), DILIH_TEST_FREE_RAM_GB (RAM free now),
+        // DILIH_TEST_PAGEFILE_GB (how far the page file can grow) and DILIH_TEST_SYSTEM_FREE_GB (free space on
+        // the system drive) make the launcher's notice and recommendations act as on a PC with those figures,
+        // to check them without changing this PC (set in the environment before starting the launcher).
+        // -1: not set.
+        static double Test(string name)
+        {
+            double v;
+            string t = Environment.GetEnvironmentVariable(name);
+            return t != null && double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out v) && v >= 0 ? v : -1;
+        }
+
+        // Memory with ray tracing on. With RTX On the game commits about 30 GB (testers' logs, 2026-12-02); the test
+        // PC (32 GB of RAM) used about 48 GB of RAM and page file together. These only warn: the ray tracing
+        // recommendation stays the card's (a 2-3 fps collapse with RTX On was seen with 41 GB of RAM free too, so
+        // it is not the RAM alone).
+        // - RtRam: installed RAM under 30 GB (a 32 GB PC reports about 31.2): RT's ~30 GB cannot stay in RAM beside
+        //   Windows, the game pages to disk (stutters, very low frame rates).
+        // - RtCommit: RAM plus the most the page file can grow to under 64 GB: the 48 GB measured plus 16 GB for
+        //   Windows, drivers and the programs left open (a browser alone takes several GB).
+        // - RtFreeNow: under 20 GB of RAM free as the launcher looks: other programs hold what the game needs.
+        // - SystemFree: under 20 GB free on the system drive, where Windows grows its page file (the packages'
+        //   READ-ME asks for 20 GB): checked with ray tracing off too.
+        const double RtRam = 30, RtCommit = 64, RtFreeNow = 20, SystemFree = 20;
+
+        static string SystemDrive() { return Environment.GetEnvironmentVariable("SystemDrive") ?? "C:"; }
+
+        // How far the page files can grow, in GB (-1: not known): a fixed size's maximum, or for a size Windows
+        // manages, the system drive's free space on top of its present size, up to Windows' own cap (three times
+        // the RAM or 4 GB, at most an eighth of the drive), as ManagedWarning reckons it.
+        static double PageFileReachGb(Status s)
+        {
+            double test = Test("DILIH_TEST_PAGEFILE_GB");
+            if (test >= 0) return test;
+            double most = MostPageFileGb();
+            if (most >= 0) return most;
+            double ram = s.TotalPhys / 1073741824.0;
+            double now = Math.Max(0, (s.TotalPageFile - s.TotalPhys) / 1073741824.0);
+            double[] gb = DriveGb(SystemDrive());
+            if (gb == null) return -1;
+            return Math.Min(now + gb[0], Math.Min(Math.Max(3 * ram, 4), gb[1] / 8));
+        }
+
+        // Free space on the system drive in GB (-1: not known).
+        static double SystemFreeGb()
+        {
+            double test = Test("DILIH_TEST_SYSTEM_FREE_GB");
+            if (test >= 0) return test;
+            double[] gb = DriveGb(SystemDrive());
+            return gb == null ? -1 : gb[0];
+        }
+
+        // What may hurt with these settings on this PC, one sentence each (empty: nothing). `rayTracing`: RTX On.
+        // Shown under the settings; it never stops a start (Play's own check, Warning, does that for a PC that
+        // cannot give the game its memory at all).
+        public static List<string> Notices(bool rayTracing)
+        {
+            List<string> said = new List<string>();
+            Status s = new Status();
+            if (rayTracing && GlobalMemoryStatusEx(s))
+            {
+                double ram = RamGb();
+                double free = Test("DILIH_TEST_FREE_RAM_GB");
+                if (free < 0) free = s.AvailPhys / 1073741824.0;
+                double reach = PageFileReachGb(s);
+                if (ram > 0 && ram < RtRam)
+                    said.Add(string.Format("RTX On with {0:0} GB of RAM: with ray tracing the game commits about 30 GB, more than fits beside Windows, so it pages to disk (stutters, very low frame rates). RTX Off is much lighter.", Math.Ceiling(ram)));
+                else if (free < RtFreeNow)
+                    said.Add(string.Format("Only {0:0} GB of RAM is free now; RTX On needs about 30 GB. Close browsers and other large programs before playing.", free));
+                if (ram > 0 && reach >= 0 && ram + reach < RtCommit)
+                    said.Add(string.Format("RAM and page file together reach about {0:0} GB here; with RTX On the test PC used about 48 GB. Let Windows manage the page file size (Start, \"View advanced system settings\", Performance: Settings, Advanced, Virtual memory) or set its maximum to at least {1:0} MB.", ram + reach, Math.Ceiling(RtCommit - ram) * 1024));
+            }
+            double drive = SystemFreeGb();
+            if (drive >= 0 && drive < SystemFree)
+                said.Add(string.Format("Only {0:0} GB free on {1}: keep at least {2:0} GB free there for Windows' page file, or the game can stop with \"Failed to allocate\".", drive, SystemDrive(), SystemFree));
+            return said;
         }
 
         // Null when there is enough, else the warning's text.
@@ -515,7 +634,8 @@ namespace Dilih
                     "RTX On: on a card with DirectX Raytracing 1.1, native DXR with the settings measured best: the card's ray-tracing hardware traces the rays against structures decoded on the card each frame " +
                     "(global light, sun and irradiance shadows native; reflections stay the title's own until their native walk is as fast). At Jason's house 14.0 fps against 7.3 for the title's own ray casting, with 8x fewer freezes (runs J1). " +
                     "On a card without DirectX Raytracing 1.1, the title's own ray casting (slow). " +
-                    "RTX Off: a lighting stand-in, the lightest."),
+                    "RTX Off: a lighting stand-in, the lightest. " +
+                    "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -950,6 +1070,9 @@ namespace Dilih
             if (!rtFits) notes.Add(card.Gb > 0 && card.Gb < 10
                 ? string.Format("Ray tracing off: {0:0} GB of card memory is not enough for it (it can still be turned on by hand).", card.Gb)
                 : "Ray tracing off: no RTX card found (it can still be turned on by hand).");
+            else notes.Add("RTX On can drop to a few fps in some areas on some PCs (being fixed): if it does, choose RTX Off.");
+            // (RAM and page file only warn: the rule above stays the card's.)
+            foreach (string said in MemoryCheck.Notices(rtFits)) notes.Add(said);
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
@@ -966,14 +1089,79 @@ namespace Dilih
             return string.Format("{0}|{1:0.#}|{2}x{3}|{4:0}|{5}", card.Name, card.Gb, width, height, Math.Ceiling(MemoryCheck.RamGb()), Environment.ProcessorCount);
         }
 
-        // Sets the recommended settings without asking (the first start, or new hardware); a one-line summary
-        // of what was set for the status line, or null when nothing changed.
-        public static string Apply(Store store, Card card)
+        // Who chose a setting. Auto-apply (first start, new hardware) may set a setting only when nobody chose it:
+        // it was never set, or it still holds the value auto-apply itself set (kept in "auto_values" as
+        // key:value pairs). A value written by a package's Apply-<card>-Settings.cmd, picked in the lists, or
+        // there from an older launcher is the player's and is never replaced by auto-apply; "Recommended
+        // settings" (asking first) is the way to take the recommendations over it.
+        static Dictionary<string, string> AutoValues(Store store)
         {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            foreach (string part in store.Get("auto_values", "").Split(','))
+            {
+                int c = part.IndexOf(':');
+                if (c > 0) d[part.Substring(0, c)] = part.Substring(c + 1);
+            }
+            return d;
+        }
+
+        static void SaveAutoValues(Store store, Dictionary<string, string> d)
+        {
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, string> p in d) parts.Add(p.Key + ":" + p.Value);
+            parts.Sort(StringComparer.Ordinal);
+            store.Set("auto_values", string.Join(",", parts.ToArray()));
+        }
+
+        // Whether nobody chose `key` (auto-apply may set it).
+        public static bool Unchosen(Store store, string key)
+        {
+            if (!store.Has(key)) return true;
+            string v;
+            return AutoValues(store).TryGetValue(key, out v) && v == store.Get(key, "");
+        }
+
+        // Sets `key` as the launcher's own choice: auto-apply may change it again.
+        public static void SetAuto(Store store, string key, string value)
+        {
+            Dictionary<string, string> d = AutoValues(store);
+            d[key] = value ?? "";
+            store.Set(key, value);
+            SaveAutoValues(store, d);
+        }
+
+        // The recommended value of `key` for this PC (`otherwise` when there is none).
+        public static string Pick(Store store, Card card, string key, string otherwise)
+        {
+            string found;
+            foreach (KeyValuePair<string, string> pick in For(store, card, out found, new List<string>()))
+                if (pick.Key == key) return pick.Value;
+            return otherwise;
+        }
+
+        // An install the launcher of 2026-12-02 (auto-apply without "auto_values") set up, on the same hardware:
+        // the values that are today's recommendations are taken as auto-apply's, the others as the player's.
+        public static void AdoptMatching(Store store, Card card)
+        {
+            string found;
+            Dictionary<string, string> auto = AutoValues(store);
+            foreach (KeyValuePair<string, string> pick in For(store, card, out found, new List<string>()))
+                if (store.Has(pick.Key) && store.Get(pick.Key, "") == pick.Value) auto[pick.Key] = pick.Value;
+            SaveAutoValues(store, auto);
+            store.Save();
+        }
+
+        // Sets the recommended settings without asking (the first start, or new hardware), only where nobody chose
+        // (Unchosen); a one-line summary of what was set for the status line, or null when nothing changed.
+        // `kept`: the chosen settings left as they are that differ from the recommendations.
+        public static string Apply(Store store, Card card, out int kept)
+        {
+            kept = 0;
             string found;
             List<string> notes = new List<string>();
             List<KeyValuePair<string, string>> picks = For(store, card, out found, notes);
             Opt[] options = Settings.Options(card);
+            Dictionary<string, string> auto = AutoValues(store);
             List<string> parts = new List<string>();
             int changes = 0;
             foreach (KeyValuePair<string, string> pick in picks)
@@ -982,12 +1170,22 @@ namespace Dilih
                 if (o == null) continue;
                 int to = Array.IndexOf(o.Values, pick.Value);
                 if (to < 0) continue;
-                if (store.Get(o.Key, o.Otherwise) != pick.Value) changes++;
+                string now = store.Get(o.Key, o.Otherwise), was;
+                bool free = !store.Has(pick.Key) || (auto.TryGetValue(pick.Key, out was) && was == store.Get(pick.Key, ""));
+                if (!free)
+                {
+                    if (now != pick.Value) kept++;
+                    continue;
+                }
+                if (now != pick.Value) changes++;
                 store.Set(pick.Key, pick.Value);
+                auto[pick.Key] = pick.Value;
                 if (pick.Key == "resolution" || pick.Key == "dlss" || pick.Key == "raytracing") parts.Add(o.Label + ": " + o.Names[to]);
             }
+            SaveAutoValues(store, auto);
             store.Save();
             if (changes == 0) return null;
+            if (parts.Count == 0) parts.Add(changes == 1 ? "1 setting" : changes + " settings");
             return (card.Gb > 0 ? string.Format("{0} ({1:0} GB)", card.Name, card.Gb) : "this PC") + ": " + string.Join(", ", parts.ToArray());
         }
 
@@ -1027,7 +1225,10 @@ namespace Dilih
             if (MessageBox.Show(owner, text + string.Format("\n\nSet {0}?", changes == 1 ? "this 1 setting" : "these " + changes + " settings"),
                     "Recommended settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return false;
-            foreach (KeyValuePair<string, string> pick in picks) store.Set(pick.Key, pick.Value);
+            // (Taken by the player as the recommendations: new hardware may change them again.)
+            Dictionary<string, string> auto = AutoValues(store);
+            foreach (KeyValuePair<string, string> pick in picks) { store.Set(pick.Key, pick.Value); auto[pick.Key] = pick.Value; }
+            SaveAutoValues(store, auto);
             store.Save();
             return true;
         }
@@ -2145,6 +2346,9 @@ namespace Dilih
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
         readonly TextBox gameBox, streamlineBox, cacheBox, saveBox, extraBox;
         readonly Label status;
+        readonly Label notice;          // RTX On's known issue, and RAM, page file or system drive short (ShowNotice)
+        readonly Button rtOff;
+        readonly ToolTip noticeTip = new ToolTip();
         readonly OptionsPanel panel;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
@@ -2204,7 +2408,11 @@ namespace Dilih
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 68, w, PickCache);
             saveBox = PathRow(folders, "Game save folder", pad, 38 + 102, w, PickSave);
             folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
-            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
+            // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
+            if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
+                Recommended.AdoptMatching(store, card);
+            // (The launcher's own first values: auto-apply may change them.)
+            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) Recommended.SetAuto(store, "resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
             Section rows = new Section("Settings");
             panel = new OptionsPanel(store, card, false, w);
@@ -2223,7 +2431,25 @@ namespace Dilih
             rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
             panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
-            y = rows.Bottom + 14;
+            // Under the settings: what may hurt with them on this PC (never blocks Play), and RTX Off in one click.
+            const int noticeH = 60, offW = 96;
+            notice = new Label();
+            notice.Font = Theme.Small; notice.ForeColor = Theme.Dim; notice.UseMnemonic = false;
+            notice.TextAlign = ContentAlignment.MiddleLeft; notice.AutoEllipsis = true;
+            notice.SetBounds(m + 1, rows.Bottom + 10, full - offW - 12, noticeH);
+            rtOff = Theme.Button("RTX Off", false);
+            rtOff.SetBounds(m + full - offW, rows.Bottom + 10 + (noticeH - 30) / 2, offW, 30);
+            rtOff.Click += delegate
+            {
+                store.Set("raytracing", "off");
+                store.Save();
+                panel.Fill();
+                ShowNotice();
+                status.Text = "Ray tracing: RTX Off (from the next start of the game). RTX On can be chosen again in the list.";
+            };
+            rtOff.Enter += delegate { panel.Help.Set("RTX Off", "Turns ray tracing off: the lighting stand-in, the lightest. For when RTX On drops to a few fps or memory is short. Ray tracing in the list above turns it on again."); };
+            panel.Changed += delegate(Opt o) { ShowNotice(); };
+            y = rows.Bottom + 10 + noticeH + 8;
             Button play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;
             play.SetBounds(m + full - 180, y, 180, 44);
@@ -2242,9 +2468,9 @@ namespace Dilih
             recommend.Enter += delegate { panel.Help.Set("Recommended settings", "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."); };
             recommend.Click += delegate
             {
-                if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
+                if (Recommended.Ask(this, store, card, false)) { panel.Fill(); ShowNotice(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, logs, recommend });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, notice, rtOff, status, play, quit, shortcut, logs, recommend });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -2259,6 +2485,21 @@ namespace Dilih
             };
             ShowPaths();
             panel.Fill();
+            ShowNotice();
+        }
+
+        // The notice under the settings for the settings now: RTX On's known issue (with RTX Off beside it), and
+        // RAM, page file or system drive short (MemoryCheck.Notices), in the accent colour when there is any.
+        void ShowNotice()
+        {
+            bool rt = store.Get("raytracing", "on") != "off";
+            List<string> lines = MemoryCheck.Notices(rt);
+            bool warn = lines.Count > 0;
+            if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
+            notice.Text = string.Join("\n", lines.ToArray());
+            notice.ForeColor = warn ? Theme.Accent : Theme.Dim;
+            rtOff.Visible = rt;
+            noticeTip.SetToolTip(notice, notice.Text);
         }
 
         TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
@@ -2334,27 +2575,26 @@ namespace Dilih
             }
             // At the first start that has a game folder, and again whenever the hardware changed (a new card,
             // more RAM, another monitor): the settings for this PC are set by themselves, no question asked
-            // (owner, 2026-12-02: "auto apply based on specs"). Settings changed by hand stay until the hardware
-            // changes; "Recommended settings" shows the reasons and applies them again.
+            // (owner, 2026-12-02: "auto apply based on specs"), but only the settings nobody chose
+            // (Recommended.Unchosen): what a package's Apply-<card>-Settings.cmd wrote, what was picked in the lists
+            // and what an older launcher kept stays, also on new hardware. "Recommended settings" shows the
+            // reasons and sets them all, asking first.
             string signature = Recommended.Signature(card);
-            // (An install from before the signature: its settings are the user's; the signature is only noted.)
-            if (store.Get("recommended_asked", "0") == "1" && store.Get("hw_signature", "") == "")
+            string known = store.Get("hw_signature", "");
+            if (!playAtOnce && File.Exists(store.Get("game_exe", "")) && known != signature)
             {
+                store.Set("recommended_asked", "1");   // (older launchers: nothing to ask)
                 store.Set("hw_signature", signature);
-                store.Save();
-            }
-            if (!playAtOnce && File.Exists(store.Get("game_exe", ""))
-                && (store.Get("recommended_asked", "0") != "1" || store.Get("hw_signature", "") != signature))
-            {
-                bool hardwareChanged = store.Get("recommended_asked", "0") == "1";
-                store.Set("recommended_asked", "1");
-                store.Set("hw_signature", signature);
-                string summary = Recommended.Apply(store, card);
+                int kept;
+                string summary = Recommended.Apply(store, card, out kept);
+                string yours = kept == 0 ? "" : string.Format(" {0} of your settings kept (Recommended settings shows the suggestions).", kept);
                 if (summary != null)
                 {
                     panel.Fill();
-                    status.Text = (hardwareChanged ? "New hardware: settings set for " : "Settings set for ") + summary + ".";
+                    ShowNotice();
+                    status.Text = (known.Length > 0 ? "New hardware: settings set for " : "Settings set for ") + summary + "." + yours;
                 }
+                else if (kept > 0) status.Text = yours.Trim();
             }
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
         }
@@ -2412,7 +2652,7 @@ namespace Dilih
                 string found = InterposerFolder(guess, 3);
                 if (found != null) { store.Set("streamline_dir", found); return; }
             }
-            if (!store.Has("dlss")) store.Set("dlss", "off");
+            if (!store.Has("dlss")) Recommended.SetAuto(store, "dlss", "off");
         }
 
         // The folder of the translated shaders and pipelines (several GB): another drive when C: is full.
@@ -2445,7 +2685,12 @@ namespace Dilih
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
+                if (store.Get("dlss", "off") == "off")
+                {
+                    // ("Off" only for want of the folder: the launcher's own value becomes this PC's recommendation.)
+                    if (Recommended.Unchosen(store, "dlss")) Recommended.SetAuto(store, "dlss", Recommended.Pick(store, card, "dlss", "balanced"));
+                    else store.Set("dlss", "balanced");
+                }
                 store.Save();
                 ShowPaths();
                 panel.Fill();
