@@ -166,8 +166,12 @@ pub(crate) mod rq_op {
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    // (DILIH, 2026-12-02) DXIL's order (DxilConstants.h): 186 CandidateObjectToWorld3x4,
+    // 187 CandidateWorldToObject3x4, 188 CommittedObjectToWorld3x4, 189 CommittedWorldToObject3x4.
+    // Darner had 187/188 the other way round: a lifted hit's object-to-world rows were the
+    // candidate's inverse (any instance with a rotation or offset shaded with wrong normals).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
