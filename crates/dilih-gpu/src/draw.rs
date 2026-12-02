@@ -4778,7 +4778,7 @@ impl State {
         // depth read is the opaque one behind them; outdoors on water that is
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("DILIH_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        let alpha_too = crate::ambient::specular_alpha();
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -5395,12 +5395,32 @@ impl State {
     /// frosted gloss the title's denoiser cannot smooth (the house's parquet). Left out, those
     /// rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// (`DILIH_RAYMISS_STANDIN=1`, off by default) Not left out where the stand-in for
+    /// reflections follows it (`DILIH_AMBIENT_SPECULAR` set; opaque surfaces, and the alpha
+    /// layer with `DILIH_AMBIENT_SPECULAR_ALPHA=1`): the stand-in runs right after the miss
+    /// program's dispatch (`State::ambient`), so leaving that out left it out too, and the rays
+    /// the screen-space march does not resolve kept whatever the reflections' image held
+    /// before, earlier frames' bytes or memory never written. With the stand-in after it, the
+    /// sky the miss program puts in is replaced by the estimate (its sky share, 0 unless
+    /// given), so the frosted grain does not come back.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        p.stages.first().is_some_and(|s| s.shader.sky_miss)
+        static STANDIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !(p.stages.first().is_some_and(|s| s.shader.sky_miss)
             && !crate::pipeline::rays_found()
-            && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP"))
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+            && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP")))
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        if !matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA) {
+            return false;
+        }
+        let followed = *STANDIN.get_or_init(|| crate::switch::on("DILIH_RAYMISS_STANDIN"))
+            && crate::ambient::specular_on()
+            && (layer == crate::ambient::MISS_OPAQUE || crate::ambient::specular_alpha());
+        !followed
     }
 
     /// (#127, `DILIH_DXR`) A dispatch of the builder's rehydration (LeafRehydration,

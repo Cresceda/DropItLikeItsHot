@@ -10820,7 +10820,7 @@ impl Meter {
         crate::draw::cross_frame_line(frames);
         if dilih_shader::emit::probe_rays() {
             tracing::info!(
-                "probe rays (DILIH_PROBE_RAYS=1): {:.1} binds a frame of programs whose node tests answer as for an empty structure (the builder is off)",
+                "probe rays (DILIH_PROBE_RAYS; on by default with ray tracing off, =0 leaves the probes' activation out): {:.1} binds a frame of programs whose node tests answer as for an empty structure (the builder is off)",
                 crate::draw::PROBE_EMPTY.swap(0, Ordering::Relaxed) as f64 / frames
             );
         }
