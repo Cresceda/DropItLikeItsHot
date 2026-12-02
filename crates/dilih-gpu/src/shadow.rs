@@ -1911,7 +1911,15 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             }
         })
         .collect();
-    find_pieces(scans)
+    let found = find_pieces(scans);
+    if crate::heatmap::on() {
+        for ((shadow, ..), pieces) in work.iter().zip(&found) {
+            for &(at, n) in pieces {
+                crate::heatmap::add(crate::heatmap::Work::Changed, shadow.start as usize + at, n);
+            }
+        }
+    }
+    found
 }
 
 /// For each of `scans` (where a copy's bytes are, where its snapshot's
@@ -2797,6 +2805,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
     let kept = crate::dxr_decode::keep_answers(at, title, merged);
     let merged = kept.as_deref().unwrap_or(merged);
     let put = put_changed_noted(at, title, merged);
+    crate::heatmap::add(crate::heatmap::Work::Written, at, put);
     // (Coder J, `DILIH_KNOWN_WRITES`) Noted again once the bytes are in:
     // `watch::landing` notes before them.
     crate::knownwrites::landed(at, title.len());
@@ -4100,8 +4109,17 @@ impl Shadow {
             #[cfg(feature = "diagnostics")]
             let scanning = std::time::Instant::now();
             let differing = match found {
+                // (Counted for the heatmap where they were found, `find_all`.)
                 Some(found) => found,
-                None => self.differing(from, to, before),
+                None => {
+                    let found = self.differing(from, to, before);
+                    if crate::heatmap::on() {
+                        for &(at, n) in &found {
+                            crate::heatmap::add(crate::heatmap::Work::Changed, start + at, n);
+                        }
+                    }
+                    found
+                }
             };
             #[cfg(feature = "diagnostics")]
             let syncing = {
@@ -4151,6 +4169,7 @@ impl Shadow {
     fn compared(&self, from: usize, to: usize) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackCompared, (to - from) as u64);
+        crate::heatmap::add(crate::heatmap::Work::Compared, self.start as usize + from, to.saturating_sub(from));
         let (bytes, ranges) = if self.window { (2, 5) } else { (3, 6) };
         BACK_CLASS[bytes].fetch_add((to - from) as u64, Ordering::Relaxed);
         BACK_CLASS[ranges].fetch_add(1, Ordering::Relaxed);
@@ -5340,6 +5359,7 @@ impl Shadow {
                     self.copy(from, to);
                     continue;
                 }
+                self.heat_taken(from, to);
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
@@ -5384,6 +5404,7 @@ impl Shadow {
         // there the bytes between changed words may be the card's.
         let pages = if self.changes_only.load(Ordering::Relaxed) { 0 } else { send_pages() };
         let start = self.start as usize;
+        self.heat_taken(from, to);
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let mut at = from;
@@ -5443,10 +5464,19 @@ impl Shadow {
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
+        self.heat_taken(from, to);
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// (`DILIH_HEAP_HEATMAP`) Title memory `[from, to)` is read into the
+    /// copy.
+    fn heat_taken(&self, from: usize, to: usize) {
+        if from < to && crate::heatmap::on() {
+            crate::heatmap::taken(from, to - from, self.wc.load(Ordering::Relaxed) == 2);
+        }
     }
 
     /// (Coder W, `DILIH_REFRESH_STALE=1`) [`Shadow::copy_stale`] of a range the journal alone

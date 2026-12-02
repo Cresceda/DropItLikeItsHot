@@ -5357,6 +5357,7 @@ pub(crate) fn install() {
                 Loose::Opened => {
                     LOOSE_N[LN_OPENED].fetch_add(1, Relaxed);
                     crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                    crate::heatmap::fault(at);
                     crate::lockmeter::fault(at, r.ExceptionAddress as usize);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -5389,6 +5390,7 @@ pub(crate) fn install() {
             if port_guard() {
                 if open_shared(at) != 0 {
                     crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                    crate::heatmap::fault(at);
                     crate::lockmeter::fault(at, r.ExceptionAddress as usize);
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
@@ -5407,6 +5409,7 @@ pub(crate) fn install() {
                 g.opened(block);
                 drop(g);
                 crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                crate::heatmap::fault(at);
                 crate::lockmeter::fault(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -5436,6 +5439,8 @@ pub(crate) fn install() {
     ONCE.call_once(|| {
         // (The switch read, and said, here rather than in the first fault.)
         let _ = fault_unlocked();
+        // (`DILIH_HEAP_HEATMAP`) Its switch read here, not in the handler.
+        let _ = crate::heatmap::on();
         // SAFETY: the handler only touches our guard state and protections.
         unsafe { AddVectoredExceptionHandler(1, Some(on_write)) };
     });

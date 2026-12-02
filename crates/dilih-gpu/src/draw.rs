@@ -4694,6 +4694,8 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // (`DILIH_PSO_PROF`) Before the layer's work for it.
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Compute);
         // (#127, `DILIH_DXR_SPLICE`) Before a spliced program's first dispatch of a frame: the
         // maps from instance index to the title's leaf node of the frame's top levels (built by
         // now); then the title's root signature and pipeline are set again.
@@ -5345,6 +5347,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Mesh);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -6369,6 +6372,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Draw);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::streamline::hudless_wanted() {
@@ -6510,6 +6514,7 @@ impl State {
         self.drew_since_dispatch = true;
         self.stored_maybe();
         self.window = None;
+        list.prof_mark(self.pipeline, crate::host::psoprof::Class::Draw);
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         if crate::streamline::hudless_wanted() {
@@ -6767,6 +6772,15 @@ impl State {
             ));
             return false;
         }
+        // (`DILIH_PSO_PROF`) Before the layer's work for it (the clamp included).
+        list.prof_mark(
+            self.pipeline,
+            match kind {
+                DISPATCH => crate::host::psoprof::Class::Compute,
+                MESH => crate::host::psoprof::Class::Mesh,
+                _ => crate::host::psoprof::Class::Draw,
+            },
+        );
         // (#127, `DILIH_DXR_SPLICE`) As in `dispatch`: the frame's leaf maps before a spliced
         // program's first indirect dispatch (the ray-binned passes run so).
         if kind == DISPATCH

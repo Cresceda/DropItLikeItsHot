@@ -270,6 +270,20 @@ impl Drop for TitleOp {
     }
 }
 
+/// (`DILIH_PSO_PROF`) A title copy, clear, resolve or wait named `name` is
+/// about to be recorded: a run of its own in the pipeline profile.
+#[inline]
+fn prof_title(this: This, name: &'static str) {
+    #[cfg(windows)]
+    if crate::host::psoprof::on()
+        && let Some(list) = host_list(this)
+    {
+        list.prof_title(name);
+    }
+    #[cfg(not(windows))]
+    let _ = (this, name);
+}
+
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
@@ -1053,6 +1067,7 @@ extern "system" fn copy_buffer_region(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_buffer_region");
+    prof_title(this, "copy_buffer_region");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1089,6 +1104,7 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_resource");
+    prof_title(this, "copy_resource");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1157,6 +1173,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_resource_x");
+    prof_title(this, "copy_resource_x");
     copy_resource(this, dst, src);
 }
 
@@ -1184,6 +1201,7 @@ extern "system" fn copy_texture_region(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_texture_region");
+    prof_title(this, "copy_texture_region");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1460,6 +1478,7 @@ extern "system" fn copy_texture_region_x(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_texture_region_x");
+    prof_title(this, "copy_texture_region_x");
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1473,6 +1492,7 @@ extern "system" fn resolve(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleResolve, "resolve");
+    prof_title(this, "resolve");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1553,6 +1573,7 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleClear, "clear_rtv");
+    prof_title(this, "clear_rtv");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1607,6 +1628,7 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleClear, "clear_dsv");
+    prof_title(this, "clear_dsv");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -1654,6 +1676,7 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleCopy, "copy_memory");
+    prof_title(this, "copy_memory");
     #[cfg(windows)]
     wrote_here(this);
     #[cfg(windows)]
@@ -2355,11 +2378,13 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleWait, "wait_value");
+    prof_title(this, "wait_value");
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleWait, "wait_value64");
+    prof_title(this, "wait_value64");
     wait_for(this, address, comparison, reference, true);
 }
 

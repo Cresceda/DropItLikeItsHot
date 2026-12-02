@@ -162,6 +162,8 @@ mod memory;
 mod shadow;
 // DILIH_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
 mod stalecheck;
+// DILIH_HEAP_HEATMAP=1: compares, read-backs and uploads over title memory by 1 MiB bucket
+mod heatmap;
 // DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
