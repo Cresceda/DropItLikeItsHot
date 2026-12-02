@@ -58,6 +58,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// A thread-private variable (`space` 0, `init` none), internal, starting as this constant
+    /// (Prometheus 0.6's, for the 32-bit wave walks' lane state).
+    zero: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -370,8 +373,19 @@ impl Module {
             ptr,
             space,
             init: None,
+            zero: None,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A thread-private variable of type `ty` (address space 0), internal, starting at zero.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let zero = self.int_const(ty, 0);
+        let g = self.global(name, ty, 0);
+        if let (V::Global(n), V::Const(z)) = (g, zero) {
+            self.globals[n as usize].zero = Some(z);
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -629,9 +643,10 @@ impl Module {
             // [type, address space << 2 | explicit type | constant, init id
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
-            let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
-                None => (0, 0, 0),
+            let (constant, init, linkage) = match (g.init, g.zero) {
+                (Some(i), _) => (1, first_const + u64::from(i) + 1, 3),
+                (None, Some(z)) => (0, first_const + u64::from(z) + 1, 3),
+                (None, None) => (0, 0, 0),
             };
             w.record(
                 7,

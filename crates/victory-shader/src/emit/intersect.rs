@@ -182,7 +182,7 @@ impl<'a> Lower<'a> {
         let whole_guard = guard;
         // (`VICTORY_RT_INJECT`) A walk the host's ray query drives ([`super::rayquery`]): the lanes
         // in its `EMULATE` mode test the node; the others take the query's answer or a miss, below.
-        let hw = if wide { self.hwrt_test_state(b, i) } else { None };
+        let hw = if wide { self.hwrt_test_state(b, i) } else { self.hwrt_wave_test_state(b, i) };
         let guard = match hw {
             Some((mode, _, _)) => {
                 let c = self.cur;

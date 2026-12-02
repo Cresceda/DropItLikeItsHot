@@ -209,14 +209,22 @@ impl<'a> Lower<'a> {
                 .collect();
             s.borrow_mut().push(format!("{} node tests, {walks} walks, not: {other:?}", found.len()));
         });
-        // (DILIH) The 32-bit form's wave walks (Prometheus's `raywave`) are not ported yet; a
-        // program a splice already rewrote (a node test with `unorm` clear) keeps its splice; the
+        // (DILIH) A program a splice already rewrote (a node test with `unorm` clear) keeps its splice; the
         // paired form (two console lanes a thread) walks in software.
         let spliced = p.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
             i.name().starts_with("image_bvh") && matches!(i.fields, Fields::Image { unorm: false, .. })
         });
         if spliced || self.twin.is_some() {
             return;
+        }
+        // The 32-bit form's wave walks (`raywave`), by their TLAS tests.
+        let waves: Vec<(usize, usize)> = found
+            .iter()
+            .filter(|f| f.1 == crate::hwrt::Found::Narrow(crate::hwrt::Narrow::Wave))
+            .map(|f| f.0)
+            .collect();
+        if !waves.is_empty() {
+            self.hwrt_wave_setup(&waves);
         }
         // (VICTORY_HWRT_ONE_QUERY: one query for every walk, when none lies inside another's loop)
         let share = super::super::hwrt_one_query() && {

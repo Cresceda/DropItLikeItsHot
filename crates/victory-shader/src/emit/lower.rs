@@ -27,6 +27,8 @@ pub(super) mod intersect;
 // (`VICTORY_RT_INJECT`, ported from Prometheus 0.6) Walk loops driven by inline ray queries.
 #[path = "rayquery.rs"]
 pub(super) mod rayquery;
+#[path = "raywave.rs"]
+pub(super) mod raywave;
 
 /// (fxceless #927 via trustno1 77e13a9) Format loads that move 16-bit halves without the
 /// d16 form, a child module so it shares the emitter's state.
@@ -560,6 +562,8 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The walks rewritten for the host's ray queries ([`rayquery`], `VICTORY_RT_INJECT`).
     walks: Vec<rayquery::Run>,
+    /// The 32-bit form's wave walks rewritten ([`raywave`]).
+    waves: Vec<raywave::WaveRun>,
     /// The program tests rays against tree nodes (`image_bvh*`): its loops
     /// are cut at [`TRACE_LOOP_LIMIT`].
     traces: bool,
@@ -1817,6 +1821,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             walks: Vec::new(),
+            waves: Vec::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             spliced_more: None,
             spliced_query: None,
@@ -2615,6 +2620,7 @@ impl<'a> Lower<'a> {
                 self.swap_lanes();
             }
             self.hwrt_header(b);
+            self.hwrt_wave_header(b);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -13238,6 +13244,9 @@ impl<'a> Lower<'a> {
                 let cond = self
                     .hwrt_leave(b, cond, taken, not_taken)
                     .map_err(|w| unsupported(offset, w))?;
+                let cond = self
+                    .hwrt_wave_leave(b, cond, taken, not_taken)
+                    .map_err(|w| unsupported(offset, w))?;
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
@@ -13288,7 +13297,7 @@ impl<'a> Lower<'a> {
         // (the exit's own code may have moved on to a new block: the way out of an injected walk,
         // [`rayquery`]; the edges out, and the joins that name them, leave from there; only
         // there, so programs without such a walk translate as before)
-        if !self.walks.is_empty() {
+        if !self.walks.is_empty() || !self.waves.is_empty() {
             self.tail[b] = Some(self.cur);
         }
         self.s.m.terminate(self.cur, term);
@@ -13303,6 +13312,7 @@ impl<'a> Lower<'a> {
             incoming.push((z, via));
         }
         self.hwrt_edge(to, via, false);
+        self.hwrt_wave_edge(to, via);
     }
 
     /// A back edge to header `to` (a back edge keeps its block, no
@@ -13523,6 +13533,7 @@ impl<'a> Lower<'a> {
             self.s.m.set_phi(phi, incoming);
         }
         self.hwrt_fill();
+        self.hwrt_wave_fill();
         Ok(())
     }
 }

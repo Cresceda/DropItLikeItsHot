@@ -741,7 +741,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
                     }
                 }
             }
-            eprintln!("{}", crate::hwrt::census(&found, &refused, 0));
+            let waves = lower::raywave::take_waves();
+            eprintln!("{}", crate::hwrt::census(&found, &refused, waves));
         }
     }
     out
