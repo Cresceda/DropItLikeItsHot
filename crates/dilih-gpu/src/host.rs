@@ -11278,6 +11278,8 @@ impl Meter {
                 let n = crate::watch::PORT_GUARD_FAULTS.swap(0, Ordering::Relaxed) as f64 / frames;
                 tracing::info!("DILIH_PORT_GUARD per frame: {n:.1} write faults opened holding the guards' lock shared");
             }
+            // (`DILIH_FAULT_UNLOCKED`, on or off) How write faults were opened, and their waits for the guards' lock.
+            tracing::info!("{}", crate::watch::fault_line(frames));
             // (Task #34) Copies in the card's memory against the title memory they cover.
             {
                 let (count, total, covered, overlapping) = crate::shadow::card_coverage();

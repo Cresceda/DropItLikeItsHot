@@ -2003,7 +2003,8 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
 /// `wrapping_add`). `weight`: how much of the block's share it is.
 pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> Beside {
     use std::sync::atomic::Ordering::Relaxed;
-    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) {
+    // (Being opened loose by a fault: writable in a moment, the store goes the plain way.)
+    if !light() || !view_guard() || !PROTECTED.any(block, block + 1) || LOOSE.any(block, block + 1) {
         return Beside::Cannot;
     }
     let count = put_count(block);
@@ -2091,9 +2092,13 @@ pub(crate) fn opened_for_writing(at: usize) {
 pub(crate) fn port_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("DILIH_PORT_GUARD").is_ok_and(|v| v.trim() == "1");
+        let asked = std::env::var("DILIH_PORT_GUARD").is_ok_and(|v| v.trim() == "1");
+        // (Loose openings are settled by a holder of the lock alone: see `fault_unlocked`.)
+        let on = asked && !loose_possible();
         if on {
             tracing::info!("DILIH_PORT_GUARD: write faults take the guards' lock shared and their blocks' claims");
+        } else if asked {
+            tracing::info!("DILIH_PORT_GUARD left off: DILIH_FAULT_UNLOCKED opens write faults without the guards' lock");
         }
         on
     })
@@ -2179,15 +2184,449 @@ fn open_shared(at: usize) -> usize {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Loose openings (`DILIH_FAULT_UNLOCKED`): a write fault that opens its block without the
+// guards' lock.
+//
+// The one state that kills the title: a block read-only by our hand that `PROTECTED` no longer
+// holds. A write to it finds nothing to open and the handler passes the access violation on.
+// Everything below is ordered so that a loose opening never leaves that state behind:
+//
+// - The notes stay "guarded" until settled, so no holder of the lock makes such a block read-only
+//   again: a guard makes read-only only blocks the notes hold open ([`guard`]'s runs,
+//   [`protect_alias`] after its check of `LOOSE`), never one they hold guarded. The one way that
+//   did, `DILIH_ARM_SPAN`'s single change over guarded blocks between two runs, is turned off
+//   while loose openings may happen ([`loose_possible`]).
+// - A fault whose change of protection found the block writable already (a guard was making it
+//   read-only at that moment, or the lock's way had opened it) did not open it: settling that
+//   leaves the notes alone, so the guard that comes after keeps its block ([`took_over`]). A
+//   change that was refused leaves them alone too.
+// - No mapping changes while a fault takes, changes and lists a block: it holds the mapping lock
+//   shared for that, without waiting; the runtime's change takes the guards' lock afterwards and
+//   so settles the fault first.
+// - Should the state come about all the same, a write to a block once opened loose that the
+//   guards no longer hold and that is read-only is given back its write access and counted
+//   ([`rescue_loose`]), not passed on.
+//
+// With `DILIH_GUARD_REST` and `DILIH_GUARD_HOT`: a block opened loose counts as resting until it
+// is settled (told as written at every asking, never made read-only, refused to a guard of another
+// view of its page), and settling notes it opened at the fault's moment, not the settle's
+// ([`Guards::opened_at`]), so its rest, and how hot it is, come out as by the locked way. A hot
+// rest only keeps blocks open longer and never makes one read-only, so it cannot bring about the
+// state above here. (Another fork saw its title die twice within a minute, writing to a guarded
+// page, with its own lock-free faults and a 50 ms hot rest under Wine. Its settling, as we read
+// it, takes a refused change of protection for an opening, which leaves exactly that state; a
+// refusal may well be likelier under Wine. Here a refusal settles as no opening. Until a run says
+// otherwise, the faults line's count of blocks given back is the thing to watch with both on,
+// Wine above all.)
+// ---------------------------------------------------------------------------------------------
+
+/// Whether a write fault opens its guarded block without the guards' lock
+/// (`DILIH_FAULT_UNLOCKED=1`; off unless given; in diagnostics builds `DILIH_AB` may name it).
+///
+/// The open world takes some 2,200 write faults a frame and the handler's time in them came to
+/// about 25 ms a frame over all threads; a fault itself is a few microseconds, the rest is the wait
+/// for the guards' one lock behind other faults and behind refreshes that guard (another fork
+/// measured 252 of 281 ms in its handler as that wait). Here the fault takes its block by a bit of its
+/// own ([`LOOSE`]), tells it (and the other views of its page) as written by their bits, and
+/// changes the protection itself; the guards' notes are brought up to date by the next thread that
+/// takes the lock, before it looks at anything ([`settle`]).
+///
+/// Left to the locked way: a block another fault is opening loose that does not become writable
+/// within a short wait, a page shown at other addresses with `DILIH_OPEN_ONE_VIEW=0`, views in the
+/// runtime's books alone (`DILIH_SOFT_VIEWS`), a moment when the runtime changes a mapping there,
+/// and a refused change of protection.
+fn fault_unlocked() -> bool {
+    #[cfg(test)]
+    if LOOSE_IN_TEST.get() {
+        return true;
+    }
+    if !loose_possible() {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("DILIH_FAULT_UNLOCKED")) {
+            return crate::ab::on(bit);
+        }
+    }
+    true
+}
+
+/// Whether a write fault may open a block loose at any time in this run ([`fault_unlocked`] on,
+/// or named by `DILIH_AB`): what does not go with that stays off for the whole run
+/// (`DILIH_PORT_GUARD`, and `DILIH_ARM_SPAN`'s joining of runs over guarded blocks).
+///
+/// Not with the load-read meter (`DILIH_LOAD_READ_METER`, `crate::loadmeter`): it adds guard
+/// pages to protections it looked at under the guards' lock, counting on nothing of theirs
+/// changing between, and would undo a loose opening that came between.
+fn loose_possible() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(feature = "diagnostics")]
+        let named = crate::ab::bit("DILIH_FAULT_UNLOCKED").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let named = false;
+        let asked = named || crate::switch::on("DILIH_FAULT_UNLOCKED");
+        // (The meter's switch read as it does, not by asking it: it installs the handler, which
+        // asks this.)
+        let meter = cfg!(feature = "diagnostics") && std::env::var("DILIH_LOAD_READ_METER").is_ok_and(|v| v.trim() == "1");
+        if asked && meter {
+            tracing::info!("DILIH_FAULT_UNLOCKED left off: the load-read meter (DILIH_LOAD_READ_METER) is on");
+        } else if asked {
+            tracing::info!(named, "DILIH_FAULT_UNLOCKED: write faults open their blocks without the guards' lock");
+        }
+        asked && !meter
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`fault_unlocked`], for this thread's faults.
+    static LOOSE_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The blocks a write fault has taken to open loose, from before it changes anything until a
+/// holder of the guards' lock has settled it ([`settle`]). Whoever sets the bit owns the block;
+/// a fault that finds it set waits for that one ([`wait_loose`]) or goes the locked way.
+///
+/// Why no write is missed: the fault sets this bit and [`BESIDE`]'s, and clears [`PUBLISHED`]'s,
+/// all before the block is writable, and the guards' notes still say "guarded and clean" until it
+/// is settled. Every holder of the lock that would rely on those notes looks at this bit:
+/// [`guard`] tells such a block as written and leaves it as it is, [`publish`] does not note it
+/// (looking again after it has, as for `BESIDE`), [`protect_alias`] does not count it read-only
+/// for another view. Who asks by the bits alone ([`published`]) finds `PUBLISHED`'s cleared. And a
+/// write the title makes after the fault is in the notes as soon as anyone takes the lock.
+static LOOSE: Bits = Bits::new();
+
+/// Of the blocks in [`LOOSE`], those whose protection the owning fault has changed itself: writable
+/// until settled. Another fault on the block waits for this bit, not for an answer of Windows.
+static LOOSE_DONE: Bits = Bits::new();
+
+/// The other views of the pages of blocks in [`LOOSE`]: written through the view being opened and
+/// still read-only. Told as written at every asking and never noted clean or published until the
+/// opening is settled, which takes their clean notes.
+static LOOSE_TOLD: Bits = Bits::new();
+
+/// The blocks in `Guards::aliased`, readable without the lock: a fault that finds its block's bit
+/// here tells the other views of its page as written ([`LOOSE_TOLD`]), as [`open`] does. The bit is
+/// set before [`protect_alias`] looks at [`LOOSE`]'s, and a fault sets `LOOSE`'s before it looks
+/// here: of a fault and a guard that counts the block read-only for another view, one sees the
+/// other (both orders are of `SeqCst` operations).
+static ALIAS_SEEN: Bits = Bits::new();
+
+/// Blocks opened loose at least once since their mapping last changed ([`rescue_loose`]).
+static LOOSE_ONCE: Bits = Bits::new();
+
+/// A block opened loose, waiting to be settled.
+struct LooseOpen {
+    block: usize,
+    /// When the fault changed the protection: the start of its rest.
+    at: std::time::Instant,
+    /// The other views of its page it told as written ([`LOOSE_TOLD`]).
+    others: Vec<usize>,
+    /// Whether the fault made it writable itself ([`took_over`]).
+    took: bool,
+}
+
+/// The loose openings not settled yet, and how many (looked at without the list's lock by every
+/// taker of the guards' lock).
+static LOOSE_LIST: Mutex<Vec<LooseOpen>> = Mutex::new(Vec::new());
+static LOOSE_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Openings past which a fault goes the locked way, which settles them all.
+const LOOSE_MOST: usize = 1024;
+
+/// What became of a write fault's try to open its block loose ([`open_loose`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Loose {
+    /// Writable now: the write is made again.
+    Opened,
+    /// Another fault holds the block's [`LOOSE`] bit.
+    Busy,
+    /// Nothing done that the locked way does not do again (or undo): go that way.
+    Locked,
+}
+
+/// Whether a write fault's change of protection opened the block itself: it went through, and it
+/// found the block read-only. Found writable, someone else had opened it (the lock's way), or a
+/// guard was about to make it read-only and will right after; a guard made so must be kept.
+fn took_over(done: bool, old: u32) -> bool {
+    done && old == windows_sys::Win32::System::Memory::PAGE_READONLY
+}
+
+/// Opens guarded block `block` for a write fault without the guards' lock ([`fault_unlocked`]).
+fn open_loose(block: usize) -> Loose {
+    use std::sync::atomic::Ordering::SeqCst;
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    // No change of mapping until the block is listed: the change takes the guards' lock after
+    // that, and settles it first. (Not waited for: the locked way then.)
+    let Some(_fence) = title_memory_reading_now_in(block * BLOCK, BLOCK) else {
+        return Loose::Locked;
+    };
+    if LOOSE_WAITING.load(SeqCst) >= LOOSE_MOST {
+        return Loose::Locked;
+    }
+    match LOOSE.set_was(block) {
+        Some(false) => {}
+        Some(true) => return Loose::Busy,
+        None => return Loose::Locked,
+    }
+    // This fault's from here until settled. (What follows is looked at after the bit is set.)
+    if !PROTECTED.any(block, block + 1) {
+        // Opened the locked way meanwhile: nothing done.
+        LOOSE.clear(block);
+        return Loose::Locked;
+    }
+    let others: Vec<usize> = if ALIAS_SEEN.any(block, block + 1) {
+        if !open_one_view() {
+            LOOSE.clear(block);
+            return Loose::Locked;
+        }
+        crate::inplace::pages_of(block * BLOCK).into_iter().map(|page| page / BLOCK).filter(|&other| other != block).collect()
+    } else {
+        Vec::new()
+    };
+    // Told as written, every one, before the block can be written.
+    for &other in &others {
+        LOOSE_TOLD.set(other);
+        BESIDE.set(other);
+    }
+    BESIDE.set(block);
+    for &other in &others {
+        PUBLISHED.clear(other);
+    }
+    PUBLISHED.clear(block);
+    LOOSE_ONCE.set(block);
+    let at = std::time::Instant::now();
+    let mut old = 0;
+    // SAFETY: a block we made read-only; only its protection changes.
+    let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+        // Not what we left there (as in `unguard`): it keeps its protection.
+        // SAFETY: as above, as it was.
+        unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
+        done = false;
+    }
+    let took = took_over(done, old);
+    if took {
+        LOOSE_DONE.set(block);
+    }
+    // After the change: who settles it may let the block be guarded again.
+    {
+        let mut list = LOOSE_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        list.push(LooseOpen { block, at, others, took });
+        LOOSE_WAITING.store(list.len(), SeqCst);
+    }
+    if done { Loose::Opened } else { Loose::Locked }
+}
+
+/// A write fault on a block another fault is opening loose: whether that one has made it writable,
+/// waited for a little (turning, then yielding) with no question to Windows. `false`: the caller
+/// goes the locked way, which settles the other first.
+fn wait_loose(block: usize, at: usize) -> bool {
+    for i in 0..256u32 {
+        if LOOSE_DONE.any(block, block + 1) {
+            return again_loose(at);
+        }
+        if !LOOSE.any(block, block + 1) {
+            return false;
+        }
+        if i < 64 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+    false
+}
+
+thread_local! {
+    /// The address this thread's last write fault was sent back to by [`wait_loose`], how many
+    /// times in a row, and when last.
+    static LOOSE_AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Whether the write to `at` is made again on the bits' word alone: four times in a row for one
+/// address (each within a millisecond of the last); after that the locked way, which settles what
+/// is pending and looks at the block itself.
+fn again_loose(at: usize) -> bool {
+    again_loose_at(at, std::time::Instant::now())
+}
+
+/// [`again_loose`] at `now`.
+fn again_loose_at(at: usize, now: std::time::Instant) -> bool {
+    let (last, times, when) = LOOSE_AGAIN.get();
+    let times = if last == at && when.is_some_and(|w| now.saturating_duration_since(w) < std::time::Duration::from_millis(1)) {
+        times
+    } else {
+        0
+    };
+    if times >= 4 {
+        LOOSE_AGAIN.set((0, 0, None));
+        return false;
+    }
+    LOOSE_AGAIN.set((at, times + 1, Some(now)));
+    true
+}
+
+/// Brings the loose openings into the guards' notes: as [`open`] and [`unguard`] do for a block a
+/// write fault opened, but for the protection, which is changed already. By every taker of the
+/// guards' lock, before anything else ([`guards`]).
+fn settle(g: &Guards) {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    if LOOSE_WAITING.load(SeqCst) == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let list = {
+        let mut list = LOOSE_LIST.lock().unwrap_or_else(|e| e.into_inner());
+        LOOSE_WAITING.store(0, SeqCst);
+        std::mem::take(&mut *list)
+    };
+    let n = list.len() as u64;
+    settle_list(g, list);
+    LOOSE_N[LN_SETTLED].fetch_add(n, Relaxed);
+    LOOSE_N[LN_SETTLE_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// [`settle`] of `list`.
+fn settle_list(g: &Guards, list: Vec<LooseOpen>) {
+    for LooseOpen { block, at, mut others, took } in list {
+        if took && g.aliased.contains(block) {
+            if others.is_empty() {
+                // Guarded with its other views after the fault looked: they were not made clean
+                // since (`protect_alias` refuses a block of `LOOSE`); not clean now.
+                others = crate::inplace::pages_of(block * BLOCK)
+                    .into_iter()
+                    .map(|page| page / BLOCK)
+                    .filter(|&other| other != block)
+                    .collect();
+            }
+            g.unalias(block);
+        }
+        // The other views' clean notes go whatever became of the opening: their `LOOSE_TOLD` bits
+        // go below, and another fault opening a view of the same page may have told them too and
+        // not be listed yet. Gone, the notes stay so until a guard finds every view of the page
+        // read-only and none being opened (`protect_alias`). A copy too many at worst.
+        for &other in &others {
+            g.clean.remove(other);
+            PUBLISHED.clear(other);
+        }
+        if took {
+            if g.protected.remove(block) {
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+            g.opened_at(block, at);
+        }
+        for &other in &others {
+            LOOSE_TOLD.clear(other);
+        }
+        LOOSE_DONE.clear(block);
+        LOOSE.clear(block);
+    }
+}
+
+/// Whether a block of `[first, last)` is being opened loose, or is another view of such a block's
+/// page, and not settled yet.
+fn loose_unsettled(first: usize, last: usize) -> bool {
+    LOOSE.any(first, last) || LOOSE_TOLD.any(first, last)
+}
+
+/// A write to `at` faulted and nothing else took it, in a block opened loose once since its
+/// mapping changed ([`LOOSE_ONCE`]): if the guards do not hold it and it is a read-only view, the
+/// state the notes above say must never be. Given back its write access and told as written
+/// (nothing is missed: a block the guards do not hold is copied at every asking), counted, and
+/// said once.
+fn rescue_loose(block: usize, at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+    };
+    if !LOOSE_ONCE.any(block, block + 1) {
+        return false;
+    }
+    let g = guards();
+    if g.protected.contains(block) || PROTECTED.any(block, block + 1) || LOOSE.any(block, block + 1) {
+        return false;
+    }
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Type != MEM_MAPPED || info.Protect != PAGE_READONLY {
+        return false;
+    }
+    g.clean.remove(block);
+    BESIDE.set(block);
+    PUBLISHED.clear(block);
+    let mut old = 0;
+    // SAFETY: title view memory the guards made read-only once; only its protection changes.
+    let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
+    drop(g);
+    if done {
+        LOOSE_N[LN_RESCUED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                address = format_args!("{:#x}", block * BLOCK),
+                "a write fault found a view block read-only that the guards no longer hold, after a loose opening; given back its \
+                 write access (DILIH_FAULT_UNLOCKED)"
+            );
+        });
+    }
+    done
+}
+
+/// Since the last faults line ([`fault_line`]): write faults taken; opened loose; sent back after
+/// another fault's loose opening; tried loose and gone the locked way after all; loose openings
+/// settled, and the nanoseconds of that; waits for the guards' lock by faults going the locked
+/// way, and their nanoseconds (settling included); blocks given back their write access by
+/// [`rescue_loose`].
+static LOOSE_N: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+const LN_FAULTS: usize = 0;
+const LN_OPENED: usize = 1;
+const LN_AFTER: usize = 2;
+const LN_LOCKED: usize = 3;
+const LN_SETTLED: usize = 4;
+const LN_SETTLE_NS: usize = 5;
+const LN_WAITS: usize = 6;
+const LN_WAIT_NS: usize = 7;
+const LN_RESCUED: usize = 8;
+
+/// The faults line, per frame, its counts taken: logged with the frame meter's lines whether the
+/// switch is on or off, so the two runs of an A/B can be set side by side.
+pub(crate) fn fault_line(frames: f64) -> String {
+    let n: [f64; 9] = std::array::from_fn(|i| LOOSE_N[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0));
+    format!(
+        "write faults per frame (DILIH_FAULT_UNLOCKED={}): {:.0} taken, {:.0} opened without the guards' lock, {:.0} sent back after \
+         another fault's opening, {:.0} gone the locked way after all; {:.0} settled by holders of the lock in {:.2} ms; faults waited \
+         for the lock {:.0} times, {:.2} ms; {:.0} blocks found read-only and unguarded given back their write access",
+        u8::from(fault_unlocked()),
+        n[LN_FAULTS],
+        n[LN_OPENED],
+        n[LN_AFTER],
+        n[LN_LOCKED],
+        n[LN_SETTLED],
+        n[LN_SETTLE_NS] / 1e6,
+        n[LN_WAITS],
+        n[LN_WAIT_NS] / 1e6,
+        n[LN_RESCUED],
+    )
+}
+
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
     let g = guards();
     for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
+        // (Not a block being opened loose, nor another view of one: `LOOSE`.)
+        if (g.clean.contains(page) || g.held.contains(page)) && !loose_unsettled(page, page + 1) {
             PUBLISHED.set(page);
-            // (Put there since: whoever did clears the bit after this is
-            // set, or its own bit is found here.)
-            if BESIDE.any(page, page + 1) {
+            // (Put there since, or taken loose since: whoever did clears the
+            // bit after this is set, or its own bit is found here.)
+            if BESIDE.any(page, page + 1) || loose_unsettled(page, page + 1) {
                 PUBLISHED.clear(page);
             }
         }
@@ -2595,6 +3034,11 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
+        self.opened_at(block, std::time::Instant::now());
+    }
+
+    /// A write fault opened `block` at `now` (a loose opening's, settled later: [`settle`]).
+    fn opened_at(&self, block: usize, now: std::time::Instant) {
         const MANY: usize = 1 << 13;
         let rest = rest();
         let hot_most = hot_rest();
@@ -2607,16 +3051,32 @@ impl Guards {
             }
         }
         put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
-        let now = std::time::Instant::now();
-        let hot = match opened.get(&block) {
+        let (at, hot) = match opened.get(&block) {
+            // A later opening is noted already (the locked way's, before this was settled).
+            Some(o) if o.at > now => (o.at, o.hot),
             // Written again within its rest and a little more: hotter.
-            Some(o) if !hot_most.is_zero() && now.duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) => {
+            Some(o)
+                if !hot_most.is_zero()
+                    && now.saturating_duration_since(o.at) < o.rest(rest) + std::time::Duration::from_millis(50) =>
+            {
                 GUARD_HOT_COUNTS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                o.hot.saturating_add(1).min(16)
+                (now, o.hot.saturating_add(1).min(16))
             }
-            _ => 0,
+            _ => (now, 0),
         };
-        opened.insert(block, Opened { at: now, hot });
+        opened.insert(block, Opened { at, hot });
+    }
+
+    /// `block`'s page is guarded together with its other views ([`ALIAS_SEEN`] first).
+    fn alias(&self, block: usize) {
+        ALIAS_SEEN.set(block);
+        self.aliased.insert(block);
+    }
+
+    fn unalias(&self, block: usize) {
+        if self.aliased.remove(block) {
+            ALIAS_SEEN.clear(block);
+        }
     }
 }
 
@@ -2688,10 +3148,9 @@ fn guards() -> GuardsHeld {
         Err(_) => waited(3, guards_slow),
     };
     #[cfg(feature = "diagnostics")]
-    {
-        GuardsHeld { g, at, since: crate::copystep::held_meter().then(std::time::Instant::now) }
-    }
-    #[cfg(not(feature = "diagnostics"))]
+    let g = GuardsHeld { g, at, since: crate::copystep::held_meter().then(std::time::Instant::now) };
+    // What write faults opened without the lock, into the notes before anything looks at them.
+    settle(&g);
     g
 }
 
@@ -2972,7 +3431,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -3009,7 +3468,10 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // clean.
     let mut written = Vec::new();
     for word in first / 64..last.div_ceil(64) {
-        let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
+        // (Blocks being opened loose, and the other views of their pages, are written whatever
+        // the notes say: `LOOSE`.)
+        let loose = LOOSE.word(word) | LOOSE_TOLD.word(word);
+        let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !loose;
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
@@ -3037,6 +3499,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 drop(g);
                 g = guards_timed();
             }
+        }
+        // Opened loose by a fault, or another view of such a block's page, and not settled
+        // yet: told as written, and left as it is (`LOOSE`; its `BESIDE` bit stays for the
+        // asking after the settling).
+        if loose_unsettled(block, block + 1) {
+            span.extend(run.take());
+            protect_span(&mut g, &mut span);
+            continue;
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
@@ -3137,6 +3607,11 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
 /// runs with a few guarded blocks between them are one call over all of it, which changes
 /// nothing for the blocks between (read-only already).
 fn arm_span() -> usize {
+    // One change over guarded blocks makes read-only again a block a fault may be opening loose
+    // at that moment (`fault_unlocked`): not while that may happen.
+    if loose_possible() {
+        return 0;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("DILIH_ARM_SPAN") {
         return if on { 16 } else { 0 };
@@ -3232,7 +3707,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         }
         #[cfg(feature = "diagnostics")]
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        g.aliased.insert(block);
+        g.alias(block);
         let mut covered = true;
         for other in others {
             covered &= protect_alias(g, other / BLOCK);
@@ -3253,7 +3728,12 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
-    g.aliased.insert(block);
+    g.alias(block);
+    // (After its `ALIAS_SEEN` bit: a fault opening it loose that did not see that bit is seen
+    // here.) Being opened loose: writable, whatever the notes say, as a resting block.
+    if loose_unsettled(block, block + 1) {
+        return false;
+    }
     if g.protected.contains(block) {
         return true;
     }
@@ -3434,7 +3914,7 @@ fn open(g: &Guards, start: usize, end: usize) -> usize {
         let one = open_one_view();
         let marks = remap_marks() != 0;
         for block in aliased {
-            g.aliased.remove(block);
+            g.unalias(block);
             for other in crate::inplace::pages_of(block * BLOCK) {
                 // (C3) `DILIH_REMAP_MARKS`: the page is written through one
                 // of its views (a fault, our write, the kernel's): a placed
@@ -3454,7 +3934,7 @@ fn open(g: &Guards, start: usize, end: usize) -> usize {
                     PUBLISHED.clear(other);
                     continue;
                 }
-                g.aliased.remove(other);
+                g.unalias(other);
                 if !(first..last).contains(&other) && g.protected.contains(other) {
                     blocks.push(other);
                 }
@@ -4358,6 +4838,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in foreign {
         g.foreign.remove(&block);
     }
+    LOOSE_ONCE.clear_range(first, end);
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&g, at, end * BLOCK);
@@ -4408,10 +4889,12 @@ fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     for block in foreign {
         g.foreign.remove(&block);
     }
-    let aliased: Vec<usize> = g.aliased.range(range).collect();
+    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
     for block in aliased {
-        g.aliased.remove(block);
+        g.unalias(block);
     }
+    // (Settled by the take above: what is there now was never opened loose.)
+    LOOSE_ONCE.clear_range(range.start, range.end);
     g
 }
 
@@ -4734,6 +5217,7 @@ pub(crate) fn install() {
         if r == EXCEPTION_CONTINUE_EXECUTION {
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
+            LOOSE_N[LN_FAULTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         r
     }
@@ -4830,6 +5314,36 @@ pub(crate) fn install() {
                 }
             }
         }
+        // (`DILIH_FAULT_UNLOCKED=1`) Opened without the guards' lock, settled by its next holder.
+        // Not views in the runtime's books alone, whose protection is the guards' lock's to decide.
+        if fault_unlocked()
+            && PROTECTED.any(block, block + 1)
+            && !soft_any(block * BLOCK, BLOCK)
+            && !SOFT_RO.any(block, block + 1)
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            match open_loose(block) {
+                Loose::Opened => {
+                    LOOSE_N[LN_OPENED].fetch_add(1, Relaxed);
+                    crate::pagekinds::work(crate::pagekinds::Work::GuardFault, block * BLOCK, BLOCK, 0);
+                    crate::lockmeter::fault(at, r.ExceptionAddress as usize);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+                        crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                // Another fault's opening: writable once its change is done, which its bit says.
+                Loose::Busy if wait_loose(block, at) => {
+                    LOOSE_N[LN_AFTER].fetch_add(1, Relaxed);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                Loose::Busy | Loose::Locked => {
+                    LOOSE_N[LN_LOCKED].fetch_add(1, Relaxed);
+                }
+            }
+        }
         // Another thread may have opened the block since this one faulted
         // (then nothing waits for the lock), and a copy may have guarded it
         // again since that (then it is ours again, not read-only for some
@@ -4849,13 +5363,14 @@ pub(crate) fn install() {
                 }
                 continue;
             }
-            #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             // (Let go again before the next look: the runtime wants the
             // guards to end a change.)
             let g = guards();
-            #[cfg(feature = "diagnostics")]
             let waited = began.elapsed();
+            // (Always, for the faults line: the wait `DILIH_FAULT_UNLOCKED` is about.)
+            LOOSE_N[LN_WAITS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            LOOSE_N[LN_WAIT_NS].fetch_add(waited.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             let opened = open(&g, at, at + 1);
             if opened != 0 {
                 g.opened(block);
@@ -4876,6 +5391,10 @@ pub(crate) fn install() {
         if writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // (`DILIH_FAULT_UNLOCKED`) Read-only, unguarded, once opened loose: given back, counted.
+        if rescue_loose(block, at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         match ours {
             Some(exit) => fail(exit),
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
@@ -4883,9 +5402,11 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler only touches our guard state and protections.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
+    ONCE.call_once(|| {
+        // (The switch read, and said, here rather than in the first fault.)
+        let _ = fault_unlocked();
+        // SAFETY: the handler only touches our guard state and protections.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_write)) };
     });
 }
 
@@ -5790,6 +6311,39 @@ mod tests {
         drop_views(section, &[one, two], BLOCK);
     }
 
+    /// The same with faults that open their blocks without the guards' lock
+    /// (`DILIH_FAULT_UNLOCKED`): the view written is opened alone, the other is told as written
+    /// at its next asking, and the asking's take of the lock settles the opening, after which all
+    /// is as the locked way leaves it. (A fault that could not go loose, the mapping lock taken by
+    /// another test, goes the locked way: the same answers.)
+    #[test]
+    fn a_write_opened_loose_is_told_at_every_view() {
+        let (section, one, two) = two_views(BLOCK);
+        let page = |view: usize| view / PAGE;
+        let settled = |view: usize| !loose_unsettled(view / BLOCK, view / BLOCK + 1);
+        for view in [one, two] {
+            assert_eq!(guard(view, view + BLOCK), Some(vec![page(view)]));
+        }
+        LOOSE_IN_TEST.set(true);
+        // SAFETY (all): a view, opened by the handler.
+        unsafe { ((two + 8) as *mut u8).write(1) };
+        assert!(writable(two) && !writable(one));
+        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]), "written through the other view");
+        assert!(settled(one) && settled(two), "settled by the asking");
+        assert!(!writable(two) && !writable(one));
+        assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]));
+        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
+        assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+        // And through the other, asked about in the other order.
+        unsafe { ((one + 8) as *mut u8).write(2) };
+        assert!(writable(one) && !writable(two));
+        assert_eq!(guard(two, two + BLOCK), Some(vec![page(two)]), "written through the other view");
+        assert_eq!(guard(one, one + BLOCK), Some(vec![page(one)]));
+        assert!(settled(one) && settled(two));
+        LOOSE_IN_TEST.set(false);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
     /// A block the title has just written is not made read-only, and is told
     /// as written at each asking, at every view of it, until it has rested.
     #[test]
@@ -6372,14 +6926,14 @@ mod many_askers_tests {
     /// again between.
     #[test]
     fn no_write_to_views_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<1>(0);
+        writes_to_views_are_not_lost::<1>(0, false);
     }
 
     /// The same with blocks that rest after a write ([`super::rest`]).
     #[test]
     fn no_write_to_resting_views_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<1>(50);
-        writes_to_views_are_not_lost::<3>(50);
+        writes_to_views_are_not_lost::<1>(50, false);
+        writes_to_views_are_not_lost::<3>(50, false);
     }
 
     /// The same of pages shown at three addresses, each of which has copies
@@ -6389,10 +6943,20 @@ mod many_askers_tests {
     /// for one address only, `DILIH_VIEW_GUARD=0`.)
     #[test]
     fn no_write_through_another_view_is_lost_between_askers() {
-        writes_to_views_are_not_lost::<3>(0);
+        writes_to_views_are_not_lost::<3>(0, false);
     }
 
-    fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64) {
+    /// The same with half the writers' faults opening their blocks without the guards' lock
+    /// (`DILIH_FAULT_UNLOCKED`), beside faults that take it, askings, a view that comes and
+    /// goes, and blocks that rest.
+    #[test]
+    fn no_write_is_lost_with_faults_that_take_no_lock() {
+        writes_to_views_are_not_lost::<1>(0, true);
+        writes_to_views_are_not_lost::<3>(0, true);
+        writes_to_views_are_not_lost::<3>(50, true);
+    }
+
+    fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, loose: bool) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
         const THREADS: usize = 8;
@@ -6455,6 +7019,8 @@ mod many_askers_tests {
                 let (by_bits, past, title_beside) = (&by_bits, &past, &title_beside);
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
+                    // (Half the writers open their blocks loose, half the locked way.)
+                    super::LOOSE_IN_TEST.set(loose && t % 2 == 0);
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
                     let mut next = |n: usize| {
@@ -6865,5 +7431,175 @@ mod claims_tests {
         }
         assert_eq!(MOST.load(Ordering::SeqCst), 1);
         assert!(!super::BUSY.any(BLOCK - 1, BLOCK + 8), "every claim let go");
+    }
+}
+
+#[cfg(test)]
+mod loose_tests {
+    //! (`DILIH_FAULT_UNLOCKED`) The bits of a loose opening and their settling, on guards of the
+    //! test's own and blocks far from any memory of other tests (no protection is changed).
+    use super::{
+        ALIAS_SEEN, BESIDE, Blocks, Guards, LOOSE, LOOSE_DONE, LOOSE_TOLD, LooseOpen, PROTECTED, PUBLISHED, again_loose_at,
+        loose_unsettled, settle_list, took_over,
+    };
+    use std::time::{Duration, Instant};
+
+    /// Guards of a test's own, empty.
+    macro_rules! own_guards {
+        () => {
+            Guards {
+                protected: Blocks::new(),
+                clean: Blocks::new(),
+                absent: Blocks::new(),
+                held: Blocks::new(),
+                foreign: std::collections::BTreeSet::new(),
+                kernel: Vec::new(),
+                changing: Vec::new(),
+                aliased: Blocks::new(),
+                opened: std::sync::Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
+            }
+        };
+    }
+
+    /// Guarded and clean, as an asking leaves it: in the notes and by its bits.
+    fn guarded(g: &Guards, block: usize) {
+        g.protected.insert(block);
+        g.clean.insert(block);
+        PROTECTED.set(block);
+        PUBLISHED.set(block);
+    }
+
+    /// What a fault does to the bits before its change of protection (`open_loose`).
+    fn taken_loose(block: usize, others: &[usize]) {
+        assert_eq!(LOOSE.set_was(block), Some(false), "the block is this fault's");
+        assert_eq!(LOOSE.set_was(block), Some(true), "and no other fault's");
+        for &other in others {
+            LOOSE_TOLD.set(other);
+            BESIDE.set(other);
+        }
+        BESIDE.set(block);
+        for &other in others {
+            PUBLISHED.clear(other);
+        }
+        PUBLISHED.clear(block);
+    }
+
+    #[test]
+    fn only_a_change_from_read_only_opens_the_block() {
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_READONLY, PAGE_READWRITE};
+        assert!(took_over(true, PAGE_READONLY));
+        assert!(!took_over(true, PAGE_READWRITE), "writable already: a guard after it is kept");
+        assert!(!took_over(false, PAGE_READONLY), "refused: nothing changed");
+        assert!(!took_over(false, PAGE_EXECUTE_READ));
+    }
+
+    /// Settled, a block opened loose is as the locked way leaves it: neither guarded nor clean,
+    /// nor known by its bits; the other view of its page stays read-only and is not clean; the
+    /// block rests from the fault's moment; no bit of the opening is left.
+    #[test]
+    fn a_settled_opening_takes_the_guards_notes() {
+        static G: Guards = own_guards!();
+        const B: usize = 0x7300_0040;
+        const OTHER: usize = 0x7300_0100;
+        guarded(&G, B);
+        guarded(&G, OTHER);
+        G.alias(B);
+        G.alias(OTHER);
+        taken_loose(B, &[OTHER]);
+        LOOSE_DONE.set(B);
+        assert!(loose_unsettled(B, B + 1) && loose_unsettled(OTHER, OTHER + 1));
+        assert!(loose_unsettled(B - 3, OTHER + 1), "a range holding them");
+        assert!(!PUBLISHED.any(B, B + 1) && !PUBLISHED.any(OTHER, OTHER + 1));
+        let at = Instant::now() - Duration::from_millis(1);
+        settle_list(&G, vec![LooseOpen { block: B, at, others: vec![OTHER], took: true }]);
+        assert!(!G.protected.contains(B) && !G.clean.contains(B) && !PROTECTED.any(B, B + 1) && !PUBLISHED.any(B, B + 1));
+        assert!(G.protected.contains(OTHER) && PROTECTED.any(OTHER, OTHER + 1), "the other view stays read-only");
+        assert!(!G.clean.contains(OTHER) && !PUBLISHED.any(OTHER, OTHER + 1), "and is not clean");
+        assert!(!G.aliased.contains(B) && !ALIAS_SEEN.any(B, B + 1));
+        assert!(G.aliased.contains(OTHER) && ALIAS_SEEN.any(OTHER, OTHER + 1));
+        assert!(!loose_unsettled(B, B + 1) && !loose_unsettled(OTHER, OTHER + 1) && !LOOSE_DONE.any(B, B + 1));
+        assert!(G.opened.lock().unwrap().get(&B).is_some_and(|o| o.at == at), "rests from the fault's moment");
+        // Told as written once more by the next asking (its `BESIDE` bit), as a block put in
+        // beside its guard.
+        assert!(BESIDE.take(B) && BESIDE.take(OTHER));
+        G.unalias(OTHER);
+        PROTECTED.clear(OTHER);
+    }
+
+    /// A fault that found its block writable already did not open it: whatever guarded it after
+    /// keeps it (notes, bits, protection), and only the opening's own bits go.
+    #[test]
+    fn an_opening_that_found_the_block_writable_keeps_the_guard_after_it() {
+        static G: Guards = own_guards!();
+        const B: usize = 0x7300_0200;
+        taken_loose(B, &[]);
+        // The guard that was making it read-only meanwhile.
+        guarded(&G, B);
+        settle_list(&G, vec![LooseOpen { block: B, at: Instant::now(), others: Vec::new(), took: false }]);
+        assert!(G.protected.contains(B) && G.clean.contains(B) && PROTECTED.any(B, B + 1));
+        assert!(!loose_unsettled(B, B + 1));
+        assert!(G.opened.lock().unwrap().get(&B).is_none(), "not noted opened: it is guarded");
+        BESIDE.clear(B);
+        PROTECTED.clear(B);
+        PUBLISHED.clear(B);
+    }
+
+    /// An opening settled after a later one the locked way noted already does not move its rest
+    /// back.
+    #[test]
+    fn a_later_opening_keeps_its_moment() {
+        static G: Guards = own_guards!();
+        const B: usize = 0x7300_0300;
+        let later = Instant::now();
+        let earlier = later - Duration::from_millis(2);
+        G.opened_at(B, later);
+        G.opened_at(B, earlier);
+        assert!(G.opened.lock().unwrap().get(&B).is_some_and(|o| o.at == later));
+    }
+
+    /// A write sent back on the bits' word alone, four times in a row at one address; then the
+    /// locked way. Another address starts again.
+    #[test]
+    fn a_write_is_sent_back_four_times_then_goes_the_locked_way() {
+        const AT: usize = 0x7300_0400 * super::BLOCK + 8;
+        let now = Instant::now();
+        for _ in 0..4 {
+            assert!(again_loose_at(AT, now));
+        }
+        assert!(!again_loose_at(AT, now));
+        assert!(again_loose_at(AT, now), "counted anew after going the locked way");
+        assert!(again_loose_at(AT + 64, now), "another address");
+        for _ in 0..3 {
+            assert!(again_loose_at(AT + 64, now));
+        }
+        assert!(again_loose_at(AT + 64, now + Duration::from_millis(5)), "long after the last: counted anew");
+    }
+
+    /// Of threads that try to open one block at once, one at a time owns it.
+    #[test]
+    fn one_fault_owns_a_block_until_settled() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static INSIDE: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        static OWNED: AtomicUsize = AtomicUsize::new(0);
+        const B: usize = 0x7300_0500;
+        std::thread::scope(|s| {
+            for _ in 0..6 {
+                s.spawn(|| {
+                    for _ in 0..2_000 {
+                        if LOOSE.set_was(B) == Some(false) {
+                            let now = INSIDE.fetch_add(1, SeqCst) + 1;
+                            MOST.fetch_max(now, SeqCst);
+                            OWNED.fetch_add(1, SeqCst);
+                            std::hint::spin_loop();
+                            INSIDE.fetch_sub(1, SeqCst);
+                            LOOSE.clear(B);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(MOST.load(SeqCst), 1);
+        assert!(OWNED.load(SeqCst) > 0 && !LOOSE.any(B, B + 1));
     }
 }
