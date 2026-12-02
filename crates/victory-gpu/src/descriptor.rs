@@ -721,7 +721,13 @@ pub(crate) fn sync_line(frames: f64) {
             moved as f64 / frames,
             lost as f64 / frames
         );
+        let w = host::TWIN_WAYS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "raw twins off 16 bytes per frame: kept at the 16 bytes below with the shift in the slot's word {:.1} (VICTORY_TWIN_OFFSET); moved staged {:.1}, moved in list views {:.1} (VICTORY_MOVE_CACHED_TWINS); null: list views with the switch off {:.1}, not the thread's own slot {:.1}, descriptor not as made (not AMD's layout) {:.1}, unreadable {:.1}, nothing past the move {:.1}",
+            w[7], w[0], w[1], w[2], w[3], w[4], w[5], w[6]
+        );
     }
+    host::null_who_line(frames);
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);

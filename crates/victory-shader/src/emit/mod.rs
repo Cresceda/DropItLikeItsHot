@@ -123,6 +123,25 @@ mod wave;
 mod hwrt_switch;
 pub use hwrt_switch::*;
 
+/// `VICTORY_TWIN_OFFSET=1` (off by default): raw reads and writes through a buffer view's raw
+/// twin add the dwords the host made the twin begin early by ([`VIEW_TWIN_SHIFT`] bits of the
+/// slot's [`SLOT_STRIDES`] word): a view off 16 bytes, which D3D12 cannot make raw, is read where
+/// it begins instead of as zeros (the host's null twin). Part of the translation.
+pub fn twin_offset() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TWIN_OFFSET_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_OFFSET").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`twin_offset`] for the tests of one thread.
+    pub(crate) static TWIN_OFFSET_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// [`hwrt`] for the tests of one thread.
@@ -181,7 +200,7 @@ pub fn sign(container: &mut [u8]) {
 }
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 

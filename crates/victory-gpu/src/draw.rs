@@ -5580,6 +5580,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let nulled_before = crate::descriptor::host::null_twins_here();
         let mut ts = TableSplit::begin();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -5894,6 +5895,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         ts.lap(6);
+        crate::descriptor::host::null_twins_after(nulled_before, self.pipeline);
         made
     }
 

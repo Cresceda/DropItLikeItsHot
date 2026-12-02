@@ -38,7 +38,11 @@ pub const SLOT_WALK: u8 = 251;
 /// Dwords of the [`SLOT_WALK`] buffer.
 pub const WALK_SLOTS: u32 = 1 << 22;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 28) - 1;
+/// (`VICTORY_TWIN_OFFSET=1`) In a [`SLOT_STRIDES`] dword, bits 28-29: the dwords a buffer
+/// view's raw twin begins before the view (D3D12 has no raw view off 16 bytes: the host makes
+/// it at the 16 bytes below, and raw reads through it add these back).
+pub const VIEW_TWIN_SHIFT: u32 = 28;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)

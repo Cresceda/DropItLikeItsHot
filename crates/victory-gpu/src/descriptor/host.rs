@@ -3320,6 +3320,19 @@ impl HostHeap {
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
+    /// (`VICTORY_TWIN_OFFSET`) Adds `bits` to slot `index`'s word ([`Self::write_stride`]).
+    fn or_stride(&self, index: u32, bits: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping, as `write_stride`; the slot is being made by this thread.
+            unsafe {
+                let at = (*data as *mut u32).add(index as usize);
+                at.write_volatile(at.read_volatile() | bits);
+            }
+        }
+    }
+
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
@@ -3358,7 +3371,8 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
+        let shift = take_twin_shift();
+        self.write_stride(index, if kept.is_some() { view_stride_word(view) | shift } else { 0 });
         self.keep(index, kept.flatten());
     }
 
@@ -3409,8 +3423,10 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
+                // (rv47, `VICTORY_MOVE_CACHED_TWINS`: its twin slot is this thread's own while it is made.)
+                let raw_slot = views.slot(at + 1);
+                let kept = with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), Some(raw_slot)))?;
+                let stride_word = view_stride_word(&view) | take_twin_shift();
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3973,7 +3989,13 @@ impl HostHeap {
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                let kept = make_twinned(&view, self.at(index), self.twin(index));
+                // (`VICTORY_TWIN_OFFSET`: its word was written before the make, `note_buffer`.)
+                let shift = take_twin_shift();
+                if shift != 0 && kept.is_some() {
+                    self.or_stride(index, shift);
+                }
+                kept
             };
             // (Kryogenik 7c, Whiplash, `VICTORY_TEXTURE_RETRY`) A texture the card had no
             // memory for (`crate::resource::retrying`): the slot is not noted as made from
@@ -4384,26 +4406,194 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
 /// these that could not be moved there (null).
 pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// rv47 (from the RDNA4 fork, GPL-3.0): the twins of [`TWINS`] that do not begin on 16 bytes,
+/// since the last frame line, by what became of them ([`twin_moved_or_null`]; [`twin_way`]):
+/// moved in the thread's staged slot, moved in a slot of its list views
+/// (`VICTORY_MOVE_CACHED_TWINS=1`); null in its list views with the switch off, null in a slot
+/// that is no slot of the thread's own, null as [`move_raw`] turned it down (the descriptor not
+/// the address and bytes it was made with: a host whose descriptors are not laid out as AMD's;
+/// unreadable; nothing left past the move).
+pub(crate) static TWIN_WAYS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+thread_local! {
+    /// (`VICTORY_TWIN_OFFSET`) The dwords the raw twin this thread made last begins before its
+    /// view ([`twin_moved_or_null`]), for the slot's word ([`take_twin_shift`]).
+    static TWIN_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The [`victory_shader::emit::VIEW_TWIN_SHIFT`] bits for the slot whose view this thread just
+/// made ([`make_twinned`] clears it first), and cleared.
+fn take_twin_shift() -> u32 {
+    TWIN_SHIFT.with(|s| s.replace(0)) << victory_shader::emit::VIEW_TWIN_SHIFT
+}
+
+/// [`TWIN_WAYS`]' places.
+pub(crate) mod twin_way {
+    pub(crate) const MOVED_STAGED: usize = 0;
+    pub(crate) const MOVED_LISTED: usize = 1;
+    pub(crate) const NULL_LISTED_OFF: usize = 2;
+    pub(crate) const NULL_NOT_OWN: usize = 3;
+    pub(crate) const NULL_NOT_AS_MADE: usize = 4;
+    pub(crate) const NULL_UNREADABLE: usize = 5;
+    pub(crate) const NULL_NOTHING_LEFT: usize = 6;
+    /// (`VICTORY_TWIN_OFFSET`) Kept at the 16 bytes below, the shift in the slot's word.
+    pub(crate) const OFFSET_KEPT: usize = 7;
+}
+
+thread_local! {
+    /// The twin slot of this thread's list views ([`ListViews`]) a view is being made for
+    /// ([`with_own_twin`]); 0: none.
+    static OWN_TWIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a raw twin made in a slot of this thread's list views is moved where its view
+/// begins when that is not on 16 bytes, as a twin made in its staged slot is
+/// (`VICTORY_MOVE_CACHED_TWINS=1`; off: made null there, as before: shaders that pick their
+/// buffers by index read zeros through them, 300-920 a frame in the fork's benches).
+fn move_cached_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MOVE_CACHED_TWINS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Runs `make` with `twin`, a slot of this thread's list views, as the twin being made there.
+fn with_own_twin<R>(twin: D3D12_CPU_DESCRIPTOR_HANDLE, make: impl FnOnce() -> R) -> R {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            OWN_TWIN.with(|own| own.set(self.0));
+        }
+    }
+    let _back = Back(OWN_TWIN.with(|own| own.replace(twin.ptr)));
+    make()
+}
+
+/// The raw twin at `twin`, made to show `bytes` from GPU address `start` on for a view that
+/// begins `by` bytes past it (more than 0: not on 16 bytes): moved there where it is this
+/// thread's own slot (its staged one, or with `VICTORY_MOVE_CACHED_TWINS=1` the one of its list
+/// views being made) and [`move_raw`] can; else a null view. Off, as before.
+fn twin_moved_or_null(twin: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) {
+    use twin_way::*;
+    let way = |w: usize| TWIN_WAYS[w].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (`VICTORY_TWIN_OFFSET`) The twin as made, at the 16 bytes below the view, and the dwords
+    // it begins early by for the slot's word ([`take_twin_shift`]); the translated raw reads add
+    // them back. Whole dwords only (a 16-bit view at an odd one stays null).
+    if victory_shader::emit::twin_offset() && by.is_multiple_of(4) && by < 16 && by < bytes {
+        TWIN_WAYS[twin_way::OFFSET_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        TWIN_SHIFT.with(|s| s.set(by / 4));
+        return;
+    }
+    let staged = staged(false, 1).is_some_and(|s| s.ptr == twin.ptr);
+    let listed = !staged && twin.ptr != 0 && OWN_TWIN.with(std::cell::Cell::get) == twin.ptr;
+    let null = if staged || (listed && move_cached_twins()) {
+        match move_raw_why(twin, start, bytes, by) {
+            Ok(()) => {
+                way(if staged { MOVED_STAGED } else { MOVED_LISTED });
+                return;
+            }
+            Err(MoveRefused::NotAsMade) => NULL_NOT_AS_MADE,
+            Err(MoveRefused::Unreadable) => NULL_UNREADABLE,
+            Err(MoveRefused::NothingLeft) => NULL_NOTHING_LEFT,
+        }
+    } else if listed {
+        NULL_LISTED_OFF
+    } else {
+        NULL_NOT_OWN
+    };
+    way(null);
+    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    NULLED_HERE.with(|n| n.set(n.get() + 1));
+    null_buffer_view(twin);
+}
+
+thread_local! {
+    /// Raw twins this thread made null ([`twin_moved_or_null`]), for [`null_twins_after`].
+    static NULLED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread's count of null twins so far (before a draw's tables).
+pub(crate) fn null_twins_here() -> u64 {
+    NULLED_HERE.with(std::cell::Cell::get)
+}
+
+/// (`VICTORY_NULL_TWIN_WHO=1`, a diagnostic) The null twins this thread made since `before`
+/// are charged to the pipeline whose tables were being made; the frame line names the ten
+/// pipelines that got most.
+pub(crate) fn null_twins_after(before: u64, pipeline: usize) {
+    let n = null_twins_here().wrapping_sub(before);
+    if n == 0 || !null_twin_who() {
+        return;
+    }
+    let mut who = NULL_WHO.lock().unwrap_or_else(|e| e.into_inner());
+    *who.get_or_insert_with(Default::default).entry(pipeline).or_insert(0) += n;
+}
+
+fn null_twin_who() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_NULL_TWIN_WHO").is_ok_and(|v| v.trim() == "1"))
+}
+
+static NULL_WHO: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// For the frame line: the pipelines most null twins were made for since the last one.
+pub(crate) fn null_who_line(frames: f64) {
+    if !null_twin_who() {
+        return;
+    }
+    let Some(who) = NULL_WHO.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let mut v: Vec<(usize, u64)> = who.into_iter().collect();
+    v.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let top: Vec<String> = v
+        .iter()
+        .take(10)
+        .map(|&(p, n)| {
+            #[cfg(feature = "diagnostics")]
+            let name = crate::pipeline::label(p as crate::object::This).to_string();
+            #[cfg(not(feature = "diagnostics"))]
+            let name = format!("{p:#x}");
+            format!("{name} {:.1}", n as f64 / frames)
+        })
+        .collect();
+    tracing::info!("null raw twins per frame by pipeline (VICTORY_NULL_TWIN_WHO): {}", top.join("; "));
+}
+
+/// Why [`move_raw`] moved nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveRefused {
+    /// Nothing of the view past the move.
+    NothingLeft,
+    /// The descriptor could not be read.
+    Unreadable,
+    /// The descriptor does not say the address and bytes it was made with (a host whose
+    /// descriptors are not AMD's), or the address is past 48 bits.
+    NotAsMade,
+}
+
 /// Moves the raw view at `at`, a slot of our heaps the card does not see,
 /// which shows `bytes` from `start` on (GPU address), `by` bytes on: for a
 /// twin whose view begins between two multiples of 16, where the host makes
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
+#[cfg(test)]
 pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+    move_raw_why(at, start, bytes, by).is_ok()
+}
+
+/// [`move_raw`], with why it moved nothing.
+fn move_raw_why(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> Result<(), MoveRefused> {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
     if by >= bytes {
-        return false;
+        return Err(MoveRefused::NothingLeft);
     }
     let mut words = [0u8; 16];
     if !crate::host::read_into(at.ptr as *const u8, &mut words) {
-        return false;
+        return Err(MoveRefused::Unreadable);
     }
     let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
     let address = u64::from(word(0)) | u64::from(word(1)) << 32;
     if address != start || word(2) != bytes || start >> 48 != 0 {
-        return false;
+        return Err(MoveRefused::NotAsMade);
     }
     let moved = start + u64::from(by);
     // SAFETY: this thread's own slot (it has slots of its own: the caller
@@ -4414,7 +4604,7 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
         words.add(1).write((moved >> 32) as u32);
         words.add(2).write(bytes - by);
     }
-    true
+    Ok(())
 }
 
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
@@ -4534,9 +4724,8 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+            if by > 0 {
+                twin_moved_or_null(twin, start, count.saturating_mul(4), by);
             }
         } else {
             null_buffer_view(twin);
@@ -4658,9 +4847,8 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+            if by > 0 {
+                twin_moved_or_null(twin, start, count.saturating_mul(4), by);
             }
         } else {
             null_buffer_view(twin);
@@ -4825,6 +5013,8 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    // (`VICTORY_TWIN_OFFSET`) Nothing carried over from an earlier make.
+    TWIN_SHIFT.with(|s| s.set(0));
     let host = host()?;
     let device = &host.device;
     match view {
