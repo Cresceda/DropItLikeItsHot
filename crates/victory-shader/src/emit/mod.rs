@@ -263,6 +263,13 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// (DILIH) Whether "RT v2" is asked for: `VICTORY_RT_V2=1`, or its first name `VICTORY_HW_RT=1`
+/// (the hardware ray tracing ported from Darner). The environment only; [`hw_rt`] adds tests'
+/// choices.
+pub fn rt_v2_set() -> bool {
+    ["VICTORY_RT_V2", "VICTORY_HW_RT"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`hw_rt`], for its thread only.
@@ -288,7 +295,7 @@ pub fn hw_rt() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(rt_v2_set)
 }
 
 #[cfg(test)]

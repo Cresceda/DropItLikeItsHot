@@ -46,6 +46,11 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+/// (DILIH) "RT v2": `VICTORY_RT_V2=1`, or its first name `VICTORY_HW_RT=1`.
+pub(crate) fn rt_v2_switch() -> bool {
+    victory_shader::emit::rt_v2_set()
+}
+
 /// `VICTORY_HW_RT=1` (off by default; being measured): hardware ray tracing.
 /// The title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
@@ -57,7 +62,7 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1");
+        let on = rt_v2_switch();
         if on && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
             tracing::warn!(
                 "VICTORY_HW_RT=1 with VICTORY_BVH_BUILDER=1: hardware ray tracing kept, the title's structure builder off"
