@@ -117,6 +117,132 @@ static FRAME: Mutex<Option<Result<Frame, String>>> = Mutex::new(None);
 /// The table of built bottom levels the builder publishes: buffer and entries.
 static TABLE: Mutex<Option<(ID3D12Resource, u32)>> = Mutex::new(None);
 
+/// (Diagnostics) `VICTORY_DXR_COVERAGE=1`: how many of the title's instances the same-frame top
+/// level can trace. The kernel makes an instance inactive (mask 0: every ray passes through it)
+/// when its bottom level's title address is not in the table, so a ray at it misses and the
+/// title's code takes the sky. Once a second every top-level build of one frame is read from the
+/// CPU's view of the descriptions (the title's CPU writes them) and each instance's bottom level
+/// looked up in the table's title addresses; a line every ten seconds per title top level. Reads
+/// only: nothing the card does changes.
+fn coverage_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DXR_COVERAGE").is_some_and(|v| v == "1"))
+}
+
+/// (Diagnostics) `VICTORY_DXR_ALL_MISS=1`: the same-frame top level is built with every instance
+/// inactive (the kernel is given an empty table), so every native ray misses while the rest of
+/// the path (decode, builds, splices) runs as before. A picture that does not change with it
+/// says the rays were not hitting anything. (The idea of Darner's `DARNER_HW_RT_LIFT=0`,
+/// GPL-3.0.)
+fn all_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DXR_ALL_MISS").is_some_and(|v| v == "1"))
+}
+
+/// The table's title addresses that have a host build (host address not 0), sorted.
+static KEYS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Per title top level (base): (builds sampled, instances, title mask 0, no address, traceable,
+/// not in the table, with a host build of address 0); the bottom levels not in the table (a few).
+#[derive(Default)]
+struct Cover {
+    builds: u64,
+    instances: u64,
+    masked: u64,
+    no_address: u64,
+    traceable: u64,
+    missing: u64,
+    examples: Vec<u64>,
+}
+
+/// (frame being sampled, when that sampling began, when the last line was, per base).
+static COVER: Mutex<(u64, Option<std::time::Instant>, Option<std::time::Instant>, Vec<(u64, u32, Cover)>)> =
+    Mutex::new((0, None, None, Vec::new()));
+
+/// What one instance description's bottom level is in the table: (title mask 0, no address,
+/// traceable, not in the table). `d` is the description's 8 quadwords: dword 12's top byte is the
+/// mask, dwords 14-15 the bottom level's address.
+fn classify(d: &[u64], keys: &[u64]) -> (bool, bool, bool, bool) {
+    let mask = (d[6] as u32) >> 24;
+    let bottom = d[7];
+    if mask == 0 {
+        return (true, false, false, false);
+    }
+    if bottom == 0 {
+        return (false, true, false, false);
+    }
+    let found = keys.binary_search(&bottom).is_ok();
+    (false, false, found, !found)
+}
+
+/// [`coverage_on`]'s sampling of one title top-level build over `count` descriptions at `descs`.
+fn coverage(base: u64, descs: u64, count: u32) {
+    let frame = crate::frame::current();
+    let now = std::time::Instant::now();
+    let mut c = COVER.lock().unwrap_or_else(|e| e.into_inner());
+    if c.0 != frame {
+        // A frame is sampled whole once a second.
+        if c.1.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        c.0 = frame;
+        c.1 = Some(now);
+    }
+    let n = count.min(MOST) as usize;
+    let mut w = vec![0u64; n * 8];
+    if !crate::texture::committed(descs as *const u8, n * 64) {
+        return;
+    }
+    crate::host::copy_mapped(w.as_mut_ptr().cast(), descs as *const u8, n * 64, false);
+    let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let at = match c.3.iter().position(|e| e.0 == base) {
+        Some(at) => at,
+        None if c.3.len() < 8 => {
+            c.3.push((base, count, Cover::default()));
+            c.3.len() - 1
+        }
+        None => return,
+    };
+    let entry = &mut c.3[at];
+    entry.1 = count;
+    let s = &mut entry.2;
+    s.builds += 1;
+    for d in w.chunks_exact(8) {
+        let (masked, no_address, traceable, missing) = classify(d, &keys);
+        s.instances += 1;
+        s.masked += u64::from(masked);
+        s.no_address += u64::from(no_address);
+        s.traceable += u64::from(traceable);
+        if missing {
+            s.missing += 1;
+            if s.examples.len() < 4 && !s.examples.contains(&d[7]) {
+                s.examples.push(d[7]);
+            }
+        }
+    }
+    if c.2.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(10)) {
+        c.2 = Some(now);
+        let table = keys.len();
+        for (base, count, s) in c.3.drain(..) {
+            if s.instances == 0 {
+                continue;
+            }
+            let pct = |v: u64| 100.0 * v as f64 / s.instances as f64;
+            tracing::info!(
+                "dxr coverage: title top level {base:#x} ({count} instances, {} builds sampled): {:.1}% traceable, {:.1}% not in the table of {table} \
+                 built bottom levels (inactive: rays pass through), {:.1}% with no bottom level, {:.1}% the title's mask 0; not in the table e.g. {:x?} \
+                 (VICTORY_DXR_COVERAGE=1)",
+                s.builds,
+                pct(s.traceable),
+                pct(s.missing),
+                pct(s.no_address),
+                pct(s.masked),
+                s.examples
+            );
+        }
+    }
+}
+
 /// (#127) The frame's three biggest title top levels the host made its own of: (title base, host
 /// address, instances) each, biggest first; and the frame they are of. A spliced trace takes
 /// the one its walk's descriptor names ([`pair`], [`third`]).
@@ -231,6 +357,9 @@ fn put_table(device: &ID3D12Device5, built: &[(u64, u64, u32)], decoded: &[(u64,
     by.extend(decoded.iter().map(|&(t, h, b)| (t, (h, b))));
     let mut entries: Vec<(u64, u64, u32)> = by.into_iter().map(|(t, (h, b))| (t, h, b)).collect();
     entries.sort_unstable();
+    if coverage_on() {
+        *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = entries.iter().filter(|e| e.1 != 0).map(|e| e.0).collect();
+    }
     let words: Vec<u32> =
         entries.iter().flat_map(|&(t, h, b)| [t as u32, (t >> 32) as u32, h as u32, (h >> 32) as u32, b, 0, 0, 0]).collect();
     let buffer = crate::dxr_build::upload(device, &words).ok()?;
@@ -329,6 +458,9 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, co
     if crate::dxr_decode::on() {
         republish();
     }
+    if coverage_on() {
+        coverage(base, descs, count);
+    }
     let Some((table, entries)) = TABLE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
         COUNTS[2].fetch_add(1, Ordering::Relaxed);
         return false;
@@ -349,6 +481,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, base: u64, descs: u64, co
     let Ok(first) = u32::try_from(first) else { return false };
     // SAFETY: the copy and the table outlive the run (the table's old buffers wait out the
     // builder's grace).
+    let entries = if all_miss() { 0 } else { entries };
     let (tlas, host_descs) = unsafe { f.record_with(&list4, &pages, first, count, table.GetGPUVirtualAddress(), entries) };
     paired(base, tlas, count);
     crate::dxr_leaves::noted(base, leaves, budget, host_descs, count);
@@ -398,6 +531,21 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_sorts_each_instance_by_what_the_table_has_of_its_bottom_level() {
+        let keys = [0x100_0000u64, 0x200_0000];
+        let desc = |mask: u32, bottom: u64| {
+            let mut d = [0u64; 8];
+            d[6] = u64::from(mask << 24 | 5);
+            d[7] = bottom;
+            d
+        };
+        assert_eq!(classify(&desc(0xFF, 0x200_0000), &keys), (false, false, true, false));
+        assert_eq!(classify(&desc(0xFF, 0x300_0000), &keys), (false, false, false, true));
+        assert_eq!(classify(&desc(0xFF, 0), &keys), (false, true, false, false));
+        assert_eq!(classify(&desc(0, 0x100_0000), &keys), (true, false, false, false));
+    }
 
     #[test]
     fn a_frame_keeps_its_two_biggest_top_levels_biggest_first() {
