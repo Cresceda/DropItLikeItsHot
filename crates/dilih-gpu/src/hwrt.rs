@@ -4023,6 +4023,12 @@ impl HwRtManager {
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
+                // A top level with no instances to remap has had no wait yet: the structure is
+                // reused at its title address, and a trace earlier in this list may still read
+                // it (with instances, the barrier before the remap is that wait).
+                if dst_inst_used.is_none() {
+                    list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
+                }
                 list4.BuildRaytracingAccelerationStructure(
                     &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                         DestAccelerationStructureData: dest_as.gpu_va,
