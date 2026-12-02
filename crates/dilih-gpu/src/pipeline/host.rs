@@ -541,6 +541,17 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
+/// `DILIH_LINK_STAGES=1`: every pipeline of a vertex or mesh program and a pixel program gets
+/// the two translated for it alone, without the outputs the pixel program never reads
+/// (`dilih_shader::emit::link_stages`, interface liveness). Off by default: each such
+/// pipeline then costs two more translations when it is made, and no run has shown it yet.
+/// Not a switch of the shared translations (the shader cache keeps them); the pipeline
+/// library names linked pipelines by their own code.
+fn link_stages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_LINK_STAGES").is_some_and(|v| v == "1"))
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -762,7 +773,38 @@ impl HostPipeline {
         // (`DILIH_SAMPLERS_FIXED`) not when every one of them had its place from the start:
         // then it is stored and loaded as any other.
         let _samplers = super::library::with_static_samplers(!samplers.is_empty() && !super::samplers::all_placed(&samplers));
+        // (`DILIH_LINK_STAGES=1`) The vertex or mesh program and the pixel program translated
+        // again for this pipeline alone (`dilih_shader::emit::link_stages`): the outputs the
+        // pixel program never reads are neither computed nor carried to its pixels. The
+        // bindings are those of the shared translations (or nothing is linked).
+        let linked: Option<(Vec<u8>, Vec<u8>)> = if compute.is_none() && stages.len() == 2 && link_stages_on() {
+            let (first, ps) = (stages[0].0, stages[1].0);
+            match (first.translated(), ps.translated()) {
+                (Some(a), Some(b)) => {
+                    match dilih_shader::emit::link_stages(&first.container, &a.host, &ps.container, &b.host) {
+                        Ok(Some((a, b, cut))) => {
+                            tracing::info!(?shaders, cut, "stages linked: outputs the pixel program never reads left out");
+                            Some((a.dxil, b.dxil))
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?shaders, "stages not linked");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let code = |i: usize| {
+            if let Some(dxil) = linked.as_ref().and_then(|(a, b)| [a, b].get(i).copied()) {
+                return D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                };
+            }
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
@@ -871,7 +913,12 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
-            match dilih_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            // (linked: the stage between the two linked programs)
+            let (vs, ps) = match &linked {
+                Some((a, b)) => (a, Some(&b[..])),
+                None => (vs, ps.map(|t| &t.host.dxil[..])),
+            };
+            match dilih_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
