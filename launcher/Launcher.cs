@@ -582,7 +582,7 @@ namespace Dilih
             try
             {
                 ProcessStartInfo i = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + (rayTracing ? " -RayTracing -Dxr" : "") + " -PrintEnv");
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + (rayTracing ? " -RayTracing -Dxr" : "") + " -ColourFirst -ComputeFirst -PrintEnv");
                 i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true; i.RedirectStandardError = true;
                 using (Process p = Process.Start(i))
                 {
@@ -661,10 +661,13 @@ namespace Dilih
                 // Bottom levels decoded and built on the card at the title's builder call: coverage
                 // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
                 env["VICTORY_DXR_DECODE"] = "1";
-                // The measured-best set: global light, sun and irradiance shadows native; reflections the title's
-                // own walk (their native walk made the gathers 4x slower, 15.5 against 3.6 ms in pass times at the
-                // house, until VICTORY_DXR_STREAM_COMMIT is measured), so no candidate streams either.
-                env["VICTORY_RT_REFLECTIONS"] = "0";
+                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4 without the injection):
+                // every splice native with its candidate streams (reflections included: with the title's own
+                // reflection walk the water showed a black patch, run L0), and the title's other 64-bit ray walks
+                // driven by the card's ray queries (ported from Prometheus 0.6). With the reflection splice off the
+                // injection took the reflection walks too and they flickered (run L1).
+                env["VICTORY_DXR_STREAM"] = "1";
+                env["VICTORY_RT_INJECT"] = "1";
             }
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");
