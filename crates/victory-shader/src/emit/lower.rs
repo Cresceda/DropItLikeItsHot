@@ -257,12 +257,12 @@ pub fn base_reuse() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BASE_REUSE").is_some_and(|v| v == "1"))
 }
 
-/// (RT v2, from Darner's `lower.rs` 1419-1485) `VICTORY_HW_RT_FORMS=1`: with ray queries
-/// lifted, the wave form of a program is chosen from what it still runs: the instructions the
-/// lifting removed ([`lift::Plan::is_eliminated`]: the software walk's loops, its stack set-up,
-/// its replaced loads) are left out of the cross-lane and LDS tests, a program whose only LDS
-/// was the walk's stack has none, and lane-constant masks (the walk's) do not hold it at 64
-/// lanes. Unset or any other value: as before (the walk's instructions still count). A
+/// (RT v2) `VICTORY_HW_RT_FORMS=1`: a program with lifted ray queries picks its wave form by
+/// the code it keeps. What the lifting took out ([`lift::Plan::is_eliminated`]: the software
+/// walk's loop blocks, the set-up of its LDS stack, the loads turned into query getters) no
+/// longer counts as cross-lane code or as LDS accesses needing barriers; LDS that only that
+/// stack used is not declared; and the lane-constant masks test (whose masks were the walk's)
+/// is not asked. Unset or any other value: the walk's instructions count as before. A
 /// translation switch (the shader cache keys it).
 pub(super) fn hw_rt_forms() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1534,22 +1534,16 @@ impl<'a> Lower<'a> {
         // (the signatures stay whole while the program is lowered: rows of 16-bit values and
         // the like are found by the elements around them; what is left out goes at the end)
         let (drop_in, drop_out) = super::link::left_out(&x.inputs, &x.outputs);
-        // (`VICTORY_HW_RT_FORMS=1`, as Darner: with ray queries lifted, what the program still
-        // runs, not the traversal loops it no longer has, [`lift::Plan::is_eliminated`])
+        // (`hw_rt_forms`) Instruction `i` of block `b` is one the lifting took out: left out of
+        // the tests below that pick the wave form. Never without the switch.
         let forms = rq.is_active() && hw_rt_forms();
-        let rq_ref = &rq;
-        let gone = move |b: usize, i: usize| forms && rq_ref.is_eliminated(b, i);
+        let plan = &rq;
+        let gone = move |b: usize, i: usize| forms && plan.is_eliminated(b, i);
         let insts = || {
             p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
-                blk.insts
-                    .iter()
-                    .enumerate()
-                    .filter(move |&(i, _)| !gone(b, i))
-                    .map(|(_, inst)| inst)
+                blk.insts.iter().zip(0..).filter(move |&(_, i)| !gone(b, i)).map(|(inst, _)| inst)
             })
         };
-        // (a lifted program's masks that stay constant per lane were the traversal's)
-        let lane_constant_masks = |st: &Structured| !forms && lane_constant_masks(st);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1584,15 +1578,19 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            // (`VICTORY_HW_RT_FORMS=1`: a lifted program whose only LDS was the traversal's
-            // stack has none)
-            let live_lds = !forms
-                || insts().any(|i| {
-                    (matches!(i.fields, Fields::Ds { .. })
-                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute")))
-                        || matches!(i.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
-                });
-            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
+            // Lane-constant masks hold a program at the console's lanes; with `hw_rt_forms`, a
+            // lifted program's were the walk's own, so the test is not asked.
+            let lane_masks = !forms && lane_constant_masks(x.st);
+            // (`hw_rt_forms`) LDS that only the walk's stack used: none left to declare. Lane
+            // exchanges through the LDS unit (swizzles, permutes) use none; loads into LDS do.
+            let uses_lds = |i: &Inst| {
+                matches!(i.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
+                    || (matches!(i.fields, Fields::Ds { .. })
+                        && !i.name().starts_with("ds_swizzle")
+                        && !i.name().contains("permute"))
+            };
+            let stack_only_lds = forms && !insts().any(uses_lds);
+            s.lds_dwords = if stack_only_lds { 0 } else { cs.lds_bytes() / 4 };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1605,7 +1603,7 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
+            }) || lane_masks
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
@@ -1627,7 +1625,7 @@ impl<'a> Lower<'a> {
                         || n.starts_with("ds_permute")
                         || n.starts_with("ds_bpermute")
                         || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
+                }) || lane_masks
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
@@ -1638,7 +1636,7 @@ impl<'a> Lower<'a> {
                     // two waves of 32, a group barrier before every LDS access keeps their order
                     // – where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
-                    // (`VICTORY_HW_RT_FORMS=1`: not the lifted loops' stack accesses, gone)
+                    // (`hw_rt_forms`: not the walk's stack accesses the lifting took out)
                     let lds = |b: usize, k: usize, i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
@@ -1700,7 +1698,7 @@ impl<'a> Lower<'a> {
                             why.push(r);
                         }
                     }
-                    if lane_constant_masks(x.st) {
+                    if lane_masks {
                         why.push("lane-constant mask");
                     }
                     if s.lds_dwords > 0 && group > 32 {
