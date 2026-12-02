@@ -143,6 +143,35 @@ pub const SLOT_HW_TLAS_FIRST: u8 = 230;
 /// The last of them.
 pub const SLOT_HW_TLAS_LAST: u8 = 241;
 
+/// (`DILIH_HW_RT_REAL_VERTS`) The root SRVs holding, for the top level bound at a lifted
+/// query's structure slot `s` (one of [`SLOT_HW_TLAS_FIRST`]..=[`SLOT_HW_TLAS_LAST`]), its
+/// instance records: slot `s - 12`, so `t218..=t229` in [`ROOT_CBV_SPACE`]. A raw buffer the
+/// host's instance remap writes at each build of that top level: dword 0 the instances it holds,
+/// dword 1 the bytes of the vertex store ([`SLOT_HW_RT_VERTS`]), then per instance index the
+/// byte offset in the store of its bottom level's geometry table (0: none).
+pub const SLOT_HW_RT_RECORDS_FIRST: u8 = SLOT_HW_TLAS_FIRST - 12;
+/// (`DILIH_HW_RT_REAL_VERTS`) The root SRV `t242` in [`ROOT_CBV_SPACE`]: the host's vertex
+/// store, one raw buffer holding every bottom level's positions and indices as its builds were
+/// given them. A bottom level's geometry table (at the offset its instance record names) is a
+/// 16-byte header (dword 0: its geometries) then 16 bytes per geometry: the byte offsets, from
+/// the table's start, of its positions (float3, 12 bytes each, object space, any geometry
+/// transform applied) and of its indices (three 32-bit ones per triangle; 0: none, triangle `p`
+/// is vertices `3p..3p+2`), its triangles and its vertices (0 triangles: none kept).
+pub const SLOT_HW_RT_VERTS: u8 = 242;
+
+/// The instance records' root SRV paired with lifted query structure slot `tlas_slot`
+/// ([`SLOT_HW_RT_RECORDS_FIRST`]).
+pub fn hw_rt_records_slot(tlas_slot: u8) -> u8 {
+    tlas_slot - (SLOT_HW_TLAS_FIRST - SLOT_HW_RT_RECORDS_FIRST)
+}
+
+/// Whether root SRV `slot` is one of the instance records ([`SLOT_HW_RT_RECORDS_FIRST`]), and
+/// the structure slot it goes with.
+pub fn hw_rt_records_tlas_slot(slot: u8) -> Option<u8> {
+    let last = hw_rt_records_slot(SLOT_HW_TLAS_LAST);
+    (SLOT_HW_RT_RECORDS_FIRST..=last).contains(&slot).then(|| slot + (SLOT_HW_TLAS_FIRST - SLOT_HW_RT_RECORDS_FIRST))
+}
+
 /// Whether root SRV `slot` is a host top level (an acceleration structure, DXIL kind 16) rather
 /// than a raw buffer: the splices' (`SLOT_DXR_TLAS`, `_B`) and the lifted queries'.
 pub fn is_tlas_slot(slot: u8) -> bool {
@@ -1288,5 +1317,31 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod hw_rt_slot_tests {
+    use super::*;
+
+    /// Each lifted query structure slot has its own instance records slot, below the structures,
+    /// clear of every other root view of ours, and the pairing goes both ways.
+    #[test]
+    fn every_structure_slot_has_its_own_records_slot() {
+        for tlas in SLOT_HW_TLAS_FIRST..=SLOT_HW_TLAS_LAST {
+            let records = hw_rt_records_slot(tlas);
+            assert!(records < SLOT_HW_TLAS_FIRST);
+            assert!(!is_tlas_slot(records));
+            assert_eq!(hw_rt_records_tlas_slot(records), Some(tlas));
+        }
+        assert_eq!(hw_rt_records_slot(SLOT_HW_TLAS_FIRST), SLOT_HW_RT_RECORDS_FIRST);
+        assert_eq!(hw_rt_records_tlas_slot(SLOT_HW_RT_RECORDS_FIRST - 1), None);
+        assert_eq!(hw_rt_records_tlas_slot(SLOT_HW_TLAS_FIRST), None);
+        assert!(!is_tlas_slot(SLOT_HW_RT_VERTS));
+        assert_eq!(hw_rt_records_tlas_slot(SLOT_HW_RT_VERTS), None);
+        for ours in [SLOT_DXR_TLAS_C, SLOT_DXR_MAP_B, SLOT_DXR_MAP, SLOT_DXR_NODES, SLOT_DXR_TLAS_B, SLOT_DXR_TRIS, SLOT_DXR_TLAS, SLOT_NAN, SLOT_WALK, SLOT_TABLE_STRIDES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES] {
+            assert_ne!(ours, SLOT_HW_RT_VERTS);
+            assert!(hw_rt_records_tlas_slot(ours).is_none());
+        }
     }
 }
