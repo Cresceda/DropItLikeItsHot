@@ -43,10 +43,12 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
 /// (DILIH) Whether the descriptor heaps make views of host structures for queries that pick
-/// theirs from `ResourceDescriptorHeap[]` (Darner's heap path); not yet.
-const HEAP_TLAS_PORTED: bool = false;
+/// theirs from `ResourceDescriptorHeap[]` (the heap path): with `VICTORY_HW_RT_HEAP=1`
+/// ([`super::super::hw_rt_heap`]); off, such loops keep the software walk.
+fn heap_tlas_ported() -> bool {
+    super::super::hw_rt_heap()
+}
 
 /// `VICTORY_HW_RT_LIFT_SKIP_FLAGS=<hex>` (diagnostic, bisecting; unset or 0: none): a query
 /// whose constant `RAY_FLAG_*` bits share one with this mask is not lifted (it keeps the
@@ -75,7 +77,7 @@ fn parse_skip_flags(v: &str) -> u32 {
 /// `skip_mask` ([`lift_skip_flags`]).
 fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mask: u32) -> Option<&'static str> {
     if heap && !heap_ported {
-        Some("heap-sourced structure (not ported yet)")
+        Some("heap-sourced structure (VICTORY_HW_RT_HEAP=1 lifts it)")
     } else if const_ray_flags & skip_mask != 0 {
         Some("VICTORY_HW_RT_LIFT_SKIP_FLAGS")
     } else {
@@ -86,6 +88,7 @@ fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mas
 /// Why no loop of a program lowered in the paired form is lifted.
 const PAIRED_SKIP: &str = "paired form (wave64 on 32 lanes): RayQuery fills only the lower lane";
 
+/// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v != "0"))
@@ -890,9 +893,10 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // while the heap path is not there (Phase 3 used to drop these only after Phase 2 had taken
     // them for lifted), and the ray flags `VICTORY_HW_RT_LIFT_SKIP_FLAGS` names (bisecting).
     let skip_flags = lift_skip_flags();
+    let heap_ported = heap_tlas_ported();
     for (idx, cand) in candidates.iter().enumerate() {
         let heap = matches!(cand.tlas_info.kind, TlasKind::Heap { .. });
-        if let Some(reason) = pre_skip_reason(heap, HEAP_TLAS_PORTED, cand.const_ray_flags, skip_flags) {
+        if let Some(reason) = pre_skip_reason(heap, heap_ported, cand.const_ray_flags, skip_flags) {
             active[idx] = false;
             skip_reasons[idx] = Some(reason.to_owned());
         }
@@ -1089,10 +1093,11 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
             }
             TlasKind::Heap { const_off, dynamic } => {
                 // (DILIH) The heap path (the descriptor heaps' views of console structures made
-                // views of the host's, Darner's `descriptor/host.rs` `refresh_tlas`) is not
-                // ported yet: such a loop keeps the software walk, which misses.
-                if !HEAP_TLAS_PORTED {
-                    plan.skipped(tag, "heap-sourced structure (not ported yet)");
+                // views of the host's, `victory-gpu` `descriptor/host.rs` `refresh_tlas`) is off
+                // without `VICTORY_HW_RT_HEAP=1`: such a loop keeps the software walk, which
+                // misses. (Left out before Phase 2 already; kept as a guard.)
+                if !heap_ported {
+                    plan.skipped(tag, "heap-sourced structure (VICTORY_HW_RT_HEAP=1 lifts it)");
                     continue;
                 }
                 fin.dead_sites.push((cand.tlas_info.load_site, 0));

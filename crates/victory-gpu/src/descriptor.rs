@@ -1805,12 +1805,30 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-/// (`VICTORY_HW_RT`, from Darner) Makes every descriptor-heap slot whose view names the console
-/// structure at `console_va` a view of the host structure at `host_va`. DILIH has not ported the
-/// heaps' side of this yet (queries that pick their structure from the heap are not lifted,
-/// `emit/lift.rs` `HEAP_TLAS_PORTED`), so there are no such slots and nothing to do.
+/// (`VICTORY_HW_RT_HEAP=1`) The host has built the structure for the console one at
+/// `console_va` (again) at `host_va`: each shader-visible view heap whose host heap exists
+/// points its slots that view that console structure at the new one
+/// ([`host::HostHeap::refresh_tlas`]). With the heap path off no slot is tracked: nothing to do.
 #[cfg(windows)]
-pub(crate) fn refresh_tlas_views(_console_va: u64, _host_va: u64, _kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {}
+pub(crate) fn refresh_tlas_views(
+    console_va: u64,
+    host_va: u64,
+    kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    if !host::heap_tlas_on() {
+        return;
+    }
+    // (Held shared throughout: `Heap::drop` takes it alone before a heap goes.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let views = heaps.iter().filter_map(|&(_, _, at)| {
+        // SAFETY: a registered heap, alive while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() { None } else { heap.host.get()?.as_ref() }
+    });
+    for host in views {
+        host.refresh_tlas(console_va, host_va, kept);
+    }
+}
 
 #[cfg(test)]
 mod tests {
