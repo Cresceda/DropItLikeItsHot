@@ -10835,13 +10835,6 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::shadow::unwatched_line(frames);
         crate::shadow::class_line(frames);
-        if std::env::var_os("VICTORY_UNIFIED_STATS").is_some_and(|v| v == "1") {
-            let f: Vec<f64> = FRONT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
-            tracing::info!(
-                "unified memory: refreshes in front of submissions per frame: sifting {:.2} ms, asking ahead {:.2} ms over {:.0} ranges, copying on the threads {:.2} ms",
-                f[0] / 1e6, f[1] / 1e6, f[3], f[2] / 1e6
-            );
-        }
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
