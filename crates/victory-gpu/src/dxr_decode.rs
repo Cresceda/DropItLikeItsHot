@@ -579,7 +579,7 @@ fn record_native(host: &crate::host::HostList, dest: u64, n: Native, post: Optio
         }
     }
     let table = pages.bytes();
-    let Some((up, data)) = crate::host::host().and_then(|h| h.upload_buffer(table.len().max(16) as u64)) else {
+    let Some((up, data, cap)) = upload_take(table.len().max(16) as u64) else {
         COUNTS[NATIVE_FAILED].fetch_add(1, Ordering::Relaxed);
         return false;
     };
@@ -597,6 +597,7 @@ fn record_native(host: &crate::host::HostList, dest: u64, n: Native, post: Optio
         crate::dxr_load::record_tree(&host.list, l, &pages, table_gpu, dest, n.triangles);
     }
     host.keep(&up);
+    upload_give(up, data, cap);
     COUNTS[NATIVE].fetch_add(1, Ordering::Relaxed);
     // The decode pass reads it as it reads the builder's: lone leaves, one triangle each.
     record(host, Bottom { dest, nodes, triangles: n.triangles });
@@ -849,6 +850,47 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Buffers given back, with the frame.
 static GRAVE: Mutex<VecDeque<(u64, [ID3D12Resource; 3])>> = Mutex::new(VecDeque::new());
 
+/// (`VICTORY_DECODE_UPLOAD_POOL=1`) Upload buffers of the decode and load passes' tables, given
+/// back after their list was recorded and taken again [`GRACE`] frames later (the card is done
+/// with them by then): (frame given back, buffer, its mapping, its bytes). Without it each build
+/// made a buffer of its own (a committed resource, made resident: a kernel allocation and a wait
+/// for the paging fence on the recording thread, tens of builds a frame).
+static UPLOADS: Mutex<VecDeque<(u64, ID3D12Resource, usize, u64)>> = Mutex::new(VecDeque::new());
+/// The most buffers [`UPLOADS`] keeps.
+const UPLOADS_MOST: usize = 4096;
+
+fn upload_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DECODE_UPLOAD_POOL").is_some_and(|v| v == "1"))
+}
+
+/// An upload buffer of at least `bytes`, mapped: one given back long enough ago, else a new one
+/// (with the pool: of a power-of-two size, at least 64 KiB). Its bytes come back.
+fn upload_take(bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+    if upload_pool() {
+        let frame = crate::frame::current();
+        let mut pool = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pool.iter().position(|(given, _, _, cap)| frame.saturating_sub(*given) > GRACE && *cap >= bytes) {
+            let (_, buffer, data, cap) = pool.remove(i).expect("found");
+            return Some((buffer, data as *mut u8, cap));
+        }
+    }
+    let cap = if upload_pool() { bytes.max(64 << 10).next_power_of_two() } else { bytes };
+    let (buffer, data) = crate::host::host().and_then(|h| h.upload_buffer(cap))?;
+    Some((buffer, data, cap))
+}
+
+/// Gives an upload buffer back to the pool (with it; else it is let go with the list).
+fn upload_give(buffer: ID3D12Resource, data: *mut u8, cap: u64) {
+    if !upload_pool() {
+        return;
+    }
+    let mut pool = UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < UPLOADS_MOST {
+        pool.push_back((crate::frame::current(), buffer, data as usize, cap));
+    }
+}
+
 /// A title bottom level's host build (its buffers reused by a later build of the same address
 /// that fits, while no copy shares them).
 struct Entry {
@@ -1059,7 +1101,7 @@ fn record(host: &crate::host::HostList, b: Bottom) -> bool {
         COUNTS[FAILED].fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    let Some((up, data)) = crate::host::host().and_then(|h| h.upload_buffer(table.len().max(16) as u64)) else {
+    let Some((up, data, cap)) = upload_take(table.len().max(16) as u64) else {
         COUNTS[FAILED].fetch_add(1, Ordering::Relaxed);
         return false;
     };
@@ -1121,6 +1163,7 @@ fn record(host: &crate::host::HostList, b: Bottom) -> bool {
         list.ResourceBarrier(&[uav_barrier()]);
     }
     host.keep(&up);
+    upload_give(up, data, cap);
     host.keep(&e.vertices);
     host.keep(&e.result);
     host.keep(&e.scratch);

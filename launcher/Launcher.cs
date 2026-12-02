@@ -685,6 +685,10 @@ namespace Dilih
                 // builder's bound: the title read it before our answer landed, sized the copy by another
                 // structure's, and the copies overlapped (torn meshes beside Jason, runs ND1 / PB1).
                 env["VICTORY_DXR_POST_EARLY"] = "1";
+                // The decode pass's table buffers reused (given back, taken again 32 frames later): each
+                // mesh build made a buffer of its own, a kernel allocation and a paging-fence wait on the
+                // recording threads, tens a frame (runs UB0 / UP1 at the house: 17.0 -> 18.7 fps).
+                env["VICTORY_DECODE_UPLOAD_POOL"] = "1";
             }
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");

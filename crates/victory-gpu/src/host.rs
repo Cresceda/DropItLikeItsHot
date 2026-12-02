@@ -8706,9 +8706,18 @@ impl std::hash::Hasher for AddressHash {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Eight bytes a round: arrays of words (an entry's [u64; 4], descriptor words) come here
+        // whole, and a round a byte was 3% of each list thread at the house (run RS4).
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+        }
+        for &b in words.remainder() {
             self.write_usize(usize::from(b));
         }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.write_usize(usize::from(n));
     }
     fn write_usize(&mut self, n: usize) {
         let h = (self.0.rotate_left(5) ^ n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -10787,6 +10796,7 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        crate::ripsample::note_presenting_thread();
         let [present_cpu, in_present, in_submit, paced, pipeline_wait, fence_ms, fence_n, faults_n, faults_ms] =
             outside_per_frame(&mut self.outside, outside_now(), frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;

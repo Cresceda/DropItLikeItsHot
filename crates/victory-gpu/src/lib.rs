@@ -21,6 +21,7 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+mod ripsample; // where the presenting thread runs (VICTORY_RIP_SAMPLE, diagnostics)
 pub mod console;
 mod gpu_detile; // detiling on the card (VICTORY_GPU_DETILE, step 1: the shader)
 pub mod lazy; // VICTORY_COMMIT_ON_TOUCH=1: title memory committed when first touched

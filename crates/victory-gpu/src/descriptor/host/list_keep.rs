@@ -134,11 +134,11 @@ pub(super) fn made(began: Option<std::time::Instant>) {
     STATS[MADE_TIMED].fetch_add(1, Relaxed);
 }
 
-/// `views` list views were let go of (a set cleared), for the tables line
-/// (`crate::diag::tables`: a set kept is still in the table).
+/// `views` list views were let go of (a set cleared). (The fork this came from counts them for its
+/// tables line, `crate::diag::tables`, which DILIH does not have.)
 #[cfg(feature = "diagnostics")]
 fn let_go_counted(views: usize) {
-    crate::diag::tables::add(crate::diag::tables::LIST_VIEWS, crate::diag::tables::REMOVE, views as u64);
+    let _ = views;
 }
 
 /// Notes `recording` as this thread's current one: how many others it made
