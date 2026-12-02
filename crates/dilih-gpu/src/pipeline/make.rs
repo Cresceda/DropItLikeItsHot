@@ -148,7 +148,8 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
         if builder {
             return std::env::var_os("DILIH_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
-        // `DILIH_PROBE_RAYS=1`: made, against empty structures.
+        // `DILIH_PROBE_RAYS` (on by default here, with no ray tracing asked for): made, against
+        // empty structures, so the probes' buffers are written each frame and not left stale.
         if dilih_shader::emit::probe_rays() {
             return false;
         }

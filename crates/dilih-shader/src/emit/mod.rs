@@ -398,17 +398,28 @@ pub fn nan_origin(code: &[u8]) -> Option<u32> {
     tags.iter().position(|&t| t == tag).map(|i| i as u32)
 }
 
-/// `DILIH_PROBE_RAYS=1` (default off): with the ray-tracing structure builder off, the
-/// title's screen probes still trace their rays (`CS_ScreenProbes_ActivateRays` runs, so no
-/// probe keeps the stale memory that showed as violet vegetation), and every node test
+/// `DILIH_PROBE_RAYS`: with the ray-tracing structure builder off, the title's screen probes
+/// still trace their rays (`CS_ScreenProbes_ActivateRays` runs, so no probe keeps the stale
+/// memory that showed as violet vegetation and violet window blinds), and every node test
 /// (`image_bvh_intersect_ray`) answers as against an empty structure, which the host says
 /// with [`USER_BVH_EMPTY`]: a box node's four children are none, a triangle is missed. The
 /// title's traversal then ends at its first node with the miss it computes for a ray that
-/// finds nothing, instead of walking a structure that was never built. Part of the
-/// translation: the shader cache keys on it.
+/// finds nothing, instead of walking a structure that was never built.
+///
+/// On by default when no ray tracing is asked for (neither `DILIH_BVH_BUILDER=1` nor RT v2):
+/// left off, the probes' activation is left out by name and thin surfaces that read the
+/// probes directly (leaves, fabric blinds; the stand-in for the indirect light only raises
+/// the resolved image) showed whatever memory the probes' buffers held, violet.
+/// `DILIH_PROBE_RAYS=0` leaves it off as before; `=1` also puts it on with the builder asked
+/// for (the host then says empty until the builder runs). Part of the translation: the
+/// shader cache keys on it and on `DILIH_BVH_BUILDER`.
 pub fn probe_rays() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_PROBE_RAYS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("DILIH_PROBE_RAYS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !rt_v2_set() && std::env::var_os("DILIH_BVH_BUILDER").is_none_or(|v| v != "1"),
+    })
 }
 
 /// `DILIH_NAN_METER=1`: every float a program stores through a typed view (images, typed
