@@ -1405,10 +1405,33 @@ fn heap_parts() -> u64 {
 fn changed_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
+        // (RT v2, `VICTORY_RT_V2_HEAP_ALL=1`, off) Every slot written since the last pass is
+        // looked at in this one (0: no cap). Capped, the slots past the cap wait for later
+        // passes, behind the spread part's slots put off by `VICTORY_HEAP_PASS_MAX`; while they
+        // wait their host slots show the views they held before. The hit shading of the title's
+        // rays picks the vertices and materials of whatever a ray hit, on screen or not, from
+        // those slots; a raster draw only those of what it draws.
+        if victory_shader::emit::rt_v2_set() && std::env::var_os("VICTORY_RT_V2_HEAP_ALL").is_some_and(|v| v == "1") {
+            tracing::info!("RT v2: every heap slot written since the last pass is looked at in the next (VICTORY_RT_V2_HEAP_ALL=1; VICTORY_HEAP_CHANGED_MAX stands aside)");
+            return 0;
+        }
         std::env::var("VICTORY_HEAP_CHANGED_MAX")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(4096)
+    })
+}
+
+/// (RT v2, `VICTORY_RT_V2_HEAP_FAIR`, on with `VICTORY_RT_V2=1` unless `=0`) When more slots
+/// wait than a pass takes ([`changed_limit`]), a pass takes them from the one after the last the
+/// pass before took, round the heap, not from the lowest number up. The waiting slots are kept in
+/// order of their number, so while more than the cap were written every frame the same low
+/// slots were taken each pass and the high ones never: their host slots kept the views they held
+/// before for as long as that lasted. Hit shading picks from all of the heap.
+fn heap_fair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        victory_shader::emit::rt_v2_set() && std::env::var_os("VICTORY_RT_V2_HEAP_FAIR").is_none_or(|v| v != "0")
     })
 }
 
@@ -1435,6 +1458,8 @@ pub(crate) struct BufferSweep {
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     // Written slots a pass did not get to, for the next one.
     pending: Vec<u32>,
+    // (`heap_fair`) The last slot a capped pass took of `pending`: the next starts past it.
+    cursor: u32,
 }
 
 impl Default for BufferSweep {
@@ -1444,6 +1469,7 @@ impl Default for BufferSweep {
             ranges: HeapRanges(Vec::new()),
             unwatched: Default::default(),
             pending: Vec::new(),
+            cursor: 0,
         }
     }
 }
@@ -1728,13 +1754,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let parts = heap_parts();
     let changed = host.buffer_changes();
     let changed = if spread {
-        let pending = &mut kept.pending;
+        let BufferSweep { pending, cursor, .. } = &mut *kept;
         pending.extend(changed);
         pending.sort_unstable();
         pending.dedup();
         let limit = changed_limit();
         let take = if limit == 0 { pending.len() } else { pending.len().min(limit) };
-        pending.drain(..take).collect()
+        if take < pending.len() && heap_fair() {
+            // From the slot after the last one taken, round the heap.
+            let from = pending.partition_point(|&k| k <= *cursor);
+            pending.rotate_left(from);
+            let taken: Vec<u32> = pending.drain(..take).collect();
+            *cursor = taken.last().copied().unwrap_or(0);
+            taken
+        } else {
+            pending.drain(..take).collect()
+        }
     } else {
         changed
     };
