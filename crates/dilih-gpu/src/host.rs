@@ -1443,6 +1443,9 @@ pub(crate) struct HostList {
     /// The copy of the colour without the interface (`crate::streamline`)
     /// recorded in the list, noted likewise; 0 for none.
     hudless: std::sync::atomic::AtomicU64,
+    /// The title's submission count when it last submitted the list
+    /// (`crate::heap_twin::title_submits`; 0: never, or no mirror).
+    pub(crate) twin_seq: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -3124,6 +3127,9 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// What its lists need of the graphics heap's mirror
+    /// (`crate::heap_twin::needed`; 0 without the mirror).
+    twin_needed: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the thread that publishes
@@ -4348,6 +4354,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::heap_twin::log(frames);
     crate::descriptor::host::slot_fast::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4826,6 +4833,7 @@ impl Host {
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                twin_seq: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6061,6 +6069,9 @@ impl Host {
         drop(h.heaps);
         // The slots that waited for a texture's host copy, before the lists that may read them run.
         crate::descriptor::make_waiting();
+        // (`DILIH_HEAP_TWIN`) What the CPU wrote in the graphics heap goes into its mirror before
+        // the lists run (nothing without the mirror).
+        crate::heap_twin::sync(h.twin_needed);
         // (`DILIH_OFF_LINE`) The slots its steps on the card fill, after the records.
         if let Some(slots) = h.slots.take() {
             stage.next("sending: the slots steps on the card fill");
@@ -6706,6 +6717,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                twin_needed: crate::heap_twin::needed(runs),
             };
             let sent = Sent {
                 number: this_submission,
@@ -6725,6 +6737,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // (`DILIH_HEAP_TWIN`) What the CPU wrote in the graphics heap goes
+        // into its mirror before the lists run (nothing without the mirror).
+        crate::heap_twin::sync(crate::heap_twin::needed(runs));
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -8554,6 +8569,8 @@ impl HostList {
                     batch.fill();
                     batch.title_written_at(dst, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // (`DILIH_HEAP_TWIN`) Into the graphics heap's mirror too, if it holds them.
+                    crate::heap_twin::wrote_through(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -8608,9 +8625,11 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the graphics heap mirror's next pass is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
                     {

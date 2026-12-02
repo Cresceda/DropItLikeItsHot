@@ -93,6 +93,8 @@ impl Placed {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
+        // (`DILIH_HEAP_TWIN`) Into the graphics heap's mirror too, if it holds them.
+        crate::heap_twin::wrote_through(self.dst, self.len);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
