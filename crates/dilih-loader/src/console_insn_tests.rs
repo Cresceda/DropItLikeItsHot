@@ -15,24 +15,27 @@
 
 use super::*;
 
-fn describe(code: &[u8], got: Option<(ConsoleOnly, usize)>) -> String {
+fn describe(got: Option<(Op, usize)>) -> String {
     let Some((op, len)) = got else {
         return "none".into();
     };
     let what = match op {
-        ConsoleOnly::Clwb => "clwb".to_string(),
-        ConsoleOnly::Clzero if code[..len - 3].contains(&0x67) => "clzero a32".into(),
-        ConsoleOnly::Clzero => "clzero".into(),
-        ConsoleOnly::ClzeroLoop { end_reg } => format!("clzero loop r{end_reg}"),
-        ConsoleOnly::Rdpru => "rdpru".into(),
-        ConsoleOnly::Monitorx => "monitorx".into(),
-        ConsoleOnly::Mwaitx => "mwaitx".into(),
-        ConsoleOnly::Rdpid(r) => format!("rdpid r{r}"),
-        ConsoleOnly::Extrq { dst, src: None, len: l, idx } => format!("extrq x{dst} len {l} idx {idx}"),
-        ConsoleOnly::Extrq { dst, src: Some(s), .. } => format!("extrq x{dst} by x{s}"),
-        ConsoleOnly::Insertq { dst, src, reg: false, len: l, idx } => format!("insertq x{dst} x{src} len {l} idx {idx}"),
-        ConsoleOnly::Insertq { dst, src, reg: true, .. } => format!("insertq x{dst} by x{src}"),
-        ConsoleOnly::Ud2 => "ud2".into(),
+        Op::WriteBack => "clwb".to_string(),
+        Op::ZeroLine { addr32: true } => "clzero a32".into(),
+        Op::ZeroLine { addr32: false } => "clzero".into(),
+        Op::ZeroLoop { limit } => format!("clzero loop r{limit}"),
+        Op::ReadPerfCounter => "rdpru".into(),
+        Op::MonitorX => "monitorx".into(),
+        Op::MWaitX => "mwaitx".into(),
+        Op::ReadProcessorId(r) => format!("rdpid r{r}"),
+        Op::Extract { dst, src, field: Field::Fixed { len: l, start } } => {
+            assert_eq!(src, dst, "the immediate form has one register");
+            format!("extrq x{dst} len {l} idx {start}")
+        }
+        Op::Extract { dst, src, field: Field::FromSource } => format!("extrq x{dst} by x{src}"),
+        Op::Insert { dst, src, field: Field::Fixed { len: l, start } } => format!("insertq x{dst} x{src} len {l} idx {start}"),
+        Op::Insert { dst, src, field: Field::FromSource } => format!("insertq x{dst} by x{src}"),
+        Op::Trap => "ud2".into(),
     };
     format!("{what}/{len}")
 }
@@ -91,9 +94,13 @@ const DECODED: &[(&[u8], &str)] = &[
     (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x49, 0x39, 0xD0, 0x72, 0xF4], "clzero/3"),
     (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4D, 0x39, 0xD0, 0x72, 0xF4], "clzero/3"),
     (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x3B, 0xC2, 0x72, 0xF4], "clzero/3"),
-    // a compare of another register than rax, and one with a memory operand
-    (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD1, 0x72, 0xF4], "clzero loop r2/12"),
-    (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x10, 0x72, 0xF4], "clzero loop r2/12"),
+    // A compare of another register than rax, and one with a memory operand (whose bytes do
+    // not even line up with the branch). Recorded as `clzero loop r2/12` each: the earlier
+    // decoder did not look at the compare's ModRM mode and rm, and its emulation then counted
+    // in rax all the same. Such a loop is not the title's, and is now a single clzero, which
+    // is emulated exactly.
+    (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD1, 0x72, 0xF4], "clzero/3"),
+    (&[0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0x10, 0x72, 0xF4], "clzero/3"),
     // --- ud2 ---
     (&[0x0F, 0x0B], "ud2/2"),
     (&[0x0F, 0x0B, 0x00, 0x00], "ud2/2"),
@@ -202,7 +209,7 @@ const DECODED: &[(&[u8], &str)] = &[
 fn decodes_as_recorded() {
     let mut wrong = Vec::new();
     for &(code, want) in DECODED {
-        let got = describe(code, decode::decode(code));
+        let got = describe(decode::decode(code));
         if got != want {
             wrong.push(format!("{code:02x?}: {got}, recorded {want}"));
         }
@@ -244,11 +251,21 @@ const INSERTED: &[(u64, u64, u8, u8, u64)] = &[
 #[test]
 fn bit_fields_as_recorded() {
     for &(v, len, idx, want) in EXTRACTED {
-        assert_eq!(decode::extrq(v, len, idx), want, "extract {v:#x} {len} {idx}");
+        assert_eq!(decode::extract_field(v, len, idx), want, "extract {v:#x} {len} {idx}");
     }
     for &(d, s, len, idx, want) in INSERTED {
-        assert_eq!(decode::insertq(d, s, len, idx), want, "insert {s:#x} into {d:#x} {len} {idx}");
+        assert_eq!(decode::insert_field(d, s, len, idx), want, "insert {s:#x} into {d:#x} {len} {idx}");
     }
+    // a field put in and taken out again is the low bits it was made of
+    for (v, len, idx) in [(0x0123_4567_89AB_CDEFu64, 12u8, 20u8), (u64::MAX, 63, 1), (0x55, 3, 0)] {
+        let field = decode::insert_field(0, v, len, idx);
+        assert_eq!(decode::extract_field(field, len, idx), decode::extract_field(v, len, 0));
+    }
+    // a field given in a register: bits 5:0 the length, 13:8 the start, the rest ignored
+    assert_eq!(decode::field_in(0x0810), (16, 8));
+    assert_eq!(decode::field_in(0xFFFF_FFFF_FFFF_C0C0), (0, 0));
+    assert_eq!(decode::field_in(0x3F3F), (63, 63));
+    assert_eq!(decode::field_in(0x7F7F), (63, 63));
 }
 
 // --- emulation ---
