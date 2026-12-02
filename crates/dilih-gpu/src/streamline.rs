@@ -270,6 +270,12 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Whether our presents go through a swap chain of Streamline's (frame
+/// generation's, or the present hook's).
+pub(crate) fn swap_chain_is_proxy() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire)
+}
+
 /// Library calls that are not thread safe, and what the upscaling keeps
 /// between frames, one caller at a time.
 #[derive(Default)]

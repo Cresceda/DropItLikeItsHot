@@ -4365,7 +4365,9 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod evenness;
 mod fetchstep;
+mod pace;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -10648,6 +10650,121 @@ struct Presenter {
     composer: Option<crate::compose::Composer>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The swap chain was made letting presents tear ([`chain_may_tear`]): its
+    /// flags, which ResizeBuffers must repeat.
+    chain_tearing: bool,
+    /// Presents may ask to tear; off for the rest of the run once one such is refused.
+    tearing: bool,
+    /// How evenly frames come out ([`evenness`]).
+    even: evenness::Evenness,
+    /// Presents held back for an even beat ([`pace`]).
+    pace: pace::Pacer,
+}
+
+impl Presenter {
+    /// Calls Present for title frame `frame`, whose copy into the back buffer
+    /// was sent already, and counts the frame. `presenting`: what frame
+    /// generation began for it (`crate::streamline::present_begins`); none
+    /// for a present that was held back ([`pace`]).
+    fn show(&mut self, frame: u64, presenting: Option<crate::streamline::Presenting>) {
+        let called = crate::streamline::present_called(&presenting);
+        let tear = self.tearing && tearing_now();
+        let flags = if tear { DXGI_PRESENT_ALLOW_TEARING.0 } else { 0 };
+        let issued = std::time::Instant::now();
+        let chain = &self.swap_chain;
+        // `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let mut code = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |skip| unsafe {
+            chain.Present(0, DXGI_PRESENT(flags | skip))
+        });
+        if tear && let Some(refused) = code.filter(|c| c.is_err() && *c != DXGI_ERROR_WAS_STILL_DRAWING) {
+            tracing::warn!(
+                code = %format!("{:#010x}", refused.0 as u32),
+                frame,
+                "a present that may tear was refused; presents wait for the screen's refresh for the rest of the run"
+            );
+            self.tearing = false;
+            // SAFETY: as above.
+            code = Some(unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) });
+        }
+        crate::streamline::present_returned(called);
+        crate::streamline::present_ends(presenting);
+        if code.is_some() {
+            let mut stats = DXGI_FRAME_STATISTICS::default();
+            // SAFETY: a plain query of our own live swap chain, under the presenter's lock.
+            let screen = unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.ok().map(|()| evenness::Screen {
+                present: stats.PresentCount,
+                present_refresh: stats.PresentRefreshCount,
+                sync_refresh: stats.SyncRefreshCount,
+                sync_qpc: stats.SyncQPCTime,
+            });
+            if let Some(line) = self.even.present(issued, screen, tear) {
+                tracing::info!("{line}");
+            }
+        }
+        self.pace.shown(std::time::Instant::now());
+        #[cfg(feature = "diagnostics")]
+        self.panel.frame(self.meter.line_due());
+        self.meter.frame(self.hwnd);
+    }
+}
+
+/// Whether presents ask to tear now (`DILIH_ALLOW_TEARING=1`, off by default;
+/// with `DILIH_AB` naming it, on and off in turn): a frame is shown as soon
+/// as it is presented, not at the screen's next refresh, where the swap
+/// chain allows it ([`chain_may_tear`]). In a window Windows shows without
+/// its compositor (a window in front, "independent flip"), a frame otherwise
+/// waits for a refresh, and frame times round up to whole refreshes; another
+/// tree measured about 2 fps more with this. On a G-SYNC or FreeSync screen
+/// nothing tears; on others a frame may. Through the compositor it changes
+/// nothing.
+fn tearing_now() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DILIH_ALLOW_TEARING") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_ALLOW_TEARING"))
+}
+
+/// Whether the swap chain is made letting presents tear: [`tearing_now`]'s
+/// switch is on (or `DILIH_AB` names it) and the system offers it
+/// (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`). Logged.
+fn chain_may_tear(factory: &IDXGIFactory2) -> bool {
+    #[cfg(feature = "diagnostics")]
+    let named = crate::ab::bit("DILIH_ALLOW_TEARING").is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let named = false;
+    if !named && !crate::switch::on("DILIH_ALLOW_TEARING") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        tracing::info!("presents that may tear (DILIH_ALLOW_TEARING): not offered (no IDXGIFactory5)");
+        return false;
+    };
+    let mut offered = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature, into a local.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut offered).cast(),
+            size_of_val(&offered) as u32,
+        )
+    };
+    let offered = asked.is_ok() && offered.as_bool();
+    tracing::info!(
+        "presents that may tear (DILIH_ALLOW_TEARING): {}",
+        if offered { "offered; the swap chain is made allowing them" } else { "not offered by this system" }
+    );
+    offered
+}
+
+/// The performance counter's ticks a second.
+fn qpc_hz() -> i64 {
+    let mut hz = 0i64;
+    // SAFETY: a plain query into a local.
+    let _ = unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz) };
+    hz
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -11287,6 +11404,11 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // The present held back for an even beat ([`pace`]) goes first: this
+        // frame's copy is for the back buffer after its.
+        if let Some(held) = p.pace.take(true) {
+            p.show(held, None);
+        }
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -11304,8 +11426,8 @@ impl Host {
             crate::streamline::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                let flags = if p.chain_tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+                p.swap_chain.ResizeBuffers(BUFFERS, width, height, format, flags)
             };
             match resized {
                 Ok(()) => {
@@ -11531,7 +11653,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
-            let mut showing = crate::timeline::span("the host's Present");
+            let showing = crate::timeline::span("the host's Present");
             // Frame generation (`crate::streamline`): the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,
@@ -11541,15 +11663,21 @@ impl Host {
                     size: [width, height],
                 },
             );
-            let called = crate::streamline::present_called(&presenting);
-            // `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
-            let _ = crate::shell::present_maybe(DXGI_PRESENT_DO_NOT_WAIT.0, |flags| p.swap_chain.Present(0, DXGI_PRESENT(flags)));
-            crate::streamline::present_returned(called);
-            crate::streamline::present_ends(presenting);
-            showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
-            p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            // Ready early, and nothing reads the frame's textures when Present
+            // is called (no frame generation, neither upscaler's swap chain, no
+            // `DILIH_PRESENT_SKIP`): held back for an even beat ([`pace`]).
+            let now = std::time::Instant::now();
+            let due = p.pace.ready(now).filter(|_| {
+                pace::on()
+                    && presenting.is_none()
+                    && !crate::streamline::swap_chain_is_proxy()
+                    && !crate::streamline::fsr::live_swap_chain()
+                    && crate::shell::present_skip() == 0
+            });
+            match due {
+                Some(due) if pace::wake_at(due) => p.pace.hold(frame, due, now),
+                _ => p.show(frame, presenting),
+            }
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -11564,6 +11692,21 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The present held back for an even beat ([`pace`]), shown if its time
+    /// has come; when it is due, if that is later. For the pacing thread.
+    fn show_held(&self) -> Option<std::time::Instant> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presenter.as_mut()?;
+        let held = p.pace.held()?;
+        if std::time::Instant::now() < held.due {
+            return Some(held.due);
+        }
+        if let Some(frame) = p.pace.take(false) {
+            p.show(frame, None);
+        }
+        None
     }
 
     fn presenter(
@@ -11583,6 +11726,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let may_tear = chain_may_tear(&factory);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -11595,6 +11739,12 @@ impl Host {
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
+            };
+            // Our own swap chain (not the upscalers'): allowing presents that tear, if asked
+            // and offered ([`tearing_now`]).
+            let own = DXGI_SWAP_CHAIN_DESC1 {
+                Flags: if may_tear { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
+                ..desc
             };
             // FSR 3 frame generation (`DILIH_FSR_FRAMEGEN`, where DLSS Frame
             // Generation does not run): FidelityFX's frame interpolation swap chain.
@@ -11610,8 +11760,8 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = if let Some(swap_chain) = fsr {
-                swap_chain
+            let (swap_chain, chain_tearing) = if let Some(swap_chain) = fsr {
+                (swap_chain, false)
             } else {
                 match proxied {
                     Some(Ok(swap_chain)) => {
@@ -11622,16 +11772,20 @@ impl Host {
                         if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
                             let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
                         }
-                        swap_chain
+                        (swap_chain, false)
                     }
                     Some(Err(e)) => {
                         crate::streamline::swap_chain_made(false, Some(&e));
-                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                        (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?, may_tear)
                     }
                     // (`DILIH_STREAMLINE_PRESENT=1`, DLSS without frame
-                    // generation: Streamline's proxy of it, for its present hook.)
-                    None => crate::streamline::present_hooked(
-                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
+                    // generation: Streamline's proxy of it, for its present hook;
+                    // its presents then do not ask to tear, below.)
+                    None => (
+                        crate::streamline::present_hooked(
+                            factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?,
+                        ),
+                        may_tear,
                     ),
                 }
             };
@@ -11651,6 +11805,10 @@ impl Host {
                 composer: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                chain_tearing,
+                tearing: chain_tearing && !crate::streamline::swap_chain_is_proxy(),
+                even: evenness::Evenness::new(qpc_hz()),
+                pace: pace::Pacer::default(),
             })
         }
     }
