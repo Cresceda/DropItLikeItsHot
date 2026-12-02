@@ -3960,11 +3960,12 @@ impl Drop for Resource {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 let this = std::ptr::from_ref::<Resource>(self) as usize;
-                if let Some(there) = targets.get_mut(&at) {
+                let emptied = targets.get_mut(&at).is_some_and(|there| {
                     there.retain(|&t| t != this);
-                    if there.is_empty() {
-                        targets.remove(&at);
-                    }
+                    there.is_empty()
+                });
+                if emptied {
+                    targets.remove(&at);
                 }
             }
         }
