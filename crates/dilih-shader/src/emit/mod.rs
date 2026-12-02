@@ -941,6 +941,25 @@ fn emit_any(
             return Ok(shader);
         }
     }
+    // (`DILIH_EXACT64`) Still refused: folded, if the switch names the program.
+    if refused
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && exact64()
+    {
+        let why = std::env::var_os("DILIH_WAVE_WHY").is_some();
+        let again = folded(c, native, why);
+        if why {
+            match &again {
+                Ok(_) => eprintln!("WAVE64-RETRY folded exactly (DILIH_EXACT64), last: wave Some(32)"),
+                Err(e) => eprintln!("WAVE64-RETRY folded exactly (DILIH_EXACT64), last: {e}"),
+            }
+        }
+        if let Ok((shader, _)) = again {
+            return Ok(shader);
+        }
+    }
     r.map(|(shader, _)| shader)
 }
 
@@ -975,6 +994,93 @@ fn pairs_on() -> bool {
 thread_local! {
     /// A test's choice for [`pairs_on`], for its thread only.
     static TEST_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// The program being translated on this thread, by its hash ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` with the program being translated named by `hash`: the hex digits the log names
+/// shaders by (the start of the BLAKE3 of the container), for switches that pick programs by
+/// hash (`DILIH_EXACT64`). The caller hashes only when [`exact64_by_hash`] says so.
+pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
+    let outer = PROGRAM.with_borrow_mut(|p| std::mem::replace(p, hash.to_ascii_lowercase()));
+    let r = f();
+    PROGRAM.with_borrow_mut(|p| *p = outer);
+    r
+}
+
+/// `DILIH_EXACT64`'s value: `None` for off (unset, empty or `0`), an empty list for every
+/// program (`1`), else the hash prefixes it names (`,` or `+` between them).
+fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value?.trim();
+    match value {
+        "" | "0" => None,
+        "1" => Some(Vec::new()),
+        _ => Some(
+            value
+                .split([',', '+'])
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+fn exact64_switch() -> &'static Option<Vec<String>> {
+    static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| exact64_list(std::env::var("DILIH_EXACT64").ok().as_deref()))
+}
+
+/// Whether `DILIH_EXACT64` picks programs by hash: then the caller of [`translate`] names
+/// each program ([`with_program`]).
+pub fn exact64_by_hash() -> bool {
+    exact64_switch().as_ref().is_some_and(|list| !list.is_empty())
+}
+
+/// `DILIH_EXACT64` (off by default): whether the console wave64 compute program being
+/// translated is folded ([`folded`]: two console lanes in each host lane, one host wave the
+/// whole console wave) where a 32-lane host would otherwise give it a form that costs group
+/// barriers, an approximate one, or refuse it. `1`: every such program; a list of hash
+/// prefixes (`71883e40,7168dd78`): those. What the fold does not take goes on as before.
+fn exact64() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXACT64.get() {
+        return on;
+    }
+    let Some(list) = exact64_switch() else {
+        return false;
+    };
+    list.is_empty() || PROGRAM.with_borrow(|p| !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str())))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`exact64`], for its thread only.
+    static TEST_EXACT64: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn exact64_values() {
+    assert_eq!(exact64_list(None), None);
+    assert_eq!(exact64_list(Some("")), None);
+    assert_eq!(exact64_list(Some(" 0 ")), None);
+    assert_eq!(exact64_list(Some("1")), Some(Vec::new()));
+    assert_eq!(
+        exact64_list(Some("71883E40, 7168dd78+34992f2b,")),
+        Some(vec!["71883e40".to_owned(), "7168dd78".to_owned(), "34992f2b".to_owned()])
+    );
+}
+
+#[test]
+fn programs_are_named_on_their_thread_only() {
+    with_program("71883E40620A567A", || {
+        assert_eq!(PROGRAM.with_borrow(String::clone), "71883e40620a567a");
+        with_program("abc", || assert_eq!(PROGRAM.with_borrow(String::clone), "abc"));
+        assert_eq!(PROGRAM.with_borrow(String::clone), "71883e40620a567a");
+    });
+    assert!(PROGRAM.with_borrow(String::is_empty));
 }
 
 /// [`emit`] in every form but the paired one, with the wave size the result requires of the
@@ -1153,6 +1259,15 @@ fn emit_forms(
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
+            if !exact && exact64() {
+                // `DILIH_EXACT64`: folded ([`folded`]) before the forms that cost group
+                // barriers and the approximate ones; a program the fold does not take goes on
+                let again = folded(c, native, why);
+                report("folded exactly (DILIH_EXACT64)", &again);
+                if done(&again) {
+                    return again;
+                }
+            }
             if !exact {
                 // Before anything approximate, the exact forms that cost group barriers.
                 // Every skip left out that the code after it cannot see
@@ -1471,6 +1586,108 @@ fn widen(
         }
         wide.extend(more);
     }
+}
+
+/// `native` (a console wave64 compute program) rewritten for a host of 32-lane waves with two
+/// console lanes in each host lane ([`crate::fold`], `DILIH_EXACT64`), then translated as any
+/// wave32 program is, with its LDS kept in the console's order ([`lower::with_folded`]).
+/// The rewrite's tests of the console's EXEC (`s_cbranch_execz` / `_execnz`) are taken by the
+/// whole wave where they must be ([`structure::structure_wide`]), as the console takes them;
+/// one host wave being one console wave makes that exact. They must where the console turns
+/// lanes on again ([`turns_lanes_back_on`]: a lane that left by such a test would be gone for
+/// the rest of the host's program) or where the lanes' own conditions get too large to follow.
+/// In a program with LDS or group barriers every branch on a lane mask is taken so
+/// ([`lane_mask_branches`]): on the console all 64 lanes make an LDS access before any makes
+/// the next, and every thread reaches a barrier, which branches taken per lane would not keep.
+fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let (f, info) = crate::fold::fold(native).map_err(|(offset, what)| ShaderError::Unsupported { offset, what })?;
+    if why {
+        eprintln!(
+            "WAVE64-FOLD {} console VGPRs, {} host threads a group, {} bytes of code",
+            info.console_vgprs,
+            info.host_threads,
+            f.code.len()
+        );
+    }
+    let p = crate::spill::build(&f)?;
+    let exec_tests: std::collections::HashSet<usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| {
+            matches!(b.exit, ir::Exit::Branch { .. })
+                && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+        })
+        .map(|(b, _)| b)
+        .collect();
+    // the EXEC tests wave-wide, and with LDS or barriers every other branch on a lane mask too
+    let wide_from = |first: &std::collections::HashSet<usize>| -> Result<structure::Structured, ShaderError> {
+        if why {
+            eprintln!("WAVE64-FOLD {} EXEC tests taken wave-wide", first.len());
+        }
+        let st = structure::structure_wide(&p, first)?;
+        let more = lane_mask_branches(&p, &st);
+        if more.is_subset(first) {
+            return Ok(st);
+        }
+        let all: std::collections::HashSet<usize> = first.union(&more).copied().collect();
+        structure::structure_wide(&p, &all)
+    };
+    let st = if turns_lanes_back_on(native) {
+        wide_from(&exec_tests)
+    } else {
+        match structure::structure(&p) {
+            Err(ShaderError::Isa { reason: "lane conditions too large", .. }) => wide_from(&exec_tests),
+            Ok(st) => {
+                let wide = lane_mask_branches(&p, &st);
+                if wide.is_empty() {
+                    Ok(st)
+                } else {
+                    if why {
+                        eprintln!("WAVE64-FOLD LDS or barriers: {} lane-mask branches taken wave-wide", wide.len());
+                    }
+                    structure::structure_wide(&p, &wide)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let res = resource::track(&p, &f.layout, f.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &f)?;
+    let st = st?;
+    let shader = lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))?;
+    Ok((shader, Some(32)))
+}
+
+/// The branches a folded program takes wave-wide ([`folded`]): in a program with an LDS access
+/// (not a lane swizzle or permute, which go through no memory) or a group barrier, every
+/// branch on a lane mask; else none.
+fn lane_mask_branches(p: &ir::Program, st: &structure::Structured) -> std::collections::HashSet<usize> {
+    let shares = |i: &ir::Inst| {
+        let n = i.name();
+        n == "s_barrier"
+            || matches!(i.fields, crate::gfx10::Fields::Ds { .. }) && !(n.starts_with("ds_swizzle") || n.contains("permute"))
+    };
+    if !p.blocks.iter().flat_map(|b| &b.insts).any(shares) {
+        return std::collections::HashSet::new();
+    }
+    (0..p.blocks.len()).filter(|&b| st.wave_any.get(b).copied().flatten().is_some()).collect()
+}
+
+/// Whether the console code turns every lane on again (`s_or_saveexec_b64 s[0:1], -1`,
+/// `s_mov_b64 exec, -1`): lanes that left come back.
+fn turns_lanes_back_on(native: &NativeProgram) -> bool {
+    use crate::gfx10::{Fields, Operand};
+    let Ok(list) = crate::gfx10::decode(&native.patched_code()) else {
+        return false;
+    };
+    list.iter().any(|i| {
+        let Some(name) = i.name() else { return false };
+        let Fields::Sop { dst, src, .. } = i.fields(true) else { return false };
+        // (-1 is inline constant 193; EXEC's code is 126)
+        src.contains(&Operand::Const(193))
+            && (name.contains("saveexec") || matches!(dst, Some(Operand::Scalar { code: 126, .. })))
+    })
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form

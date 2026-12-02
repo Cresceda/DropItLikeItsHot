@@ -131,7 +131,16 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| dilih_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let run = || dilih_shader::emit::translate(c).map_err(|e| e.to_string());
+        // (`DILIH_EXACT64=<hash>,...`) the program named as the log names it
+        if dilih_shader::emit::exact64_by_hash() {
+            let hash = blake3::hash(c).to_hex();
+            dilih_shader::emit::with_program(&hash[..16], run)
+        } else {
+            run()
+        }
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
