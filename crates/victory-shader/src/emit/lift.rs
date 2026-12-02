@@ -83,6 +83,9 @@ fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mas
     }
 }
 
+/// Why no loop of a program lowered in the paired form is lifted.
+const PAIRED_SKIP: &str = "paired form (wave64 on 32 lanes): RayQuery fills only the lower lane";
+
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v != "0"))
@@ -401,7 +404,7 @@ impl Plan {
     /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
     /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
     /// poison wave64/LDS/barrier detection.
-    #[allow(dead_code)] // (Darner's; used by its lowering paths DILIH does not have)
+    /// (`lower.rs` `hw_rt_forms`, `VICTORY_HW_RT_FORMS=1`)
     pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
@@ -856,6 +859,18 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     // with hardware ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
         plan.first_skip = Some("VICTORY_HW_RT_LIFT=0: no loop lifted".to_owned());
+        return plan;
+    }
+
+    // (DILIH) The paired form (`with_paired_lanes`: a console wave64 program on a 32-lane host,
+    // each host lane running two console lanes) is not one `emit_ray_query` lowers: it traces
+    // and fills the lower lane only (no `swap_lanes` for the upper one). Such a program keeps
+    // the software walk, which misses, for every query, and says so.
+    if super::paired_form(parts) {
+        plan.first_skip = Some(PAIRED_SKIP.to_owned());
+        if why {
+            eprintln!("HWRT-SKIP all {} loop(s): {PAIRED_SKIP}", candidates.len());
+        }
         return plan;
     }
 

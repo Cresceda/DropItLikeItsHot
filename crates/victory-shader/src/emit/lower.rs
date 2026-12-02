@@ -257,6 +257,24 @@ pub fn base_reuse() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BASE_REUSE").is_some_and(|v| v == "1"))
 }
 
+/// (RT v2, from Darner's `lower.rs` 1419-1485) `VICTORY_HW_RT_FORMS=1`: with ray queries
+/// lifted, the wave form of a program is chosen from what it still runs: the instructions the
+/// lifting removed ([`lift::Plan::is_eliminated`]: the software walk's loops, its stack set-up,
+/// its replaced loads) are left out of the cross-lane and LDS tests, a program whose only LDS
+/// was the walk's stack has none, and lane-constant masks (the walk's) do not hold it at 64
+/// lanes. Unset or any other value: as before (the walk's instructions still count). A
+/// translation switch (the shader cache keys it).
+pub(super) fn hw_rt_forms() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_FORMS").is_some_and(|v| v == "1"))
+}
+
+/// Whether `x` is lowered in the paired form ([`with_paired_lanes`]): a console wave64 program
+/// on a host of 32-lane waves, each host lane running two console lanes.
+pub(super) fn paired_form(x: &Parts) -> bool {
+    PAIRED.get() && x.native.wave64 && host_max_wave() == 32
+}
+
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
@@ -1516,7 +1534,22 @@ impl<'a> Lower<'a> {
         // (the signatures stay whole while the program is lowered: rows of 16-bit values and
         // the like are found by the elements around them; what is left out goes at the end)
         let (drop_in, drop_out) = super::link::left_out(&x.inputs, &x.outputs);
-        let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+        // (`VICTORY_HW_RT_FORMS=1`, as Darner: with ray queries lifted, what the program still
+        // runs, not the traversal loops it no longer has, [`lift::Plan::is_eliminated`])
+        let forms = rq.is_active() && hw_rt_forms();
+        let rq_ref = &rq;
+        let gone = move |b: usize, i: usize| forms && rq_ref.is_eliminated(b, i);
+        let insts = || {
+            p.blocks.iter().enumerate().flat_map(move |(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |&(i, _)| !gone(b, i))
+                    .map(|(_, inst)| inst)
+            })
+        };
+        // (a lifted program's masks that stay constant per lane were the traversal's)
+        let lane_constant_masks = |st: &Structured| !forms && lane_constant_masks(st);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
@@ -1531,7 +1564,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
-        let paired = PAIRED.get() && x.native.wave64 && host_max_wave() == 32;
+        let paired = paired_form(x);
         if let StageIo::Cs(cs) = x.native.io
             && paired
         {
@@ -1551,7 +1584,15 @@ impl<'a> Lower<'a> {
             s.wave_size = Some(32);
         } else if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (`VICTORY_HW_RT_FORMS=1`: a lifted program whose only LDS was the traversal's
+            // stack has none)
+            let live_lds = !forms
+                || insts().any(|i| {
+                    (matches!(i.fields, Fields::Ds { .. })
+                        && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute")))
+                        || matches!(i.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. })
+                });
+            s.lds_dwords = if live_lds { cs.lds_bytes() / 4 } else { 0 };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -1597,14 +1638,16 @@ impl<'a> Lower<'a> {
                     // two waves of 32, a group barrier before every LDS access keeps their order
                     // – where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
-                    let lds = |i: &Inst| {
+                    // (`VICTORY_HW_RT_FORMS=1`: not the lifted loops' stack accesses, gone)
+                    let lds = |b: usize, k: usize, i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+                            && !gone(b, k)
                     };
                     if let Some(all) = all_lane_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
-                            blk.insts.iter().all(|inst| {
-                                !lds(inst) || all.get(b).copied().unwrap_or(false)
+                            blk.insts.iter().enumerate().all(|(k, inst)| {
+                                !lds(b, k, inst) || all.get(b).copied().unwrap_or(false)
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
@@ -1616,7 +1659,9 @@ impl<'a> Lower<'a> {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                if !all.get(b).copied().unwrap_or(false)
+                                    && blk.insts.iter().enumerate().any(|(k, inst)| lds(b, k, inst))
+                                {
                                     need(b);
                                 }
                             }
