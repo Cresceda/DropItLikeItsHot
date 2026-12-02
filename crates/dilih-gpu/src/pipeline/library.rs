@@ -581,7 +581,7 @@ pub(crate) fn pipeline(
         if samplers {
             WITH_SAMPLERS[if samplers_made() { 2 } else { 1 }].fetch_add(1, Ordering::Relaxed);
         }
-        return create();
+        return super::driver_guard::in_driver(create);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -610,7 +610,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        create()?
+        super::driver_guard::in_driver(create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     if samplers {
