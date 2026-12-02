@@ -943,11 +943,52 @@ namespace Dilih
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
+            // Ray tracing: the tested RTX On set needs about 11.6 GB of card memory at 1440p and costs ~25-28%
+            // of the frame rate on an RTX 5080; under 10 GB (the Series S profile) or without an RTX card it is off.
+            bool rtFits = card.Gb >= 10 && (series >= 20 || card.Amd);
+            picks.Add(new KeyValuePair<string, string>("raytracing", rtFits ? "on" : "off"));
+            if (!rtFits) notes.Add(card.Gb > 0 && card.Gb < 10
+                ? string.Format("Ray tracing off: {0:0} GB of card memory is not enough for it (it can still be turned on by hand).", card.Gb)
+                : "Ray tracing off: no RTX card found (it can still be turned on by hand).");
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
             return picks;
+        }
+
+        // What the recommendations depend on: card (name, memory), monitor, RAM, processor threads. When it
+        // changes (a new card, more RAM), the launcher applies the recommendations again by itself.
+        public static string Signature(Card card)
+        {
+            int width, height, hz;
+            Monitor(out width, out height, out hz);
+            return string.Format("{0}|{1:0.#}|{2}x{3}|{4:0}|{5}", card.Name, card.Gb, width, height, Math.Ceiling(MemoryCheck.RamGb()), Environment.ProcessorCount);
+        }
+
+        // Sets the recommended settings without asking (the first start, or new hardware); a one-line summary
+        // of what was set for the status line, or null when nothing changed.
+        public static string Apply(Store store, Card card)
+        {
+            string found;
+            List<string> notes = new List<string>();
+            List<KeyValuePair<string, string>> picks = For(store, card, out found, notes);
+            Opt[] options = Settings.Options(card);
+            List<string> parts = new List<string>();
+            int changes = 0;
+            foreach (KeyValuePair<string, string> pick in picks)
+            {
+                Opt o = Array.Find(options, delegate(Opt x) { return x.Key == pick.Key; });
+                if (o == null) continue;
+                int to = Array.IndexOf(o.Values, pick.Value);
+                if (to < 0) continue;
+                if (store.Get(o.Key, o.Otherwise) != pick.Value) changes++;
+                store.Set(pick.Key, pick.Value);
+                if (pick.Key == "resolution" || pick.Key == "dlss" || pick.Key == "raytracing") parts.Add(o.Label + ": " + o.Names[to]);
+            }
+            store.Save();
+            if (changes == 0) return null;
+            return (card.Gb > 0 ? string.Format("{0} ({1:0} GB)", card.Name, card.Gb) : "this PC") + ": " + string.Join(", ", parts.ToArray());
         }
 
         // Shows what was found and what would change, and sets it if the user agrees. Whether anything was set.
@@ -2291,13 +2332,29 @@ namespace Dilih
                 store.Set("shortcut_made", "1");
                 store.Save();
             }
-            // Once, at the first start that has a game folder: this PC is looked at and settings are proposed
-            // (not when a shortcut starts the game at once).
-            if (!playAtOnce && store.Get("recommended_asked", "0") != "1" && File.Exists(store.Get("game_exe", "")))
+            // At the first start that has a game folder, and again whenever the hardware changed (a new card,
+            // more RAM, another monitor): the settings for this PC are set by themselves, no question asked
+            // (owner, 2026-12-02: "auto apply based on specs"). Settings changed by hand stay until the hardware
+            // changes; "Recommended settings" shows the reasons and applies them again.
+            string signature = Recommended.Signature(card);
+            // (An install from before the signature: its settings are the user's; the signature is only noted.)
+            if (store.Get("recommended_asked", "0") == "1" && store.Get("hw_signature", "") == "")
             {
-                store.Set("recommended_asked", "1");
+                store.Set("hw_signature", signature);
                 store.Save();
-                if (Recommended.Ask(this, store, card, true)) { panel.Fill(); status.Text = "The recommended settings are set."; }
+            }
+            if (!playAtOnce && File.Exists(store.Get("game_exe", ""))
+                && (store.Get("recommended_asked", "0") != "1" || store.Get("hw_signature", "") != signature))
+            {
+                bool hardwareChanged = store.Get("recommended_asked", "0") == "1";
+                store.Set("recommended_asked", "1");
+                store.Set("hw_signature", signature);
+                string summary = Recommended.Apply(store, card);
+                if (summary != null)
+                {
+                    panel.Fill();
+                    status.Text = (hardwareChanged ? "New hardware: settings set for " : "Settings set for ") + summary + ".";
+                }
             }
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
         }
