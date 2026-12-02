@@ -84,6 +84,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };
@@ -388,6 +389,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_srvs: lowered.root_srvs,
             root_uavs: lowered.root_uavs,
             root_indexed_views: Vec::new(),
+            ray_queries: Default::default(),
             half_views: Vec::new(),
             table_reads: None,
         };

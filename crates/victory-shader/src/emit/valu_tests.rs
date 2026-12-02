@@ -181,6 +181,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };
@@ -1976,6 +1977,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };
@@ -2263,6 +2265,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };
@@ -2657,6 +2660,7 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
         half_views: l.half_views,
         table_reads: None,
     };

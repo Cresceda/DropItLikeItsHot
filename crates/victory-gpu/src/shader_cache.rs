@@ -92,6 +92,15 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // (`VICTORY_HW_RT=1`, from Darner) Traversal loops lifted to `RayQuery`, and the
+        // unlifted ones always missing. Only when on, so every other run keeps its keys.
+        if victory_shader::emit::hw_rt() {
+            bytes.extend_from_slice(b"VICTORY_HW_RT=1\0");
+            // `VICTORY_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when set.
+            if !victory_shader::emit::hw_rt_lift() {
+                bytes.extend_from_slice(b"VICTORY_HW_RT_LIFT=0\0");
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -291,6 +300,22 @@ fn encode(s: &HostShader) -> Vec<u8> {
             }
         }
     }
+    // (`VICTORY_HW_RT`, from Darner) The ray queries' record after the rest, none for a program
+    // without any (so the entries of every other one are as before).
+    let q = &s.ray_queries;
+    if *q != victory_shader::emit::RayQueries::default() {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
+    }
     out
 }
 
@@ -374,6 +399,20 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         }
         Some(reads)
     };
+    let mut ray_queries = victory_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()?.min(64);
+        for _ in 0..n {
+            ray_queries.tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -384,6 +423,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        ray_queries,
         half_views,
         table_reads,
     })
@@ -414,6 +454,7 @@ mod tests {
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
             root_indexed_views: vec![RootIndexedView {
+            ray_queries: Default::default(),
                 table_slot: 1,
                 constant_slot: 2,
                 constant_dword: 3,

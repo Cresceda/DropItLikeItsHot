@@ -150,6 +150,7 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     })
@@ -297,6 +298,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };
@@ -1478,6 +1480,7 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        ray_queries: Default::default(),
         half_views: Vec::new(),
         table_reads: None,
     };

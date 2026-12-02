@@ -228,6 +228,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, host.table_reads.as_deref());
+    #[cfg(windows)]
+    crate::hwrt::note_program(container, &host.ray_queries);
     Ok(Translated {
         host,
         threads,
@@ -417,6 +419,14 @@ pub(crate) fn builder_rests(why: &'static str) {
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
         tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
     }
+}
+
+/// Whether the title's rays find what is there this frame: its structure builder runs, or
+/// hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`], from Darner) builds the structures.
+/// The stand-ins for traced light (`crate::ambient`, the sky-miss rule) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

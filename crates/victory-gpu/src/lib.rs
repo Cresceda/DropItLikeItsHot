@@ -109,6 +109,10 @@ mod dxr_leaves;
 #[cfg(windows)]
 #[allow(dead_code)] // (#127 DXR-3) nothing dispatches the kernel from the game path yet
 mod dxr_trace;
+/// (`VICTORY_HW_RT`, ported from Darner) Native BLAS/TLAS from the title's `XboxBvhBuilder` calls.
+pub mod hwrt;
+mod cardledger;
+mod pagemap;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

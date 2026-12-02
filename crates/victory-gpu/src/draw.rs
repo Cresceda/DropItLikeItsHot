@@ -2752,6 +2752,7 @@ impl State {
             let h = &t.host;
             if h.root_srvs.iter().any(|&s| s == SLOT_MEMORY || s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES || s == SLOT_DXR_TLAS || s == SLOT_DXR_TRIS || s == SLOT_DXR_TLAS_B || s == SLOT_DXR_TLAS_C || s == SLOT_DXR_NODES || s == SLOT_DXR_MAP || s == SLOT_DXR_MAP_B)
                 || h.root_uavs.contains(&SLOT_WALK)
+                || !h.ray_queries.tlas_srvs.is_empty()
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
                 || stage.shader.ambient.is_some()
@@ -3030,6 +3031,38 @@ impl State {
                                     l.SetComputeRootShaderResourceView(param, at);
                                 } else {
                                     l.SetGraphicsRootShaderResourceView(param, at);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // (`VICTORY_HW_RT`, ported from Darner, after Leslie-d-a/VIctory-NVIDIA-HWRT
+                    // 61e389e0) A lifted ray query's structure: the host's build of the console
+                    // structure whose address is in the buffer descriptor the title's table holds
+                    // there (an empty structure until it is built: every ray misses).
+                    if srv
+                        && (victory_shader::emit::SLOT_HW_TLAS_FIRST..=victory_shader::emit::SLOT_HW_TLAS_LAST).contains(&slot)
+                    {
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a lifted ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // (`tlas_gpu_va` keeps the host structure on the list.)
+                        if !self.same_root(compute, param, GivenRoot::View(1, gpu)) {
+                            // SAFETY: an open list; the structure is kept on the list.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             }
                         }
@@ -4672,6 +4705,12 @@ impl State {
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[crate::dxr_decode::uav_barrier()]) };
         }
+        #[cfg(windows)]
+        if crate::hwrt::requested()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         // (#127, `VICTORY_DXR_SPLICE`) The host's top level of the same frame, right after the
@@ -5374,7 +5413,7 @@ impl State {
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         p.stages.first().is_some_and(|s| s.shader.sky_miss)
-            && !crate::pipeline::builder_runs()
+            && !crate::pipeline::rays_found()
             && !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
             && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }

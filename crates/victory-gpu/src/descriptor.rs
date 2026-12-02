@@ -2085,3 +2085,10 @@ mod tests {
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
     }
 }
+
+/// (`VICTORY_HW_RT`, from Darner) Makes every descriptor-heap slot whose view names the console
+/// structure at `console_va` a view of the host structure at `host_va`. DILIH has not ported the
+/// heaps' side of this yet (queries that pick their structure from the heap are not lifted,
+/// `emit/lift.rs` `HEAP_TLAS_PORTED`), so there are no such slots and nothing to do.
+#[cfg(windows)]
+pub(crate) fn refresh_tlas_views(_console_va: u64, _host_va: u64, _kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {}

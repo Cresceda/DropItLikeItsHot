@@ -49,6 +49,9 @@ pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
 pub mod xsystem;
+/// (`VICTORY_HW_RT`, from Darner) The title's `XboxBvhBuilder.dll` as host DXR builds.
+#[cfg(windows)]
+mod xboxbvh;
 pub mod xuser;
 
 use crate::HleModule;
@@ -82,5 +85,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Hardware ray tracing (`VICTORY_HW_RT=1`, from Darner): the title's `XboxBvhBuilder.dll` is ours.
+    #[cfg(windows)]
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
+    }
     all
 }

@@ -174,11 +174,17 @@ impl<'a> Lower<'a> {
         let guard = self.guard(b, i)?;
         // (Fox T, `VICTORY_PROBE_RAYS`) An empty structure (the host says so):
         // no node is read, and the answer is that of an empty one (below).
-        let empty = crate::emit::probe_rays().then(|| {
-            let flag = self.host_word(RootType::Other(crate::emit::USER_BVH_EMPTY), 0, 0);
-            let zero = self.s.m.i32(0);
-            self.s.m.cmp(self.cur, pred::NE, flag, zero)
-        });
+        // (`VICTORY_HW_RT`, as Darner's `bvh_miss`) With the HLE builder the title's
+        // structures are never written: a walk left unlifted always takes the empty answer.
+        let empty = if crate::emit::hw_rt() {
+            Some(self.s.m.bool(true))
+        } else {
+            crate::emit::probe_rays().then(|| {
+                let flag = self.host_word(RootType::Other(crate::emit::USER_BVH_EMPTY), 0, 0);
+                let zero = self.s.m.i32(0);
+                self.s.m.cmp(self.cur, pred::NE, flag, zero)
+            })
+        };
         let whole_guard = guard;
         // (`VICTORY_RT_INJECT`) A walk the host's ray query drives ([`super::rayquery`]): the lanes
         // in its `EMULATE` mode test the node; the others take the query's answer or a miss, below.

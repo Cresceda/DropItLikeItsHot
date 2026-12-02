@@ -10957,6 +10957,9 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // (`VICTORY_HW_RT`, from Darner) "ray queries: lifted ..." and "hardware RT: BLAS live ...".
+            #[cfg(windows)]
+            crate::hwrt::report_line(frames);
             #[cfg(feature = "diagnostics")]
             let copy_stats_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             // (C3, `VICTORY_METER_THREAD`, from another-victory-fork f36a0fc)

@@ -176,6 +176,12 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
+/// (`VICTORY_HW_RT`, from Darner) Records a hardware ray-tracing operation (structure builds,
+/// copies, the instances' remap) at this point of the title's list.
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
 /// Runs `work` at this place of title list `this`: now, or, with
 /// `VICTORY_THIN=1`, when the list's calls are translated (in their order).
 /// False if the list records nowhere.
