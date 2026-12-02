@@ -1467,6 +1467,33 @@ fn heap_parts() -> u64 {
     })
 }
 
+/// The least milliseconds between two of the sweeps the pass over the
+/// heap's views runs when it finds the card full (`heap_textures`):
+/// `DILIH_FULL_SWEEP_MS`, 250 by default; 0 runs them at every such pass,
+/// as before.
+fn full_sweep_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("DILIH_FULL_SWEEP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250))
+}
+
+/// When the pass last ran its full-card sweeps (`crate::host::now_ms`;
+/// `u64::MAX`: never).
+static FULL_SWEEP_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the full-card sweeps run at `now`: never run yet, or `every` ms
+/// or more after the last time (`every` 0: always). Of several threads
+/// asking at once one gets it.
+fn full_sweep_due(last: &AtomicU64, now: u64, every: u64) -> bool {
+    if every == 0 {
+        return true;
+    }
+    let was = last.load(Ordering::Relaxed);
+    if was != u64::MAX && now < was.saturating_add(every) {
+        return false;
+    }
+    last.compare_exchange(was, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
 fn changed_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -4083,8 +4110,14 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
+        // The sweeps walk every host copy (100,000 and more textures; with
+        // `DILIH_UNMAP_EXACT` / `DILIH_WINDOW_UNMAP` also the copies under
+        // memory the title unmapped, each asked of the kernel): run at every
+        // pass while the card was full, they made the heap pass spike. At
+        // most once in `full_sweep_ms` here; the housekeeping sweep runs
+        // once a second besides.
         let mut room = crate::resource::room(memory);
-        if !room {
+        if !room && full_sweep_due(&FULL_SWEEP_AT, crate::host::now_ms(), full_sweep_ms()) {
             crate::shadow::let_go_idle();
             crate::resource::let_go_idle();
             room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
@@ -7713,6 +7746,27 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// The full-card sweeps run at the first ask, then not again until the
+    /// interval has passed; with 0, at every ask.
+    #[test]
+    fn full_card_sweeps_run_at_most_once_an_interval() {
+        use super::full_sweep_due;
+        use std::sync::atomic::AtomicU64;
+        let last = AtomicU64::new(u64::MAX);
+        assert!(full_sweep_due(&last, 1_000, 250), "never run: now");
+        assert!(!full_sweep_due(&last, 1_000, 250));
+        assert!(!full_sweep_due(&last, 1_249, 250));
+        assert!(full_sweep_due(&last, 1_250, 250));
+        assert!(!full_sweep_due(&last, 1_300, 250));
+        // The clock's first moments (0 ms) are no "never".
+        let early = AtomicU64::new(u64::MAX);
+        assert!(full_sweep_due(&early, 0, 250));
+        assert!(!full_sweep_due(&early, 10, 250));
+        // 0: as before, every pass.
+        assert!(full_sweep_due(&last, 1_300, 0));
+        assert!(full_sweep_due(&last, 1_300, 0));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

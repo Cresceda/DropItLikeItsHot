@@ -228,20 +228,13 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     memory
 }
 
-/// Above this a send buffer is not rounded up to a power of two.
-const DOUBLING_MOST: u64 = 16 << 20;
-
-/// The size of a send buffer made for `size` bytes. Up to [`DOUBLING_MOST`] by doubles
-/// (8 MiB at least), so that the next send of about this size finds it: what submissions
-/// send differs from frame to frame. Above it, to whole steps of that size: by doubles a
-/// send of 2.1 GiB asked for a 4 GiB upload buffer, nearly twice what it needs, which the
-/// PC may not have.
+/// The size of a send buffer made for `size` bytes ([`crate::growth::stepped`]). Up to
+/// 16 MiB by doubles (8 MiB at least), so that the next send of about this size finds it:
+/// what submissions send differs from frame to frame. Above it, to whole 16 MiB steps: by
+/// doubles a send of 2.1 GiB asked for a 4 GiB upload buffer, nearly twice what it needs,
+/// which the PC may not have.
 fn made_size(size: u64) -> u64 {
-    if size <= DOUBLING_MOST {
-        size.max(8 << 20).next_power_of_two()
-    } else {
-        size.next_multiple_of(DOUBLING_MOST)
-    }
+    crate::growth::stepped(size, 8 << 20)
 }
 
 /// A send buffer of `size` bytes, made now.
