@@ -56,7 +56,7 @@ fn build() -> [u8; 32] {
         }
         // (portB) One bump for the whole port (paired form, halves, NaN guard, d16 bits,
         // early depth...): the entry gained `half_views`, so no old entry may be read.
-        let mut bytes = b"dilih shader cache key foxB 1\0".to_vec();
+        let mut bytes = b"dilih shader cache key B 1\0".to_vec();
         bytes.extend_from_slice(env!("DILIH_TRANSLATOR").as_bytes());
         // Every `DILIH_*` switch the translator reads, by its own list
         // (`dilih_shader::emit::switch_fingerprint`): a switch that changes the

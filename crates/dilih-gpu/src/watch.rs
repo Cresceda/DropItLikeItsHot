@@ -120,7 +120,7 @@ pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
 static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (Coder H, F23 meter; coder K, `DILIH_GPU_ONLY`) The number of the last
-/// asking so far (no new one). (Merge foxM: both trees added it, one kept.)
+/// asking so far (no new one). (Both trees added it; one kept.)
 pub(crate) fn asking_now() -> u64 {
     ASKED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1447,7 +1447,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // (coder K, `DILIH_GPU_ONLY=1`) Pages the title keeps GPU-only (F24): nothing but our own known writes
     // changes them, and those are in the journal (`crate::pagekinds::known`). No kernel, no guard.
-    // (Merge foxM) With `DILIH_KNOWN_WRITES=1` a buffer copy's refresh reaches here only for the pages
+    // With `DILIH_KNOWN_WRITES=1` a buffer copy's refresh reaches here only for the pages
     // its filter did not spare (`Shadow::update_free`: KNOWN_WRITES first, then this rule, then tracking).
     if crate::pagekinds::gpu_only_mode() == 1 {
         if crate::pagekinds::exempt_asked(start, end, guarded) {
@@ -1569,7 +1569,7 @@ pub(crate) fn note_known(pages: &[usize]) {
         j.note(page, WHOLE, now);
     }
     drop(j);
-    // (Merge foxM, G+J) With `DILIH_KNOWN_WRITES` on too, the known-writes
+    // (Merge, G+J) With `DILIH_KNOWN_WRITES` on too, the known-writes
     // ledger is told of the same blocks (after the asking above, so the mark is
     // >= every take before it): a page the journal now calls written is never
     // spared by that filter, and its verify does not count this note as a

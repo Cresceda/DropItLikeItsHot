@@ -4610,7 +4610,7 @@ impl Shadow {
         let filter = crate::knownwrites::filter_on();
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             // (Coder J, `DILIH_KNOWN_WRITES=1`) Pages the ledger answers are left out of the asking.
-            // (Merge foxM) Order of evaluation when both features are on, per refresh of a watched copy:
+            // Order of evaluation when both features are on, per refresh of a watched copy:
             //   1. KNOWN_WRITES (`update_filtered`): pages event-covered and unmarked since their take are
             //      spared here, never asked (its diag safety compare samples them first);
             //   2. the rest go to `watch::writes` in runs; there `DILIH_GPU_ONLY=1` answers a run lying
