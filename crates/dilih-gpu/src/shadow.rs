@@ -1793,6 +1793,30 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// (`DILIH_FRONT_SPLIT`) Set while [`alone`] runs on this thread.
+    static ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (`DILIH_FRONT_SPLIT`) Runs `f` with what a refresh takes kept on this
+/// thread ([`Shadow::take_all`] is not spread over the others).
+///
+/// With long refreshes in slices one flush holds several slices of the same
+/// copy. A take spread over the threads holds the copy's `copied` while this
+/// thread waits, and a thread that waits takes whatever work is queued: the
+/// flush's own, a slice of that same copy among it, whose refresh would wait
+/// for the `copied` this thread holds.
+pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ALONE.set(self.0);
+        }
+    }
+    let _back = Back(ALONE.replace(true));
+    f()
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -2425,13 +2449,96 @@ fn send_changed() -> bool {
 
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
-/// held the same, bytes to go up, and the runs they are.
-static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// held the same, bytes to go up, the runs they are, and (`DILIH_SEND_PAGES`)
+/// 4 KiB pages whose runs went up as one.
+static SEND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn send_stats() -> [u64; 4] {
-    [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+pub(crate) fn send_stats() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+}
+
+/// The fewest changed words in a 4 KiB page for its runs to go up as one
+/// (`DILIH_SEND_PAGES=<words>`, `1`: 64; off by default, 0).
+///
+/// A page taken into a copy in the card's memory sends the dwords that
+/// changed ([`send_changed`]), and runs of up to 256 bytes go as pairs of
+/// offset and value, 8 bytes and a store each: a page of scattered changes is
+/// hundreds of pairs. From this many changed words on, the page's runs go as
+/// one, from the first changed dword to the last: the bytes between are the
+/// same in title memory and the CPU's side, and the CPU's side is what the
+/// card's side holds where no shader writes (so not for a copy whose shaders
+/// store what is not declared, [`Shadow::keep_stores`]).
+fn send_pages() -> usize {
+    static WORDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *WORDS.get_or_init(|| match std::env::var("DILIH_SEND_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => 0,
+        Some(1) => 64,
+        Some(n) => n,
+    })
+}
+
+/// `runs` (offset from `at`, bytes; in order, apart) with those of each 4 KiB
+/// page of title memory that hold at least `least` dwords joined into one,
+/// from the page's first run to its last; and the pages so joined.
+fn by_pages(at: usize, runs: Vec<(usize, usize)>, least: usize) -> (Vec<(usize, usize)>, usize) {
+    const PART: usize = 4096;
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+    let mut joined = 0;
+    let mut i = 0;
+    while i < runs.len() {
+        // The runs that begin in this page (a run that crosses into the next
+        // page stays one run, and ends the group).
+        let page = (at + runs[i].0) / PART;
+        let mut k = i + 1;
+        while k < runs.len() && (at + runs[k].0) / PART == page {
+            k += 1;
+        }
+        let words: usize = runs[i..k].iter().map(|r| r.1.div_ceil(4)).sum();
+        if k - i > 1 && words >= least {
+            let (lo, hi) = (runs[i].0, runs[k - 1].0 + runs[k - 1].1);
+            out.push((lo, hi - lo));
+            joined += 1;
+        } else {
+            out.extend_from_slice(&runs[i..k]);
+        }
+        i = k;
+    }
+    (out, joined)
+}
+
+#[cfg(test)]
+mod by_pages_tests {
+    use super::by_pages;
+
+    #[test]
+    fn a_busy_page_goes_as_one_run() {
+        // 40 single dwords in the first page, every 64 bytes; two in the next.
+        let mut runs: Vec<(usize, usize)> = (0..40).map(|k| (k * 64, 4)).collect();
+        runs.push((4096 + 8, 4));
+        runs.push((4096 + 100, 4));
+        let (out, joined) = by_pages(0, runs, 32);
+        assert_eq!(joined, 1);
+        assert_eq!(out, vec![(0, 39 * 64 + 4), (4104, 4), (4196, 4)]);
+    }
+
+    #[test]
+    fn pages_are_of_title_memory() {
+        // From 0x1800: the first 0x800 bytes are the end of a page.
+        let runs = vec![(0, 4), (0x7fc, 4), (0x800, 4), (0x900, 4)];
+        let (out, joined) = by_pages(0x1800, runs, 2);
+        assert_eq!(joined, 2);
+        assert_eq!(out, vec![(0, 0x800), (0x800, 0x104)]);
+    }
+
+    #[test]
+    fn a_quiet_page_keeps_its_runs() {
+        let runs = vec![(0, 4), (512, 8)];
+        let (out, joined) = by_pages(0, runs.clone(), 64);
+        assert_eq!(joined, 0);
+        assert_eq!(out, runs);
+    }
 }
 
 /// Whether what shaders wrote goes into title memory run by run
@@ -2599,6 +2706,71 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
         i += 4;
     }
     runs
+}
+
+/// Whether the title's bytes put in under flights' writes
+/// ([`Shadow::merge_under_writes`]) are looked at only in the 4 KiB parts of
+/// a page written since the copy took it (`DILIH_MERGE_PARTS=1`; off by
+/// default: the whole page, read and compared).
+///
+/// The journal keeps which parts of a page the kernel found written, and a
+/// refresh takes only those (`by_parts`); the pages under flights were read
+/// and compared whole, 64 KiB for a write of a few bytes, while the
+/// submitting thread waits. A page the copy never took is looked at whole.
+pub(crate) fn merge_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_MERGE_PARTS"))
+}
+
+/// (`DILIH_MERGE_PARTS`) Since the last frame line: pages looked at by
+/// their parts, bytes of them left out.
+static MERGE_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`MERGE_PARTS`], taken.
+pub(crate) fn merge_parts_stats() -> [u64; 2] {
+    [0, 1].map(|i| MERGE_PARTS[i].swap(0, Ordering::Relaxed))
+}
+
+/// Of the page at `base` (64 KiB), the spans of the 4 KiB parts in `mask`
+/// (joined where they meet), cut to `[lo, hi)`, in order.
+fn part_spans(base: usize, mask: u16, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+    const PART: usize = PAGE / 16;
+    let mut out = Vec::new();
+    let mut parts = mask;
+    while parts != 0 {
+        let first = parts.trailing_zeros() as usize;
+        let past = first + (!(parts >> first)).trailing_zeros() as usize;
+        parts &= if past >= 16 { 0 } else { u16::MAX << past };
+        let (a, b) = ((base + first * PART).max(lo), (base + past.min(16) * PART).min(hi));
+        if a < b {
+            out.push((a, b));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod part_spans_tests {
+    use super::{PAGE, part_spans};
+    const PART: usize = PAGE / 16;
+
+    #[test]
+    fn parts_that_meet_are_one_span() {
+        let base = 10 * PAGE;
+        assert_eq!(part_spans(base, 0b0000_0000_0000_0110, base, base + PAGE), vec![(base + PART, base + 3 * PART)]);
+        assert_eq!(part_spans(base, u16::MAX, base, base + PAGE), vec![(base, base + PAGE)]);
+        assert_eq!(part_spans(base, 0b1000_0000_0000_0001, base, base + PAGE), vec![(base, base + PART), (base + 15 * PART, base + PAGE)]);
+        assert!(part_spans(base, 0, base, base + PAGE).is_empty());
+    }
+
+    #[test]
+    fn spans_are_cut_to_the_range() {
+        let base = 3 * PAGE;
+        // Parts 0..=3 written; the range begins inside part 1 and ends inside part 2.
+        assert_eq!(part_spans(base, 0b1111, base + PART + 8, base + 2 * PART + 16), vec![(base + PART + 8, base + 2 * PART + 16)]);
+        // A part outside the range gives nothing.
+        assert!(part_spans(base, 0b1, base + PART, base + PAGE).is_empty());
+    }
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -4286,13 +4458,27 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
-            let stale: Vec<usize> = {
+            let (stale, took_at): (Vec<usize>, Vec<(usize, u64)>) = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                let stale = stale_pages_in(base, &copied, a, e, &written);
+                let took_at = if merge_parts() {
+                    stale.iter().map(|&p| (p, copied.get(p - base).copied().unwrap_or(0))).collect()
+                } else {
+                    Vec::new()
+                };
+                (stale, took_at)
             };
             if stale.is_empty() {
                 continue;
             }
+            // (`DILIH_MERGE_PARTS`) Of each page the copy took before, the
+            // 4 KiB parts written since; all of a page never taken.
+            let masks: Vec<u16> = if took_at.is_empty() {
+                Vec::new()
+            } else {
+                let parts = crate::watch::parts_written(&took_at);
+                took_at.iter().zip(parts).map(|(&(_, at), parts)| if at == 0 { u16::MAX } else { parts }).collect()
+            };
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -4327,7 +4513,13 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let mask = masks.get(i).copied().unwrap_or(u16::MAX);
+                    let runs = if mask == u16::MAX {
+                        unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) }
+                    } else {
+                        // SAFETY: as above, over parts of the same page.
+                        unsafe { self.merge_parts_under_writes(stale[i], lo, hi, mask, held as *mut u8, &left) }
+                    };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -4463,6 +4655,39 @@ impl Shadow {
             }
             Ok(Some(runs))
         })
+    }
+
+    /// (`DILIH_MERGE_PARTS`) [`Shadow::merge_page_under_writes`] of page
+    /// `page`'s part `[lo, hi)`, over only the 4 KiB parts in `mask` (those
+    /// written since the copy took the page): the others are as the copy
+    /// took them, and are neither read nor compared. The runs are from `lo`,
+    /// as there; none if a part cannot be read (the page is looked at again).
+    ///
+    /// # Safety
+    /// As [`Shadow::merge_page_under_writes`].
+    unsafe fn merge_parts_under_writes(
+        &self,
+        page: usize,
+        lo: usize,
+        hi: usize,
+        mask: u16,
+        held: *mut u8,
+        left: &std::sync::atomic::AtomicI64,
+    ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        let mut all: Vec<(usize, usize)> = Vec::new();
+        let mut looked = 0;
+        for (a, b) in part_spans(page * PAGE, mask, lo, hi) {
+            looked += b - a;
+            // SAFETY: the caller's; `[a, b)` lies in `[lo, hi)`.
+            let got = unsafe { self.merge_page_under_writes(a, b - a, held, left) };
+            match got? {
+                Some(runs) => all.extend(runs.into_iter().map(|(r, m)| (a - lo + r, m))),
+                None => return Ok(None),
+            }
+        }
+        MERGE_PARTS[0].fetch_add(1, Ordering::Relaxed);
+        MERGE_PARTS[1].fetch_add((hi - lo - looked) as u64, Ordering::Relaxed);
+        Ok(Some(all))
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -5034,7 +5259,10 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        // (`DILIH_FRONT_SPLIT`, [`alone`]) Not spread: this thread holds the
+        // copy's `copied`, and waiting on the threads it would take another
+        // slice of the same copy.
+        if bytes < LONG || !crate::watch::light() || ALONE.get() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
@@ -5152,6 +5380,9 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        // (`DILIH_SEND_PAGES`) Not where shaders store what is not declared:
+        // there the bytes between changed words may be the card's.
+        let pages = if self.changes_only.load(Ordering::Relaxed) { 0 } else { send_pages() };
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -5168,6 +5399,14 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                // (`DILIH_SEND_PAGES`) A page of many changed words goes up as one run.
+                let runs = if pages != 0 && !whole {
+                    let (runs, joined) = by_pages(at, runs, pages);
+                    SEND[4].fetch_add(joined as u64, Ordering::Relaxed);
+                    runs
+                } else {
+                    runs
+                };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);

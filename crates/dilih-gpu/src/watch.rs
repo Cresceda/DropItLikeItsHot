@@ -601,6 +601,9 @@ fn ahead_gap() -> usize {
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// (`DILIH_COLD_WW`) Blocks no asking found written for many frames.
+mod cold;
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -625,6 +628,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _all = Asking::hold_all();
+    // (`DILIH_COLD_WW`) Cold blocks are left out of the askings, and held as
+    // asked: the journal answers for them.
+    let cold_on = cold::frames() > 0;
+    let cold_frame = crate::frame::current();
+    let (pieces, left_out) = if cold_on { cold::split(&pieces, cold_frame) } else { (pieces, Vec::new()) };
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     // (`DILIH_ASK_COST=1`: the gap the calls' measured cost gives, once fitted.)
     let gap = crate::askfit::gap(ahead_gap());
@@ -640,8 +648,24 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        if cold_on && k == i + 1 {
+            // (`DILIH_COLD_WW`) A piece alone is asked about here: what is
+            // left of a range beside its cold blocks is held with them only
+            // if it was asked about.
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                asked.push((first, last));
+            }
+        } else {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
         i = k;
+    }
+    if cold_on {
+        cold::noted(&asked, &written, cold_frame);
+        asked.extend(left_out);
+        // (A range is held if one of these holds all of it.)
+        asked = cold::union(asked);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -1016,6 +1040,9 @@ fn ask_once_quiet(ranges: &[(usize, usize)]) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn ported_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
+    if cold::frames() > 0 {
+        cold::line(frames);
+    }
     if quiet_frames() > 0 {
         let t: Vec<f64> = QUIET_TOLD.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
         let known = QUIET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |q| q.blocks.len());
@@ -2697,6 +2724,8 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     view_forgotten(at, len);
+    // (`DILIH_COLD_WW`) Memory given anew is asked about again.
+    cold::touched(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -3280,6 +3309,8 @@ pub(crate) fn landing(at: usize, len: usize) {
     // (Coder J) In flight until the caller's `knownwrites::landed` (the bytes are in).
     crate::knownwrites::landing(at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Landing, at, len);
+    // (`DILIH_COLD_WW`) Where the card's bytes land is asked about again.
+    cold::touched(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);

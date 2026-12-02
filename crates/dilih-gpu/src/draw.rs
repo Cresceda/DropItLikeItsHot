@@ -455,7 +455,8 @@ enum GivenRoot {
     None,
     /// Root constants, all the parameter's words.
     Words(Vec<u32>),
-    /// A root view: constant buffer 0, shader resource 1; its GPU address.
+    /// A root view: constant buffer 0, shader resource 1, unordered access 2;
+    /// its GPU address.
     View(u8, u64),
     /// A descriptor table's first host descriptor.
     Table(u64),
@@ -3296,6 +3297,10 @@ impl State {
                                 l.SetGraphicsRootUnorderedAccessView(param, m.faults);
                             }
                         }
+                        // (`DILIH_BIND_FILTER`) Set outside the record.
+                        if let Some(g) = self.given[usize::from(compute)].get_mut(param as usize) {
+                            *g = GivenRoot::None;
+                        }
                     }
                     continue;
                 }
@@ -3384,6 +3389,11 @@ impl State {
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let gpu = base + ((s.gpu(a) - base) & !15);
+            // (`DILIH_BIND_FILTER`) A root UAV the host list already holds is
+            // not given again (its refresh above is done all the same).
+            if self.same_root(compute, param, GivenRoot::View(2, gpu)) {
+                return true;
+            }
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
                 if compute {
