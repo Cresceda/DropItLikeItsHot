@@ -1401,10 +1401,33 @@ fn heap_parts() -> u64 {
 fn changed_limit() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
+        // (RT v2, `DILIH_RT_V2_HEAP_ALL=1`, off) Every slot written since the last pass is
+        // looked at in this one (0: no cap). Capped, the slots past the cap wait for later
+        // passes, behind the spread part's slots put off by `DILIH_HEAP_PASS_MAX`; while they
+        // wait their host slots show the views they held before. The hit shading of the title's
+        // rays picks the vertices and materials of whatever a ray hit, on screen or not, from
+        // those slots; a raster draw only those of what it draws.
+        if dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_ALL").is_some_and(|v| v == "1") {
+            tracing::info!("RT v2: every heap slot written since the last pass is looked at in the next (DILIH_RT_V2_HEAP_ALL=1; DILIH_HEAP_CHANGED_MAX stands aside)");
+            return 0;
+        }
         std::env::var("DILIH_HEAP_CHANGED_MAX")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(4096)
+    })
+}
+
+/// (RT v2, `DILIH_RT_V2_HEAP_FAIR=1` with `DILIH_RT_V2=1`; off by default) When more slots
+/// wait than a pass takes ([`changed_limit`]), a pass takes them from the one after the last the
+/// pass before took, round the heap, not from the lowest number up. The waiting slots are kept in
+/// order of their number, so while more than the cap were written every frame the same low
+/// slots were taken each pass and the high ones never: their host slots kept the views they held
+/// before for as long as that lasted. Hit shading picks from all of the heap.
+fn heap_fair() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_FAIR").is_some_and(|v| v == "1")
     })
 }
 
@@ -1431,6 +1454,8 @@ pub(crate) struct BufferSweep {
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     // Written slots a pass did not get to, for the next one.
     pending: Vec<u32>,
+    // (`heap_fair`) The last slot a capped pass took of `pending`: the next starts past it.
+    cursor: u32,
 }
 
 impl Default for BufferSweep {
@@ -1440,6 +1465,7 @@ impl Default for BufferSweep {
             ranges: HeapRanges(Vec::new()),
             unwatched: Default::default(),
             pending: Vec::new(),
+            cursor: 0,
         }
     }
 }
@@ -1724,13 +1750,22 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let parts = heap_parts();
     let changed = host.buffer_changes();
     let changed = if spread {
-        let pending = &mut kept.pending;
+        let BufferSweep { pending, cursor, .. } = &mut *kept;
         pending.extend(changed);
         pending.sort_unstable();
         pending.dedup();
         let limit = changed_limit();
         let take = if limit == 0 { pending.len() } else { pending.len().min(limit) };
-        pending.drain(..take).collect()
+        if take < pending.len() && heap_fair() {
+            // From the slot after the last one taken, round the heap.
+            let from = pending.partition_point(|&k| k <= *cursor);
+            pending.rotate_left(from);
+            let taken: Vec<u32> = pending.drain(..take).collect();
+            *cursor = taken.last().copied().unwrap_or(0);
+            taken
+        } else {
+            pending.drain(..take).collect()
+        }
     } else {
         changed
     };
@@ -2361,6 +2396,38 @@ impl State {
                 .and_then(|view| crate::descriptor::host::view_address(&view))
                 .unwrap_or(0),
             _ => 0,
+        }
+    }
+
+    /// (RT v2) The console structure a lifted ray query's table view names, as the host's top
+    /// levels are keyed: [`State::view_address`], or, when no top level was made for that
+    /// address, the location the structure's view holds
+    /// ([`crate::descriptor::host::structure_location`]; a view of placed memory reads as a
+    /// buffer there). Off by default (the view's address alone);
+    /// `DILIH_RT_V2_TLAS_LOCATION=1` turns it on.
+    fn structure_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let address = self.view_address(compute, slot, dword);
+        if !*ON.get_or_init(|| std::env::var_os("DILIH_RT_V2_TLAS_LOCATION").is_some_and(|v| v == "1"))
+            || crate::hwrt::tlas_known(address)
+        {
+            return address;
+        }
+        let location = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                .and_then(|view| crate::descriptor::host::structure_location(&view)),
+            _ => None,
+        };
+        match location {
+            Some(at) if at != address && crate::hwrt::tlas_known(at) => {
+                once!(
+                    view_address = format_args!("{address:#x}"),
+                    location = format_args!("{at:#x}"),
+                    "RT v2: a ray query's structure found by the location its view holds, not by the view's address (DILIH_RT_V2_TLAS_LOCATION)"
+                );
+                at
+            }
+            _ => address,
         }
     }
 
@@ -3042,7 +3109,7 @@ impl State {
                             .tlas_srvs
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
-                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                            .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu == 0 {
                             once!(slot, "a lifted ray query without hardware ray tracing on: the dispatch is dropped");

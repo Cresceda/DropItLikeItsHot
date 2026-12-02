@@ -4259,6 +4259,21 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
     }
 }
 
+/// (RT v2) The location a ray-tracing structure's view names (its description's words 4 and 5),
+/// for a view of placed memory too; `None` for any other view or a location of 0.
+/// [`view_address`] reads a placed one as a buffer view: from the placed address, moved by the
+/// location taken as a first element, or not at all when its resource is not described as a
+/// buffer, and the lifted ray query then binds the empty top level (every ray misses).
+pub(crate) fn structure_location(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let words: &[u32] = match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => desc,
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => desc,
+        _ => return None,
+    };
+    Some(u64::from(words[4]) | u64::from(words[5]) << 32).filter(|&at| at != 0)
+}
+
 /// The title memory the host slot of buffer view `view` is made on
 /// (address, bytes): the whole buffer the view is of, which is what
 /// [`make`] finds the host copy by. [`buffer_range`] is the part of it the

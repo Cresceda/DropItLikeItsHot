@@ -6367,8 +6367,46 @@ const WINDOW: u64 = 4 << 20;
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
+        if rt_v2_whole_windows() {
+            return WINDOW;
+        }
         let kb = std::env::var("DILIH_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         grid(kb)
+    })
+}
+
+/// (RT v2, `DILIH_RT_V2_WHOLE_WINDOWS=1` with `DILIH_RT_V2=1`; off by default) Windows stay
+/// whole 4 MiB cells whatever `DILIH_WINDOW_KB` and `DILIH_WINDOW_TAILS` say: one copy of
+/// any title byte outside buffer objects, so every reader and writer of it shares that copy.
+///
+/// With a finer grid or tails the same bytes lie in several windows, and which one an ask gets
+/// depends on how it asks: a descriptor slot's view by its own range ([`find`]), a draw's or a
+/// structure input's by the longest window that holds it ([`find_any`]), a root view by its tail.
+/// What a shader writes through one of them reaches the others only through title memory, after
+/// the copy-back has landed and the next refresh found it: a frame or more late, and only for
+/// the ranges each reader brings up to date. Raster draws mostly read what they wrote through
+/// the same kind of ask; ray tracing does not: the skinning writes through its unordered view,
+/// the bottom levels are built from the draws' kind of copy, the hit shading reads vertices and
+/// materials through the heap's slots. The bottom levels then lag the skinning by frames that
+/// come and go (arms and trees flicker), and the hit shading reads other bytes than the rays hit.
+/// The cost is small: run 128 held 2,966 MB of 1 MiB windows over 1,982 MB of title memory,
+/// run 60 3.3 GB of whole ones.
+pub(crate) fn rt_v2_whole_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = dilih_shader::emit::rt_v2_set()
+            && std::env::var_os("DILIH_RT_V2_WHOLE_WINDOWS").is_some_and(|v| v == "1");
+        let kb = std::env::var("DILIH_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let asked_finer =
+            std::env::var_os("DILIH_WINDOW_TAILS").is_some_and(|v| v == "1") || grid(kb) < WINDOW;
+        if on && asked_finer {
+            tracing::info!(
+                "RT v2: windows of title memory kept whole (4 MiB): DILIH_WINDOW_KB and \
+                 DILIH_WINDOW_TAILS stand aside, so what ray tracing reads and what shaders \
+                 write lie in one copy (DILIH_RT_V2_WHOLE_WINDOWS=1; unset: as asked)"
+            );
+        }
+        on
     })
 }
 
@@ -6406,7 +6444,9 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !rt_v2_whole_windows() && std::env::var_os("DILIH_WINDOW_TAILS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,

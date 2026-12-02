@@ -4640,6 +4640,16 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
+/// (DILIH) Whether a host top level was made for the console structure at `console_tlas_va`
+/// (one [`tlas_gpu_va`] would bind; it does not count as an ask).
+pub(crate) fn tlas_known(console_tlas_va: u64) -> bool {
+    console_tlas_va != 0
+        && manager().is_some_and(|mgr| {
+            let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&console_tlas_va).is_some_and(|entry| entry.kind == AsKind::Tlas)
+        })
+}
+
 /// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
 #[allow(dead_code)] // (the heap path, not ported yet: `emit/lift.rs` `HEAP_TLAS_PORTED`)
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
