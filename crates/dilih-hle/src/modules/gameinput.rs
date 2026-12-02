@@ -180,8 +180,12 @@ fn live_key(name: &str) -> Option<u8> {
 }
 
 /// `NAME` or `NAME:MS` (held 200 ms by default, 10 s at most), `+NAME`, `-NAME`.
+///
+/// A byte-order mark (an editor saving "UTF-8 with BOM" puts one before the first
+/// name) is neither a letter nor a space: it was read as part of that name, and the
+/// file's first press was dropped as "not a button". It separates names here.
 fn parse_live(text: &str) -> Vec<Live> {
-    text.split(|c: char| c == ',' || c.is_whitespace())
+    text.split(|c: char| c == ',' || c == '\u{feff}' || c.is_whitespace())
         .filter(|s| !s.is_empty())
         .filter_map(|s| {
             if let Some(name) = s.strip_prefix('+') {
@@ -2251,6 +2255,8 @@ mod replay {
     }
 
     pub(super) fn parse(text: &str) -> Result<Vec<(Phase, u64, PadState)>, String> {
+        // (A file saved with a byte-order mark: its first line reads as it would without.)
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut events = Vec::new();
         for (n, l) in text.lines().enumerate() {
             let l = l.trim();
@@ -2423,6 +2429,16 @@ mod replay_tests {
         // 3 s past the last line: released, ended.
         assert_eq!(sample(&events, Phase::Play, 5001), (PadState::default(), true));
         assert!(parse("play x 0 0 0 0 0 0 0").is_err());
+    }
+
+    #[test]
+    fn a_recording_saved_with_a_byte_order_mark_reads_the_same() {
+        let a = PadState { buttons: 0x10, left_y: 1.0, ..Default::default() };
+        let text = format!("# header\n{}\n", line(Phase::Play, 100, a));
+        assert_eq!(parse(&format!("\u{feff}{text}")).unwrap(), parse(&text).unwrap());
+        // (Its first line an event, not the header.)
+        let bare = format!("{}\n", line(Phase::Play, 100, a));
+        assert_eq!(parse(&format!("\u{feff}{bare}")).unwrap(), [(Phase::Play, 100, a)]);
     }
 }
 
@@ -3062,6 +3078,9 @@ mod tests {
             vec![0x0D, 0x28, 0x28, 0x25, 0x1B]
         );
         assert_eq!(keys("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
+        // a file saved with a byte-order mark keeps its first press
+        assert_eq!(keys("\u{feff}A,DOWN\n"), vec![0x0D, 0x28]);
+        assert_eq!(keys("\u{feff}+LT A\n"), vec![b'Z', 0x0D]);
         // every name lands on a key the stand-in pad turns into a button
         for vk in keys("A B X Y UP DOWN LEFT RIGHT MENU VIEW LB RB LS RS") {
             assert!(
