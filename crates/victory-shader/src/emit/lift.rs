@@ -48,6 +48,41 @@ pub(super) mod ray_flag {
 /// theirs from `ResourceDescriptorHeap[]` (Darner's heap path); not yet.
 const HEAP_TLAS_PORTED: bool = false;
 
+/// `VICTORY_HW_RT_LIFT_SKIP_FLAGS=<hex>` (diagnostic, bisecting; unset or 0: none): a query
+/// whose constant `RAY_FLAG_*` bits share one with this mask is not lifted (it keeps the
+/// software walk, which misses under hardware ray tracing). E.g. `4` leaves out the
+/// any-hit (shadow) queries, `80` the ones culling non-opaque geometry. A `0x` prefix is
+/// taken. Part of the translation (the shader cache keys every `VICTORY_*` switch named here).
+fn lift_skip_flags() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("VICTORY_HW_RT_LIFT_SKIP_FLAGS")
+            .ok()
+            .map_or(0, |v| parse_skip_flags(&v))
+    })
+}
+
+/// The mask of [`lift_skip_flags`] from its text: hexadecimal, `0x`/`0X` prefix optional;
+/// anything else is 0 (no query left out).
+fn parse_skip_flags(v: &str) -> u32 {
+    let v = v.trim();
+    let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+    u32::from_str_radix(v, 16).unwrap_or(0)
+}
+
+/// Why a candidate loop is left on the software walk before its verification: a heap-sourced
+/// structure (`heap`) while the heap path is off, or constant ray flags sharing a bit with
+/// `skip_mask` ([`lift_skip_flags`]).
+fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mask: u32) -> Option<&'static str> {
+    if heap && !heap_ported {
+        Some("heap-sourced structure (not ported yet)")
+    } else if const_ray_flags & skip_mask != 0 {
+        Some("VICTORY_HW_RT_LIFT_SKIP_FLAGS")
+    } else {
+        None
+    }
+}
+
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WHY").is_some_and(|v| v != "0"))
@@ -835,6 +870,18 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    // (DILIH) Loops that will not be lifted whatever Phase 2 finds are left out before it, so the
+    // other loops are verified with these keeping their software walk: a heap-sourced structure
+    // while the heap path is not there (Phase 3 used to drop these only after Phase 2 had taken
+    // them for lifted), and the ray flags `VICTORY_HW_RT_LIFT_SKIP_FLAGS` names (bisecting).
+    let skip_flags = lift_skip_flags();
+    for (idx, cand) in candidates.iter().enumerate() {
+        let heap = matches!(cand.tlas_info.kind, TlasKind::Heap { .. });
+        if let Some(reason) = pre_skip_reason(heap, HEAP_TLAS_PORTED, cand.const_ray_flags, skip_flags) {
+            active[idx] = false;
+            skip_reasons[idx] = Some(reason.to_owned());
+        }
+    }
 
     loop {
         let mut dropped_any = false;
@@ -7599,3 +7646,30 @@ impl<'a> Lower<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_skip_flags, pre_skip_reason, ray_flag};
+
+    #[test]
+    fn skip_flags_parse_hex_with_or_without_prefix() {
+        assert_eq!(parse_skip_flags("4"), 4);
+        assert_eq!(parse_skip_flags("0x80"), 0x80);
+        assert_eq!(parse_skip_flags(" 0X84 "), 0x84);
+        assert_eq!(parse_skip_flags("ff"), 0xff);
+        assert_eq!(parse_skip_flags(""), 0);
+        assert_eq!(parse_skip_flags("nope"), 0);
+    }
+
+    #[test]
+    fn pre_skip_heap_and_flags() {
+        // heap-sourced, heap path off: left out whatever the flags
+        assert!(pre_skip_reason(true, false, 0, 0).is_some_and(|r| r.starts_with("heap")));
+        // heap path on: lifted unless the mask says otherwise
+        assert_eq!(pre_skip_reason(true, true, ray_flag::FORCE_OPAQUE, 0), None);
+        let any_hit = ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH | ray_flag::FORCE_OPAQUE;
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x04), Some("VICTORY_HW_RT_LIFT_SKIP_FLAGS"));
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x80), None);
+        assert_eq!(pre_skip_reason(false, false, 0, 0xffff_ffff), None);
+    }
+}
