@@ -41,11 +41,70 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`). (DILIH) Whether the
-/// descriptor heaps make views of host structures for queries that pick theirs from
-/// `ResourceDescriptorHeap[]`; not yet.
-const HEAP_TLAS_PORTED: bool = false;
+/// (DILIH) Whether the descriptor heaps make views of host structures for queries that pick
+/// theirs from `ResourceDescriptorHeap[]` (the heap path): with `DILIH_HW_RT_HEAP=1`
+/// ([`super::super::hw_rt_heap`]); off, such loops keep the software walk.
+fn heap_tlas_ported() -> bool {
+    super::super::hw_rt_heap()
+}
 
+/// `DILIH_HW_RT_LIFT_SKIP_FLAGS=<hex>` (diagnostic, bisecting; unset or 0: none): a query
+/// whose constant `RAY_FLAG_*` bits share one with this mask is not lifted (it keeps the
+/// software walk, which misses under hardware ray tracing). E.g. `4` leaves out the
+/// any-hit (shadow) queries, `80` the ones culling non-opaque geometry. A `0x` prefix is
+/// taken. Part of the translation (the shader cache keys every `DILIH_*` switch named here).
+fn lift_skip_flags() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("DILIH_HW_RT_LIFT_SKIP_FLAGS")
+            .ok()
+            .map_or(0, |v| parse_skip_flags(&v))
+    })
+}
+
+/// The mask of [`lift_skip_flags`] from its text: hexadecimal, `0x`/`0X` prefix optional;
+/// anything else is 0 (no query left out).
+fn parse_skip_flags(v: &str) -> u32 {
+    let v = v.trim();
+    let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+    u32::from_str_radix(v, 16).unwrap_or(0)
+}
+
+/// Why a candidate loop is left on the software walk before its verification: a heap-sourced
+/// structure (`heap`) while the heap path is off, or constant ray flags sharing a bit with
+/// `skip_mask` ([`lift_skip_flags`]).
+fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mask: u32) -> Option<&'static str> {
+    if heap && !heap_ported {
+        Some("heap-sourced structure (DILIH_HW_RT_HEAP=1 lifts it)")
+    } else if const_ray_flags & skip_mask != 0 {
+        Some("DILIH_HW_RT_LIFT_SKIP_FLAGS")
+    } else {
+        None
+    }
+}
+
+/// Why no loop of a program lowered in the paired form is lifted.
+const PAIRED_SKIP: &str = "paired form (wave64 on 32 lanes): RayQuery fills only the lower lane";
+
+/// `DILIH_HW_RT_PAIRED_SKIP=1` (off by default, for A/B against the chosen RT v2 picture): a
+/// program lowered in the paired form lifts none of its loops ([`PAIRED_SKIP`]). Unset: such
+/// programs are lifted as before. A translation switch (the shader cache keys it).
+fn paired_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_PAIRED_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// `DILIH_HW_RT_HEAP_EARLY_SKIP=1` (off by default, for A/B against the chosen RT v2 picture):
+/// loops with a heap-sourced structure, while the heap path is off, are left out before
+/// Phase 2's verification instead of only in Phase 3, so the other loops are verified with
+/// these keeping their software walk. Unset: dropped in Phase 3 as before (which loops are
+/// lifted stays as it was). A translation switch (the shader cache keys it).
+fn heap_early_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_HEAP_EARLY_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`).
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_WHY").is_some_and(|v| v != "0"))
@@ -364,7 +423,7 @@ impl Plan {
     /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
     /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
     /// poison wave64/LDS/barrier detection.
-    # [allow(dead_code)] //
+    /// (`lower.rs` `hw_rt_forms`, `DILIH_HW_RT_FORMS=1`)
     pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
@@ -822,6 +881,19 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         return plan;
     }
 
+    // (DILIH) The paired form (`with_paired_lanes`: a console wave64 program on a 32-lane host,
+    // each host lane running two console lanes) is not one `emit_ray_query` lowers: it traces
+    // and fills the lower lane only (no `swap_lanes` for the upper one). Such a program keeps
+    // the software walk, which misses, for every query, and says so. Only with
+    // `DILIH_HW_RT_PAIRED_SKIP=1` ([`paired_skip`]).
+    if paired_skip() && super::paired_form(parts) {
+        plan.first_skip = Some(PAIRED_SKIP.to_owned());
+        if why {
+            eprintln!("HWRT-SKIP all {} loop(s): {PAIRED_SKIP}", candidates.len());
+        }
+        return plan;
+    }
+
     // Phase 2: Fixed-point live-out & attribute verification (Steps 8..9) across
     // all active candidates simultaneously!
     // Analyzing sequentially when Q0 feeds into Q1's software loop caused Q1's
@@ -833,6 +905,20 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    // (DILIH) Loops that will not be lifted whatever Phase 2 finds are left out before it, so the
+    // other loops are verified with these keeping their software walk: a heap-sourced structure
+    // while the heap path is not there (with `DILIH_HW_RT_HEAP_EARLY_SKIP=1`, [`heap_early_skip`];
+    // otherwise Phase 3 drops these only after Phase 2 has taken them for lifted, as before),
+    // and the ray flags `DILIH_HW_RT_LIFT_SKIP_FLAGS` names (bisecting).
+    let skip_flags = lift_skip_flags();
+    let heap_ported = heap_tlas_ported();
+    for (idx, cand) in candidates.iter().enumerate() {
+        let heap = heap_early_skip() && matches!(cand.tlas_info.kind, TlasKind::Heap { .. });
+        if let Some(reason) = pre_skip_reason(heap, heap_ported, cand.const_ray_flags, skip_flags) {
+            active[idx] = false;
+            skip_reasons[idx] = Some(reason.to_owned());
+        }
+    }
 
     loop {
         let mut dropped_any = false;
@@ -1024,10 +1110,12 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 TlasSource::RootTable { tlas_slot }
             }
             TlasKind::Heap { const_off, dynamic } => {
-                // (DILIH) The heap path is not ported yet: such a loop keeps the software walk,
-                // which misses.
-                if !HEAP_TLAS_PORTED {
-                    plan.skipped(tag, "heap-sourced structure (not ported yet)");
+                // (DILIH) The heap path (the descriptor heaps' views of console structures made
+                // views of the host's, `dilih-gpu` `descriptor/host.rs` `refresh_tlas`) is off
+                // without `DILIH_HW_RT_HEAP=1`: such a loop keeps the software walk, which
+                // misses. (Left out before Phase 2 already with `DILIH_HW_RT_HEAP_EARLY_SKIP=1`.)
+                if !heap_ported {
+                    plan.skipped(tag, "heap-sourced structure (DILIH_HW_RT_HEAP=1 lifts it)");
                     continue;
                 }
                 fin.dead_sites.push((cand.tlas_info.load_site, 0));
@@ -7596,3 +7684,30 @@ impl<'a> Lower<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_skip_flags, pre_skip_reason, ray_flag};
+
+    #[test]
+    fn skip_flags_parse_hex_with_or_without_prefix() {
+        assert_eq!(parse_skip_flags("4"), 4);
+        assert_eq!(parse_skip_flags("0x80"), 0x80);
+        assert_eq!(parse_skip_flags(" 0X84 "), 0x84);
+        assert_eq!(parse_skip_flags("ff"), 0xff);
+        assert_eq!(parse_skip_flags(""), 0);
+        assert_eq!(parse_skip_flags("nope"), 0);
+    }
+
+    #[test]
+    fn pre_skip_heap_and_flags() {
+        // heap-sourced, heap path off: left out whatever the flags
+        assert!(pre_skip_reason(true, false, 0, 0).is_some_and(|r| r.starts_with("heap")));
+        // heap path on: lifted unless the mask says otherwise
+        assert_eq!(pre_skip_reason(true, true, ray_flag::FORCE_OPAQUE, 0), None);
+        let any_hit = ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH | ray_flag::FORCE_OPAQUE;
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x04), Some("DILIH_HW_RT_LIFT_SKIP_FLAGS"));
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x80), None);
+        assert_eq!(pre_skip_reason(false, false, 0, 0xffff_ffff), None);
+    }
+}

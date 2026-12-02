@@ -316,6 +316,29 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !std::env::var_os("DILIH_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_heap`], for its thread only.
+    pub(crate) static TEST_HW_RT_HEAP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `DILIH_HW_RT_HEAP=1` (the heap path; unset or any other value: off, as before):
+/// with [`hw_rt`], traversal loops whose structure comes from `ResourceDescriptorHeap[]`
+/// (the descriptor's byte offset in the heap, not a root table entry) are lifted too, their
+/// `RayQuery` taking the structure from the heap slot; the host's descriptor heaps make such a
+/// slot a view of the host structure built for the console one it names, and point it at the
+/// new one when that is built again (`dilih-gpu` `descriptor::refresh_tlas_views`). Off,
+/// those loops keep the software walk, which misses. Part of the translation: the shader
+/// cache keys on it.
+pub fn hw_rt_heap() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_HEAP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_HEAP").is_some_and(|v| v == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {

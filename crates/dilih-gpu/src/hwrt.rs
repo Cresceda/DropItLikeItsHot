@@ -70,6 +70,11 @@ pub fn requested() -> bool {
                 "DILIH_BVH_MISS=0 overridden: with DILIH_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
             );
         }
+        if on && dilih_shader::emit::hw_rt_heap() {
+            tracing::info!(
+                "DILIH_HW_RT_HEAP=1: queries taking their structure from the descriptor heap are lifted; heap slots viewing a console structure view the host's"
+            );
+        }
         if on && !dilih_shader::emit::hw_rt_lift() {
             tracing::warn!(
                 "DILIH_HW_RT_LIFT=0 (diagnostic): structures built as usual, no traversal loop lifted, every ray misses"
@@ -4816,8 +4821,8 @@ pub(crate) fn tlas_known(console_tlas_va: u64) -> bool {
         })
 }
 
-/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
-#[allow(dead_code)] // (the heap path, not ported yet: `emit/lift.rs` `HEAP_TLAS_PORTED`)
+/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV
+/// (`DILIH_HW_RT_HEAP=1`, `descriptor::host::heap_tlas_on`).
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
