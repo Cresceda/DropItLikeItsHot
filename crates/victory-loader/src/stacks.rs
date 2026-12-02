@@ -171,6 +171,16 @@ pub fn dump_stacks() {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    frames_and_registers_of(thread, &mut None)
+}
+
+/// [`frames_of`], and the general registers where `registers` is `Some`:
+/// rip, then rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8-r15 (left as they
+/// are if the thread could not be read).
+pub(crate) fn frames_and_registers_of(
+    thread: HANDLE,
+    registers: &mut Option<[u64; 17]>,
+) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -212,6 +222,13 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
+            if let Some(r) = registers.as_mut() {
+                let c = &context.0;
+                *r = [
+                    c.Rip, c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12, c.R13,
+                    c.R14, c.R15,
+                ];
+            }
             unwind_into(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
