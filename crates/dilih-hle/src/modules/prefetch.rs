@@ -166,7 +166,7 @@ pub(crate) fn title_read(handle: *mut std::ffi::c_void, overlapped: *const u64, 
             let id = final_path(&file)
                 .filter(|p| {
                     let p = p.to_ascii_lowercase();
-                    !p.contains("\\dilih\\data\\") && !p.contains("\\dilih\\data\\")
+                    !p.contains("\\dilih\\data")
                 })
                 .map(|p| r.id(p));
             r.keys.insert(key, id);

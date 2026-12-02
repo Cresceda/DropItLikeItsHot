@@ -535,7 +535,7 @@ namespace Dilih
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\dilih), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\\dilih), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -624,7 +624,29 @@ namespace Dilih
         }
 
         // Where the layer keeps its caches unless told otherwise (dilih-core's default).
-        public static readonly string DefaultCacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "cache");
+        public static readonly string DefaultCacheDir = Moved(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih", "cache"));
+
+        // A folder of earlier builds (the same name under %LOCALAPPDATA%\victory: saves, the shader
+        // cache) moved to `path` the first time, so no save is left behind; if it cannot be moved
+        // (a file in use) it is used where it is and the next start tries again.
+        public static string Moved(string path)
+        {
+            try
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string old = Path.Combine(Path.Combine(local, "victory"), Path.GetFileName(path));
+                if (Directory.Exists(path) || !Directory.Exists(old)) return path;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                Directory.Move(old, path);
+                return path;
+            }
+            catch (Exception)
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string old = Path.Combine(Path.Combine(local, "victory"), Path.GetFileName(path));
+                return Directory.Exists(path) || !Directory.Exists(old) ? path : old;
+            }
+        }
 
         // The cache folder chosen in the launcher, if it is still there ("": the default).
         public static string CacheDir(Store s)
@@ -750,7 +772,7 @@ namespace Dilih
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")
             {
-                env["DILIH_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
+                env["DILIH_DATA_DIR"] = Settings.Moved(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih", "data-profile" + profile));
                 env["DILIH_GAMERTAG"] = "Player " + profile;
             }
             // A game save folder chosen in the launcher: the game's saves and settings come from (and go to) it.

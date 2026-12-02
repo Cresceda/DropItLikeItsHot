@@ -134,20 +134,65 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/victory/<name>` (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/dilih/<name>` (elsewhere the XDG or home cache). A folder of that name left
+/// by an earlier build under the old folder name (saves, the shader cache) is moved here the
+/// first time ([`migrate_old`]), so no save is left behind.
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set DILIH_CACHE_DIR and DILIH_DATA_DIR")?;
-    Ok(base.join("victory").join(name))
+    let dir = base.join("dilih").join(name);
+    Ok(migrate_old(&base.join(OLD_FOLDER).join(name), dir))
+}
+
+/// The folder earlier builds kept their caches and saves in, under the same base.
+const OLD_FOLDER: &str = "victory";
+
+/// `new`, after moving `old` there when `new` does not exist yet and `old` does (one rename on
+/// the same drive: saves and caches keep every byte). If the move fails (a file in use), `old` is
+/// used as it is, so nothing is lost or split, and the next start tries again.
+fn migrate_old(old: &Path, new: PathBuf) -> PathBuf {
+    if new.exists() || !old.is_dir() {
+        return new;
+    }
+    if let Some(parent) = new.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::rename(old, &new) {
+        Ok(()) => {
+            tracing::info!("moved {} to {} (the folder's new name)", old.display(), new.display());
+            new
+        }
+        Err(e) => {
+            tracing::warn!("could not move {} to {} ({e}); using it where it is", old.display(), new.display());
+            old.to_path_buf()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn an_old_folder_is_moved_to_the_new_name_once() {
+        let root = std::env::temp_dir().join(format!("dilih-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old").join("data"), root.join("new").join("data"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("save.bin"), b"keep me").unwrap();
+        assert_eq!(migrate_old(&old, new.clone()), new);
+        assert_eq!(std::fs::read(new.join("save.bin")).unwrap(), b"keep me");
+        assert!(!old.exists());
+        // An existing new folder is never touched again, and no old one is needed.
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(migrate_old(&old, new.clone()), new);
+        assert!(old.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn environment_overrides_file() {
