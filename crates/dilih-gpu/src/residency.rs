@@ -15,6 +15,12 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
+/// Free physical memory and commit left now, in bytes (the card-memory
+/// governor's parked blocks, `crate::governor::park_room`).
+pub(crate) fn system_free() -> Option<(u64, u64)> {
+    memory_status().map(|s| (s.ullAvailPhys, s.ullAvailPageFile))
+}
+
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);

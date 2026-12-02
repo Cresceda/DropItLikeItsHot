@@ -1,11 +1,17 @@
 param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
-    [ValidateRange(0, 3)][int]$MipDrop = 1,
+    # Top texture levels left out of large textures. -1 (the default): the layer decides by the card's memory,
+    # none with 12 GB or more (full detail), one below (DILIH_TEXTURE_MIP_DROP is then not set).
+    [ValidateRange(-1, 3)][int]$MipDrop = -1,
     [int]$CardBuffersMB = 1024,
     [int]$CardWindowsMB = 512,
     [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
     [switch]$NoThin,
+    # The card-memory governor (DILIH_VRAM_GOVERNOR=1, off until A/B'd): the card's line is its live budget less
+    # 512 MB (80 % with frame generation); over it, textures go whole to the PC's memory and slots no draw has
+    # shown for a while are released. Also lets its ten-second log line through.
+    [switch]$VramGovernor,
     # The stutter set, on by default: idle sweep wrap, out-of-memory texture retry, async
     # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,
     # a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
@@ -126,7 +132,6 @@ $set = [ordered]@{
     DILIH_MAX_PRELUDES         = '32'
     DILIH_CARD_BUFFERS_MB      = "$CardBuffersMB"
     DILIH_CARD_WINDOWS_MB      = "$CardWindowsMB"
-    DILIH_TEXTURE_MIP_DROP     = "$MipDrop"
     DILIH_TEXTURE_ROOM_PERCENT = '94'
     DILIH_PAGE_POOL            = '1'
     DILIH_STAGING_PACK         = '1'
@@ -225,6 +230,10 @@ $set = [ordered]@{
 }
 if ($NoWcBar) {
     $set.Remove('DILIH_WC_BAR')
+}
+# Only when given: without it the layer leaves no level out on cards of 12 GB or more, one on smaller cards.
+if ($MipDrop -ge 0) {
+    $set.DILIH_TEXTURE_MIP_DROP = "$MipDrop"
 }
 if ($Tiled -and -not $NoTiled) {
     $set.DILIH_TILED = '1'
@@ -345,6 +354,11 @@ if ($ProbeRays -and -not $RayTracing) {
 }
 if ($RayTracing) { $set.DILIH_BVH_BUILDER = '1' }
 if ($AutoA -gt 0) { $set.DILIH_AUTO_A = "$AutoA" }
+if ($VramGovernor) {
+    $set.DILIH_VRAM_GOVERNOR = '1'
+    $governorLog = 'dilih_gpu::governor=info,dilih_gpu::compileadmit=info'
+    $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$governorLog" } else { $governorLog }
+}
 
 if ($PrintEnv) {
     foreach ($k in $set.Keys) { Write-Output "$k=$($set[$k])" }
@@ -359,7 +373,8 @@ if (-not $NoPrewarm) {
     $notOfShaders = 'DILIH_GAME_DIR', 'DILIH_LOG', 'DILIH_FRAME_INTERVAL_MS', 'DILIH_AUTO_A', 'DILIH_DLSS',
         'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
-        'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR'
+        'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
+        'DILIH_COMPILE_ADMIT'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
     $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
@@ -414,7 +429,8 @@ New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logPath = Join-Path $runsDir "3070-$stamp.log"
 
-Write-Host "=== DILIH RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, PagePool=1) ===" -ForegroundColor Green
+$mipText = if ($MipDrop -ge 0) { "$MipDrop" } else { 'by card' }
+Write-Host "=== DILIH RTX 3070 8GB (release, $Console, MipDrop=$mipText, PagePool=1) ===" -ForegroundColor Green
 Write-Host "Log: $logPath"
 $ErrorActionPreference = 'Continue'
 & $exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $logPath

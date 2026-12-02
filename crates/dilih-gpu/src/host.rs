@@ -488,11 +488,15 @@ fn sweep() {
         trim_spare_chunks();
     }
     recycle::sweep();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // (`DILIH_VRAM_GOVERNOR`) Slots no draw has shown for a while released
+    // while the card is over its line, and the governor's line.
+    crate::governor::tick(memory);
     // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
     crate::list::let_go_idle_lists();
     // The housekeeping line, every five seconds.
@@ -11963,6 +11967,15 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The card's own memory as its adapter reports it, in bytes (the
+    /// default texture mip drop, `crate::resource::texture_mip_drop`).
+    pub(crate) fn card_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query that fills a structure of its own.
+        let desc = unsafe { adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()? };
+        Some(desc.DedicatedVideoMemory as u64)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

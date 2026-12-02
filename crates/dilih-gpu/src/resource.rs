@@ -1355,27 +1355,53 @@ pub(crate) fn held_only() -> bool {
     })
 }
 
-/// Top levels left out of host copies of placed textures (`DILIH_TEXTURE_MIP_DROP=0..3`).
+/// Top levels left out of host copies of placed textures: `DILIH_TEXTURE_MIP_DROP=0..3`
+/// when given, else by the card's own memory ([`mip_drop_for_card`]): none on
+/// cards of 12 GB or more, one below. (The start command set 1 on every card,
+/// which left 16 GB cards with soft textures they had room for.)
 #[cfg(windows)]
 pub(crate) fn texture_mip_drop() -> u32 {
     static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *DROP.get_or_init(|| {
-        let drop = std::env::var("DILIH_TEXTURE_MIP_DROP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(3);
-        if drop > 0 {
-            tracing::info!(
-                mip_drop = drop,
-                min_size = mip_drop_min_size(),
-                levels_on_demand = crate::tiles::wanted(),
-                held_levels = held_only(),
-                "texture mip drop: host copies of placed textures start that many levels down"
-            );
-        }
+    if let Some(&drop) = DROP.get() {
+        return drop;
+    }
+    let asked = std::env::var("DILIH_TEXTURE_MIP_DROP").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let card = crate::host::host().and_then(|h| h.card_memory());
+    let drop = match (asked, card) {
+        (Some(drop), _) => drop.min(3),
+        (None, Some(bytes)) => mip_drop_for_card(bytes),
+        // The card not known yet: one level, not kept (asked again).
+        (None, None) => return 1,
+    };
+    let mut first = false;
+    let drop = *DROP.get_or_init(|| {
+        first = true;
         drop
-    })
+    });
+    if !first {
+        return drop;
+    }
+    tracing::info!(
+        mip_drop = drop,
+        asked = asked.is_some(),
+        card_mb = card.map_or(0, |b| b >> 20),
+        min_size = mip_drop_min_size(),
+        levels_on_demand = crate::tiles::wanted(),
+        held_levels = held_only(),
+        "texture mip drop: host copies of placed textures start that many levels down (DILIH_TEXTURE_MIP_DROP when given, else none with 12 GB of card memory or more, one below)"
+    );
+    drop
+}
+
+/// The card memory from which no level is left out unless asked: a card sold
+/// as 12 GB reports 12,288 MB or a little less; 11 GB cards report 11,264.
+#[cfg(any(windows, test))]
+const MIP_DROP_FULL_FROM: u64 = 11_776 << 20;
+
+/// [`texture_mip_drop`]'s default for a card of `bytes` of its own memory.
+#[cfg(any(windows, test))]
+pub(crate) fn mip_drop_for_card(bytes: u64) -> u32 {
+    u32::from(bytes < MIP_DROP_FULL_FROM)
 }
 
 #[cfg(windows)]
@@ -2048,8 +2074,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_limit(budget)
+            let counted =
+                used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+            // (`DILIH_VRAM_GOVERNOR`) Against the live budget less what is
+            // kept free; at the line, room while textures can be parked
+            // (`crate::pool::park_has_room`): those go whole to the PC's
+            // memory rather than wait.
+            if crate::governor::on() {
+                return counted < crate::governor::line(budget) || crate::pool::park_has_room();
+            }
+            counted < room_limit(budget)
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2693,6 +2727,93 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// (`DILIH_VRAM_GOVERNOR`) For a release pass (`crate::governor`): the host
+/// copies of textures the title fills that nothing asked for in `idle_ms` and
+/// `frames` frames and that no list holds, by their host texture's pointer:
+/// the title texture, the copy's bytes and its last use (tenths of a second).
+/// Copies made level by level are left out.
+#[cfg(windows)]
+pub(crate) fn released_candidates(idle_ms: u64, frames: u64) -> std::collections::HashMap<usize, (usize, u64, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = textures();
+    let mut out = std::collections::HashMap::new();
+    for &at in all.iter() {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock held here.
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, frames) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, _)) = made.as_ref()
+            && host.tiled.is_none()
+            && std::sync::Arc::strong_count(host) == 1
+        {
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
+            out.insert(raw, (at, host.bytes, used & 0xffff_ffff));
+        }
+    }
+    out
+}
+
+/// (`DILIH_VRAM_GOVERNOR`) Lets go of the host copies of title textures `ats`
+/// whose slots a release pass made null, if they are still idle and nothing
+/// else holds them (no list, no slot). Returns the title textures not to be
+/// tried again (let go here, without a copy now, or released by the title),
+/// how many copies went here and their bytes.
+#[cfg(windows)]
+pub(crate) fn released_retire(ats: &[usize]) -> (Vec<usize>, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = textures();
+    let (mut done, mut went, mut bytes) = (Vec::new(), 0u64, 0u64);
+    for &at in ats {
+        // Released by the title meanwhile: it left the table.
+        if !all.contains(&at) {
+            done.push(at);
+            continue;
+        }
+        // SAFETY: in the table, under its lock: alive.
+        let r = unsafe { &*(at as *const Resource) };
+        let taken = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.is_none() {
+                done.push(at);
+                continue;
+            }
+            let idle = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(
+                    r.host.used.load(Relaxed),
+                    crate::governor::RELEASE_IDLE_MS,
+                    crate::governor::RELEASE_IDLE_FRAMES,
+                ) && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if idle && !crate::texture::host_wrote(at) {
+                // Under the lock, as the idle sweep does: the next use must
+                // not find the staging state of the copy let go.
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        let Some((host, _)) = taken else { continue };
+        r.host.gone.store(true, Relaxed);
+        r.host.gone_by.store(GoneBy::Room as u8, Relaxed);
+        KINDS[2].fetch_add(1, Relaxed);
+        KINDS[3].fetch_add(host.bytes, Relaxed);
+        ROOM_LET_GO[0].fetch_add(1, Relaxed);
+        ROOM_LET_GO[1].fetch_add(host.bytes, Relaxed);
+        went += 1;
+        bytes += host.bytes;
+        done.push(at);
+        crate::host::retire(host);
+    }
+    (done, went, bytes)
 }
 
 /// (coder K, `DILIH_GPU_ONLY=1`, F25; K2: dead, not destroyed) The copies of placed textures that start in a
@@ -4583,6 +4704,18 @@ mod tests {
         assert_eq!(limit_of(14_800 * MB, Some(400 * MB), 94), 14_400 * MB);
         // A margin past half the budget is half of it.
         assert_eq!(limit_of(1_000 * MB, Some(900 * MB), 94), 500 * MB);
+    }
+
+    #[test]
+    fn the_mip_drop_follows_the_cards_memory() {
+        const MB: u64 = 1 << 20;
+        // 8 and 11 GB cards: one level left out.
+        assert_eq!(mip_drop_for_card(8_192 * MB), 1);
+        assert_eq!(mip_drop_for_card(11_264 * MB), 1);
+        // 12 GB as reported (a little under 12,288 MB too), 16 GB: full detail.
+        assert_eq!(mip_drop_for_card(12_282 * MB), 0);
+        assert_eq!(mip_drop_for_card(12_288 * MB), 0);
+        assert_eq!(mip_drop_for_card(16_376 * MB), 0);
     }
     use crate::object::slot;
 
