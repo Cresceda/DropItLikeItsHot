@@ -144,7 +144,13 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            // (Only ever set with `VICTORY_THIN_URGENT=1`: else at the end, as
+            // before.)
+            let urgent = recording.urgent.load(Relaxed);
+            held(&READY).push(recording.clone(), urgent);
+            if urgent {
+                URGENT_STATS[0].fetch_add(1, Relaxed);
+            }
             WORK.notify_one();
         }
     }
@@ -162,7 +168,84 @@ impl Front {
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY: Mutex<Ready<Arc<Recording>>> = Mutex::new(Ready::new());
+
+/// (From another VIctory fork's `VICTORY_THIN_URGENT`, GPL-3.0.) The line of
+/// recordings with words to translate: first come, first served, but for
+/// those a submission waits for (`VICTORY_THIN_URGENT=1`), which go ahead of
+/// the others, first come, first served among themselves.
+///
+/// Why: a recording is put in the line when its first words are handed over,
+/// while the title still records it, and the thread that prepares
+/// submissions stands at the oldest submission until all its recordings are
+/// translated (`crate::queue::behind`). Behind it in the line could be the
+/// recordings of lists the title began later and will submit later: with
+/// every translating thread busy, the submission everything else waits for
+/// (and the card, idle 13-17 ms a frame at the house) waited for those too.
+struct Ready<T> {
+    line: VecDeque<T>,
+    /// How many of the first in `line` are urgent.
+    urgent: usize,
+}
+
+impl<T> Ready<T> {
+    const fn new() -> Self {
+        Ready { line: VecDeque::new(), urgent: 0 }
+    }
+
+    /// Puts `item` at the end of the line, or of its urgent part.
+    fn push(&mut self, item: T, urgent: bool) {
+        if urgent {
+            self.line.insert(self.urgent, item);
+            self.urgent += 1;
+        } else {
+            self.line.push_back(item);
+        }
+    }
+
+    /// Moves the first item `is` names that is not urgent yet to the end of
+    /// the urgent part: whether there was one.
+    fn hurry(&mut self, is: impl Fn(&T) -> bool) -> bool {
+        let Some(at) = self.line.iter().skip(self.urgent).position(is) else {
+            return false;
+        };
+        let Some(item) = self.line.remove(self.urgent + at) else {
+            return false;
+        };
+        self.push(item, true);
+        true
+    }
+
+    fn pop(&mut self) -> Option<T> {
+        let item = self.line.pop_front()?;
+        self.urgent = self.urgent.saturating_sub(1);
+        Some(item)
+    }
+}
+
+/// Whether the recordings of submitted lists go ahead of the others in the
+/// line (`VICTORY_THIN_URGENT=1`; off by default: first come, first served).
+fn urgent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_THIN_URGENT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("recordings of submitted lists go ahead of the others in the translating threads' line (VICTORY_THIN_URGENT=1)");
+        }
+        on
+    })
+}
+
+/// Since the last line of the log, with [`urgent_on`]: recordings put in the
+/// line at the front of it, and recordings in it moved ahead (submitted).
+static URGENT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `recording` goes ahead of the recordings not urgent, if it is in the line.
+fn hurry(recording: &Arc<Recording>) {
+    if held(&READY).hurry(|r| Arc::ptr_eq(r, recording)) {
+        URGENT_STATS[1].fetch_add(1, Relaxed);
+    }
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -185,6 +268,8 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Submitted, with [`urgent_on`]: its words go ahead in the line.
+    urgent: AtomicBool,
 }
 
 #[derive(Default)]
@@ -208,6 +293,7 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
         }
     }
 
@@ -309,7 +395,7 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        match ready.pop() {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -330,14 +416,23 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let urgent = urgent_on();
     lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
+            if urgent && let Some(recording) = &front.recording {
+                // Its last words go in at the front (`Front::hand_over`);
+                // words in the line already are moved there.
+                recording.urgent.store(true, Relaxed);
+            }
             front.close();
             front.submitted = true;
+            if urgent && let Some(recording) = &front.recording {
+                hurry(recording);
+            }
             front.recording.clone()
         })
         .collect()
@@ -357,6 +452,13 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if urgent_on() {
+        let [first, moved] = [0, 1].map(|i| URGENT_STATS[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "recordings a submission waits for, per frame (VICTORY_THIN_URGENT=1): {first:.1} put in the translating threads' line at its front, \
+             {moved:.1} moved ahead in it"
+        );
+    }    crate::descriptor::host::list_keep::line(frames);
 }
 
 #[inline]
@@ -882,6 +984,32 @@ const MINE: [(usize, *const ()); 50] = [
 
 #[cfg(test)]
 mod tests {
+    /// Without urgent items the line is first come, first served; urgent
+    /// items go ahead of the others, in their own order (from the fork's test).
+    #[test]
+    fn urgent_recordings_go_ahead_in_their_own_order() {
+        let mut line = super::Ready::new();
+        for n in 1..=5 {
+            line.push(n, false);
+        }
+        line.push(10, true);
+        line.push(11, true);
+        // 3 is in the line and not urgent: it goes behind 10 and 11.
+        assert!(line.hurry(|&n| n == 3));
+        // Urgent already, or not there: nothing moves.
+        assert!(!line.hurry(|&n| n == 10));
+        assert!(!line.hurry(|&n| n == 99));
+        let order: Vec<i32> = std::iter::from_fn(|| line.pop()).collect();
+        assert_eq!(order, vec![10, 11, 3, 1, 2, 4, 5]);
+        assert_eq!(line.urgent, 0);
+        // Off (nothing urgent): exactly as a plain queue.
+        for n in 1..=3 {
+            line.push(n, false);
+        }
+        let order: Vec<i32> = std::iter::from_fn(|| line.pop()).collect();
+        assert_eq!(order, vec![1, 2, 3]);
+    }
+
     use super::*;
 
     /// Every method of the tables that records is written down too: what is
