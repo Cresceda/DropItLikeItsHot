@@ -311,11 +311,14 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone, handed on to a later
+    /// list once this one is reset (`super::recycle`): the copy into it
+    /// writes every byte the copy out of it reads.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = super::recycle::take(host, size)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().recycled.push((buffer.clone(), size));
         Some(buffer)
     }
 }

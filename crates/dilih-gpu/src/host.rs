@@ -246,13 +246,17 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+///
+/// The thread that makes buffers ahead ([`standby`]) has a queue of its own
+/// for this, so its waits never hold up another thread's at the lock: the
+/// system starts any queue's work only after the mappings asked for before.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
-    static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+    static ASIDE: [Mutex<Option<Aside>>; 2] = [const { Mutex::new(None) }; 2];
     if !wait_resident() {
         return Ok(());
     }
     let started = std::time::Instant::now();
-    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut aside = ASIDE[usize::from(standby::on_standby())].lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: plain object creation; the objects the list names are kept.
     unsafe {
         if aside.is_none() {
@@ -306,6 +310,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    standby::waited(true, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -366,6 +371,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    standby::waited(false, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -459,6 +465,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`DILIH_INPLACE_PROBE`).
     crate::inplace::tick();
+    // The line of waits for new memory, every ten seconds, whatever the switches.
+    standby::say();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DILIH_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -479,6 +487,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    recycle::sweep();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1463,6 +1472,24 @@ pub(crate) struct HostList {
     pub(crate) walks: walk::Taken,
 }
 
+impl Drop for HostList {
+    /// The list's own scratch buffers on the card are handed on to later
+    /// lists ([`recycle`]) rather than let go.
+    fn drop(&mut self) {
+        let mut own = Vec::new();
+        if let Some(Some(card)) = self.card_budget.take() {
+            own.push((card, recycle::CARD_BUDGET_BYTES));
+        }
+        if let Some(args) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            own.push(args);
+        }
+        let batch = u64::from(BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT);
+        let batches = std::mem::take(&mut self.batch_args.get_mut().unwrap_or_else(|e| e.into_inner()).0);
+        own.extend(batches.into_iter().map(|buffer| (buffer, batch)));
+        recycle::give_back(own);
+    }
+}
+
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
@@ -2301,10 +2328,17 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
-    name(&buffer, || "list scratch".into());
+    // None spare: one made ahead ([`standby`]), else one made now.
+    let chunk = standby::chunk(size, || new_chunk(host, size))?;
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    Some(chunk)
+}
+
+/// A new scratch chunk of `size` bytes, waited for on the calling thread.
+fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    let (buffer, data) = host.upload_buffer(size)?;
+    name(&buffer, || "list scratch".into());
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -2707,6 +2741,9 @@ struct Deferred {
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
     tiled: Vec<(usize, usize)>,
+    /// Scratch buffers on the card the list holds until it is reset, then
+    /// hands on ([`recycle`]), each with its width.
+    recycled: Vec<(ID3D12Resource, u64)>,
 }
 
 impl Deferred {
@@ -2731,6 +2768,7 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        recycle::give_back(std::mem::take(&mut self.recycled));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -4370,6 +4408,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+mod recycle;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
@@ -4381,6 +4420,7 @@ pub(crate) mod passtimes;
 pub(crate) mod walk;
 #[cfg(feature = "diagnostics")]
 mod shape;
+mod standby;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -8216,7 +8256,8 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        // (Zeroed before its first use in every recording: one handed on serves.)
+        let buffer = recycle::take(host()?, recycle::CARD_BUDGET_BYTES)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -8297,14 +8338,15 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let buffer = recycle::take(host()?, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
-        if let Some((old_buf, _)) = old {
-            // It ends the list common, as every scratch buffer does.
+        if let Some((old_buf, old_cap)) = old {
+            // It ends the list common, as every scratch buffer does, and is
+            // handed on once the list is reset.
             self.indirect_common(&old_buf);
-            self.keep(&old_buf);
+            self.deferred().recycled.push((old_buf, old_cap));
         }
         Some(buffer)
     }
@@ -8319,7 +8361,7 @@ impl HostList {
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
+            let made = recycle::take(host()?, size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
         }
@@ -11765,8 +11807,14 @@ impl Host {
     /// A buffer in system memory that the CPU maps (write-back, so reading
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
-    /// the common state (buffers move out of it implicitly).
+    /// the common state (buffers move out of it implicitly). One made ahead
+    /// where there is one of the size ([`standby`]).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        standby::shared(size, || self.shared_buffer_now(size))
+    }
+
+    /// [`Host::shared_buffer`] made now, waited for on the calling thread.
+    pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11914,8 +11962,14 @@ impl Host {
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
-    /// execution may read, starting in the common state.
+    /// execution may read, starting in the common state. One made ahead where
+    /// there is one of the size ([`standby`]).
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        standby::card(size, || self.uav_buffer_now(size))
+    }
+
+    /// [`Host::uav_buffer`] made now, waited for on the calling thread.
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
