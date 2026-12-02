@@ -67,6 +67,43 @@ mod indirect;
 mod inplace;
 #[cfg(windows)]
 mod port;
+// The graphics heap as private write-watched memory mirrored in card memory
+// (DILIH_HEAP_TWIN; DILIH_CBV_ALIGN on top of it), both off by default.
+#[cfg(windows)]
+mod heap_twin;
+
+/// The shape of the title's graphics heap (`dilih-game`), given before the
+/// title runs: with `DILIH_HEAP_TWIN=1` the reservation of `total` bytes with
+/// allocation type `kind` becomes private write-watched memory, and its bytes
+/// after `prefix` are mirrored in card memory (`heap_twin`). Without this
+/// call the switch does nothing.
+#[cfg(windows)]
+pub fn heap_twin_layout(total: usize, prefix: usize, kind: u32) {
+    heap_twin::set_layout(heap_twin::Layout { total, prefix, kind });
+}
+
+/// With `DILIH_HEAP_TWIN=1` and the heap's shape given: the allocation type
+/// and size of the reservation `xmem` makes private memory (`None`: the heap
+/// is reserved as always).
+#[cfg(windows)]
+pub fn heap_twin_wanted() -> Option<(u32, usize)> {
+    heap_twin::wanted().map(|l| (l.kind, l.total))
+}
+
+/// `xmem` made the title's graphics heap private write-watched memory at
+/// `[at, at + len)` ([`heap_twin_wanted`]): its mirror is made.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
+/// `DILIH_CBV_ALIGN=1` with `DILIH_HEAP_TWIN=1` (else false, said once): the
+/// app moves the title's transient-pool constant buffers to 256-byte
+/// placement, and those in the heap's mirror bind where the title wrote them.
+#[cfg(windows)]
+pub fn cbv_align_on() -> bool {
+    heap_twin::cbv_align_on()
+}
 #[cfg(windows)]
 mod land;
 pub mod list;

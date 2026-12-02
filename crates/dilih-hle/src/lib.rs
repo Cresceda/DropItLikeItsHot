@@ -42,6 +42,10 @@ pub use dilih_gpu::replay;
 pub use dilih_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use dilih_gpu::heap_hooks;
+/// The graphics heap's mirror (`DILIH_HEAP_TWIN`) and the 256-byte constant
+/// buffers on top of it (`DILIH_CBV_ALIGN`), both off by default.
+#[cfg(windows)]
+pub use dilih_gpu::{cbv_align_on, heap_twin_layout};
 
 use dilih_loader::{ImportResolver, Provenance, Resolution};
 use dilih_pe::ImportSymbol;

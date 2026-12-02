@@ -5010,6 +5010,24 @@ fn make_twinned(
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
+            // (`DILIH_CBV_ALIGN`) Constants at 256 bytes in the graphics
+            // heap's mirror: viewed where the title wrote them.
+            if crate::heap_twin::cbv_direct()
+                && let Some((buffer, gpu)) = crate::heap_twin::constants_at(address, u64::from(constant_bytes(size)))
+            {
+                let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: gpu,
+                    SizeInBytes: constant_bytes(size),
+                };
+                // SAFETY: slots of our heap; the range lies in the mirror.
+                unsafe {
+                    device.CreateConstantBufferView(Some(&desc), at);
+                    if let Some(twin) = twin {
+                        device.CreateConstantBufferView(Some(&desc), twin);
+                    }
+                }
+                return Some(Some(buffer));
+            }
             let shadow = crate::shadow::find(address, u64::from(size))?;
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
