@@ -5,6 +5,9 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
+/// (From another VIctory fork, GPL-3.0: `VICTORY_LIST_VIEWS_KEEP`.)
+pub(crate) mod list_keep;
+
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -3397,11 +3400,13 @@ impl HostHeap {
             }
             let views = views.as_mut()?;
             if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
+                // Let go of, or with `VICTORY_LIST_VIEWS_KEEP` kept and
+                // `recording`'s own brought back ([`list_keep`]).
+                list_keep::switch(views, recording);
             }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
+                let began = list_keep::began();
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
@@ -3418,8 +3423,10 @@ impl HostHeap {
                     tabled: None,
                 };
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, list_kept: false });
+                list_keep::made(began);
             }
             let at = views.made.get(&words)?.at;
+            views.stint.reused(at);
             let (slot0, slot1) = (views.slot(at), views.slot(at + 1));
             let made = views.made.get_mut(&words)?;
             match batch {
@@ -6807,6 +6814,8 @@ struct ListViews {
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Since its views were last brought back ([`list_keep`]).
+    stint: list_keep::Stint,
 }
 
 impl ListViews {
@@ -6826,7 +6835,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, heap, step, start, made: Default::default(), stint: Default::default() })
         }
     }
 
