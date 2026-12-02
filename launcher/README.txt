@@ -1,12 +1,12 @@
 DILIH launcher
 ==============
 
-A window for everything set before the title starts, then it starts the title. Ported from
-readmet3xt-lab/foxhound's launcher (GPL-3.0). No game files are included: bring your own copy.
+A window for everything set before the title starts, then it starts the title. No game files are
+included: bring your own copy.
 
 Build and start
 ---------------
-1. cargo build --release -p victory
+1. cargo build --release -p dilih
 2. powershell -ExecutionPolicy Bypass -File .\scripts\build-launcher.ps1
 3. Start target\release\DILIH-Launcher.exe (Windows may warn about an unknown publisher: it is not
    signed; "More info" > "Run anyway").
@@ -14,15 +14,15 @@ Build and start
    shortcut "DILIH" is made.
 
 -Package on the build script makes target\dilih-windows-x64 (and a .zip) with the launcher,
-victory.exe, scripts\scarlet-fps.ps1, this file and the licence.
+dilih.exe, scripts\dilih.ps1, this file and the licence.
 
 What it does
 ------------
-- Base switches: the repository launcher's own (scripts\scarlet-fps.ps1 -PrintEnv), so it starts the
+- Base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so it starts the
   title with the same settings as that script and the test harness. The choices below go on top;
   "Further switches" (one NAME=value a line) override everything.
 - Shaders prepared automatically: before the start, behind a loading screen, the title's shaders are
-  translated whenever this build of victory.exe, the game folder or the switches changed (a few
+  translated whenever this build of dilih.exe, the game folder or the switches changed (a few
   minutes, once), and the pipelines earlier runs asked for are compiled (seconds; minutes after an
   update of DILIH or of the graphics driver; "Skip" starts at once). Without this the first scenes
   run slowly with objects missing while their pipelines compile.
@@ -38,14 +38,14 @@ What it does
   https://github.com/NVIDIA-RTX/Streamline/releases, unpack it, and choose the folder in the launcher
   ("Streamline folder"; the one holding sl.interposer.dll, or a folder above it).
 - Frame Generation: DLSS Frame Generation (RTX 40 or later, needs DLSS), AMD FSR 3 frame generation
-  (needs AMD's FidelityFX DLLs in a "fidelityfx" folder beside victory.exe), or set up for the Lossless
+  (needs AMD's FidelityFX DLLs in a "fidelityfx" folder beside dilih.exe), or set up for the Lossless
   Scaling app you start yourself.
 - Texture loading (Auto: full detail from 12 GB of card memory), Water, Dark areas, Frame rate (the
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
 - "Recommended settings" checks the card, monitor, RAM and processor and proposes values (rules from
-  foxhound's one test PC, not measurements on yours).
+  one test PC, not measurements on yours).
 
-Left out from foxhound's launcher because DILIH's layer does not read them: the Display mode, the
+Left out because DILIH's layer does not read them: the Display mode, the
 VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download. F1 while
 playing opens the settings menu only with a layer that reports the key (not DILIH's yet).
 

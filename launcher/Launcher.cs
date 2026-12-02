@@ -12,13 +12,13 @@
 //    "Restart the game" and "Quit the game";
 //  - makes a desktop shortcut on the first start.
 //
-// It only starts victory.exe (beside it) with environment switches; nothing of the title is in
+// It only starts dilih.exe (beside it) with environment switches; nothing of the title is in
 // it. Settings: %LOCALAPPDATA%\dilih\launcher.ini. Logs: %LOCALAPPDATA%\dilih\logs.
 //
-// DILIH port (from readmet3xt-lab/foxhound's launcher, GPL-3.0): the base switches are the repository
-// launcher's own (scripts\scarlet-fps.ps1 -PrintEnv, beside this program or up to two folders up); the
-// Display, VRAM limit and keyboard Controls choices are left out (DILIH's layer does not read them), and
-// so is the Windows 10 Direct3D 12 runtime download (DILIH's layer does not load it).
+// DILIH port: the base switches are the repository launcher's own (scripts\dilih.ps1
+// -PrintEnv, beside this program or up to two folders up); the Display, VRAM limit and keyboard
+// Controls choices are left out (DILIH's layer does not read them), and so is the Windows 10
+// Direct3D 12 runtime download (DILIH's layer does not load it).
 //
 // Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
 // Windows 10/11 has (C# 5: no newer syntax here).
@@ -40,7 +40,7 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("DILIH launcher")]
 [assembly: AssemblyProduct("DILIH")]
 [assembly: AssemblyDescription("Settings and start for the DILIH layer")]
-[assembly: AssemblyCompany("readmet3xt-lab")]
+[assembly: AssemblyCompany("DILIH")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.8.2.0")]
 [assembly: AssemblyFileVersion("0.8.2.0")]
@@ -48,8 +48,8 @@ using Microsoft.Win32;
 namespace Dilih
 {
     // The launcher reads no keys, changes no other program's window and starts no system tools: the
-    // game's own window tells it of F1 and F2 (VICTORY_LAUNCHER_KEYS) and takes its display mode itself
-    // (VICTORY_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
+    // game's own window tells it of F1 and F2 (DILIH_LAUNCHER_KEYS) and takes its display mode itself
+    // (DILIH_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
     static class Native
     {
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -215,8 +215,8 @@ namespace Dilih
     // in its page file); past the limit allocations fail and the title stops ("Failed to allocate ...").
     // A page file whose size Windows manages grows as needed: no warning then.
     // Windows 10's own Direct3D 12 refuses the root signatures every translated shader uses (descriptor
-    // heaps indexed directly); victory.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
-    // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
+    // heaps indexed directly); dilih.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
+    // from a D3D12 folder beside it (apps\dilih\src\agility.rs). `dilih get-d3d12` fetches it.
     static class D3d12Check
     {
         static bool Windows10()
@@ -232,8 +232,8 @@ namespace Dilih
             catch (Exception) { return false; }
         }
 
-        // Always false in DILIH: its layer does not load a D3D12 folder beside victory.exe, so nothing is
-        // fetched (foxhound: true on Windows 10 while D3D12\D3D12Core.dll is not there).
+        // Always false in DILIH: its layer does not load a D3D12 folder beside dilih.exe, so
+        // nothing is fetched.
         public static bool Missing(string here)
         {
             return here == null && Windows10();
@@ -242,7 +242,7 @@ namespace Dilih
         public const string Question =
             "This is Windows 10. Its own Direct3D 12 refuses the root signatures the game's translated shaders need, and the game would stop at the start.\n\n" +
             "Microsoft's newer runtime (the D3D12 Agility SDK, D3D12Core.dll) takes them. Download it now from nuget.org (about 20 MB, once)?\n\n" +
-            "It goes into the D3D12 folder beside victory.exe and is kept only when Microsoft signed it. It is Microsoft's, under Microsoft's licence (saved beside it).";
+            "It goes into the D3D12 folder beside dilih.exe and is kept only when Microsoft signed it. It is Microsoft's, under Microsoft's licence (saved beside it).";
     }
 
     static class MemoryCheck
@@ -386,7 +386,7 @@ namespace Dilih
     }
 
     // The graphics card a run uses, by the layer's rule: the first hardware adapter whose name holds
-    // VICTORY_ADAPTER (a further switch or the environment), else the one with the most memory of its own.
+    // DILIH_ADAPTER (a further switch or the environment), else the one with the most memory of its own.
     // The choice is DXGI's: the registry's figure for an integrated GPU can be larger than a graphics
     // card's (issue #14). The size is the registry's for the chosen card where it has one.
     class Card
@@ -400,14 +400,14 @@ namespace Dilih
 
         public static Card Detect()
         {
-            string named = Environment.GetEnvironmentVariable("VICTORY_ADAPTER") ?? "";
+            string named = Environment.GetEnvironmentVariable("DILIH_ADAPTER") ?? "";
             foreach (string raw in Store.Load().Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
                 int eq = line.IndexOf('=');
                 if (eq <= 0 || line.StartsWith("#")) continue;
                 string key = line.Substring(0, eq).Trim().ToUpperInvariant();
-                if (key == "VICTORY_ADAPTER" || key == "ADAPTER") named = line.Substring(eq + 1).Trim();
+                if (key == "DILIH_ADAPTER" || key == "ADAPTER") named = line.Substring(eq + 1).Trim();
             }
             named = named.Trim();
             Card best = new Card();
@@ -505,32 +505,17 @@ namespace Dilih
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
-                    "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
+                    "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside dilih.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
-                new Opt("raytracing", "Ray tracing", false, "auto",
-                    new string[] { "auto", "off", "emulated", "native" },
-                    new string[] { "Auto: native DXR if the card supports it", "Off (lighting stand-in, fastest)", "On: the title's own (emulated)", "On: native DXR (hardware ray tracing)" },
-                    "The title's ray-traced lighting: global light from probes, reflections, sun, irradiance and laser shadows. Auto (the default): native DXR on a card with DirectX Raytracing 1.1, else off. Off: a lighting stand-in, the lightest. " +
-                    "The title's own: its ray casting run as written for the console, a software walk through its structures on the card (slow: about 16 ms a frame for the probes alone on an RTX 5080). " +
-                    "Native DXR: the same rays traced by the card's ray-tracing hardware against structures DILIH builds each frame (the rows below choose per element; about 4-5x less card time for the probes and reflections, run D50-D53). " +
-                    "Native needs a card with DirectX Raytracing 1.1. About three quarters of the scene's objects have native structures once an area has loaded (fewer while it streams in); rays miss the rest. Distant shadows stay the title's own."),
-                new Opt("rt_gi", "  Global light", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Light bouncing off walls, floors and objects, gathered by rays from probes over the screen (five walks a frame). Native: about 3 ms of card time a frame against 16 ms for the title's own (run D53/D51). Native only with Ray tracing set to native DXR."),
-                new Opt("rt_reflections", "  Reflections", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Ray-traced reflections on water, glass, cars and wet ground (seven walks a frame; leaves and other cut-out surfaces are tested by the title's own code for every candidate). Native: about 1.5 ms a frame against 6-9 ms with spikes to 50 ms for the title's own (run D53/D51)."),
-                new Opt("rt_shadows", "  Sun shadows", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Ray-traced shadows from the sun on half the pixels each frame (checkerboard), and the mixed shadow pass. Native: under 0.25 ms a frame against 0.5-1.3 ms for the title's own (run D53/D51)."),
-                new Opt("rt_irradiance", "  Irradiance shadows", false, "native",
-                    new string[] { "native", "emulated" },
-                    new string[] { "Native DXR", "The title's own" },
-                    "Shadow rays for the irradiance cache: whether light reaches the points the indirect lighting is kept for (near and far field). Native: under 0.4 ms a frame against 1.1 ms for the title's own (run D53/D51)."),
+                new Opt("raytracing", "Ray tracing", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "RTX On", "RTX Off" },
+                    "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
+                    "RTX On: on a card with DirectX Raytracing 1.1, native DXR with the settings measured best: the card's ray-tracing hardware traces the rays against structures decoded on the card each frame " +
+                    "(global light, sun and irradiance shadows native; reflections stay the title's own until their native walk is as fast). At Jason's house 14.0 fps against 7.3 for the title's own ray casting, with 8x fewer freezes (runs J1). " +
+                    "On a card without DirectX Raytracing 1.1, the title's own ray casting (slow). " +
+                    "RTX Off: a lighting stand-in, the lightest."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -550,7 +535,7 @@ namespace Dilih
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\\dilih), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -558,7 +543,7 @@ namespace Dilih
                 new Opt("build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
-                    "Diagnostics: for finding faults. Needs victory-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\dilih\\captures (several GB each)."),
+                    "Diagnostics: for finding faults. Needs dilih-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\dilih\\captures (several GB each)."),
                 new Opt("log", "Log", false, "full",
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -566,7 +551,7 @@ namespace Dilih
             };
         }
 
-        // The base switches: the repository launcher's own (scripts\scarlet-fps.ps1 -PrintEnv), so this window
+        // The base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so this window
         // starts the title as that script and the test harness do. Looked for beside this program and up to two
         // folders up (the repository's layout: target\launcher\ -> ..\..\scripts). Empty if not found (the
         // layer's defaults).
@@ -575,18 +560,18 @@ namespace Dilih
             string here = Path.GetDirectoryName(Application.ExecutablePath);
             foreach (string up in new string[] { here, Path.Combine(here, ".."), Path.Combine(here, Path.Combine("..", "..")) })
             {
-                string p = Path.GetFullPath(Path.Combine(Path.Combine(up, "scripts"), "scarlet-fps.ps1"));
+                string p = Path.GetFullPath(Path.Combine(Path.Combine(up, "scripts"), "dilih.ps1"));
                 if (File.Exists(p)) return p;
             }
             return null;
         }
 
-        /// The Ray tracing choice as it applies: Auto is native DXR where the card supports it, else off.
+        /// The Ray tracing switch as it applies: RTX On is native DXR where the card supports it, else the title's
+        /// own ray casting; RTX Off is off. (Values saved by earlier launchers, auto, native and emulated, are On.)
         public static string RayTracing(Store s)
         {
-            string rt = s.Get("raytracing", "auto");
-            if (rt == "auto") return Dxr.Native() ? "native" : "off";
-            return rt;
+            if (s.Get("raytracing", "on") == "off") return "off";
+            return Dxr.Native() ? "native" : "emulated";
         }
 
         static Dictionary<string, string> BaseSwitches(string game, string console, string mipDrop, bool rayTracing)
@@ -597,7 +582,7 @@ namespace Dilih
             try
             {
                 ProcessStartInfo i = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + (rayTracing ? " -RayTracing -Dxr" : "") + " -PrintEnv");
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + (rayTracing ? " -RayTracing -Dxr" : "") + " -ColourFirst -ComputeFirst -PrintEnv");
                 i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true; i.RedirectStandardError = true;
                 using (Process p = Process.Start(i))
                 {
@@ -607,7 +592,7 @@ namespace Dilih
                     {
                         string line = raw.Trim();
                         int eq = line.IndexOf('=');
-                        if (eq > 0 && line.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) env[line.Substring(0, eq)] = line.Substring(eq + 1);
+                        if (eq > 0 && line.StartsWith("DILIH_", StringComparison.OrdinalIgnoreCase)) env[line.Substring(0, eq)] = line.Substring(eq + 1);
                     }
                 }
             }
@@ -618,17 +603,17 @@ namespace Dilih
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
-            "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
+            "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
+            "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
+            "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
 
-        public static bool DiagThere() { return File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "victory-diag.exe")); }
+        public static bool DiagThere() { return File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "dilih-diag.exe")); }
 
         public static bool Diag(Store s) { return s.Get("build", "release") == "diag" && DiagThere(); }
 
@@ -638,8 +623,30 @@ namespace Dilih
             return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.interposer.dll")) ? dir : "";
         }
 
-        // Where the layer keeps its caches unless told otherwise (victory-core's default).
-        public static readonly string DefaultCacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "cache");
+        // Where the layer keeps its caches unless told otherwise (dilih-core's default).
+        public static readonly string DefaultCacheDir = Moved(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih", "cache"));
+
+        // A folder of earlier builds (the same name under %LOCALAPPDATA%\victory: saves, the shader
+        // cache) moved to `path` the first time, so no save is left behind; if it cannot be moved
+        // (a file in use) it is used where it is and the next start tries again.
+        public static string Moved(string path)
+        {
+            try
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string old = Path.Combine(Path.Combine(local, "victory"), Path.GetFileName(path));
+                if (Directory.Exists(path) || !Directory.Exists(old)) return path;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                Directory.Move(old, path);
+                return path;
+            }
+            catch (Exception)
+            {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string old = Path.Combine(Path.Combine(local, "victory"), Path.GetFileName(path));
+                return Directory.Exists(path) || !Directory.Exists(old) ? path : old;
+            }
+        }
 
         // The cache folder chosen in the launcher, if it is still there ("": the default).
         public static string CacheDir(Store s)
@@ -672,42 +679,70 @@ namespace Dilih
             Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), res == "1080" ? "series-s" : "series-x", mip, rt != "off");
             if (rt == "native")
             {
-                env["VICTORY_DXR_SPLICE"] = "1";
+                env["DILIH_DXR_SPLICE"] = "1";
                 // Bottom levels decoded and built on the card at the title's builder call: coverage
                 // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
-                env["VICTORY_DXR_DECODE"] = "1";
-                if (s.Get("rt_reflections", "native") == "native") env["VICTORY_DXR_STREAM"] = "1";
-                foreach (string[] e in new string[][] {
-                    new string[] { "rt_gi", "VICTORY_RT_PROBES" }, new string[] { "rt_reflections", "VICTORY_RT_REFLECTIONS" },
-                    new string[] { "rt_shadows", "VICTORY_RT_SHADOWS" }, new string[] { "rt_irradiance", "VICTORY_RT_IRRADIANCE" } })
-                    if (s.Get(e[0], "native") != "native") env[e[1]] = "0";
+                env["DILIH_DXR_DECODE"] = "1";
+                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4
+                // without the injection): every splice native with its candidate streams
+                // (reflections included: with the title's own reflection walk the water showed a
+                // black patch, run L0), and the title's other 64-bit ray walks driven by the card's
+                // ray queries. With the reflection splice off the injection took the reflection
+                // walks too and they flickered (run L1).
+                env["DILIH_DXR_STREAM"] = "1";
+                env["DILIH_RT_INJECT"] = "1";
+                // The title's unordered access barriers on a resource as barriers on every resource: its
+                // passes reach title buffers through the layer's copies, so a barrier on the named resource
+                // ordered nothing (a correctness fix; it did not cure the fading below, run X1).
+                env["DILIH_UAV_GLOBAL"] = "1";
+                // Dark patches that faded in and out on still walls (Jason's house): false shadows. The sun
+                // shadow, screen probe and irradiance-cache splices count any hit as a hit, with no alpha
+                // test, so cut-out geometry (leaves) shadowed as if solid. With them off the injection
+                // drives the title's own walks, its alpha tests included (runs F0 / SH1 / SA1 at the house,
+                // judged on screenshots: the black blocks gone; 16.3 -> 17.3 fps). The reflection splice
+                // stays (with it off the reflections flickered, run L1).
+                env["DILIH_RT_SHADOWS"] = "0";
+                env["DILIH_RT_PROBES"] = "0";
+                env["DILIH_RT_IRRADIANCE"] = "0";
+                // The compacted size a dynamic structure is copied by, answered at the build call with the
+                // builder's bound: the title read it before our answer landed, sized the copy by another
+                // structure's, and the copies overlapped (torn meshes beside Jason, runs ND1 / PB1).
+                env["DILIH_DXR_POST_EARLY"] = "1";
+                // The decode pass's table buffers reused (given back, taken again 32 frames later): each
+                // mesh build made a buffer of its own, a kernel allocation and a paging-fence wait on the
+                // recording threads, tens a frame (runs UB0 / UP1 at the house: 17.0 -> 18.7 fps).
+                env["DILIH_DECODE_UPLOAD_POOL"] = "1";
+                // The title's waits for every shader write left out where nothing that can store ran
+                // since the last (each drained the card; runs UG2 / BM1: 19.6 -> 20.6 fps, the card's
+                // time 45.7 -> 41.9 ms; picture checked).
+                env["DILIH_BARRIER_MERGE"] = "1";
             }
-            if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
+            if (res == "1440") env["DILIH_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
-                env["VICTORY_DLSS"] = "1";
-                env["VICTORY_DLSS_MODE"] = dlss;
-                env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
+                env["DILIH_DLSS"] = "1";
+                env["DILIH_DLSS_MODE"] = dlss;
+                env["DILIH_STREAMLINE_DIR"] = StreamlineDir(s);
                 string fg = s.Get("framegen", "0");
                 if (fg == "1" || fg == "3" || fg == "4")
                 {
-                    env["VICTORY_FRAMEGEN"] = "1";
+                    env["DILIH_FRAMEGEN"] = "1";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
-                    if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    if (fg != "1" && card.Rtx50) env["DILIH_FRAMEGEN_FRAMES"] = fg;
                 }
             }
             string textures = s.Get("textures", "auto");
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
-            if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
+            if (textures == "ondemand") env["DILIH_LEVELS_ON_DEMAND"] = "1";
             // (The lighting stand-in only without ray tracing, as the script leaves it out with -RayTracing.)
-            if (rt == "off") env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            if (rt == "off") env["DILIH_AMBIENT"] = s.Get("ambient", "0.8");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches")
             {
                 string left;
-                env["VICTORY_LEAVE_OUT"] = (env.TryGetValue("VICTORY_LEAVE_OUT", out left) && left.Length > 0 ? left + "," : "") + "5dc3b25986622949,6f225b641c5b0708";
+                env["DILIH_LEAVE_OUT"] = (env.TryGetValue("DILIH_LEAVE_OUT", out left) && left.Length > 0 ? left + "," : "") + "5dc3b25986622949,6f225b641c5b0708";
             }
             // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
             // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
@@ -715,58 +750,58 @@ namespace Dilih
             // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
             if (s.Get("framegen", "0") == "fsr")
             {
-                env["VICTORY_FSR_FRAMEGEN"] = "1";
-                // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
-                env["VICTORY_FG_RECT"] = "auto";
-                env["VICTORY_FG_BARS_CLEAR"] = "1";
+                env["DILIH_FSR_FRAMEGEN"] = "1";
+                // Generation kept inside the picture, the letterbox and binocular bars cleared.
+                env["DILIH_FG_RECT"] = "auto";
+                env["DILIH_FG_BARS_CLEAR"] = "1";
             }
             if (s.Get("framegen", "0") == "lossless")
             {
                 // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
                 // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
                 // the card left to the app when the card's memory is set to automatic.
-                env["VICTORY_HELPER_PRIORITY"] = "0";
+                env["DILIH_HELPER_PRIORITY"] = "0";
             }
-            if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
+            if (CacheDir(s).Length > 0) env["DILIH_CACHE_DIR"] = CacheDir(s);
             string fps = s.Get("fps", "title");
             // (The repository launcher sets 60 fps; the title's own 30 is without the frame interval.)
-            if (fps == "title") env.Remove("VICTORY_FRAME_INTERVAL_MS");
-            else if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
-            else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
+            if (fps == "title") env.Remove("DILIH_FRAME_INTERVAL_MS");
+            else if (fps == "40") env["DILIH_FRAME_INTERVAL_MS"] = "25";
+            else if (fps == "60") env["DILIH_FRAME_INTERVAL_MS"] = "16.667";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")
             {
-                env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
-                env["VICTORY_GAMERTAG"] = "Player " + profile;
+                env["DILIH_DATA_DIR"] = Settings.Moved(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih", "data-profile" + profile));
+                env["DILIH_GAMERTAG"] = "Player " + profile;
             }
             // A game save folder chosen in the launcher: the game's saves and settings come from (and go to) it.
             string saveDir = SaveDir(s);
-            if (saveDir.Length > 0) env["VICTORY_DATA_DIR"] = saveDir;
-            if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
+            if (saveDir.Length > 0) env["DILIH_DATA_DIR"] = saveDir;
+            if (s.Get("log", "full") == "warn") env["DILIH_LOG"] = "warn";
             else
             {
                 // "Full (for bug reports)": the per-second frame line (fps, ms a frame, draws and what was dropped) is
-                // logged at info by victory_gpu::host, which the repository launcher's VICTORY_LOG=error leaves out;
+                // logged at info by dilih_gpu::host, which the repository launcher's DILIH_LOG=error leaves out;
                 // added back as the test harness does, everything else at the script's level.
                 string level;
-                if (!env.TryGetValue("VICTORY_LOG", out level)) level = "";
-                if (level.IndexOf("victory_gpu::host", StringComparison.Ordinal) < 0)
-                    level = (level.Length > 0 ? level + "," : "") + "victory_gpu::host=info";
+                if (!env.TryGetValue("DILIH_LOG", out level)) level = "";
+                if (level.IndexOf("dilih_gpu::host", StringComparison.Ordinal) < 0)
+                    level = (level.Length > 0 ? level + "," : "") + "dilih_gpu::host=info";
                 // DLSS / frame generation write their per-second line (evaluations, sizes, what failed) from
-                // victory_gpu::streamline: without it a report cannot say whether DLSS ran.
-                if (env.ContainsKey("VICTORY_DLSS") || env.ContainsKey("VICTORY_FRAMEGEN") || env.ContainsKey("VICTORY_FSR_FRAMEGEN"))
-                    level += ",victory_gpu::streamline=info";
-                env["VICTORY_LOG"] = level;
+                // dilih_gpu::streamline: without it a report cannot say whether DLSS ran.
+                if (env.ContainsKey("DILIH_DLSS") || env.ContainsKey("DILIH_FRAMEGEN") || env.ContainsKey("DILIH_FSR_FRAMEGEN"))
+                    level += ",dilih_gpu::streamline=info";
+                env["DILIH_LOG"] = level;
             }
-            if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
                 int eq = line.IndexOf('=');
                 if (eq <= 0 || line.StartsWith("#")) continue;
                 string name = line.Substring(0, eq).Trim();
-                if (!name.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) name = "VICTORY_" + name;
+                if (!name.StartsWith("DILIH_", StringComparison.OrdinalIgnoreCase)) name = "DILIH_" + name;
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
             return env;
@@ -931,11 +966,52 @@ namespace Dilih
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
+            // Ray tracing: the tested RTX On set needs about 11.6 GB of card memory at 1440p and costs ~25-28%
+            // of the frame rate on an RTX 5080; under 10 GB (the Series S profile) or without an RTX card it is off.
+            bool rtFits = card.Gb >= 10 && (series >= 20 || card.Amd);
+            picks.Add(new KeyValuePair<string, string>("raytracing", rtFits ? "on" : "off"));
+            if (!rtFits) notes.Add(card.Gb > 0 && card.Gb < 10
+                ? string.Format("Ray tracing off: {0:0} GB of card memory is not enough for it (it can still be turned on by hand).", card.Gb)
+                : "Ray tracing off: no RTX card found (it can still be turned on by hand).");
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
             return picks;
+        }
+
+        // What the recommendations depend on: card (name, memory), monitor, RAM, processor threads. When it
+        // changes (a new card, more RAM), the launcher applies the recommendations again by itself.
+        public static string Signature(Card card)
+        {
+            int width, height, hz;
+            Monitor(out width, out height, out hz);
+            return string.Format("{0}|{1:0.#}|{2}x{3}|{4:0}|{5}", card.Name, card.Gb, width, height, Math.Ceiling(MemoryCheck.RamGb()), Environment.ProcessorCount);
+        }
+
+        // Sets the recommended settings without asking (the first start, or new hardware); a one-line summary
+        // of what was set for the status line, or null when nothing changed.
+        public static string Apply(Store store, Card card)
+        {
+            string found;
+            List<string> notes = new List<string>();
+            List<KeyValuePair<string, string>> picks = For(store, card, out found, notes);
+            Opt[] options = Settings.Options(card);
+            List<string> parts = new List<string>();
+            int changes = 0;
+            foreach (KeyValuePair<string, string> pick in picks)
+            {
+                Opt o = Array.Find(options, delegate(Opt x) { return x.Key == pick.Key; });
+                if (o == null) continue;
+                int to = Array.IndexOf(o.Values, pick.Value);
+                if (to < 0) continue;
+                if (store.Get(o.Key, o.Otherwise) != pick.Value) changes++;
+                store.Set(pick.Key, pick.Value);
+                if (pick.Key == "resolution" || pick.Key == "dlss" || pick.Key == "raytracing") parts.Add(o.Label + ": " + o.Names[to]);
+            }
+            store.Save();
+            if (changes == 0) return null;
+            return (card.Gb > 0 ? string.Format("{0} ({1:0} GB)", card.Name, card.Gb) : "this PC") + ": " + string.Join(", ", parts.ToArray());
         }
 
         // Shows what was found and what would change, and sets it if the user agrees. Whether anything was set.
@@ -1667,9 +1743,6 @@ namespace Dilih
             // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
             boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
-            // The ray-tracing elements choose only with native DXR.
-            bool native = Settings.RayTracing(store) == "native";
-            foreach (string k in new string[] { "rt_gi", "rt_reflections", "rt_shadows", "rt_irradiance" }) boxes[k].Enabled = native;
             filling = false;
         }
 
@@ -1771,7 +1844,7 @@ namespace Dilih
 
     // The settings while playing (F1).
     // The keyboard and mouse controls: %LOCALAPPDATA%\dilih\controls.txt. The game reads it
-    // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
+    // (DILIH_CONTROLS_FILE) when it starts and again within half a second of every change.
     // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
     // "sensitivity <x>", "invert_y 0|1", "deadzone <x>". A gamepad works beside them.
     class ControlSet
@@ -2108,7 +2181,7 @@ namespace Dilih
         IntPtr window = IntPtr.Zero;
         bool quitting;
 
-        string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "victory-diag.exe" : "victory.exe"); } }
+        string DILIH { get { return Path.Combine(here, Settings.Diag(store) ? "dilih-diag.exe" : "dilih.exe"); } }
 
         readonly bool playAtOnce;
         readonly bool prepareOnly;
@@ -2168,7 +2241,7 @@ namespace Dilih
             extraBox.Font = Theme.Mono;
             extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
+            extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (DILIH_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
             rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
@@ -2265,9 +2338,9 @@ namespace Dilih
 
         void FirstStart()
         {
-            if (!File.Exists(Victory))
+            if (!File.Exists(DILIH))
             {
-                status.Text = "victory.exe is not beside this launcher. Keep the files of the release together.";
+                status.Text = "dilih.exe is not beside this launcher. Keep the files of the release together.";
                 return;
             }
             string exe = store.Get("game_exe", "");
@@ -2282,13 +2355,29 @@ namespace Dilih
                 store.Set("shortcut_made", "1");
                 store.Save();
             }
-            // Once, at the first start that has a game folder: this PC is looked at and settings are proposed
-            // (not when a shortcut starts the game at once).
-            if (!playAtOnce && store.Get("recommended_asked", "0") != "1" && File.Exists(store.Get("game_exe", "")))
+            // At the first start that has a game folder, and again whenever the hardware changed (a new card,
+            // more RAM, another monitor): the settings for this PC are set by themselves, no question asked
+            // (owner, 2026-12-02: "auto apply based on specs"). Settings changed by hand stay until the hardware
+            // changes; "Recommended settings" shows the reasons and applies them again.
+            string signature = Recommended.Signature(card);
+            // (An install from before the signature: its settings are the user's; the signature is only noted.)
+            if (store.Get("recommended_asked", "0") == "1" && store.Get("hw_signature", "") == "")
             {
-                store.Set("recommended_asked", "1");
+                store.Set("hw_signature", signature);
                 store.Save();
-                if (Recommended.Ask(this, store, card, true)) { panel.Fill(); status.Text = "The recommended settings are set."; }
+            }
+            if (!playAtOnce && File.Exists(store.Get("game_exe", ""))
+                && (store.Get("recommended_asked", "0") != "1" || store.Get("hw_signature", "") != signature))
+            {
+                bool hardwareChanged = store.Get("recommended_asked", "0") == "1";
+                store.Set("recommended_asked", "1");
+                store.Set("hw_signature", signature);
+                string summary = Recommended.Apply(store, card);
+                if (summary != null)
+                {
+                    panel.Fill();
+                    status.Text = (hardwareChanged ? "New hardware: settings set for " : "Settings set for ") + summary + ".";
+                }
             }
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
         }
@@ -2340,7 +2429,7 @@ namespace Dilih
 
         void FindStreamline()
         {
-            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
+            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("DILIH_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
             {
                 if (string.IsNullOrEmpty(guess) || !Directory.Exists(guess)) continue;
                 string found = InterposerFolder(guess, 3);
@@ -2408,7 +2497,7 @@ namespace Dilih
             if (game != null || loading != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
-            if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
+            if (!File.Exists(DILIH)) { status.Text = "dilih.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
@@ -2416,11 +2505,11 @@ namespace Dilih
             bool fetchD3d12 = D3d12Check.Missing(here);
             if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "DILIH", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {
-                status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
+                status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside dilih.exe.";
                 return;
             }
             Dictionary<string, string> env = Settings.Environment_(store, card);
-            env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
+            env["DILIH_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
             loading = new LoadingForm();
@@ -2460,8 +2549,8 @@ namespace Dilih
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
-                if (!card.Amd) toolEnv["VICTORY_HOST_WAVE"] = "32";
-                FileInfo layer = new FileInfo(Victory);
+                if (!card.Amd) toolEnv["DILIH_HOST_WAVE"] = "32";
+                FileInfo layer = new FileInfo(DILIH);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
@@ -2538,7 +2627,7 @@ namespace Dilih
             // Switches left over in this session do not reach the run.
             List<string> old = new List<string>();
             foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
-                if (e.Key.ToString().StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
+                if (e.Key.ToString().StartsWith("DILIH_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
             foreach (string k in old) i.EnvironmentVariables.Remove(k);
             foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
             return i;
@@ -2551,7 +2640,7 @@ namespace Dilih
             using (Process p = new Process())
             {
                 w.AutoFlush = true;
-                p.StartInfo = Info(Victory, arguments, here, env);
+                p.StartInfo = Info(DILIH, arguments, here, env);
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
@@ -2560,7 +2649,7 @@ namespace Dilih
                 };
                 p.OutputDataReceived += on;
                 p.ErrorDataReceived += on;
-                lock (gate) { w.WriteLine("> victory.exe " + arguments); }
+                lock (gate) { w.WriteLine("> dilih.exe " + arguments); }
                 p.Start();
                 tool = p;
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
@@ -2570,7 +2659,7 @@ namespace Dilih
             }
         }
 
-        // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
+        // Ends a tool or the game. The processes `dilih warm` starts end by themselves at their
         // next line once the one that started them is gone.
         static void EndProcess(Process p)
         {
@@ -2600,16 +2689,16 @@ namespace Dilih
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
+                foreach (KeyValuePair<string, string> p in env) if (p.Key != "DILIH_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
-                p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
+                p2.StartInfo = Info(DILIH, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
-                    if (e.Data.StartsWith("victory-key ", StringComparison.Ordinal))
+                    if (e.Data.StartsWith("dilih-key ", StringComparison.Ordinal))
                     {
                         string key = e.Data.Substring(12).Trim();
                         Ui(delegate { GameKey(key); });
@@ -2690,7 +2779,7 @@ namespace Dilih
             }
         }
 
-        // A key the game's window was given (its line "victory-key F1" on standard output).
+        // A key the game's window was given (its line "dilih-key F1" on standard output).
         void GameKey(string key)
         {
             if (game == null) return;

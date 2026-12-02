@@ -13,15 +13,15 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-victory-core = { path = "crates/victory-core" }
-victory-pe = { path = "crates/victory-pe" }
-victory-loader = { path = "crates/victory-loader" }
-victory-hle = { path = "crates/victory-hle" }
-victory-gpu = { path = "crates/victory-gpu" }
-victory-shader = { path = "crates/victory-shader" }
-victory-formats = { path = "crates/victory-formats" }
-victory-pipeline = { path = "crates/victory-pipeline" }
-victory-game = { path = "crates/victory-game" }
+dilih-core = { path = "crates/dilih-core" }
+dilih-pe = { path = "crates/dilih-pe" }
+dilih-loader = { path = "crates/dilih-loader" }
+dilih-hle = { path = "crates/dilih-hle" }
+dilih-gpu = { path = "crates/dilih-gpu" }
+dilih-shader = { path = "crates/dilih-shader" }
+dilih-formats = { path = "crates/dilih-formats" }
+dilih-pipeline = { path = "crates/dilih-pipeline" }
+dilih-game = { path = "crates/dilih-game" }
 
 # External crates
 anyhow = "1.0.104"
@@ -60,8 +60,6 @@ collapsible_match = "allow"
 manual_clamp = "allow"
 implicit_saturating_sub = "allow"
 min_max = "allow"
-# Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
-# this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
 
 [profile.dev.package."*"]
@@ -73,7 +71,7 @@ opt-level = 2
 debug = "line-tables-only"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p victory --features diagnostics`),
+# feature (`cargo build --profile diag -p dilih --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"

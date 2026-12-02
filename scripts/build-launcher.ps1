@@ -1,12 +1,12 @@
-# Builds the launcher (launcher\Launcher.cs) into target\release\DILIH-Launcher.exe, beside victory.exe, with the
-# C# compiler of the .NET Framework that Windows 10 and 11 have; nothing to install. (Ported from
-# readmet3xt-lab/foxhound's scripts\build-launcher.ps1, GPL-3.0.)
+# Builds the launcher (launcher\Launcher.cs) into target\release\DILIH-Launcher.exe, beside
+# dilih.exe, with the C# compiler of the.NET Framework that Windows 10 and 11 have; nothing to
+# install.
 #   .\scripts\build-launcher.ps1
-#   .\scripts\build-launcher.ps1 -Package     also builds victory.exe (release, without this PC's paths in it) and puts
-#                                             it, the launcher, scripts\scarlet-fps.ps1 (the launcher's base switches),
+#   .\scripts\build-launcher.ps1 -Package     also builds dilih.exe (release, without this PC's paths in it) and puts
+#                                             it, the launcher, scripts\dilih.ps1 (the launcher's base switches),
 #                                             a README.txt and the licence into target\dilih-windows-x64 and its .zip
-# The launcher finds victory.exe beside itself and scripts\scarlet-fps.ps1 beside it or up to two folders up, so
-# target\release\DILIH-Launcher.exe works in place after `cargo build --release -p victory`.
+# The launcher finds dilih.exe beside itself and scripts\dilih.ps1 beside it or up to two folders up, so
+# target\release\DILIH-Launcher.exe works in place after `cargo build --release -p dilih`.
 param([switch]$Package)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -25,15 +25,15 @@ if ($Package) {
     Push-Location $repo
     # (cargo writes its progress to the error stream: that must not end this script)
     $ErrorActionPreference = 'Continue'
-    try { & cargo build --release --locked -p victory --target-dir (Join-Path $repo 'target\package'); $built = $LASTEXITCODE }
+    try { & cargo build --release --locked -p dilih --target-dir (Join-Path $repo 'target\package'); $built = $LASTEXITCODE }
     finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'the layer did not build' }
-    $victory = Join-Path $repo 'target\package\release\victory.exe'
+    $dilih = Join-Path $repo 'target\package\release\dilih.exe'
     $dir = Join-Path $repo 'target\dilih-windows-x64'
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force (Join-Path $dir 'scripts') | Out-Null
-    Copy-Item $exe, $victory $dir
-    Copy-Item (Join-Path $repo 'scripts\scarlet-fps.ps1') (Join-Path $dir 'scripts')
+    Copy-Item $exe, $dilih $dir
+    Copy-Item (Join-Path $repo 'scripts\dilih.ps1') (Join-Path $dir 'scripts')
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
     Copy-Item (Join-Path $repo 'LICENSE') $dir
     $zip = "$dir.zip"

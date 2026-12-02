@@ -1,0 +1,55 @@
+# Credits
+
+DILIH is free software under the GNU General Public License, version 3 or later (see `LICENSE`).
+It is built on the VIctory emulator and contains code and ideas from the projects below, whose
+authors keep their copyright. Their code is used under the licences listed; the GPL requires
+this list and the licence to stay with every copy of DILIH and its source.
+
+| Project | Licence | Where DILIH uses it (files that carried the notice) |
+|---|---|---|
+| readmet3xt-lab/foxhound: launcher, DLSS/frame generation, meters and ports | GPL-3.0 | `README.md`, `apps/dilih/src/run.rs`, `crates/dilih-gpu/src/chunks.rs`, `crates/dilih-gpu/src/copystep.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/draw.rs` and 37 more |
+| Darner (tyr0nsur/Darner mirror): hardware ray tracing (RT v2) | GPL-3.0 | `crates/dilih-gpu/src/cardledger.rs`, `crates/dilih-gpu/src/descriptor.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/dxr_frame.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/hwrt.rs` and 14 more |
+| fxceless/victory-fork and victory-gta6: the VIctory fork DILIH is based on | GPL-3.0-or-later | `README.md`, `crates/dilih-gpu/src/cores.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/pipeline.rs` and 13 more |
+| cool_fox: wave-wide defaults, view kinds | GPL-3.0 | `crates/dilih-gpu/src/chunks.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/host/send.rs`, `crates/dilih-gpu/src/list.rs`, `crates/dilih-gpu/src/pipeline/library.rs` and 10 more |
+| Prometheus: native DXR ray-query injection | GPL-3.0-or-later | `apps/dilih/src/run.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/dxr_decode.rs`, `crates/dilih-gpu/src/dxr_load.rs`, `crates/dilih-gpu/src/lib.rs`, `crates/dilih-gpu/src/memory.rs` and 9 more |
+| UranusT | GPL-3.0 | `crates/dilih-gpu/src/copystep.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/frame.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/host/card_steps.rs`, `crates/dilih-gpu/src/pool.rs` and 8 more |
+| DexNom/VIctory: native 1440p, ray dispatch thread counts, cube gradients | GPL-3.0-or-later | `apps/dilih/src/native_1440p.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/external.rs`, `crates/dilih-gpu/src/streamline.rs`, `crates/dilih-gpu/src/streamline/plan.rs` and 7 more |
+| Kryogenik and Whiplash forks: stutter fixes | GPL-3.0 | `apps/dilih/src/run.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/dxr_decode.rs`, `crates/dilih-gpu/src/indirect.rs`, `crates/dilih-gpu/src/pipeline/library.rs` and 7 more |
+| Belobug/VIctory-Belobug-AMD (beloooo): builder fences, ambient stand-in idea, pipeline workers | GPL-3.0 | `crates/dilih-gpu/src/ambient.rs`, `crates/dilih-gpu/src/descriptor.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/heap_marks.rs`, `crates/dilih-gpu/src/pipeline/host.rs`, `crates/dilih-gpu/src/pipeline/make.rs` and 5 more |
+| Neptune: profiling findings (barrier narrowing, heap sync) | GPL-3.0 | `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/host/card_steps.rs`, `crates/dilih-gpu/src/lib.rs`, `crates/dilih-gpu/src/shadow.rs`, `crates/dilih-gpu/src/tiled.rs` and 4 more |
+| trustno1-coder/VIctory-NVIDIA: lighting and reflections stand-ins, BC7 fix, open-water fix | GPL-3.0 | `README.md`, `crates/dilih-formats/src/bcpack.rs`, `crates/dilih-gpu/src/ambient.rs`, `crates/dilih-gpu/src/cores.rs`, `crates/dilih-gpu/src/descriptor/host.rs`, `crates/dilih-gpu/src/draw.rs` and 3 more |
+| Leslie-d-a/VIctory-NVIDIA-HWRT: hardware ray tracing | GPL-3.0 | `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/hwrt.rs`, `crates/dilih-hle/src/modules/xboxbvh.rs`, `crates/dilih-shader/src/emit/lift.rs`, `crates/dilih-shader/src/emit/lower.rs`, `crates/dilih-shader/src/emit/mod.rs` and 1 more |
+| dakisback2/VIctory-Nvidia-Linux: hardware ray tracing (original) | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs`, `crates/dilih-hle/src/modules/xboxbvh.rs`, `crates/dilih-shader/src/emit/lift.rs`, `crates/dilih-shader/src/emit/lower.rs`, `crates/dilih-shader/src/emit/mod.rs`, `crates/dilih-shader/src/emit/shader.rs` |
+| Marvisak/VIctory: the original VIctory emulator | GPL-3.0-or-later | `README.md`, `apps/dilih/src/run.rs`, `crates/dilih-loader/src/lib.rs`, `docs/README-fxceless.md`, `docs/findings.md` |
+| HotScarlett: reflection miss rule, ambient tweaks | GPL-3.0-or-later | `crates/dilih-gpu/src/ambient.rs`, `crates/dilih-gpu/src/draw.rs`, `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/texture.rs` |
+| XCL (ivall/xcl): the console-only instruction decoder and its emulation, used unchanged (GPL-2.0-only code); the texture tiler's test digests and pipe/packer findings; the design of the tile image (its code in `tiled.rs` was replaced by DILIH's own) | GPL-2.0-only | `crates/dilih-loader/src/console_insn_decode.rs`, `crates/dilih-loader/src/console_insn.rs` (`emulate_console_only`), `crates/dilih-formats/src/texture.rs`, `crates/dilih-gpu/src/tiled.rs` (design only) |
+| soldsawn: pixel ordered-section fix | GPL-3.0 | `crates/dilih-hle/src/modules/dstorage.rs`, `crates/dilih-shader/src/emit/container.rs`, `crates/dilih-shader/src/emit/lower.rs`, `crates/dilih-shader/src/emit/mod.rs` |
+| ToLIManl/VIctory-Hydra | GPL-3.0 | `crates/dilih-loader/src/engine.rs`, `crates/dilih-loader/src/lib.rs`, `crates/dilih-loader/src/site_patch.rs` |
+| vesper | GPL-3.0 | `crates/dilih-gpu/src/frame.rs`, `crates/dilih-gpu/src/host/send.rs`, `crates/dilih-hle/src/modules/gameinput.rs` |
+| Biskwit/VIctory-reloaded | GPL-3.0 | `crates/dilih-gpu/src/host.rs`, `crates/dilih-gpu/src/host/card_steps.rs` |
+| Yaekai/victory-scarlett-3070: NVIDIA-tuned renderer base | GPL-3.0 | `README.md`, `crates/dilih-gpu/src/ambient.rs` |
+| avatarmanz/VIctory-7900XTX | GPL-3.0 | `crates/dilih-gpu/src/watch.rs`, `crates/dilih-shader/src/emit/lower.rs` |
+| myokex/victory-amd | GPL-3.0 | `crates/dilih-shader/src/emit/lower.rs`, `docs/README-fxceless.md` |
+| rorodev6/victory-nvidia-megafork | GPL-3.0 | `crates/dilih-loader/src/lib.rs`, `crates/dilih-loader/src/watchdog.rs` |
+| Dolberthi | GPL-3.0 | `crates/dilih-core/src/logging.rs` |
+| El1xr | GPL-3.0 | `crates/dilih-gpu/src/ambient.rs` |
+| FQY55kai/ZJOU-VICTORY | GPL-3.0 | `docs/findings.md` |
+| KyleS98/VIctory-Neo | GPL-3.0 | `crates/dilih-gpu/src/ambient.rs` |
+| LloydNicholson/VIctory-Linux | GPL-3.0 | `crates/dilih-gpu/src/indirect.rs` |
+| Op-lite/victory-scarlett: scarlett renderer | GPL-3.0 | `README.md` |
+| PalmVIDev | GPL-3.0 | `crates/dilih-gpu/src/shadow.rs` |
+| ProjectLeonida/mandy | see project | `crates/dilih-gpu/src/ambient.rs` |
+| Trexies | GPL-3.0 | `crates/dilih-formats/src/texture.rs` |
+| TuxBox | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs` |
+| ZigZagBoi1/ScarlettPort | see project | `crates/dilih-loader/src/watchdog.rs` |
+| akimfomin/VIctory-NVIDIA-Lab: scratch/instance lease pool idea | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs` |
+| allforks | GPL-3.0 | `crates/dilih-gpu/src/device.rs` |
+| lucaseddd/victory-rea | GPL-3.0 | `crates/dilih-loader/src/engine.rs` |
+| mrvdkpro/VIctory-NativeRT: safe structure inputs (index clamp, vertex sanitising) | GPL-3.0 | `crates/dilih-gpu/src/hwrt.rs` |
+| triippywhale | GPL-3.0 | `crates/dilih-gpu/src/list.rs` |
+| vitutu1/victory-perf | GPL-3.0 | `crates/dilih-loader/src/watchdog.rs` |
+| FFmpeg: the XMA (WMA Pro) frame decoder follows `wmaprodec.c`; its tables are converted from `wmaprodata.h` | LGPL-2.1-or-later | `crates/dilih-formats/src/xma.rs`, `crates/dilih-formats/src/xma/tables.rs` |
+| Mesa (AMD's address library, addrlib): the GFX10 texture tiling algorithm | MIT | `crates/dilih-formats/src/texture.rs` |
+
+Earlier versions of these files carried the notices in place; this file collects them. The full
+history of each change, with its source, is in the git log.

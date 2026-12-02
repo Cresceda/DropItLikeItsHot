@@ -1,0 +1,423 @@
+param(
+    [Parameter(Mandatory)][string]$Game,
+    [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
+    [ValidateRange(0, 3)][int]$MipDrop = 1,
+    [int]$CardBuffersMB = 1024,
+    [int]$CardWindowsMB = 512,
+    [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
+    [switch]$NoThin,
+    # The stutter set, on by default: idle sweep wrap, out-of-memory texture retry, async
+    # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,
+    # a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
+    [switch]$NoWhip,
+    [switch]$NoWcBar,
+    [switch]$NoTiled,
+    [switch]$Tiled,
+    [switch]$NoHooks,
+    [switch]$Hooks,
+    [switch]$ProbeRays,
+    [switch]$RayTracing,
+    # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
+    [switch]$ComputeFirst,
+    # (#86) Colour draws over a depth pass (G-buffer after its prepass) waited for, not dropped to black.
+    [switch]$ColourFirst,
+    # (#86) A texture slot whose memory stays unmapped leaves the per-pass queue until it is mapped.
+    [switch]$ParkUnmapped,
+    # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
+    [switch]$NarrowWrites,
+    # (#127) Ray tracing (DXR) on the host: logs the tier, mirrors the title's structures and checks them with a
+    # few test rays (a ten-second `dxr:` line). Costs some card time; the picture does not change yet.
+    [switch]$Dxr,
+    # (#127) With -Dxr: trace program hashes (from the `dxr: trace program` lines, comma-separated) whose
+    # dispatches the ten-second `dxr:` line counts (DILIH_DXR_REPLACE). Not swapped yet.
+    [string]$DxrReplace = '',
+    # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
+    [switch]$BackAll,
+    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place (the default now).
+    [switch]$NoPort,
+    # The title's 32-bit graphics heap in place in the PC's memory (renderer port #1), as before.
+    [switch]$Port,
+    # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
+    [switch]$UavRetry,
+    # (#135) Frame-time diagnostics into the log: the per-frame log (DILIH_FRAME_LOG) and the per-second lines
+    # of the submit thread, THIN translation, draw (heap pass) and dstorage; (#163) the memory line every 5 s, the memory map
+    # every 30 s with our buffers named in it (DILIH_HOLDERS).
+    [switch]$Diag,
+    # (#137) Guard settings this launcher turns off: skip kernel checks on known guarded views; join protection
+    # changes over clean gaps of up to N pages (0: off).
+    [switch]$ViewKnown,
+    [ValidateRange(0, 4096)][int]$ArmSpan = 0,
+    # (#138) Seconds an idle host list and its allocator are kept before they go (0: kept for good).
+    [ValidateRange(0, 3600)][int]$ListIdle = 0,
+    # (#140) Threads translating list calls (DILIH_THIN); 0 keeps this launcher's 4.
+    [ValidateRange(0, 16)][int]$ThinThreads = 0,
+    # (#136) Presents that may still be waiting to be sent when a present returns (DILIH_SUBMIT_FRAMES;
+    # 0: keep the default 1). 2: one more frame of latency, the title runs on while the frame before is sent.
+    [ValidateRange(0, 4)][int]$SubmitFrames = 0,
+    # (#139) Write-watch title memory reserved at an address the title chose (DILIH_WATCH_TITLE_AT), so its
+    # copies refresh only the written pages instead of whole each frame.
+    [switch]$WatchTitleAt,
+    # (#167, #168, #164) Low-risk RAM settings together: smaller spare send buffers, snapshot pool and list
+    # scratch, pool pages discarded from 8 GB free RAM on, no windows on the card (unless -CardWindowsMB is
+    # given) and texture blocks packed. Not -ListIdle (#138).
+    [switch]$LowRam,
+    # Shaders are translated before the start whenever this build, the game folder or the switches changed since
+    # the last translation (a stamp in %LOCALAPPDATA%\dilih), and the pipelines earlier runs asked for are
+    # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
+    [switch]$Prewarm,
+    [switch]$NoPrewarm,
+    # Seconds after the start during which A is pressed by itself (0: off).
+    [int]$AutoA = 0,
+    # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
+    # and exit without starting anything: the test harness starts runs the same way as this script.
+    [switch]$PrintEnv
+)
+$ErrorActionPreference = 'Stop'
+
+# Card copies and windows sized by the card's memory unless given: the 1024 / 512 MB above are for 8 GB cards.
+# With 12 GB or more, 4096 / 4096: RTX 5080 16 GB, Series X (4K output), prison cell, port off: 1024 / 512 MB
+# 14-16 fps (the card waiting on title memory read over the bus), 4096 / 4096 MB 34-37 fps (27-29 ms a frame).
+$cardMB = 0
+try {
+    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            $bytes = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+            if ($bytes -and [int64]($bytes / 1MB) -gt $cardMB) { $cardMB = [int64]($bytes / 1MB) }
+        }
+} catch { $cardMB = 0 }
+if ($cardMB -ge 12000) {
+    if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
+}
+# Cards under 12 GB: windows of title memory off the card leave ~1 GB to textures (distant buildings
+# no longer black, +3-4 fps in the city there).
+elseif ($cardMB -gt 0 -and -not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 0 }
+$root = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path -LiteralPath $Game)) {
+    throw "Game not found: $Game"
+}
+if (-not $PrintEnv) {
+    # (#140) The newest of the fast and release builds, so a stale fast build never runs in place of fresh code.
+    $builds = 'target\fast\dilih.exe', 'target\release\dilih.exe', 'dilih.exe' | ForEach-Object { Join-Path $root $_ }
+    $exe = $builds | Where-Object { Test-Path -LiteralPath $_ } | Get-Item |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $exe) {
+        throw "dilih.exe not found in target\fast, target\release or next to the script"
+    }
+    if (Get-Process dilih -ErrorAction SilentlyContinue) {
+        Write-Host "dilih.exe is already running." -ForegroundColor Yellow
+        exit 1
+    }
+}
+
+# Clear inherited DILIH_* except path overrides (keeps default save & cache)
+$keep = 'DILIH_CONFIG', 'DILIH_GAME_DIR', 'DILIH_CACHE_DIR', 'DILIH_DATA_DIR'
+Get-ChildItem Env:DILIH_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keep } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+
+$gameDir = Split-Path -Parent (Resolve-Path -LiteralPath $Game)
+$set = [ordered]@{
+    DILIH_GAME_DIR             = $gameDir
+    DILIH_PIPELINE_BOOK        = '1'
+    DILIH_LOG                  = 'error'
+    DILIH_FRAME_INTERVAL_MS    = '16.667'
+
+    # RTX 3070 8GB VRAM budget + Scarlett page pool (-1.2 GB texture VRAM)
+    DILIH_DYNAMIC_SLOTS        = '524288'
+    DILIH_MAX_PRELUDES         = '32'
+    DILIH_CARD_BUFFERS_MB      = "$CardBuffersMB"
+    DILIH_CARD_WINDOWS_MB      = "$CardWindowsMB"
+    DILIH_TEXTURE_MIP_DROP     = "$MipDrop"
+    DILIH_TEXTURE_ROOM_PERCENT = '94'
+    DILIH_PAGE_POOL            = '1'
+    DILIH_STAGING_PACK         = '1'
+    DILIH_LEVELS_ON_DEMAND     = '0'
+
+    # Scarlett CPU submit & upload wins (+ 3050 Nsight A/B tweaks)
+    DILIH_WAIT_RESIDENT        = '0'
+    DILIH_JOIN_COPIES          = '1'
+    DILIH_REFRESH_ONCE         = '0'   # merged build: 1 stretched meshes and corrupted posters
+    DILIH_CARD_REHASH_RUNS     = '1'
+    DILIH_BACK_OWN_VIEW        = '1'
+    DILIH_WIDE_MERGE           = '1'
+    DILIH_MIRROR_FAST          = '1'
+    DILIH_PIPELINE_WAIT_MS     = '20'
+    DILIH_NO_WATCHDOG          = '1'   # LOCAL: the title's own watchdog does not end a long frame
+    DILIH_ASYNC_SUBMIT         = '1'
+    DILIH_QUEUE2               = '1'
+    DILIH_INDIRECT_WINDOW      = '1'
+    DILIH_TEXTURE_NO_WAIT      = '1'
+    DILIH_COPY_PLAIN           = '1'
+    DILIH_WIDE_TEXTURES        = '1'
+    DILIH_INDIRECT_GATHER      = '1'
+    DILIH_LATE_WAIT_LISTS      = '256'
+    DILIH_CARD_FILLS_BATCH     = '0'
+    DILIH_GATHER_DISPATCH      = '0'
+    DILIH_RELAY                = '2'
+    DILIH_WIDE_BACK            = '1'
+    DILIH_RELAY_COPY           = '1'
+    DILIH_CARD_STEPS           = '2'
+    DILIH_INDIRECT_BATCH       = '2'
+    DILIH_MAP_THREADS          = '1'
+    DILIH_CARD_AWAKE           = '0'   # 1 stalled RTX 4080 GPU by +5-8 ms/frame
+    DILIH_SHOW_AFTER           = '1'
+    DILIH_JOIN_PARTS           = '8'
+    DILIH_UPLOAD_AHEAD         = '1'
+    # 64 KiB, as before: 4 (tried with the graphics heap in place) let shading read stale small buffers - black
+    # shade outdoors and a black patch on the cell wall in 3 of 7 runs - and with renderer port #1 off it is not
+    # needed for speed (64 KiB, port off: 36.6-37.6 fps, no patch in 5 of 5 runs).
+    DILIH_CARD_BUFFERS_MIN_KB  = '64'
+    # (DILIH_CARD_BIG_ROOM is set on cards under 12 GB only, below. DILIH_SEND_WARM_MB stays off: with both on
+    # an RTX 5080 ran the open world at 23.0-25.7 fps against 26.1-28.0 with both off, runs W1 and W2.)
+    # Windows of title memory cut on a 1 MiB grid instead of 4 MiB, longer tails taking over shorter ones, and
+    # windows wholly inside a live one let go: RTX 5080, Series X native 1440p, cell: windows 3,548 -> 2,906 MB,
+    # card memory in use 12,050 -> 11,427 MB, 35.3-36.7 fps (32.1-35.9 with 4 MiB).
+    DILIH_WINDOW_KB            = '1024'
+    DILIH_WINDOW_TAILS         = '1'
+    DILIH_WINDOW_COVERED       = '1'
+    # Variable rate shading off by default (owner's call, 2026-11-30: it made no fps difference in the open world,
+    # 16-20 fps either way, and softens the picture). VRS=auto in Further switches turns it on by need: full rate
+    # while the CPU is the limit, coarser on the HDR lighting and forward passes only while the card is.
+    DILIH_VRS                  = '0'
+    DILIH_POOL_DISCARD         = '1'
+    DILIH_FILL_TITLE           = '1'
+    DILIH_PARTIAL_DELTA        = '1'
+    DILIH_BAKE_DELTA           = '1'
+    DILIH_MAP_LOCK_FINE        = '1'
+    DILIH_POOL_CAP             = '1'
+    DILIH_TABLE_MEMO           = '1'
+    DILIH_LIST_ALIAS_EXACT     = '1'
+    DILIH_LIST_HOLD            = '1'
+    DILIH_EARLY_TEXTURES_MS    = '4'    # default 12 ms: avoids 40 ms driving hitches without starving world textures
+    DILIH_BAKE_TEXTURES_MS     = '10000'
+    DILIH_HEAP_PASS_MAX        = '4096'  # high enough so buildings/character skinning never go stale, still caps huge spikes
+    DILIH_HEAP_CHANGED_MAX     = '8192'  # prevents stretched meshes / missing walls while avoiding 20 ms spikes
+    DILIH_LEAVE_OUT            = '02384a60fda6f2d0,5dc3b25986622949,6f225b641c5b0708'   # + the two water light programs (dark water tiles on NVIDIA)
+    DILIH_WC_NO_BACK           = '1'
+    DILIH_WC_NO_BACK_MIN_KB    = '1024'  # keep <1024 KiB skinning/visibility buffers copying back so NPCs/walls don't glitch
+    DILIH_SYNC_IN_PLACE        = '1'
+    DILIH_SPANS_QUICK          = '1'
+    DILIH_SYNC_FINE            = '1'
+    DILIH_HEAP_SYNC_FIRST      = '1'
+    DILIH_HEAP_SYNC_AT_SUBMIT  = '1'
+    DILIH_HEAP_HOOKS           = '1'    # the title's view-heap stores report their slots: house H1 vs K1 13.4/13.3 fps, guard faults 1500/1738, freezes >200 ms 7/17
+    DILIH_SOFT_VIEWS           = 'copies'
+    DILIH_SAMPLERS_MADE        = '1'   # 0 loads them from the saved library (faster starts) but colour grading comes out posterized: dark, banded light
+    DILIH_TABLE_NAMED_ONLY     = '1'
+    DILIH_QUEUE_MARKS          = '1'
+    # Renderer port #1 off: the title's 32-bit graphics heap (its ring of constants, 174 MB) gets a copy in the
+    # card's memory instead of being read in place from the PC's memory over the bus. RTX 5080, Series S, prison
+    # cell: in place, runs came out at 22-24 or 10.5-12 fps by chance (every pass 2-4x slower in the slow ones);
+    # a copy, 3 of 3 runs at 31.9-34.1 fps (29-31 ms a frame), characters posed. -Port puts it back in place.
+    DILIH_PORT_CONSTANTS       = '0'
+    DILIH_EARLY_DEPTH          = '1'
+
+    # Merged build (scarlett 80 ms changes on this fork) + 7800X3D / RTX 4080 open-world tuning
+    DILIH_COPY_BESIDE          = '1'
+    DILIH_STORE_BESIDE         = '1'
+    DILIH_GPU_BACK_MAX_KB      = '1024'  # restore 1024 KiB so 512-1024 KiB character/building buffers don't stretch or disappear
+    DILIH_THIN                 = '1'    # offload 45k-60k list calls/frame to 6 worker threads (8 starved submit thread by +6 ms)
+    DILIH_THIN_THREADS         = '4'
+    DILIH_WINDOWS_BAR_MB       = '1024' # Resizable BAR GPU upload heap for windows (proven sweet spot on RTX 40-series)
+    DILIH_WC_BAR               = '0'    # map write-combined buffers directly in RTX 4080 Resizable BAR (no CPU twin, no hashes/compares!)
+    DILIH_VIEW_KNOWN           = '0'    # skip redundant kernel checks on known guarded view memory
+    DILIH_ARM_SPAN             = '0'    # coalesce VirtualProtect TLB shootdowns across small clean gaps
+    DILIH_CAS                  = $Cas.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
+if ($NoWcBar) {
+    $set.Remove('DILIH_WC_BAR')
+}
+if ($Tiled -and -not $NoTiled) {
+    $set.DILIH_TILED = '1'
+    $set.DILIH_TILED_MB = '4096'
+    $set.DILIH_TILED_MIN_KB = '1024'
+}
+if ($ComputeFirst) {
+    $set.DILIH_COMPUTE_FIRST = '1'
+}
+if ($ColourFirst) {
+    $set.DILIH_COLOUR_FIRST = '1'
+}
+if ($ParkUnmapped) {
+    $set.DILIH_PARK_UNMAPPED = '1'
+}
+if ($NarrowWrites) {
+    $set.DILIH_NARROW_WRITES = '1'
+}
+# Windows of title memory in the card's memory the CPU maps (Resizable BAR) have no CPU's side in the PC's
+# memory: with 12 GB or more of card memory, up to 4096 MB of them (1024 for smaller cards). RTX 5080, Series X,
+# native 1440p: 36.6-37.9 fps as before, 2.3 GB more RAM free while playing (5.8 against 3.4 GB), peak commit
+# 27.2 against 29.6 GB.
+if ($cardMB -ge 12000) { $set.DILIH_WINDOWS_BAR_MB = '4096' }
+# The reserve for render targets not made yet is 3,072 MB unless given, and is never given back on
+# Series S: on cards under 12 GB 768 MB, the rest to textures.
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_ROOM_FOR_TARGETS_MB = '768' }
+# With 64 KiB copies allowed, small copies can fill the copies' cap (512 MB on cards of 12 GB or
+# less) before the upscaler's 24 MB network is made, which then runs from PC memory. 256 MB past the
+# cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
+if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_BIG_ROOM = '256' }
+if ($Dxr) {
+    $set.DILIH_DXR = '1'
+    # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
+    # logged at info by these modules; DILIH_LOG=error left them all out of the report.
+    $dxrLog = 'dilih_gpu::dxr=info,dilih_gpu::dxr_build=info,dilih_gpu::pipeline=info,dilih_gpu::host=info'
+    $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$dxrLog" } else { $dxrLog }
+}
+if ($DxrReplace) {
+    $set.DILIH_DXR_REPLACE = $DxrReplace
+}
+if ($BackAll) {
+    $set.Remove('DILIH_GPU_BACK_MAX_KB')
+    $set.DILIH_WC_NO_BACK = '0'
+}
+if ($Port -and -not $NoPort) {
+    $set.DILIH_PORT_CONSTANTS = '1'
+}
+if ($NoPort) {
+    $set.DILIH_PORT_CONSTANTS = '0'
+}
+if ($UavRetry) {
+    $set.DILIH_ROOT_UAV_RETRY = '1'
+}
+if ($Diag) {
+    $set.DILIH_FRAME_LOG = '1'
+    $set.DILIH_HOLDERS = '1'
+    $set.DILIH_LOG = 'error,dilih_gpu::framelog=info,dilih_gpu::queue::behind=info,dilih_gpu::list::thin=info,dilih_gpu::draw=info,dilih_hle::modules::dstorage=info'
+}
+if ($ViewKnown) {
+    $set.DILIH_VIEW_KNOWN = '1'
+}
+if ($ArmSpan -gt 0) {
+    $set.DILIH_ARM_SPAN = "$ArmSpan"
+}
+if ($ListIdle -gt 0) {
+    $set.DILIH_LIST_POOL_IDLE_S = "$ListIdle"
+}
+if ($ThinThreads -gt 0) {
+    $set.DILIH_THIN_THREADS = "$ThinThreads"
+}
+if ($SubmitFrames -gt 0) {
+    $set.DILIH_SUBMIT_FRAMES = "$SubmitFrames"
+}
+if ($WatchTitleAt) {
+    $set.DILIH_WATCH_TITLE_AT = '1'
+}
+if ($LowRam) {
+    $low = [ordered]@{
+        DILIH_SEND_SPARE_MB         = '128'
+        DILIH_SNAPSHOT_POOL         = '1'
+        DILIH_LIST_SCRATCH_MB       = '32'
+        DILIH_POOL_DISCARD_BELOW_MB = '8192'
+        DILIH_HEAP_PACK             = '1'
+    }
+    foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
+    # (Windows on the card stay when the card's memory sized them: 12 GB or more, see above.)
+    if (-not $PSBoundParameters.ContainsKey('CardWindowsMB') -and $cardMB -lt 12000) { $set.DILIH_CARD_WINDOWS_MB = '0' }
+}
+if (-not $NoWhip) {
+    $set.DILIH_SWEEP_WRAP = '1'
+    $set.DILIH_TEXTURE_RETRY = '1'
+    $set.DILIH_ASYNC_PSO_SAVE = '1'
+    $set.DILIH_TABLED_REREAD = '1'
+    $set.DILIH_SPARES_BY_HEADROOM = '1'
+    $set.DILIH_HELPER_PRIORITY = '0'
+    $set.DILIH_TEXTURE_STAGE_MS = '16'
+    $set.DILIH_STAGING_SPARE_BLOCKS = '8'
+}
+if ($NoThin) {
+    $set.Remove('DILIH_THIN')
+    $set.Remove('DILIH_THIN_THREADS')
+}
+if ($Hooks -and -not $NoHooks) {
+    $set.DILIH_GPU_ONLY = '1'
+    $set.DILIH_KNOWN_WRITES = '1'
+}
+if ($ProbeRays -and -not $RayTracing) {
+    $set.DILIH_PROBE_RAYS = '1'
+    $set.DILIH_PLANE_NOW = '1'
+    $set.DILIH_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
+} elseif (-not $RayTracing) {
+    $set.DILIH_AMBIENT = '0.8'
+    $set.DILIH_AMBIENT_AIR = '0.6'       # trimmed from 1.5 to reduce washed-out haze and deepen blacks
+    $set.DILIH_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors
+    $set.DILIH_AMBIENT_SHADE = '0.5,0.4' # contact-shadow crease contrast
+    $set.DILIH_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
+    $set.DILIH_AMBIENT_SPECULAR = '1'    # reflections stand-in
+}
+if ($RayTracing) { $set.DILIH_BVH_BUILDER = '1' }
+if ($AutoA -gt 0) { $set.DILIH_AUTO_A = "$AutoA" }
+
+if ($PrintEnv) {
+    foreach ($k in $set.Keys) { Write-Output "$k=$($set[$k])" }
+    Write-Output "CONSOLE=$Console"
+    exit 0
+}
+
+foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
+
+if (-not $NoPrewarm) {
+    # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
+    $notOfShaders = 'DILIH_GAME_DIR', 'DILIH_LOG', 'DILIH_FRAME_INTERVAL_MS', 'DILIH_AUTO_A', 'DILIH_DLSS',
+        'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
+        'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
+        'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR'
+    $layer = Get-Item -LiteralPath $exe
+    $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
+    $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
+    $stampDir = Join-Path $env:LOCALAPPDATA 'dilih'
+    $stampFile = Join-Path $stampDir 'prepared-script.txt'
+    $before = if (Test-Path -LiteralPath $stampFile) { Get-Content -LiteralPath $stampFile -Raw } else { '' }
+    if ($Prewarm -or $before.Trim() -ne $stamp) {
+        Write-Host "Translating the title's shaders (this build or its switches changed: a few minutes, once)..." -ForegroundColor Cyan
+        # The last pass's count (the title 1.0.2.1 has 25,758) for the progress bar.
+        $totalFile = Join-Path $stampDir 'shader-total.txt'
+        $total = 25758
+        if (Test-Path -LiteralPath $totalFile) { [int]::TryParse((Get-Content -LiteralPath $totalFile -Raw).Trim(), [ref]$total) | Out-Null }
+        $began = Get-Date
+        $last = 0
+        & $exe shaders $gameDir 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($line -match '^(\d+) shaders in the cache') {
+                $last = [int]$Matches[1]
+                $pct = [Math]::Min(100, [int](100 * $last / [Math]::Max(1, $total)))
+                Write-Progress -Id 1 -Activity "Translating the title's shaders" -Status ("{0:N0} of about {1:N0}" -f $last, $total) -PercentComplete $pct
+            }
+        }
+        $shadersExit = $LASTEXITCODE
+        Write-Progress -Id 1 -Activity "Translating the title's shaders" -Completed
+        Write-Host ("{0:N0} shaders in the cache, {1:N0} s" -f $last, ((Get-Date) - $began).TotalSeconds)
+        if ($shadersExit -eq 0) {
+            New-Item -ItemType Directory -Force -Path $stampDir | Out-Null
+            Set-Content -LiteralPath $stampFile -Value $stamp -Encoding utf8
+            if ($last -gt 0) { Set-Content -LiteralPath $totalFile -Value $last -Encoding utf8 }
+        } else {
+            Write-Host "Shader translation exited with $LASTEXITCODE; the game translates the rest while it plays." -ForegroundColor Yellow
+        }
+    }
+    Write-Host "Compiling the pipelines earlier runs asked for (seconds; longer after a driver or build update)..." -ForegroundColor Cyan
+    $began = Get-Date
+    & $exe warm 2>&1 | ForEach-Object {
+        $line = "$_"
+        if ($line -match '^(\d+) of (\d+), ') {
+            $done = [int]$Matches[1]; $all = [int]$Matches[2]
+            $spent = ((Get-Date) - $began).TotalSeconds
+            $left = if ($done -gt 0) { $spent * ($all - $done) / $done } else { 0 }
+            Write-Progress -Id 2 -Activity 'Compiling pipelines' -Status ("{0:N0} of {1:N0}" -f $done, $all) -PercentComplete ([Math]::Min(100, [int](100 * $done / [Math]::Max(1, $all)))) -SecondsRemaining ([int]$left)
+        } elseif ($line -match 'pipelines known|made in') {
+            Write-Host $line
+        }
+    }
+    Write-Progress -Id 2 -Activity 'Compiling pipelines' -Completed
+}
+
+$runsDir = Join-Path $root 'runs'
+New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$logPath = Join-Path $runsDir "3070-$stamp.log"
+
+Write-Host "=== DILIH RTX 3070 8GB (release, $Console, MipDrop=$MipDrop, PagePool=1) ===" -ForegroundColor Green
+Write-Host "Log: $logPath"
+$ErrorActionPreference = 'Continue'
+& $exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $logPath
+exit $LASTEXITCODE
+
+
