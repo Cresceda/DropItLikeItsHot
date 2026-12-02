@@ -90,6 +90,34 @@ fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     }
 }
 
+/// A sampler description the title wrote in the host's own layout (the plain
+/// `CreateSampler`), held to what the host accepts, as [`console`] holds the
+/// console's: address modes outside the host's five clamp, a NaN bias is 0
+/// and any bias stays in the host's range, LOD bounds are finite and ordered,
+/// and an anisotropic filter asks for 1 to 16 samples. Such descriptions
+/// went to the driver as written; one with a console-only address mode, a NaN
+/// bound or an anisotropy past 16 is outside what D3D12 defines, and what a
+/// driver makes of it differs by vendor. Valid descriptions are unchanged.
+pub(crate) fn bounded(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let mode = |m: D3D12_TEXTURE_ADDRESS_MODE| address_mode(u32::try_from(m.0).unwrap_or(0));
+    desc.AddressU = mode(desc.AddressU);
+    desc.AddressV = mode(desc.AddressV);
+    desc.AddressW = mode(desc.AddressW);
+    desc.MipLODBias = if desc.MipLODBias.is_nan() {
+        0.0
+    } else {
+        desc.MipLODBias.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+    };
+    desc.MinLOD = finite_lod(desc.MinLOD, 0.0);
+    desc.MaxLOD = finite_lod(desc.MaxLOD, desc.MinLOD).max(desc.MinLOD);
+    // Anisotropic filters: 0x55, or 0x54 with point mips; the reduction
+    // (comparison, minimum, maximum) sits in the bits above.
+    if matches!(desc.Filter.0 & 0x7f, 0x54 | 0x55) {
+        desc.MaxAnisotropy = desc.MaxAnisotropy.clamp(1, 16);
+    }
+    desc
+}
+
 /// Sanitizes an LOD bound for D3D12, substituting `fallback` for `NaN` and clamping infinities.
 fn finite_lod(value: f32, fallback: f32) -> f32 {
     if value.is_nan() {
@@ -225,5 +253,45 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn host_layout_descriptions_are_held_to_the_hosts_bounds() {
+        let valid = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x15),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            MipLODBias: -1.5,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: [0.0; 4],
+            MinLOD: 0.0,
+            MaxLOD: 13.0,
+        };
+        let same = bounded(valid);
+        assert_eq!(
+            (same.Filter, same.AddressU, same.AddressV, same.AddressW, same.MipLODBias, same.MaxAnisotropy, same.MinLOD, same.MaxLOD),
+            (valid.Filter, valid.AddressU, valid.AddressV, valid.AddressW, valid.MipLODBias, valid.MaxAnisotropy, valid.MinLOD, valid.MaxLOD),
+            "a valid description is left alone"
+        );
+        let wild = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER(0x80 | 0x55),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(7),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(0),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(-1),
+            MipLODBias: f32::NAN,
+            MaxAnisotropy: 64,
+            MinLOD: f32::NAN,
+            MaxLOD: -4.0,
+            ..valid
+        };
+        let held = bounded(wild);
+        assert_eq!([held.AddressU, held.AddressV, held.AddressW], [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]);
+        assert_eq!(held.MipLODBias, 0.0);
+        assert_eq!(held.MaxAnisotropy, 16);
+        assert_eq!((held.MinLOD, held.MaxLOD), (0.0, 0.0));
+        let none = bounded(D3D12_SAMPLER_DESC { MaxAnisotropy: 0, ..wild });
+        assert_eq!(none.MaxAnisotropy, 1, "an anisotropic filter samples at least once");
     }
 }

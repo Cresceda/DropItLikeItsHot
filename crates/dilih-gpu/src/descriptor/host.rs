@@ -5093,7 +5093,9 @@ fn make_twinned(
                 if copy.base > 0
                     && let Some(desc) = &mut desc
                 {
-                    from_base(desc, copy.base);
+                    // SAFETY: a live resource.
+                    let held = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    from_base(desc, copy.base, held);
                 }
                 // The console's R9G9B9E5 has no alpha: a read gives 1 (component 3
                 // forced to 1: mapping 0, 1, 2, 5).
@@ -5182,11 +5184,11 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::sampler::bounded(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -5246,20 +5248,39 @@ fn make_twinned(
 }
 
 /// The view `desc` of a texture, of a host copy of its levels from `base`
-/// on (`crate::resource::held_only`). What it shows of larger ones, if any,
-/// is left out.
-fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+/// on (`crate::resource::held_only`) that holds `held` levels (0: not
+/// known). What it shows of larger ones, if any, is left out, and it never
+/// names a level past the copy's last.
+///
+/// A 2-D array view of a one-slice texture (a common way for the title to
+/// view one) is moved too: before, only plain 2-D views were, so an array
+/// view of a copy that starts at a later level still named the title's
+/// level numbers, past the copy's levels: an invalid view, which the host
+/// may read as anything (garbage or a device fault, by driver).
+fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, held: u32) {
+    let rebase = |first: &mut u32, count: &mut u32, clamp: &mut f32| {
+        let lost = base.saturating_sub(*first);
+        *first = first.saturating_sub(base);
+        if held > 0 {
+            *first = (*first).min(held - 1);
+        }
+        if *count != u32::MAX {
+            *count = count.saturating_sub(lost).max(1);
+            if held > 0 {
+                *count = (*count).min(held - *first).max(1);
+            }
+        }
+        *clamp = (*clamp - base as f32).max(0.0);
+    };
+    if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2D };
+        rebase(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+    } else if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+        rebase(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -5979,7 +6000,7 @@ mod tests {
         let view = |first, levels, clamp| {
             let mut desc = srv_desc(&[98, 4, 5768, 0, first, levels, 0, 0, 0, 0]);
             desc.Anonymous.Texture2D.ResourceMinLODClamp = clamp;
-            from_base(&mut desc, 3);
+            from_base(&mut desc, 3, 10);
             // SAFETY: the member its dimension says.
             let t = unsafe { desc.Anonymous.Texture2D };
             (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp)
@@ -5988,6 +6009,38 @@ mod tests {
         assert_eq!(view(5, u32::MAX, 5.5), (2, u32::MAX, 2.5));
         // (Two levels the copy has not.)
         assert_eq!(view(1, 4, 0.0), (0, 2, 0.0));
+    }
+
+    /// An array view of such a copy is moved as a plain one is, and no view
+    /// names a level past the copy's last.
+    #[test]
+    fn array_views_count_from_the_first_level_of_the_host_copy_too() {
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_BC1_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: 5768,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 4,
+                    MipLevels: 6,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 4.0,
+                },
+            },
+        };
+        // A copy from level 3 of a texture of 9 levels: 6 held.
+        from_base(&mut desc, 3, 6);
+        // SAFETY: the member its dimension says.
+        let t = unsafe { desc.Anonymous.Texture2DArray };
+        assert_eq!((t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp), (1, 5, 1.0));
+        // A plain view that asks for more levels than the copy holds.
+        let mut plain = srv_desc(&[98, 4, 5768, 0, 3, 9, 0, 0, 0, 0]);
+        from_base(&mut plain, 3, 4);
+        // SAFETY: as above.
+        let t = unsafe { plain.Anonymous.Texture2D };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (0, 4));
     }
 
     /// 2D textures and arrays have a neutral stand-in, others a null view.

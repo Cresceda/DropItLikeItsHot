@@ -6516,9 +6516,20 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
+    // Only what really went on the card is counted: an arena that did not
+    // fit, or whose card buffer was refused (a full card), counted for good
+    // before, so a few misses early on kept every later arena (the rays'
+    // structures, read at every step) in the PC's memory to the run's end.
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+        let made = host.uav_buffer(len);
+        if made.is_none() {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
+        made
     } else {
+        if room {
+            USED.fetch_sub(len, Ordering::Relaxed);
+        }
         None
     };
     let buffer = match on_card {
