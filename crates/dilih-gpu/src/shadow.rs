@@ -5006,13 +5006,16 @@ impl Shadow {
         };
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut spared = crate::knownwrites::spared(&pages, from, to);
-        // (Plan step 1) The kernel's dirty bits win: a page the write watch reported written since
-        // its take (the journal holds it) is taken, never spared, and leaves the ledger's trust.
+        // (Plan step 1) The kernel's dirty bits win: a page reported written since its take is
+        // never spared, nor one the standing asking does not hold (the refresh asks about it),
+        // but with `DILIH_ASK_CUT=1`, which leaves pages out of that asking on purpose.
         if crate::knownwrites::watch_wins() && spared.iter().any(|&s| s) {
-            for (k, reported) in crate::watch::written_since(&pages).into_iter().enumerate() {
-                if reported && spared[k] {
+            for (k, said) in crate::watch::reported(&pages).into_iter().enumerate() {
+                if spared[k] && !crate::knownwrites::may_spare(said, crate::askcut::on()) {
                     spared[k] = false;
-                    crate::knownwrites::overruled(self.id, pages[k].0);
+                    if said == crate::watch::Reported::Written {
+                        crate::knownwrites::overruled(self.id, pages[k].0);
+                    }
                 }
             }
         }
@@ -7492,6 +7495,7 @@ mod known_writes_tests {
     }
     impl Drop for On {
         fn drop(&mut self) {
+            hooks::LEDGER_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
             hooks::stand_aside(false);
             hooks::set_mode(0);
         }
@@ -7526,12 +7530,41 @@ mod known_writes_tests {
         unsafe { data.add(page * PAGE + 8).read_volatile() }
     }
 
-    /// Event-covered pages with no mark get no ask (a write there with no
-    /// event is not taken: the filter's trust); a marked page is asked and
-    /// its write taken.
+    /// A write with no event, on a page the ledger would spare, is taken:
+    /// nobody asked about the page, so the refresh asks.
+    #[test]
+    fn a_write_with_no_notice_is_taken_when_nothing_was_asked() {
+        let _on = On::new();
+        let (copy, region, data) = taken();
+        write(region, 3, 7);
+        assert!(copy.update(region, LEN) > 0);
+        assert_eq!(held(data, 3), 7);
+    }
+
+    /// With the submission's asking standing: what it found written is
+    /// taken, the pages it found clean are spared.
+    #[test]
+    fn the_standing_asking_overrules_the_ledger() {
+        let _on = On::new();
+        let (copy, region, data) = taken();
+        write(region, 3, 7);
+        crate::watch::ask_once(&[(region, region + LEN)]);
+        let pages = hooks::f_count(crate::knownwrites::F_PAGES);
+        let before = crate::knownwrites::overruled_total();
+        assert!(copy.update(region, LEN) > 0);
+        crate::watch::ask_once_end();
+        assert_eq!(held(data, 3), 7);
+        assert_eq!(hooks::f_count(crate::knownwrites::F_PAGES) - pages, (PAGES - 1) as u64);
+        assert_eq!(crate::knownwrites::overruled_total() - before, 1);
+    }
+
+    /// (`DILIH_KNOWN_WRITES_WATCH_WINS=0`) Event-covered pages with no mark
+    /// get no ask (a write there with no event is not taken: the filter's
+    /// trust); a marked page is asked and its write taken.
     #[test]
     fn covered_clean_pages_get_no_ask_and_marked_ones_do() {
         let _on = On::new();
+        hooks::LEDGER_ALONE.store(true, std::sync::atomic::Ordering::Relaxed);
         let (copy, region, data) = taken();
         write(region, 3, 7);
         write(region, 6, 9);

@@ -1,4 +1,4 @@
-//! (Plan step 1) `DILIH_ASK_CUT` (default on; acts only with a rule that
+//! (Plan step 1) `DILIH_ASK_CUT=1` (default off; acts only with a rule that
 //! answers pages without the write watch: `DILIH_KNOWN_WRITES=1` or
 //! `DILIH_GPU_ONLY=1`, which `-Hooks` turns on): the submission's one
 //! write-watch asking (`watch::ask_once`) leaves out what those rules answer.
@@ -16,15 +16,17 @@
 //!   long as the gap over which `watch::ask_ahead` joins ranges (a shorter
 //!   hole is walked anyway, as one call).
 //!
-//! Why this cannot make a copy stale: a page left out is not held by the
-//! asking, so a refresh that does not spare it (a mark arrived, a copy took
-//! it long ago, the range is no longer under the rule) asks the kernel about
-//! it itself (`watch::writes`), as without the submission's asking. What a
-//! page left out costs is that refresh's own call. And the kernel's dirty
-//! bits are not dropped: every block is still asked once every
-//! `DILIH_ASK_CUT_SWEEP` frames (default 8), in turn; a write found there on
-//! a page the ledger spares is taken and the page demoted
-//! (`knownwrites::watch_wins`), and GPU_ONLY's journal holds the find.
+//! NOT safe by construction, so off by default: a page cut out here is not
+//! asked about by the refresh that spares it either, so a write by a writer
+//! the rules do not know is not seen until the block is asked again. Every
+//! block is let through in one frame of `DILIH_ASK_CUT_SWEEP` (default 8), so
+//! the copy can be that many frames old (longer if no submission refreshes the
+//! block in its frame). The write is not lost: the kernel keeps the dirty bit
+//! until it is asked, and the find is then taken and the page demoted
+//! (`knownwrites::watch_wins`). A page left out that a refresh does not spare
+//! is asked about by that refresh (`watch::writes`).
+//! With the cut off, `DILIH_KNOWN_WRITES=1` spares only pages the standing
+//! asking holds and found clean.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -34,10 +36,10 @@ const PAGE: usize = crate::watch::PAGE;
 /// The unit cut: 1 MiB of title addresses.
 const BLOCK: usize = 1 << 20;
 
-/// Whether the cut may act (`DILIH_ASK_CUT=0`: every range asked, as before).
+/// Whether the cut may act (`DILIH_ASK_CUT=1`; else every range is asked, as before).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::default_on("DILIH_ASK_CUT"))
+    *ON.get_or_init(|| std::env::var("DILIH_ASK_CUT").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Frames between the askings of a block left out (`DILIH_ASK_CUT_SWEEP`,
