@@ -336,6 +336,12 @@ game run. Each names what turns it off.
   its view, and then never again; with the switch it is looked at every 600 frames from then on, and a look reads all
   of a texture whose pages the title shows at other addresses too (up to 8 MiB), where it read 48 KiB of it. In run
   AO27 88 of the 98 findings of those looks came at the last one.
+- `DILIH_STALE_TEXTURES=head` (off, to be tried): a view the title writes makes an older view of other memory stale
+  (its slot null, out of the queue until written again) when it starts within 4 KiB of it, before or after. Textures
+  shorter than that, packed back to back, took one another off the card (run AO47: about 110 textures of 1 to 3.5 KiB
+  read by index had no host texture minutes after load). With the switch a view is stale only if the new one starts
+  where it starts or inside its first 4 KiB or its length, whichever is less, or the other way round. Whatever the
+  rule, a line every five seconds counts the slots made stale and those not written again, by what they showed.
 - `DILIH_PART_RECHECK=1` (off, to be tried): a texture mapped in part is looked at again every few seconds and left as
   it is while no more of it is mapped than at its last upload; with the switch that look also asks whether its host
   copy was filled from the bytes its memory holds now, and uploads it again where it was not (the title maps pages

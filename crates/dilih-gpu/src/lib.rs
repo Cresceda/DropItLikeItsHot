@@ -257,6 +257,10 @@ mod bakesync;
 /// gate's: counted, read again, left out when the gate's copy holds its bytes.
 #[cfg(windows)]
 mod thinstale;
+/// Placed texture views made stale by a neighbour's newer view: counted;
+/// `DILIH_STALE_TEXTURES=head` (off) spares neighbours shorter than 4 KiB.
+#[cfg(windows)]
+mod stalelog;
 /// (`DILIH_BAKE_TRACE=1`, off) A bake's sources, and one frame's draws', against
 /// what the host holds and when their memory was mapped and unmapped.
 #[cfg(windows)]

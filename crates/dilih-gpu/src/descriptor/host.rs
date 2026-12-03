@@ -577,6 +577,12 @@ pub(crate) enum Rule {
     /// Never; a view that would be stale under [`Rule::Overlap`] is left
     /// out of the spans instead. `DILIH_STALE_TEXTURES=0`, as before.
     Never,
+    /// As [`Rule::Start`], with a block no longer than the texture: a view
+    /// that starts past the end of a texture shorter than [`HEAD`] is its
+    /// neighbour (`crate::stalelog::heads_clash`; run AO47: textures of 1 to
+    /// 3.5 KiB in cells 1 KiB apart took one another off the card).
+    /// `DILIH_STALE_TEXTURES=head`.
+    Head,
 }
 
 /// The first bytes of a placed texture that are its own under
@@ -628,9 +634,10 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
+            Rule::Start | Rule::Head => self
                 .by_start
                 .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
+                .filter(|(at, span)| rule == Rule::Start || crate::stalelog::heads_clash(start, end, **at, span.0, HEAD))
                 .map(|(at, _)| *at)
                 .collect(),
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
@@ -859,6 +866,7 @@ fn stale_rule() -> Rule {
     *RULE.get_or_init(|| match std::env::var("DILIH_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("head") => Rule::Head,
         _ => Rule::Start,
     })
 }
@@ -3408,12 +3416,17 @@ impl HostHeap {
             let bit = 1u64 << (index % 64);
             self.spanned.0.get(index as usize / 64).is_none_or(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
         };
+        // (`crate::stalelog`) Written by the title: no longer one a neighbour's view made stale and left so.
+        if !seen {
+            crate::stalelog::written(index);
+        }
         let stale = if placed_view.is_none() && !in_spans(index) && spans_quick() {
             SPANS_QUICK[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Vec::new()
         } else {
             use std::sync::atomic::Ordering::Relaxed;
             SPANS_QUICK[1].fetch_add(1, Relaxed);
+            crate::stalelog::tick(|| format!("{:?}", stale_rule()));
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
@@ -3439,6 +3452,13 @@ impl HostHeap {
         };
         if !stale.is_empty() {
             STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // (`crate::stalelog`) Counted, each with what its host slot was made from.
+            for &(slot, key) in &stale {
+                crate::stalelog::made_stale(slot, || match view_at(key as u32, (key >> 32) as u32) {
+                    Some(View::Placed(false, resource, _)) if key != 0 => Some(resource),
+                    _ => None,
+                });
+            }
             // (`DILIH_QUEUE_MARKS`) Only the ones the queue may hold.
             let queued: Vec<u32> = stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
             if queued.is_empty() {
@@ -6965,6 +6985,55 @@ mod tests {
         assert_eq!(q.room(5), 1);
         assert!(q.due(5, 100).iter().any(|d| d.0 == 20));
         assert_eq!(q.room(6), 0);
+    }
+
+    /// (Run AO47) Textures of 16 texels by 4 to 14 rows, 256 bytes a row,
+    /// in cells back to back: with `DILIH_STALE_TEXTURES=head` writing any
+    /// of them, in any order and again, leaves the others; under the default
+    /// rule each one written takes those that start within 4 KiB of it. What
+    /// replaces a texture is stale under both, and run 188's packed
+    /// neighbours stay under both.
+    #[test]
+    fn short_neighbours_stay_under_the_head_rule() {
+        // (slot, rows): 16x4 three times, then 16x7, 16x8, 16x10, 16x12, 16x14.
+        let rows = [4u64, 4, 4, 7, 8, 10, 12, 14];
+        let mut at = 0xb_551c_2400u64;
+        let cells: Vec<(u32, u64, u64)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, rows)| {
+                let cell = (16_649 + i as u32, at, at + rows * 256);
+                at = cell.2;
+                cell
+            })
+            .collect();
+        let mut spans = Spans { rule: Rule::Head, ..Default::default() };
+        for &(slot, start, end) in cells.iter().chain(cells.iter().rev()) {
+            assert!(spans.note(slot, start, end, true).is_empty(), "slot {slot}");
+        }
+        assert_eq!(spans.slots_in(0, u64::MAX).len(), cells.len());
+        // The default rule: the second cell's view takes the first off, and so on.
+        let mut by_start = Spans::default();
+        let dropped: usize = cells.iter().map(|&(slot, start, end)| by_start.note(slot, start, end, true).len()).sum();
+        assert_eq!(dropped, cells.len() - 1);
+        assert_eq!(by_start.slots_in(0, u64::MAX), [cells[cells.len() - 1].0]);
+        // A replacement is stale under the head rule too: the same start with another length,
+        let (slot, start, end) = cells[0];
+        assert_eq!(spans.note(9, start, end + 0x400, true), [slot, cells[1].0]);
+        // a start inside a short texture's bytes,
+        let (slot, start, end) = cells[3];
+        assert_eq!(spans.note(10, start + 0x200, end, true), [slot]);
+        // and a start inside the first 4 KiB of a long one.
+        let long = 0xb_86bf_8000u64;
+        assert!(spans.note(11, long, long + 0x2c000, true).is_empty());
+        assert_eq!(spans.note(12, long + 0x800, long + 0x2c800, true), [11]);
+        // Run 188's three, 0x2000 and 0x4000 apart: neighbours, as under the default rule.
+        let mut spans = Spans { rule: Rule::Head, ..Default::default() };
+        let (a, b, c) = (long, long + 0x2000, long + 0x6000);
+        for (slot, start) in [(105_998, a), (106_004, b), (108_521, c), (7, a), (106_004, b)] {
+            assert!(spans.note(slot, start, start + 0x2c000, true).is_empty());
+        }
+        assert_eq!(spans.slots_in(0, u64::MAX).len(), 4);
     }
 
     /// Textures of which only the smallest levels are held, packed into
