@@ -1533,7 +1533,22 @@ pub(crate) fn make_waiting() {
     }
 }
 
-fn record(handle: u64, view: View) {
+/// Tests and the synthetic table bench (`crate::draw::table_bench`): a
+/// shader-visible view heap of `count` slots, and its first handle.
+#[cfg(all(test, windows))]
+pub(crate) fn view_heap_in_test(count: u32) -> (This, u64) {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = Extended(
+        HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 1 },
+        Placement { address: 0, size: 0 },
+    );
+    let mut out: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut out), 0);
+    (out, heap(out).start)
+}
+
+pub(crate) fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
@@ -1599,6 +1614,13 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// Whether a record whose third word is `generation` holds a constant buffer
+/// view whole (not all do: [`constant_words`]).
+#[cfg(windows)]
+fn names_constant(generation: u32) -> bool {
+    generation >> KIND_SHIFT == CONSTANT
 }
 
 /// The words of the record at `handle`, if they are a view's.

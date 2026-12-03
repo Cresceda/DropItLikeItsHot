@@ -20,6 +20,11 @@ use crate::object::{
 /// go, and figures of the memory-by-owner line.
 #[cfg(windows)]
 mod commit;
+/// Host copies behind their locks, and when any last changed ([`changes`]).
+#[cfg(windows)]
+mod made;
+#[cfg(windows)]
+pub(crate) use made::changes;
 #[cfg(windows)]
 pub(crate) use commit::{idle_copies, placed_overlaps, written_copies};
 
@@ -1293,7 +1298,7 @@ type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
-    made: std::sync::Mutex<Option<Made>>,
+    made: made::MadeCell,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -3815,7 +3820,7 @@ pub(crate) fn copy_is(this: This, serial: u64) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    let made = resource(this).host.made.try_lock().ok()?;
+    let made = resource(this).host.made.try_lock()?;
     Some(made.as_ref().is_some_and(|made| made.0.serial == serial))
 }
 
@@ -4123,7 +4128,7 @@ fn hand_out_resource(
         backing,
         #[cfg(windows)]
         host: Hosted {
-            made: std::sync::Mutex::new(None),
+            made: Default::default(),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -4149,12 +4154,9 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(resource.data() as u64)
-                .or_default()
-                .push(at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.entry(resource.data() as u64).or_default().push(at);
+            made::changed();
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -4188,14 +4190,10 @@ impl Drop for Resource {
                 if emptied {
                     targets.remove(&at);
                 }
+                made::changed();
             }
         }
-        let made = self
-            .host
-            .made
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let made = self.host.made.take_last();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()

@@ -391,6 +391,17 @@ game run. Each names what turns it off.
   compares those copies' bytes with title memory: the last count and the bytes that differ must be 0 before
   `DILIH_CLEAN_STAMP=1` is tried. `DILIH_STEP_DIGEST=verify` asks once per copy whether shaders may be writing it,
   so a flight landing between its two looks no longer counts as a difference.
+- `DILIH_TABLE_GROUPS`, `DILIH_MEMO_STAMP`, `DILIH_ALIAS_STAMP` (`=1`; off, to be tried, `=verify` first): less work
+  where a recorded list finds its descriptor tables as it left them. Groups: the entries a program reads through one
+  table, all made readable earlier in the list with nothing changed since, are passed over together after one lookup
+  and a comparison of their 32 bytes each, not looked up one by one (needs `DILIH_TABLE_MEMO=1`, on in the launcher).
+  Memo stamp: a remembered entry's host copy is looked up under its texture's lock only if any host copy, or any
+  texture the host writes, changed since the last look, or the frame or tenth of a second did. Alias stamp: the same
+  for the look at each slot known ready whether it shows an aliased texture (`DILIH_LIST_ALIAS_EXACT=1`, on in the
+  launcher). `=verify` does all work as before, uses its result and counts where it differs from what the switch would
+  have left as it was. With any of them set, a line at the frame lines, `tables taken as known per frame`, says the
+  hits, the sampled nanoseconds of both ways and the milliseconds saved by them (all recording threads, not frame
+  time); its three "must be 0" counts have to be 0 before `=1`.
 
 ## What is different from earlier builds
 

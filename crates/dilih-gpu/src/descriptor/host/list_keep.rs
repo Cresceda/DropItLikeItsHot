@@ -556,7 +556,7 @@ mod tests {
         LIST_VIEWS.with(|v| {
             let v = v.borrow();
             let v = v.as_ref().unwrap();
-            (v.recording, words.iter().map(|w| v.made.get(w).map(|m| m.at)).collect(), v.start, kept)
+            (v.recording, words.iter().map(|&w| v.made.place(w).map(|p| 2 * p)).collect(), v.start, kept)
         })
     }
 
@@ -602,7 +602,7 @@ mod tests {
                 assert!(heap.make_listed(two, b, index + 2).is_some());
                 let (_, at, start_two, kept) = held(&[a, b]);
                 assert_eq!(at, [None, Some(0)], "recording two made its own");
-                assert!(listed_view(one, b).is_none(), "one's views are not the current ones");
+                assert!(listed_view(one, b, &listed).is_none(), "one's views are not the current ones");
                 // Back to recording one.
                 let found = heap.make_listed(one, b, index + 3).unwrap();
                 let (recording, at, start, kept_after) = held(&[a, b]);
@@ -630,7 +630,7 @@ mod tests {
                         assert_eq!(slot, made_b, "the descriptor as recording one made it");
                         assert_eq!(descriptor(heap.cpu(index + 3)), made_b, "copied from it");
                         assert_eq!(copied, 1);
-                        assert!(listed_view(one, b).is_some() && listed_view(two, b).is_none());
+                        assert!(listed_view(one, b, &found).is_some() && listed_view(two, b, &found).is_none());
                     }
                 }
                 // A third recording: none of one's views, whatever is kept.

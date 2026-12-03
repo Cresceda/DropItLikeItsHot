@@ -29,6 +29,16 @@ use crate::object::This;
 mod slab;
 /// A table's slot numbers without a list made for each.
 mod upto;
+/// Tables found as the list left them (`DILIH_MEMO_STAMP`,
+/// `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP`).
+pub(crate) mod quick;
+use quick::{Mode, Stamp};
+/// Descriptor tables on synthetic draws, timed (by hand: ignored).
+#[cfg(test)]
+mod table_bench;
+/// The quick ways against the old one, on the device.
+#[cfg(test)]
+mod quick_tests;
 /// (`DILIH_BAKE_TRACE`) The textures a draw may pick, and what is held of each.
 mod sources;
 use crate::pipeline::host::HostPipeline;
@@ -55,6 +65,13 @@ struct TableGroup {
     /// sorted; `None`: any (read at a computed place, picked by a root
     /// constant, or not known).
     named: Option<Vec<u32>>,
+    /// (`DILIH_TABLE_GROUPS`) Its entries, and those but its constant buffers:
+    /// their numbers ([`quick::shape_of`]), and how many the latter are.
+    shape: u32,
+    shape_rest: u32,
+    rest: usize,
+    /// The entries of the groups before it.
+    before: usize,
 }
 
 impl TablePlan {
@@ -77,6 +94,10 @@ impl TablePlan {
                 by_descriptor: Vec::new(),
                 indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
                 named: None,
+                shape: 0,
+                shape_rest: 0,
+                rest: 0,
+                before: 0,
             })
             .collect();
         let mut direct = Vec::new();
@@ -94,7 +115,14 @@ impl TablePlan {
                 .push((u.table_offset_dwords / 8, group.entries.len()));
             group.entries.push(u);
         }
+        let mut before = 0;
         for group in &mut groups {
+            let entry = |u: &UsedResource| (u.table_offset_dwords, u.kind);
+            group.shape = quick::shape_of(group.entries.iter().map(entry));
+            group.shape_rest = quick::shape_of(group.rest().map(entry));
+            group.rest = group.rest().count();
+            group.before = before;
+            before += group.entries.len();
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
             group.named = reads.and_then(|reads| {
@@ -115,6 +143,12 @@ impl TablePlan {
 }
 
 impl TableGroup {
+    /// The entries a table made afresh has gone through again when it is
+    /// reused: all but its constant buffers.
+    fn rest(&self) -> impl Iterator<Item = &UsedResource> + Clone {
+        self.entries.iter().filter(|u| u.kind != ResourceType::Cbv)
+    }
+
     fn entry(&self, descriptor: u32) -> Option<&UsedResource> {
         let i = self
             .by_descriptor
@@ -584,7 +618,13 @@ pub(crate) struct State {
     /// Table entries made readable in this list, by what they are: the epoch
     /// the list had after it, and whether it read the depth target the draw
     /// tests ([`State::entry_begin`]).
-    entry_memo: std::collections::HashMap<EntryKey, (u64, bool, Seen), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    entry_memo: std::collections::HashMap<EntryKey, Remembered, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (`DILIH_TABLE_GROUPS`) Entries of one table all made readable.
+    groups: quick::Groups,
+    /// Reused: the descriptors the entries of a plan were taken with.
+    group_bytes: Vec<[u64; 4]>,
+    /// Entries passed over as remembered, since the state began.
+    memo_hits: u64,
     /// Root views brought up to date in this list: (address, kind) ->
     /// (epoch after, host address).
     view_memo: std::collections::HashMap<(u64, u8), (u64, Option<u64>), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -600,13 +640,42 @@ pub(crate) struct State {
 /// A table entry as [`readable`] takes it: the descriptor's address and its
 /// 32 bytes in title memory, how the shader reads it, whether the shader
 /// stores, and the depth target the draw tests.
-type EntryKey = (u64, [u64; 4], ResourceType, bool, usize);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct EntryKey(u64, [u64; 4], ResourceType, bool, usize);
+
+/// In one pass of multiplications folded: some 170,000 are looked up a frame,
+/// and word by word they cost more than the rest of the lookup.
+impl std::hash::Hash for EntryKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let &EntryKey(handle, [a, b, c, d], kind, stores, tested) = self;
+        let kind = match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Sampler => 1,
+            ResourceType::Cbv => 2,
+            ResourceType::Uav => 3,
+            ResourceType::Other(n) => 4 + u64::from(n),
+        };
+        let how = kind << 1 | u64::from(stores);
+        let x = fold(a ^ 0x2d35_8dcc_aa6c_78a5, b ^ 0x8bb8_4b93_962e_acc9);
+        let y = fold(c ^ 0x4b33_a62e_d433_d4a3, d ^ 0x4d5a_2da5_1de1_aa47);
+        let z = fold(handle ^ 0xa076_1d64_78bd_642f, how ^ (tested as u64).rotate_left(16) ^ 0xe703_7ed1_a0b4_28db);
+        state.write_u64(x ^ y.rotate_left(21) ^ z.rotate_left(42));
+    }
+}
+
+/// The high and low halves of a product, folded.
+#[inline]
+fn fold(x: u64, y: u64) -> u64 {
+    let p = u128::from(x) * u128::from(y);
+    p as u64 ^ (p >> 64) as u64
+}
 
 /// What [`State::entry_begin`] says: skip the entry, or do it (and tell
 /// [`State::entry_end`]).
 enum EntryMemo {
     Off,
-    Skip,
+    /// (With the descriptor's bytes as it was looked up.)
+    Skip([u64; 4]),
     Do { key: EntryKey, hit: bool, epoch: u64, steps: usize, depth_before: (usize, bool), depth_hit: bool },
 }
 
@@ -620,6 +689,17 @@ enum Seen {
     Nothing,
     Texture(usize, usize),
     Placed(usize, usize),
+}
+
+/// What is known of an entry made readable in the list: the epoch the list had
+/// after it, whether it read the depth target the draw tests, what it
+/// depended on beside, and (`DILIH_MEMO_STAMP`) when that last stood.
+#[derive(Clone, Copy)]
+struct Remembered {
+    epoch: u64,
+    depth: bool,
+    seen: Seen,
+    stamp: Stamp,
 }
 
 fn copy_of(r: usize) -> usize {
@@ -661,6 +741,36 @@ fn memo_copy(view: &crate::descriptor::View) -> Option<Seen> {
     }
 }
 
+impl Remembered {
+    /// [`copy_stands`], or (`DILIH_MEMO_STAMP`) known to without a look.
+    fn stands(&mut self, handle: u64) -> bool {
+        let mode = quick::memo_stamp();
+        if mode == Mode::Off || self.seen == Seen::Nothing {
+            return copy_stands(self.seen, handle);
+        }
+        let now = Stamp::now();
+        let known = self.stamp == now;
+        if known {
+            quick::count(quick::c::MEMO_STAMPED, 1);
+            if mode == Mode::On {
+                return true;
+            }
+        } else {
+            quick::count(quick::c::MEMO_LOOKED, 1);
+        }
+        let began = quick::began();
+        let stands = copy_stands(self.seen, handle);
+        quick::timed(quick::c::T_COPY, began);
+        if known && !stands {
+            quick::differed(quick::c::MEMO_BAD, now, format_args!("an entry's host copy changed: {:?}", self.seen));
+        }
+        if stands {
+            self.stamp = now;
+        }
+        stands
+    }
+}
+
 /// Whether what a remembered entry at `handle` saw still stands.
 fn copy_stands(seen: Seen, handle: u64) -> bool {
     match seen {
@@ -686,12 +796,23 @@ fn table_memo_slots() -> bool {
 /// `DILIH_TABLE_MEMO`: 0 off (default), 1 on, 2 verify (memo hits are done
 /// whole anyway; any that changed something is counted, which must be none).
 fn table_memo() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = MEMO_IN_TEST.get() {
+        return mode;
+    }
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DILIH_TABLE_MEMO").as_deref() {
         Ok("1") => 1,
         Ok("verify") => 2,
         _ => 0,
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `DILIH_TABLE_MEMO`, and with it `DILIH_LIST_ALIAS_EXACT` and
+    /// `DILIH_TABLE_NAMED_ONLY`, on this thread (`None`: the environment).
+    static MEMO_IN_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// (`DILIH_TABLE_MEMO`) Entries looked at, hits; verify: hits whose whole
@@ -729,6 +850,7 @@ fn table_same() -> bool {
 
 /// For the frame lines.
 pub(crate) fn table_memo_line(frames: f64) {
+    quick::line(frames);
     if table_memo() == 0 && table_same() {
         let v: [u64; 13] = std::array::from_fn(|i| MEMO[i].swap(0, Ordering::Relaxed));
         let f = frames.max(1.0);
@@ -872,15 +994,16 @@ pub(crate) fn bind_same_line(frames: f64) {
 /// halves); 1 direct entries; 2 fresh tables already made in the list, taken
 /// whole; 3 fresh tables already made, their entries made readable again; 4 a
 /// table's key (its descriptors' bytes hashed) and a new table's slots found;
-/// 5 a new table's slots made (views copied or made, entries made readable);
-/// 6 the rest. Counts: calls, direct entries, fresh tables taken whole, made
+/// 5 this meter's own comparing of new tables (until 2026-12-03 in 4); 6 the
+/// rest; 7-10 a new table's slots made. Counts: calls, direct entries, fresh tables taken whole, made
 /// readable again, new tables, their slots, of those copied from a view made
 /// before in the list (`make_listed`), new tables with the same descriptors
-/// as one made before in the list at another address.
+/// as one made before in the list at another address, and of the slots copied
+/// those whose view was new to the list's views (made then, `make_twinned`).
 #[cfg(feature = "diagnostics")]
 const TS_PARTS: usize = 11;
 #[cfg(feature = "diagnostics")]
-const TS_COUNTS: usize = 8;
+const TS_COUNTS: usize = 9;
 #[cfg(feature = "diagnostics")]
 static TS: [AtomicU64; TS_PARTS + TS_COUNTS] = [const { AtomicU64::new(0) }; TS_PARTS + TS_COUNTS];
 
@@ -943,9 +1066,9 @@ pub(crate) fn tables_line(frames: f64) {
         "fresh tables taken whole",
         "fresh tables made readable again",
         "keys hashed and new tables' slots found",
-        "(unused)",
+        "the meter's own comparing of new tables with the frame before (not there without DILIH_LIST_CALLS)",
         "the rest",
-        "new slots: a view made before found and copied (make_listed)",
+        "new slots: copied from the list's views, made there if new (make_listed)",
         "new slots: made readable (or known ready)",
         "new slots: slot notes (tabled, mirror_after, note_listed)",
         "new slots: made from the title's view (make_at, constants, nulls)",
@@ -956,7 +1079,7 @@ pub(crate) fn tables_line(frames: f64) {
     let c = |i: usize| v[TS_PARTS + i] as f64 / f;
     tracing::info!(
         "descriptor tables per frame, all recording threads (DILIH_LIST_CALLS): {:.0} calls; {}; counts per frame: direct entries {:.0}, \
-         fresh tables taken whole {:.0}, made readable again {:.0}, new tables {:.0} with {:.0} slots ({:.0} copied from a view made before in the list), \
+         fresh tables taken whole {:.0}, made readable again {:.0}, new tables {:.0} with {:.0} slots ({:.0} copied from the list's views, {:.0} of them made there for it), \
          new tables with the same descriptors as one made before at another address {:.0}",
         calls / f,
         parts.join(", "),
@@ -966,6 +1089,7 @@ pub(crate) fn tables_line(frames: f64) {
         c(4),
         c(5),
         c(6),
+        c(8),
         c(7),
     );
     if crate::descriptor::host::list_batch() {
@@ -979,6 +1103,10 @@ pub(crate) fn tables_line(frames: f64) {
 /// ready in the list (`make_listed`'s `ready`) are made readable again when
 /// they show an aliased texture ([`aliased_view`]).
 fn list_alias_exact() -> bool {
+    #[cfg(test)]
+    if MEMO_IN_TEST.get().is_some() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_LIST_ALIAS_EXACT").is_some_and(|v| v == "1"))
 }
@@ -999,6 +1127,32 @@ fn aliased_view(view: &View) -> bool {
         _ => None,
     };
     resource.is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+}
+
+/// (`DILIH_LIST_ALIAS_EXACT`) The list's view of the record `words`, if it
+/// shows an aliased texture; with `DILIH_ALIAS_STAMP`, known not to by when
+/// that was last looked up.
+fn listed_alias(recording: u64, words: [u32; 3], listed: &mut crate::descriptor::host::Listed) -> Option<View> {
+    let mode = quick::alias_stamp();
+    let look = |listed: &_| crate::descriptor::host::listed_view(recording, words, listed).filter(aliased_view);
+    if mode == Mode::Off {
+        return look(listed);
+    }
+    let now = Stamp::now();
+    let known = listed.plain == now;
+    quick::count(if known { quick::c::ALIAS_STAMPED } else { quick::c::ALIAS_LOOKED }, 1);
+    if known && mode == Mode::On {
+        return None;
+    }
+    let began = quick::began();
+    let view = look(listed);
+    quick::timed(quick::c::T_ALIAS, began);
+    match &view {
+        None => listed.plain = now,
+        Some(view) if known => quick::differed(quick::c::ALIAS_BAD, now, format_args!("an aliased texture is shown: {}", alias_label(view))),
+        Some(_) => {}
+    }
+    view
 }
 
 /// The texture an aliased view shows, for the log: size, format.
@@ -1164,6 +1318,10 @@ pub(crate) fn cross_frame_line(frames: f64) {
 /// the list that reuses the table reads them; 2 verify (every slot made as
 /// before; what named-only would have made is kept and checked).
 fn table_named_only() -> u8 {
+    #[cfg(test)]
+    if MEMO_IN_TEST.get().is_some() {
+        return 1;
+    }
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("DILIH_TABLE_NAMED_ONLY").as_deref() {
         Ok("1") => 1,
@@ -1178,13 +1336,30 @@ fn named_need(group: &TableGroup, n: u32) -> Option<&[u32]> {
     Some(&named[..named.partition_point(|&k| k < n)])
 }
 
-fn bit(bits: &[u64], k: u32) -> bool {
-    bits.get((k / 64) as usize).is_some_and(|w| w >> (k % 64) & 1 != 0)
+/// A bit for each slot of a table; of up to 64 slots, as nearly all are,
+/// without memory of the heap.
+#[derive(Debug, Clone, Default)]
+struct Bits {
+    first: u64,
+    more: Vec<u64>,
 }
 
-fn set_bit(bits: &mut [u64], k: u32) {
-    if let Some(w) = bits.get_mut((k / 64) as usize) {
-        *w |= 1 << (k % 64);
+impl Bits {
+    /// `n` bits, none set.
+    fn new(n: u32) -> Bits {
+        Bits { first: 0, more: if n > 64 { vec![0; n.div_ceil(64) as usize - 1] } else { Vec::new() } }
+    }
+
+    fn has(&self, k: u32) -> bool {
+        let word = if k < 64 { Some(&self.first) } else { self.more.get((k / 64) as usize - 1) };
+        word.is_some_and(|w| w >> (k % 64) & 1 != 0)
+    }
+
+    fn set(&mut self, k: u32) {
+        let word = if k < 64 { Some(&mut self.first) } else { self.more.get_mut((k / 64) as usize - 1) };
+        if let Some(w) = word {
+            *w |= 1 << (k % 64);
+        }
     }
 }
 
@@ -1358,6 +1533,7 @@ impl State {
         self.slab = slab::Slab::default();
         self.fresh_tables.clear();
         self.entry_memo.clear();
+        self.groups.clear();
         self.view_memo.clear();
         #[cfg(feature = "diagnostics")]
         self.fresh_contents.clear();
@@ -6245,31 +6421,35 @@ impl State {
         // SAFETY: a descriptor slot in title memory, as `tables` reads it.
         let bytes = unsafe { (handle as *const [u64; 4]).read_unaligned() };
         let tested = TESTED_DEPTH.get();
-        let key = (handle, bytes, kind, STORES.get(), tested.0);
+        let key = EntryKey(handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
         memo_count(0);
-        let (hit, depth_hit) = match self.entry_memo.get(&key) {
+        let (hit, depth_hit) = match self.entry_memo.get_mut(&key) {
             None => {
                 memo_count(9);
                 (false, false)
             }
-            Some(&(e, _, _)) if e != epoch => {
+            Some(known) if known.epoch != epoch => {
                 memo_count(10);
                 (false, false)
             }
-            Some(&(_, depth, seen)) if copy_stands(seen, handle) => (true, depth),
-            Some(_) => {
-                memo_count(11);
-                (false, false)
+            Some(known) => {
+                if known.stands(handle) {
+                    (true, known.depth)
+                } else {
+                    memo_count(11);
+                    (false, false)
+                }
             }
         };
         if hit {
             memo_count(1);
+            self.memo_hits += 1;
             if table_memo() == 1 || same_only {
                 if depth_hit {
                     TESTED_DEPTH.set((tested.0, true));
                 }
-                return EntryMemo::Skip;
+                return EntryMemo::Skip(bytes);
             }
         }
         TESTED_DEPTH.set((tested.0, false));
@@ -6277,9 +6457,10 @@ impl State {
     }
 
     /// After the entry of [`State::entry_begin`].
-    fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&crate::descriptor::View>) {
+    /// The descriptor's bytes, if the entry is remembered.
+    fn entry_end(&mut self, list: &HostList, memo: EntryMemo, view: Option<&crate::descriptor::View>) -> Option<[u64; 4]> {
         let EntryMemo::Do { key, hit, epoch, steps, depth_before, depth_hit } = memo else {
-            return;
+            return None;
         };
         let depth = TESTED_DEPTH.get().1;
         TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -6308,13 +6489,17 @@ impl State {
         if self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
+        // (Read before what it is a stamp of is looked up.)
+        let stamp = if quick::memo_stamp() == Mode::Off { Stamp::default() } else { Stamp::now() };
         match view.and_then(memo_copy) {
             Some(seen) => {
-                self.entry_memo.insert(key, (list.epoch(), depth, seen));
+                self.entry_memo.insert(key, Remembered { epoch: list.epoch(), depth, seen, stamp });
+                Some(key.1)
             }
             None => {
                 memo_count(12);
                 self.entry_memo.remove(&key);
+                None
             }
         }
     }
@@ -6383,17 +6568,210 @@ impl State {
         true
     }
 
-    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// The descriptor's bytes, if the entry was passed over as remembered, or
+    /// is remembered now.
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> Option<[u64; 4]> {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return None;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let memo = self.entry_begin(list, handle, u.kind);
-        if matches!(memo, EntryMemo::Skip) {
-            return;
+        if let EntryMemo::Skip(bytes) = memo {
+            return Some(bytes);
         }
         let view = self.table_entry_whole(list, u, handle);
-        self.entry_end(list, memo, view.as_ref());
+        self.entry_end(list, memo, view.as_ref())
+    }
+
+    /// An entry of a table made afresh, whose slots another draw of the list
+    /// had made: as [`State::table_entry`], without the title's own slot.
+    fn fresh_entry(&mut self, list: &HostList, u: &UsedResource, table: u64) -> Option<[u64; 4]> {
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let memo = self.entry_begin(list, handle, u.kind);
+        if let EntryMemo::Skip(bytes) = memo {
+            return Some(bytes);
+        }
+        let view = crate::descriptor::view(handle);
+        if let Some(view) = &view {
+            readable(list, u.kind, view, handle);
+        }
+        self.entry_end(list, memo, view.as_ref())
+    }
+
+    /// The entries of tables used in place, those of the slots `fresh` left
+    /// out, in the order the program declares them. With
+    /// `DILIH_TABLE_GROUPS`, the entries of a table all known ready are passed
+    /// over together, each as long as the list has not changed since they were
+    /// found so: an entry of another table in between may move a texture one
+    /// of them reads, and then it is gone through as it would have been.
+    fn direct_entries(&mut self, list: &HostList, plan: &TablePlan, compute: bool, fresh: &[u64; 4]) {
+        let mode = quick::table_groups();
+        let in_place = |group: &TableGroup| fresh[usize::from(group.slot / 64)] & (1u64 << (group.slot % 64)) == 0;
+        if mode == Mode::Off {
+            for &(g, e) in &plan.direct {
+                let group = &plan.groups[g];
+                if in_place(group) {
+                    #[cfg(feature = "diagnostics")]
+                    TableSplit::count(1);
+                    self.table_entry(list, &group.entries[e], compute);
+                }
+            }
+            return;
+        }
+        let (epoch, stamp) = (list.epoch(), Stamp::now());
+        let (began, hits) = (quick::began(), self.memo_hits);
+        let mut bytes = std::mem::take(&mut self.group_bytes);
+        bytes.clear();
+        bytes.resize(plan.direct.len(), [0; 4]);
+        let mut looks = [GroupLook::default(); GROUP_LOOKS];
+        for &(g, e) in &plan.direct {
+            let group = &plan.groups[g];
+            if !in_place(group) {
+                continue;
+            }
+            #[cfg(feature = "diagnostics")]
+            TableSplit::count(1);
+            let mut look = looks.get_mut(g).filter(|_| group.entries.len() > 1);
+            if let Some(look) = &mut look {
+                if !look.asked {
+                    look.asked = true;
+                    look.ready = true;
+                    look.known = self.group_look(compute, group, false, epoch, stamp);
+                }
+                if let Some(depth) = look.known
+                    && mode == Mode::On
+                    && list.epoch() == epoch
+                {
+                    if depth {
+                        TESTED_DEPTH.set((TESTED_DEPTH.get().0, true));
+                    }
+                    continue;
+                }
+            }
+            let before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((before.0, false));
+            // (Verify: passed over, as a group known ready is?)
+            let passed = self.memo_hits;
+            let done = self.table_entry(list, &group.entries[e], compute);
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((before.0, before.1 || depth));
+            let Some(look) = look else { continue };
+            look.depth |= depth;
+            look.one_by_one |= true;
+            match done {
+                Some(of) => bytes[group.before + e] = of,
+                None => look.ready = false,
+            }
+            if look.known.is_some() && list.epoch() == epoch && self.memo_hits == passed {
+                quick::differed(quick::c::GROUPS_BAD, stamp, format_args!("a table's entry was not passed over: {:?}", group.entries[e]));
+            }
+        }
+        if list.epoch() == epoch {
+            for (look, group) in looks.iter().zip(&plan.groups).filter(|(look, _)| look.asked && look.one_by_one && look.ready) {
+                if let Some(known) = look.known
+                    && known != look.depth
+                {
+                    quick::differed(quick::c::GROUPS_BAD, stamp, format_args!("a table's entries read the tested depth otherwise"));
+                }
+                let of = &bytes[group.before..group.before + group.entries.len()];
+                self.group_note(compute, group, false, (epoch, stamp), look.depth, of);
+            }
+        }
+        // (For the line: of one table alone, passed over one way or the other.)
+        if began.is_some() {
+            let mut tables = plan.groups.iter().filter(|g| in_place(g));
+            if let (Some(one), None) = (tables.next(), tables.next()) {
+                if self.memo_hits - hits == one.entries.len() as u64 {
+                    quick::timed(quick::c::T_ENTRIES, began);
+                } else if looks.iter().any(|l| l.known.is_some() && !l.one_by_one) {
+                    quick::timed(quick::c::T_WHOLE, began);
+                }
+            }
+        }
+        self.group_bytes = bytes;
+    }
+
+    /// The group `group` as this draw reads it (`rest`: without its constant
+    /// buffers).
+    fn group_key(&self, compute: bool, group: &TableGroup, rest: bool) -> Option<quick::GroupKey> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return None;
+        };
+        let shape = if rest { group.shape_rest } else { group.shape };
+        Some(quick::GroupKey { table, shape, stores: STORES.get(), tested: TESTED_DEPTH.get().0 })
+    }
+
+    /// (`DILIH_TABLE_GROUPS`) Whether every entry of `group` is known to be
+    /// readable at `epoch` with nothing to do, by its descriptors' bytes as
+    /// they are now: then whether one reads the tested depth target.
+    fn group_look(&self, compute: bool, group: &TableGroup, rest: bool, epoch: u64, stamp: Stamp) -> Option<bool> {
+        let key = self.group_key(compute, group, rest)?;
+        quick::count(quick::c::GROUPS, 1);
+        // SAFETY: descriptor slots in title memory, as `entry_begin` reads them.
+        let now = |u: &UsedResource| unsafe { ((key.table + u64::from(u.table_offset_dwords) * 4) as *const [u64; 4]).read_unaligned() };
+        let known = if rest {
+            self.groups.look(&key, epoch, stamp, group.rest().map(now))
+        } else {
+            self.groups.look(&key, epoch, stamp, group.entries.iter().map(now))
+        };
+        if known.is_some() {
+            quick::count(quick::c::GROUPS_WHOLE, 1);
+            quick::count(quick::c::GROUPS_ENTRIES, if rest { group.rest } else { group.entries.len() } as u64);
+        }
+        known
+    }
+
+    fn group_note(&mut self, compute: bool, group: &TableGroup, rest: bool, when: (u64, Stamp), depth: bool, bytes: &[[u64; 4]]) {
+        if let Some(key) = self.group_key(compute, group, rest) {
+            self.groups.note(key, when.0, when.1, depth, bytes);
+        }
+    }
+
+    /// The entries but constant buffers of a table made afresh earlier in the
+    /// list, made readable again (with `DILIH_TABLE_GROUPS` together, as
+    /// [`State::direct_entries`]).
+    fn fresh_entries(&mut self, list: &HostList, group: &TableGroup, table: u64, compute: bool) {
+        let mode = quick::table_groups();
+        if mode == Mode::Off || group.rest < 2 {
+            for u in group.rest() {
+                self.fresh_entry(list, u, table);
+            }
+            return;
+        }
+        let (epoch, stamp) = (list.epoch(), Stamp::now());
+        let began = quick::began();
+        let known = self.group_look(compute, group, true, epoch, stamp);
+        if let Some(depth) = known
+            && mode == Mode::On
+        {
+            if depth {
+                TESTED_DEPTH.set((TESTED_DEPTH.get().0, true));
+            }
+            return quick::timed(quick::c::T_WHOLE, began);
+        }
+        let mut bytes = std::mem::take(&mut self.group_bytes);
+        bytes.clear();
+        let before = TESTED_DEPTH.get();
+        TESTED_DEPTH.set((before.0, false));
+        let passed = self.memo_hits;
+        for u in group.rest() {
+            bytes.extend(self.fresh_entry(list, u, table));
+        }
+        let depth = TESTED_DEPTH.get().1;
+        TESTED_DEPTH.set((before.0, before.1 || depth));
+        let all_passed = self.memo_hits - passed == group.rest as u64;
+        if all_passed {
+            quick::timed(quick::c::T_ENTRIES, began);
+        }
+        if let Some(was) = known
+            && (!all_passed || was != depth)
+        {
+            quick::differed(quick::c::GROUPS_BAD, stamp, format_args!("a reused table's entries were not all passed over"));
+        }
+        if list.epoch() == epoch && bytes.len() == group.rest {
+            self.group_note(compute, group, true, (epoch, stamp), depth, &bytes);
+        }
+        self.group_bytes = bytes;
     }
 
     fn table_entry_whole(&self, list: &HostList, u: &UsedResource, handle: u64) -> Option<crate::descriptor::View> {
@@ -6479,14 +6857,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         ts.lap(0);
-        for &(g, e) in &plan.direct {
-            let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                #[cfg(feature = "diagnostics")]
-                TableSplit::count(1);
-                self.table_entry(list, &group.entries[e], compute);
-            }
-        }
+        self.direct_entries(list, plan, compute, &fresh);
         #[cfg(feature = "diagnostics")]
         ts.lap(1);
         let mut made = Few::default();
@@ -6500,7 +6871,6 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
-            let entries = &group.entries;
             let Some(heap) = self.heap_of(table) else {
                 continue;
             };
@@ -6563,10 +6933,10 @@ impl State {
                         Some(need) => need,
                         None => upto::upto(n, &mut spare),
                     };
-                    let missing: Vec<u32> = need.iter().copied().filter(|&k| !bit(built, k)).collect();
+                    let missing: Vec<u32> = need.iter().copied().filter(|&k| !built.has(k)).collect();
                     if !missing.is_empty() {
                         for &k in &missing {
-                            set_bit(built, k);
+                            built.set(k);
                         }
                         named_count(1, 1);
                         named_count(2, missing.len() as u64);
@@ -6585,8 +6955,8 @@ impl State {
                 {
                     // Every slot this program names ready, whatever path follows.
                     let short = match named_need(group, n) {
-                        Some(need) => need.iter().filter(|&&k| !bit(built, k)).count(),
-                        None => (0..n).filter(|&k| !bit(built, k)).count(),
+                        Some(need) => need.iter().filter(|&&k| !built.has(k)).count(),
+                        None => (0..n).filter(|&k| !built.has(k)).count(),
                     };
                     named_count(3, short as u64);
                 }
@@ -6610,18 +6980,7 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                    let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    let memo = self.entry_begin(list, handle, u.kind);
-                    if matches!(memo, EntryMemo::Skip) {
-                        continue;
-                    }
-                    let view = crate::descriptor::view(handle);
-                    if let Some(view) = &view {
-                        readable(list, u.kind, view, handle);
-                    }
-                    self.entry_end(list, memo, view.as_ref());
-                }
+                self.fresh_entries(list, group, table, compute);
                 for k in selected {
                     if group.entry(k).is_some() {
                         continue;
@@ -6675,6 +7034,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             {
+                ts.lap(4);
                 TableSplit::count(4);
                 if crate::copystep::list_meter() && !self.fresh_contents.insert((key.1, key.2)) {
                     TableSplit::count(7);
@@ -6689,13 +7049,16 @@ impl State {
                     NAMED[i + 1].fetch_add(u64::from(n), Ordering::Relaxed);
                     NAMED[i + 2].fetch_add(named, Ordering::Relaxed);
                 }
+                // (What the meter itself compares with the frame before: it
+                // takes one lock of all threads and reads every view.)
+                ts.lap(5);
             }
             // The slots made (as if, verify).
             let built = match named_need(group, n) {
                 Some(need) if table_named_only() != 0 => {
-                    let mut bits = vec![0u64; n.div_ceil(64) as usize];
+                    let mut bits = Bits::new(n);
                     for &k in need {
-                        set_bit(&mut bits, k);
+                        bits.set(k);
                     }
                     named_count(6, 1);
                     // (Verify) What the code reads past the table's slots (never
@@ -6797,6 +7160,8 @@ impl State {
                 TableSplit::count(5);
                 ts.lap(10);
             }
+            #[cfg(feature = "diagnostics")]
+            let new_before = crate::descriptor::host::LISTED_NEW.get();
             let index = first + k;
             // A view this list has made before: its descriptor copied,
             // and nothing more if nothing changed in the list since.
@@ -6815,19 +7180,21 @@ impl State {
                     .entry(k)
                     .map(|u| u.kind)
                     .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                let was = (listed.ready, listed.tabled);
+                let was = (listed.ready, listed.tabled, listed.plain);
                 if let Some(kind) = kind {
                     let tested = TESTED_DEPTH.get();
                     // A view of an aliased texture is not known ready by the
                     // epoch: its copy follows the source's writes
                     // (`crate::texture::alias`).
-                    let alias_view = (kind == ResourceType::Srv
+                    let alias_view = if kind == ResourceType::Srv
                         && list_alias_exact()
                         && listed.ready.0 == list.epoch()
-                        && listed.ready.1 == tested.0)
-                        .then(|| crate::descriptor::host::listed_view(recording, words))
-                        .flatten()
-                        .filter(aliased_view);
+                        && listed.ready.1 == tested.0
+                    {
+                        listed_alias(recording, words, &mut listed)
+                    } else {
+                        None
+                    };
                     if let Some(view) = alias_view {
                         let (epoch, steps) = (list.epoch(), list.deferred_steps());
                         TESTED_DEPTH.set((tested.0, false));
@@ -6861,8 +7228,8 @@ impl State {
                         // nothing changed since.
                         let handle = table + u64::from(k) * 32;
                         let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
-                        if !matches!(memo, EntryMemo::Skip)
-                            && let Some(view) = crate::descriptor::host::listed_view(recording, words)
+                        if !matches!(memo, EntryMemo::Skip(_))
+                            && let Some(view) = crate::descriptor::host::listed_view(recording, words, &listed)
                         {
                             let _ = crate::residency::take_staging_deferred();
                             let tested = TESTED_DEPTH.get();
@@ -6889,12 +7256,15 @@ impl State {
                         host.mirror_after(list, title + k, table + u64::from(k) * 32);
                     }
                 }
-                if was != (listed.ready, listed.tabled) {
+                if was != (listed.ready, listed.tabled, listed.plain) {
                     crate::descriptor::host::note_listed(recording, words, listed);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
                     TableSplit::count(6);
+                    if crate::descriptor::host::LISTED_NEW.get() != new_before {
+                        TableSplit::count(8);
+                    }
                     ts.lap(9);
                 }
                 continue;
@@ -6930,7 +7300,7 @@ impl State {
                     if let Some(kind) = kind {
                         let handle = table + u64::from(k) * 32;
                         let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
-                        if !matches!(memo, EntryMemo::Skip) {
+                        if !matches!(memo, EntryMemo::Skip(_)) {
                             readable(list, kind, &view, 0);
                             self.entry_end(list, memo, Some(&view));
                         }
@@ -8057,12 +8427,30 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// (`DILIH_TABLE_GROUPS`) What [`State::direct_entries`] knows of a table's
+/// entries while it goes through them.
+#[derive(Clone, Copy, Default)]
+struct GroupLook {
+    asked: bool,
+    /// Known ready before ([`quick::Groups::look`]).
+    known: Option<bool>,
+    /// Some were gone through one by one; all of those are remembered.
+    one_by_one: bool,
+    ready: bool,
+    /// One of those read the tested depth target.
+    depth: bool,
+}
+
+/// Tables of a program gone through so (the ones past it one by one; a root
+/// signature has few).
+const GROUP_LOOKS: usize = 16;
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
     /// Its slots made, one bit each (verify: those named-only would
     /// have made); `None`: all.
-    built: Option<Vec<u64>>,
+    built: Option<Bits>,
     /// The list's epoch ([`HostList::epoch`]) at which all its entries that
     /// these readers (a stage's list of what it reads, whether it stores, the
     /// tested depth target) read were brought up to date, and whether that read the
@@ -8085,10 +8473,6 @@ struct RecordHash(u64);
 
 impl RecordHash {
     fn add(&mut self, [a, b, c]: [u32; 3]) {
-        let fold = |x: u64, y: u64| {
-            let p = u128::from(x) * u128::from(y);
-            p as u64 ^ (p >> 64) as u64
-        };
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
@@ -8510,9 +8894,15 @@ mod tests {
         assert_eq!(plan.groups[1].named, None);
         let unknown = super::TablePlan::new(&[used(1, 0)], &[], None);
         assert_eq!(unknown.groups[0].named, None);
-        let mut bits = vec![0u64; 2];
-        super::set_bit(&mut bits, 70);
-        assert!(super::bit(&bits, 70) && !super::bit(&bits, 6));
+        for n in [1u32, 64, 65, 128, 129] {
+            let mut bits = super::Bits::new(n);
+            for k in (0..n).step_by(3) {
+                bits.set(k);
+            }
+            assert!((0..n).all(|k| bits.has(k) == (k % 3 == 0)), "{n}");
+            assert!(!bits.has(n.next_multiple_of(64)));
+            bits.set(n.next_multiple_of(64));
+        }
     }
 }
 
