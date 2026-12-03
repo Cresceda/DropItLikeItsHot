@@ -418,6 +418,13 @@ game run. Each names what turns it off.
   texture (`DILIH_AHEAD_BEFORE_WRITE`, on; `=0` as before): the list that records the copy waits for the upload at its
   submission, and an upload whose texture the card has written by then is left out. Run the other way round, a baked
   texture was left as title memory has it: empty.
+- Such an upload that lands after a list took its staging buffer over (a list that samples the texture records its
+  own upload, waits for the one on its way a second at most at its submission, and checks the buffer at each
+  submission from then on) leaves that list's marks alone
+  (`DILIH_AHEAD_KEEP_REFRESH`, on; `=0` as before): it used to mark the staging buffer uploaded and clean, so a
+  change the list's check had just read was never uploaded, and the texture kept older texels until the title wrote
+  it again. On by default because it only stops that wrong drop: the list's own steps mark the buffer, as for any
+  list's upload (after Darner's cc3a00d).
 - A slot whose texture got no host copy at the pass's look because there was no memory for one at that moment
   (`DILIH_TEXTURE_RETRY`) is looked at again (`DILIH_NO_COPY_RETRY`, on; `=0` as before: it stayed null where shaders
   pick it by index).
@@ -477,6 +484,14 @@ game run. Each names what turns it off.
   every 5 s, with the switch on or off (log target `dilih_hle::modules::xmem::notejoin`; add
   `dilih_hle::modules::xmem=info`), gives the title's mapping calls by kind (count, pages, ms, the longest), the
   copies' ranges and the groups they went in, and the notes asked for and made with their ms.
+- `DILIH_HW_RT_FREED_GATHERED=1` (off, to be measured; a live switch, `DILIH_LIVE_FILE`; native RT only): the ranges
+  a page-mapping copy of the GPU view unmaps leave the native RT tables once, at the copy's end before it returns to
+  the title, instead of once per range: the RT manager's six locks taken once and its queue, LRU lists and index
+  buffer tables walked once for all of them. With or without `DILIH_MAP_JOIN` (which joins the notes per run of
+  views; each run still reaches the tables as one range). The tables lose the same entries; only when moves, to the
+  copy's end. A line every 5 s while native RT is on, with the switch on or off (log target
+  `dilih_gpu::hwrt::gather`): ranges told one at a time and their ms, copies gathered with their ranges, pages, walk
+  ms and the structures they removed (after Darner's 7a9d3fd).
 - `DILIH_LANES_PRESSED=1` (off, to be measured): the lanes of buffers made ahead (`DILIH_ALLOC_AHEAD`) keep serving
   while memory is short. Without it the PC's lanes are emptied whenever commit left is under 1.5 GiB and the card's
   lane is filled only under 80 % of the card's budget; in the pan benches both held for the whole pan, and every

@@ -1893,7 +1893,12 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let mut hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        self.note_held_as(hash);
+    }
+
+    /// [`Self::note_held`] of a fill whose hash was `hash`.
+    fn note_held_as(&self, mut hash: Option<Digest>) {
         // (C3) A delta upload whose left-out parts the submission found
         // changed (or did not read): the host copy does not hold the bytes.
         if let Some(plan) = self.delta.lock().unwrap_or_else(|e| e.into_inner()).as_mut()

@@ -41,6 +41,7 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod gather;
 mod given;
 mod late;
 mod keep;
@@ -49,6 +50,10 @@ mod spare;
 mod vamap;
 
 use vamap::VaMap;
+
+// (`DILIH_HW_RT_FREED_GATHERED=1`) A page-mapping copy's unmapped ranges leave the tables once.
+pub(crate) use gather::unmapping as title_memory_unmapping;
+pub use gather::freed_gathered;
 
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
@@ -2092,9 +2097,10 @@ impl<T> MeshletCache<T> {
         retired
     }
 
-    fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+    /// Lets go of the entries whose index buffer's address `gone` names.
+    fn forget(&mut self, gone: impl Fn(u64) -> bool) -> Vec<T> {
         self.generation = self.generation.wrapping_add(1);
-        self.entries.extract_if(|&(va, ..), _| lo <= va && va < hi)
+        self.entries.extract_if(|&(va, ..), _| gone(va))
             .map(|(_, entry)| {
                 self.bytes -= entry.bytes;
                 entry.value
@@ -5265,7 +5271,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget_range(lo, hi);
     let stale = {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.forget(lo, hi)
+        ibs.forget(|va| lo <= va && va < hi)
     };
     drop(stale);
     {
@@ -5547,7 +5553,7 @@ mod tests {
         let key = (64, 3, 3, false);
         let generation = cache.generation;
         assert!(cache.insert(key, 1, allocation, 1, generation).is_empty());
-        assert_eq!(cache.forget(64, 128), [1]);
+        assert_eq!(cache.forget(|va| (64..128).contains(&va)), [1]);
         assert_eq!(cache.bytes, 0);
         assert_eq!(cache.insert(key, 2, allocation, 2, generation), [2]);
         assert_eq!(cache.insert(key, 3, 3 * allocation, 2, cache.generation), [3]);

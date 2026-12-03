@@ -437,14 +437,47 @@ impl Job {
     }
 }
 
+/// `DILIH_AHEAD_KEEP_REFRESH` (on unless `0`; after Darner's cc3a00d, PR #104 by tyr0nsur,
+/// rewritten): a job that lands after a list took its staging buffer over leaves the list's
+/// marks as they are.
+///
+/// A list waits for a job on its way at most a second ([`wait_landed`]); past that it goes on
+/// with the staging buffer as its own (`once` false: checked at each submission from then on,
+/// and refreshed there, which marks it `dirty` when the memory changed). A job that landed
+/// later still marked it uploaded and clean, and noted the host copy as holding the newest
+/// fill: a refresh made in between was dropped, the next list saw nothing to upload, and the
+/// texture kept the older texels until the title wrote it again. Only a job whose staging
+/// buffer is still its one upload's marks it now (looked at under the fill's lock, which a
+/// refresh holds); otherwise the list's own steps mark it, as for any list's upload. With the
+/// switch at `0`, as before.
+fn keep_refresh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_AHEAD_KEEP_REFRESH"))
+}
+
+/// A job's copy into `staging`'s host copy has run: uploaded and clean, unless (with `keep`) a
+/// list has taken the staging buffer over since ([`keep_refresh_on`]).
+fn landed(staging: &Staging, keep: bool) {
+    let held = {
+        let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = !keep || staging.once.load(Relaxed);
+        if ours {
+            staging.uploaded.store(true, Relaxed);
+            staging.dirty.store(false, Relaxed);
+        }
+        ours.then_some(last.hash)
+    };
+    if let Some(hash) = held {
+        staging.note_held_as(hash);
+    }
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         // (One whose copy was left out put nothing in the host copy.)
         if !job.skipped.load(Relaxed) {
-            job.staging.uploaded.store(true, Relaxed);
-            job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held();
+            landed(&job.staging, keep_refresh_on());
         }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
@@ -605,6 +638,47 @@ mod tests {
             assert!(seen == expected.as_slice(), "level 0's blocks");
             back.Unmap(0, None);
         }
+    }
+
+    /// A job that lands after a list took its staging buffer over (and that list's refresh
+    /// found the memory changed) leaves it dirty for the next list; one still alone is marked
+    /// uploaded and clean; with the switch at 0, as before, both are.
+    #[test]
+    fn a_late_job_keeps_a_newer_list_refresh() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        crate::residency::GROWTH_IN_TEST.set(true);
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x3c, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken: {}", why_not(texture)) };
+        let s = &job.staging;
+        let marks = || (s.uploaded.load(Relaxed), s.dirty.load(Relaxed));
+        // Still the job's alone: uploaded and clean.
+        assert!(s.once.load(Relaxed));
+        s.dirty.store(true, Relaxed);
+        landed(s, true);
+        assert_eq!(marks(), (true, false));
+        // A list took it over (`upload_from`) and its refresh found the memory changed.
+        s.uploaded.store(false, Relaxed);
+        s.once.store(false, Relaxed);
+        s.dirty.store(true, Relaxed);
+        landed(s, true);
+        assert_eq!(marks(), (false, true), "the list's refresh is kept for the next list");
+        // (`DILIH_AHEAD_KEEP_REFRESH=0`) As before: dropped.
+        landed(s, false);
+        assert_eq!(marks(), (true, false));
+        finish(vec![job]);
+        assert!(there(texture));
     }
 
     #[test]
