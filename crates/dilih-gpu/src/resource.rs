@@ -4165,7 +4165,9 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        // (`DILIH_REBAR`) Whether shaders may write it: unordered access.
+        const UNORDERED: u32 = 4;
+        crate::shadow::register_with_uav(at, resource.data() as u64, desc.width, desc.flags & UNORDERED != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }

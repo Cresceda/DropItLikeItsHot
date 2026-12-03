@@ -272,6 +272,24 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   lies in the PC's RAM (buffer copies, upload memory by use, parked textures), the card by owner (textures
   with what their blocks hold free, targets and how much of them lies several to one title address, buffers,
   ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did.
+- Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
+  maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
+  (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect
+  clamp's job tables) is made there instead of in upload memory in the PC's, so draws read it from the card's
+  own memory (spare chunks kept up to 192 MiB, new ones only while the card is under 80 % of its budget). And a
+  title buffer in write-combined memory that shaders cannot write (made without unordered access) gets one copy
+  there instead of a buffer in the PC's memory or two sides: refreshes store into it through the bus, nothing
+  is sent on the card or compared. Write-combined buffers shaders write keep their copy-back (their results,
+  exposure among them, can be what the title reads); `DILIH_WC_BAR=1` (or `smart`) is this rule alone, and
+  `DILIH_WC_BAR=all` takes every one as `=1` did before (run AO96: the picture washed white, then black, only
+  the HUD left). Card writes into a one-copy buffer (only copies can write those) are not copied back: a warning
+  names the first buffer, and the 5 s line counts them (0 expected) and the MB refreshed over them. `DILIH_REBAR=scratch` or `=copies` turns on one of the two. Nothing
+  of ours reads that memory back. Without Resizable BAR (or GPU upload heaps: Windows 11 24H2 and a recent
+  driver) nothing changes and the start's line says why. Lines: `ReBAR (DILIH_REBAR=1, Darner's way)` once at
+  the start, and every 5 s what went there per frame (MB of scratch written, chunks, write-combined copies and
+  the MB and ms of refreshes into them, writes left on the card, what fell back). From Darner
+  (`DARNER_SCRATCH_CARD`, `DARNER_WC_BAR=3`). Card memory: the scratch the lists hold and at most 192 MiB spare;
+  the copies count with the card copies of title buffers and their limit; the PC's memory they took is saved.
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

@@ -979,7 +979,13 @@ pub(crate) fn host() -> Option<&'static Host> {
         // The hang watch's line names what the submitting thread does.
         crate::hangwatch::set_state(hang_state);
         match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // (`DILIH_REBAR`) Its line at the start: whether the CPU maps the card's memory.
+            if crate::rebar::asked() != crate::rebar::Parts::default() || crate::rebar::wc_bar() != crate::rebar::WcBar::Off {
+                host.mapped_card_memory();
+            }
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -2450,10 +2456,12 @@ impl Drop for Counted {
 }
 
 /// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// mapping, and whether it lies in card memory the CPU maps instead
+/// ([`cardscratch`], `DILIH_REBAR`).
 struct Chunk {
     buffer: ID3D12Resource,
     data: usize,
+    card: bool,
 }
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
@@ -2577,6 +2585,7 @@ fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
     Some(Chunk {
         buffer,
         data: data as usize,
+        card: false,
     })
 }
 
@@ -2584,6 +2593,8 @@ fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+    // Those in card memory to their own pool (`DILIH_REBAR`).
+    let chunks = cardscratch::give(chunks);
     if chunks.is_empty() {
         return;
     }
@@ -4722,6 +4733,8 @@ mod place;
 mod recycle;
 mod sparetrim;
 mod send;
+// DILIH_REBAR: list scratch in card memory the CPU maps (Darner's way)
+mod cardscratch;
 mod sendcalls;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
@@ -8925,9 +8938,13 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            // In card memory the CPU maps with `DILIH_REBAR`, else upload memory.
+            let chunk = cardscratch::take(host, size).or_else(|| take_chunk(host, size))?;
             s.chunks.push((chunk, size));
             s.used = 0;
+        }
+        if s.chunks[s.current].0.card {
+            cardscratch::handed(len);
         }
         let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
@@ -11999,6 +12016,7 @@ impl Meter {
         {
             let [passes, pieces, compares, compared] =
                 [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            crate::rebar::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             // (Pieces of 64 KiB, in MB.)
             let compared_mb = compared * 0.065_536;
@@ -13069,6 +13087,7 @@ impl Host {
             };
             let supported = ok && options.GPUUploadHeapSupported.as_bool();
             tracing::info!(supported, "card memory the CPU maps");
+            crate::rebar::said_at_start(supported, self.video_memory().map(|[budget, ..]| budget));
             supported
         })
     }

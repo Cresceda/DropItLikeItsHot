@@ -108,6 +108,10 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// (`DILIH_REBAR`) Of a write-combined buffer's one copy in card memory
+    /// the CPU maps ([`Shadow::bar_copy`]): whether the title made the
+    /// buffer with unordered access. For the warning when the card writes it.
+    uav: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -810,7 +814,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.tiled.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    // (Not a copy in card memory the CPU maps, whose reads cross the bus.)
+    all.retain(|s| s.place.is_none() && s.tiled.is_none() && !s.bar_copy() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -2737,10 +2742,13 @@ fn wc_no_back_min() -> u64 {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a title buffer in write-combined memory gets one copy, in card
-/// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
-/// PC's 4070 SUPER has a 16 GiB one) instead of two sides
-/// (`DILIH_WC_BAR=1`; off by default: an experiment).
+/// Whether a title buffer in write-combined memory of `len` bytes, made
+/// with unordered access or not (`uav`), gets one copy, in card memory the
+/// CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this PC's 4070
+/// SUPER has a 16 GiB one) instead of two sides (`DILIH_WC_BAR=1`, `smart`
+/// or `DILIH_REBAR`: those shaders cannot write, as Darner's
+/// `DARNER_WC_BAR=3`, see `crate::rebar::wc_bar_takes`; `=all`: every one,
+/// which broke the picture in run AO96; off by default: an experiment).
 ///
 /// Refreshes write title memory into the mapping through the bus (as they
 /// write a CPU's side now); shaders read and write the card's memory; there
@@ -2756,9 +2764,12 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
-fn wc_bar() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_WC_BAR").is_some_and(|v| v == "1"))
+fn wc_bar(len: u64, uav: bool) -> bool {
+    let mode = crate::rebar::wc_bar();
+    mode != crate::rebar::WcBar::Off
+        && crate::rebar::wc_bar_takes(mode, uav, len, wc_no_back().then(wc_no_back_min))
+        // Nothing to ask for without card memory the CPU maps: said once at the start.
+        && host().is_some_and(|host| host.mapped_card_memory())
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3529,6 +3540,8 @@ impl Drop for Shadow {
         } else if self.mapped {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
+            crate::rebar::COPIES[crate::rebar::C_ALIVE].fetch_sub(1, Ordering::Relaxed);
+            crate::rebar::COPIES[crate::rebar::C_ALIVE_BYTES].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -4276,6 +4289,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            uav: false,
             place: None,
             tiled: None,
         }
@@ -4310,11 +4324,13 @@ impl Shadow {
         // (`DILIH_WC_NO_BACK`, and always for `DILIH_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            let left = len.min(self.left(address));
+            WC_LEFT.fetch_add(left, Ordering::Relaxed);
+            if self.bar_copy() {
+                crate::rebar::left_on_card(self.start, self.len, self.uav, left);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -4336,6 +4352,19 @@ impl Shadow {
             }
         }
         self.gpu_writes(list, address, len);
+    }
+
+    /// Whether the copy is a write-combined title buffer's one copy in card
+    /// memory the CPU maps ([`wc_bar`], `DILIH_WC_BAR` or `DILIH_REBAR`).
+    /// Nothing of ours reads such a copy's mapping: a read crosses the bus a
+    /// few bytes at a time, uncached. Refreshes only store into it
+    /// ([`Shadow::copy`]: `take` has no CPU's side to compare with, as the
+    /// copy has no card side); what shaders and copies write there is never
+    /// declared ([`Shadow::gpu_writes`] returns first, [`Shadow::writing`]
+    /// too), so no snapshot, compare, merge or copy-back reads it; the
+    /// diagnostics that compare a copy with title memory pass it over.
+    pub(crate) fn bar_copy(&self) -> bool {
+        self.mapped && !self.window
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -4369,7 +4398,11 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
-        if self.place.is_some() {
+        // (A copy in card memory the CPU maps: its snapshot would read the
+        // mapping through the bus. What shaders write there stays there:
+        // `gpu_writes` declares nothing for it; this holds for the other
+        // ways in, the views picked from the heap's.)
+        if self.place.is_some() || self.bar_copy() {
             return;
         }
         let range = (address, address + len);
@@ -4490,7 +4523,9 @@ impl Shadow {
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
         // (`DILIH_TILED`: the image's read-back, `crate::tiled::hand_back`.)
-        if self.place.is_some() || self.tiled.is_some() {
+        // (A copy in card memory the CPU maps has no snapshot (`writing`) and
+        // is never read back: [`Shadow::bar_copy`].)
+        if self.place.is_some() || self.tiled.is_some() || self.bar_copy() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4602,7 +4637,7 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.bar_copy() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5242,7 +5277,11 @@ impl Shadow {
     fn stamp_bytes_check(&self, from: usize, to: usize, look: bool) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         // (Every answer the look disagreed with; every 8th of the others.)
-        if (look && !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8)) || self.data.is_null() || !crate::safecopy::on() {
+        if (look && !N.fetch_add(1, Ordering::Relaxed).is_multiple_of(8))
+            || self.data.is_null()
+            || self.bar_copy()
+            || !crate::safecopy::on()
+        {
             return;
         }
         let start = self.start as usize;
@@ -5515,7 +5554,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("DILIH_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| std::env::var_os("DILIH_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.bar_copy() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -5642,6 +5681,10 @@ impl Shadow {
             // (Mapped windows too: every filter miss is to be classed.)
             let start = self.start as usize;
             let compare = |a: usize, b: usize| -> Option<bool> {
+                // (Not a copy in card memory the CPU maps: not compared.)
+                if self.bar_copy() {
+                    return None;
+                }
                 let mut title = vec![0u8; b - a];
                 if !crate::host::read_into(a as *const u8, &mut title) {
                     return None;
@@ -5894,6 +5937,16 @@ impl Shadow {
                 crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
+        } else if self.bar_copy() && from < to {
+            // (`DILIH_REBAR`) Stores through the bus only; counted for its line,
+            // and apart where the card wrote the copy before (title memory's
+            // bytes now stand over what it wrote).
+            if self.written.load(Ordering::Relaxed) {
+                crate::rebar::COPIES[crate::rebar::C_OVER_BYTES].fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
+            let started = std::time::Instant::now();
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            crate::rebar::refreshed(to - from, started.elapsed().as_nanos() as u64);
         } else {
             crate::host::copy_mapped(at, from as *const u8, to - from, false);
         }
@@ -6499,7 +6552,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.bar_copy() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let waiting = std::time::Instant::now();
@@ -6733,6 +6786,10 @@ mod land_tests {
 
 struct Entry {
     end: u64,
+    /// Whether the title made the buffer with unordered access, so that
+    /// shaders may write it (`crate::rebar::wc_bar_takes`); `true` where not
+    /// known.
+    uav: bool,
     shadow: Option<Arc<Shadow>>,
 }
 
@@ -6809,13 +6866,20 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A title buffer exists at `start` (`len` bytes).
+/// A title buffer exists at `start` (`len` bytes); shaders may write it.
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    register_with_uav(resource, start, len, true);
+}
+
+/// [`register`], saying whether the title made the buffer with unordered
+/// access (`uav`): without it shaders cannot write it (copies still can).
+pub(crate) fn register_with_uav(resource: usize, start: u64, len: u64, uav: bool) {
     let mut map = buffers();
     map.insert(
         (start, resource),
         Entry {
             end: start + len,
+            uav,
             shadow: None,
         },
     );
@@ -6988,25 +7052,49 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        // Write-combined memory with `DILIH_WC_BAR`: one buffer in the card's
-        // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
-        if wc_bar()
-            && is_write_combined(key.0, len)
-            && let Some((buffer, data)) = wc_mapped_for(size)
-        {
+        // Write-combined memory with `DILIH_WC_BAR` or `DILIH_REBAR`: one
+        // buffer in the card's memory that the CPU maps, no CPU's side,
+        // nothing sent, and what shaders write stays there ([`wc_bar`]).
+        // Turned down for room: a copy as without it, counted.
+        let mapped = (wc_bar(len, entry.uav) && is_write_combined(key.0, len))
+            .then(|| {
+                let made = wc_mapped_for(size);
+                if made.is_none() {
+                    crate::rebar::COPIES[crate::rebar::C_REFUSED].fetch_add(1, Ordering::Relaxed);
+                }
+                made
+            })
+            .flatten();
+        if let Some((buffer, data)) = mapped {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
             });
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "a write-combined buffer's host copy is in card memory the CPU maps"
-            );
+            if len >= 16 << 20 {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    uav = entry.uav,
+                    "a write-combined buffer's host copy is in card memory the CPU maps"
+                );
+            } else {
+                tracing::debug!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    uav = entry.uav,
+                    "a write-combined buffer's host copy is in card memory the CPU maps"
+                );
+            }
+            {
+                use crate::rebar::{C_ALIVE, C_ALIVE_BYTES, C_MADE, COPIES};
+                COPIES[C_MADE].fetch_add(1, Ordering::Relaxed);
+                COPIES[C_ALIVE].fetch_add(1, Ordering::Relaxed);
+                COPIES[C_ALIVE_BYTES].fetch_add(size, Ordering::Relaxed);
+            }
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
+            shadow.uav = entry.uav;
             *shadow.wc.get_mut() = 2;
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
