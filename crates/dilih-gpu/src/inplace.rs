@@ -353,6 +353,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        // (The hooked view heap's blocks here may be in a view now: what
+        // they knew of being in none is let go.)
+        crate::heap_hooks::views_shown(at, len);
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -385,7 +388,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
+    for &base in &gone {
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
@@ -406,6 +409,12 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                 v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
             }
         }
+    }
+    // (Views the runtime told overlapping: a lower one may hold now what the
+    // ones gone did not. The hooked view heap's blocks there forget that they
+    // were in none.)
+    for (from, to) in exposed(&v.views, &gone) {
+        crate::heap_hooks::views_shown(from, to - from);
     }
 }
 
@@ -673,27 +682,64 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
 /// in no view of a section, or in very many. While the caller holds
 /// `crate::watch::title_memory_reading`.
 pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
+    beside_page_or_why(page).ok()
+}
+
+/// Why [`beside_page`] has no address of ours for a page.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum NoPage {
+    /// The page's view (the last that begins at or below it) does not hold
+    /// it, or there is none: so until a view that holds it is told
+    /// ([`title_memory_view`]) or one is gone that let a lower one hold it
+    /// ([`exposed`], in [`views_gone`]). Nothing else is asked.
+    Uncovered,
+    /// A view holds it, and something else says no.
+    Other,
+}
+
+/// [`beside_page`], and why not when not.
+pub(crate) fn beside_page_or_why(page: usize) -> Result<(usize, [usize; 8]), NoPage> {
     for asked in [false, true] {
         {
             let v = views();
-            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let Some((&base, &(bytes, section, offset))) = v.views.range(..=page).next_back() else {
+                return Err(NoPage::Uncovered);
+            };
             let within = page.wrapping_sub(base);
-            if within >= bytes || !within.is_multiple_of(K64) {
-                return None;
+            if within >= bytes {
+                return Err(NoPage::Uncovered);
+            }
+            if !within.is_multiple_of(K64) {
+                return Err(NoPage::Other);
             }
             let offset = offset + within as u64;
             if let Some(whole) = v.whole.iter().find(|w| w.0 == section) {
                 let mut shown = [0; 8];
-                let all = v.pages.get(&(section, offset))?;
-                shown.get_mut(..all.len())?.copy_from_slice(all);
-                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown));
+                let all = v.pages.get(&(section, offset)).ok_or(NoPage::Other)?;
+                shown.get_mut(..all.len()).ok_or(NoPage::Other)?.copy_from_slice(all);
+                return (whole.1 != 0).then(|| (whole.1 + offset as usize, shown)).ok_or(NoPage::Other);
             }
         }
         if asked || beside(page, K64).is_none() {
-            return None;
+            return Err(NoPage::Other);
         }
     }
-    None
+    Err(NoPage::Other)
+}
+
+/// After the views at `gone` (their first bytes) were taken out of `views`:
+/// the ranges at which a page that no view held before may be held now. A
+/// page's view is the last one that begins at or below it; with one gone,
+/// the one before it is, and that one holds pages from `gone` on only if
+/// the runtime told views that overlap (it should not). Empty otherwise.
+pub(crate) fn exposed(views: &BTreeMap<usize, (usize, usize, u64)>, gone: &[usize]) -> Vec<(usize, usize)> {
+    gone.iter()
+        .filter_map(|&base| {
+            let (&before, &(bytes, _, _)) = views.range(..base).next_back()?;
+            let end = before.saturating_add(bytes);
+            (end > base).then_some((base, end))
+        })
+        .collect()
 }
 
 /// Whether `[at, at + len)` is private memory, all committed and

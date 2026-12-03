@@ -59,6 +59,8 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
+mod noway;
+
 /// Whether the hooks are asked for.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -250,6 +252,7 @@ fn adopt_now(start: usize, count: usize) -> bool {
     CELLS.slots.store(slots.as_ptr().cast_mut(), Release);
     CELLS.blocks.store(marks.as_ptr().cast_mut(), Release);
     CELLS.told.store(told.as_ptr().cast_mut(), Release);
+    noway::made(blocks);
     CELLS.base.store(start as u64, Release);
     // Last: a stub that sees a length sees the rest (the mirror's, which it
     // compares first, after the cells').
@@ -329,13 +332,26 @@ fn way(block: usize) -> u64 {
         return 1;
     }
     let page = base + block * BLOCK;
+    // (`DILIH_HEAP_WAY_MEMO`) Found in no view, and nothing changed since.
+    if noway::known(block) {
+        COUNTS[NO_WAY].fetch_add(1, Relaxed);
+        return 1;
+    }
+    let count = noway::count(block);
     // No change of mapping meanwhile (the runtime's own change, if one is
     // under way, ends first).
     let _reading = crate::watch::title_memory_reading();
-    let Some((ours, _)) = crate::inplace::beside_page(page) else {
-        // (Not noted: the page may be shown in a moment.)
-        COUNTS[NO_WAY].fetch_add(1, Relaxed);
-        return 1;
+    let ours = match crate::inplace::beside_page_or_why(page) {
+        Ok((ours, _)) => ours,
+        Err(why) => {
+            // (Not noted as a way: the page may be shown in a moment. In no
+            // view: known so until a view there is told.)
+            if why == crate::inplace::NoPage::Uncovered {
+                noway::found_uncovered(block, count);
+            }
+            COUNTS[NO_WAY].fetch_add(1, Relaxed);
+            return 1;
+        }
     };
     let delta = ours.wrapping_sub(page) as u64;
     // SAFETY: the tables are leaked, as long as the length says (`block` is inside).
@@ -573,6 +589,19 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         // SAFETY: the tables are leaked, as long as the length says.
         unsafe { (*deltas.add(block)).store(0, Release) };
     }
+}
+
+/// The views' record now says something new of `[at, at + len)`: a view
+/// there was told, or one below it holds it now that another went
+/// (`crate::inplace`, under its lock). The heap's blocks there are no longer
+/// known to be in no view ([`noway`]). Takes no lock.
+pub(crate) fn views_shown(at: usize, len: usize) {
+    let (base, n) = heap();
+    let (from, to) = (at.max(base), at.saturating_add(len).min(base + n));
+    if n == 0 || from >= to {
+        return;
+    }
+    noway::changed((from - base) / BLOCK, (to - 1 - base) / BLOCK + 1);
 }
 
 /// Tells the write watch of the heap's blocks written through our view since
@@ -1116,14 +1145,14 @@ mod tests {
     use super::*;
 
     /// The hooked heap is one global: one test at a time.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A heap of `count` slots at `start` adopted with nothing noted, the ways
     /// to our view all "none"; dropped, it goes.
-    struct Adopted(usize);
+    pub(super) struct Adopted(usize);
 
     impl Adopted {
-        fn new(start: usize, count: usize) -> Adopted {
+        pub(super) fn new(start: usize, count: usize) -> Adopted {
             assert!(adopt_now(start, count));
             let t = ADOPTED.read().unwrap();
             let t = t.as_ref().unwrap();
