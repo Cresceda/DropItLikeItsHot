@@ -58,6 +58,13 @@ pub enum S {
     /// Texture passes that stopped because the PC had no memory to commit
     /// for a new texture or its upload (the slots stay due).
     PassRefused,
+    /// Microseconds texture refreshes took (reading, hashing, detiling),
+    /// summed over the threads that ran them. A total of its own: the frame
+    /// log's is put right afterwards to the time a batch took
+    /// (`crate::framelog::sub`), so it goes down, and a difference of it
+    /// over a second was below zero in most seconds of run AO26 (printed as
+    /// 18446744073709504 ms).
+    RefreshUs,
     Count,
 }
 
@@ -163,7 +170,8 @@ pub(crate) struct Totals {
     pub unmapped_bytes: u64,
     /// Uploads recorded by every path; of them by the pass over the slots
     /// picked by index, and those's bytes; looks that found the host copy
-    /// holding the bytes already; microseconds reading, hashing and detiling.
+    /// holding the bytes already; microseconds reading, hashing and detiling
+    /// (the threads' sum, [`S::RefreshUs`]).
     pub uploads: u64,
     pub picked: u64,
     pub picked_bytes: u64,
@@ -186,9 +194,19 @@ pub(crate) struct Totals {
     pub held_back: u64,
     pub given_back: u64,
     pub watch: u64,
+    /// Views that named a level before the one their copy is shown from and
+    /// were moved to it (without that: zeros there); and, of textures of
+    /// several slices (`DILIH_FILLED_ARRAYS`), copies noted as shown from a
+    /// later level and views moved.
+    pub views_moved: u64,
+    pub arrays_held_back: u64,
+    pub array_views_moved: u64,
     pub no_copy: u64,
     pub tabled: u64,
     pub taken_over: u64,
+    /// Textures in part uploaded again for what was written into them
+    /// (`DILIH_PART_RECHECK`).
+    pub part_again: u64,
     pub audit: u64,
     pub pipelines_made: u64,
     pub pipelines_loaded: u64,
@@ -206,17 +224,19 @@ pub(crate) struct Totals {
 }
 
 impl Totals {
-    /// The differences since `before`.
+    /// The differences since `before`; none below zero (a total that went
+    /// down counts nothing, where it counted 2^64 less a little).
     pub(crate) fn since(&self, before: &Totals) -> Totals {
         macro_rules! minus {
             ($($field:ident),*) => {
-                Totals { $($field: self.$field.wrapping_sub(before.$field)),* }
+                Totals { $($field: self.$field.saturating_sub(before.$field)),* }
             };
         }
         minus!(
             disk_requests, disk_file_bytes, disk_written_bytes, disk_ns, file_read_bytes, map_calls, map_us, map_notes_ns,
             mapped_bytes, unmapped_bytes, uploads, picked, picked_bytes, same, refresh_us, copies_made, let_go, let_go_bytes,
-            stand_ins, made_null, parked, held_back, given_back, watch, no_copy, tabled, taken_over, audit, pipelines_made,
+            stand_ins, made_null, parked, held_back, given_back, watch, views_moved, arrays_held_back, array_views_moved,
+            no_copy, tabled, taken_over, part_again, audit, pipelines_made,
             pipelines_loaded, pipeline_wait_us, audio_takes, audio_starved, audio_dry, audio_clicks, audio_late, refused, capped
         )
     }
@@ -249,11 +269,12 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
     format!(
         "streaming, last {seconds:.1} s ({frames} frames): disk {:.1} MB read in {} requests ({:.1} MB written, workers {:.0} ms), \
          the title's own reads {:.1} MB | memory: {} mapping calls {:.1} ms ({:.1} ms our notes), {:.1} MB mapped, {:.1} MB unmapped | \
-         textures: {} uploads ({} picked by index, {:.1} MB), {} left as the same, {:.0} ms reading and detiling; copies made {}, \
+         textures: {} uploads ({} picked by index, {:.1} MB), {} left as the same, {:.0} ms reading and detiling (all threads); copies made {}, \
          let go {} ({:.1} MB); stand-ins shown {}, slots made null {}, parked {} ({} textures {} MB in the PC's memory now) | \
          queue: {slots} slots, {new_due} new and due (the oldest {oldest} frames, {oldest_s:.1} s), {again_due} due again, \
          {waiting} waiting for memory, {part} in part; passes stopped for memory to commit {}, cut to a smaller budget {} ({} MB left) | repair: {} shown from a later level now ({} held back, {} given back, \
-         {} found changed), no host copy {}, tabled remaps {}, taken over {}, audit {} | pipelines: {} made, {} loaded, {} queued, \
+         {} found changed; {} views moved off a level without bytes; of arrays {} held back, {} views moved), no host copy {}, tabled remaps {}, \
+         taken over {}, in part uploaded again {}, audit {} | pipelines: {} made, {} loaded, {} queued, \
          waited {:.1} ms | audio: {} blocks taken, starved {}, ran dry {} (clicks {}), late passes {}",
         mb(d.disk_file_bytes),
         d.disk_requests,
@@ -285,9 +306,13 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
         d.held_back,
         d.given_back,
         d.watch,
+        d.views_moved,
+        d.arrays_held_back,
+        d.array_views_moved,
         d.no_copy,
         d.tabled,
         d.taken_over,
+        d.part_again,
         d.audit,
         d.pipelines_made,
         d.pipelines_loaded,
@@ -322,7 +347,7 @@ fn totals() -> Totals {
         picked: n(&crate::draw::HEAP_TEXTURES),
         picked_bytes: n(&crate::draw::HEAP_TEXTURE_BYTES),
         same: n(&crate::draw::HEAP_TEXTURES_SAME),
-        refresh_us: crate::framelog::total(T::RefreshUs),
+        refresh_us: fed(S::RefreshUs),
         copies_made: n(&crate::resource::KINDS[6]),
         let_go: n(&crate::resource::KINDS[2]),
         let_go_bytes: n(&crate::resource::KINDS[3]),
@@ -332,9 +357,13 @@ fn totals() -> Totals {
         held_back: n(&crate::filled::N[0]),
         given_back: n(&crate::filled::N[1]),
         watch: n(&crate::filled::N[3]),
+        views_moved: n(&crate::filled::MOVED) + n(&crate::filled::ARRAYS[3]),
+        arrays_held_back: n(&crate::filled::ARRAYS[0]),
+        array_views_moved: n(&crate::filled::ARRAYS[3]),
         no_copy: n(&crate::requeue::N[0]),
         tabled: n(&crate::requeue::N[1]),
         taken_over: n(&crate::requeue::N[2]),
+        part_again: n(&crate::requeue::N[3]),
         audit: n(&crate::slotaudit::N[2]),
         pipelines_made: n(&crate::pipeline::library::MADE),
         pipelines_loaded: n(&crate::pipeline::library::LOADED),
@@ -422,6 +451,25 @@ mod tests {
     }
 
     #[test]
+    fn a_total_that_went_down_counts_nothing() {
+        // The frame log's refresh time is put right afterwards and goes down
+        // (run AO26: "18446744073709504 ms reading and detiling" in 376 of
+        // 412 lines); the line has a total of its own now, and no difference
+        // of any total is below zero.
+        let before = Totals { refresh_us: 5000, uploads: 10, ..Totals::default() };
+        let now = Totals { refresh_us: 1200, uploads: 12, ..Totals::default() };
+        let d = now.since(&before);
+        assert_eq!((d.refresh_us, d.uploads), (0, 2));
+        let line = text(&d, &Now::default(), 1.0, 60);
+        assert!(line.contains(", 0 ms reading and detiling (all threads);"), "{line}");
+        assert!(!line.contains("184467"), "{line}");
+        // And the line's own total only goes up.
+        let was = TOTAL[S::RefreshUs as usize].load(Relaxed);
+        add(S::RefreshUs, 250);
+        assert_eq!(TOTAL[S::RefreshUs as usize].load(Relaxed) - was, 250);
+    }
+
+    #[test]
     fn the_line_reads_whole() {
         let d = Totals {
             disk_requests: 45,
@@ -448,9 +496,13 @@ mod tests {
             held_back: 4,
             given_back: 1,
             watch: 2,
+            views_moved: 3,
+            arrays_held_back: 2,
+            array_views_moved: 1,
             no_copy: 5,
             tabled: 6,
             taken_over: 7,
+            part_again: 4,
             audit: 8,
             pipelines_made: 2,
             pipelines_loaded: 9,
@@ -469,12 +521,13 @@ mod tests {
             text(&d, &now, 1.0, 20),
             "streaming, last 1.0 s (20 frames): disk 12.0 MB read in 45 requests (38.0 MB written, workers 210 ms), \
              the title's own reads 0.5 MB | memory: 320 mapping calls 4.1 ms (1.2 ms our notes), 18.0 MB mapped, 6.0 MB unmapped | \
-             textures: 412 uploads (380 picked by index, 41.0 MB), 95 left as the same, 80 ms reading and detiling; copies made 120, \
+             textures: 412 uploads (380 picked by index, 41.0 MB), 95 left as the same, 80 ms reading and detiling (all threads); copies made 120, \
              let go 3 (1.5 MB); stand-ins shown 60, slots made null 1, parked 2 (0 textures 0 MB in the PC's memory now) | \
              queue: 5100 slots, 120 new and due (the oldest 14 frames, 0.7 s), 110 due again, \
              3900 waiting for memory, 4 in part; passes stopped for memory to commit 6, cut to a smaller budget 19 (430 MB left) | \
              repair: 3 shown from a later level now (4 held back, 1 given back, \
-             2 found changed), no host copy 5, tabled remaps 6, taken over 7, audit 8 | pipelines: 2 made, 9 loaded, 11 queued, \
+             2 found changed; 3 views moved off a level without bytes; of arrays 2 held back, 1 views moved), no host copy 5, tabled remaps 6, \
+             taken over 7, in part uploaded again 4, audit 8 | pipelines: 2 made, 9 loaded, 11 queued, \
              waited 2.5 ms | audio: 1000 blocks taken, starved 0, ran dry 3 (clicks 1), late passes 0"
         );
     }

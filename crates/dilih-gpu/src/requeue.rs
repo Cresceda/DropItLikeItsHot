@@ -35,6 +35,17 @@
 //!
 //! (`crate::filled`'s watch covers, whatever these switches say, the textures
 //! known to lack a level.)
+//!
+//! `DILIH_PART_RECHECK=1` (off): a third way out. A texture mapped in part is
+//! uploaded with what is there, and looked at again every few seconds; while
+//! no more of it is mapped than at that upload it is "left as it is",
+//! whatever the title has written into the pages that were mapped since (it
+//! maps pages before their bytes are written, and nothing tells of a write of
+//! its own). With the switch such a look also asks whether the host copy was
+//! filled from the bytes the memory holds now ([`part`]), and the texture is
+//! uploaded again where it was not. (Runs AO26 and AO27 had 2 to 22 textures
+//! in part at a time; the look reads each, a megabyte or so, once in about
+//! four seconds.)
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -87,11 +98,52 @@ pub(crate) fn takes_over(on: bool, staged: bool, idle: bool) -> bool {
     on && staged && idle
 }
 
+/// `DILIH_PART_RECHECK` (off unless `1`).
+pub(crate) fn part_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PART_RECHECK").is_some_and(|v| v == "1"))
+}
+
+/// What the pass does with a slot whose texture is mapped in part, with no
+/// more of it mapped than at its last upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// Left as it is and looked at again later, as before.
+    Later,
+    /// Uploaded again: its host copy holds other bytes than the memory does.
+    Again,
+}
+
+/// [`Part`] with `DILIH_PART_RECHECK` `on`: `differs` is asked only then
+/// (`crate::texture::held_differs`: it reads the texture).
+pub(crate) fn part(on: bool, differs: impl FnOnce() -> bool) -> Part {
+    if on && differs() { Part::Again } else { Part::Later }
+}
+
+/// A texture in part was uploaded again for what was written into it
+/// ([`Part::Again`]): counted, and a line for the first sixteen and every
+/// power of two.
+pub(crate) fn part_again(slot: u32, shape: &str, mapped: u64, len: u64, frame: u64) {
+    let n = N[3].fetch_add(1, Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            slot,
+            shape,
+            mapped,
+            len,
+            frame,
+            so_far = n,
+            "a texture mapped in part holds other bytes than at its last upload, with no more of it mapped: uploaded again (DILIH_PART_RECHECK)"
+        );
+    }
+}
+
 /// Since the start: slots looked at again for want of a host copy
 /// ([`no_copy`]); slots read through a table lately made due by a change of
 /// their memory ([`due_after_change`]); textures the pass took over from
-/// their draws ([`takes_over`]).
-pub(crate) static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// their draws ([`takes_over`]); textures in part uploaded again for what
+/// was written into them ([`part_again`]).
+pub(crate) static N: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Counts `n` of kind `i` ([`N`]).
 pub(crate) fn count(i: usize, n: u64) {
@@ -133,6 +185,17 @@ mod tests {
         assert!(!takes_over(true, true, false), "a list used it lately: its draws upload it");
         assert!(!takes_over(true, false, true), "none to take over");
         assert!(!takes_over(false, true, true), "the switch is off");
+    }
+
+    #[test]
+    fn a_texture_in_part_is_uploaded_again_only_with_the_switch_and_other_bytes() {
+        assert_eq!(part(true, || true), Part::Again);
+        assert_eq!(part(true, || false), Part::Later);
+        // Off: left as it is, and the texture is not read.
+        assert_eq!(part(false, || unreachable!("not asked with the switch off")), Part::Later);
+        let before = N[3].load(Relaxed);
+        part_again(7, "512x512 format 83 levels 8, 3 layers", 393_216, 1_179_648, 100);
+        assert_eq!(N[3].load(Relaxed) - before, 1);
     }
 
     #[test]

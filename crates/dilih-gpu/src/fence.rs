@@ -178,6 +178,11 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
+    // (`DILIH_BAKE_TRACE`) When: before the title can learn of it.
+    #[cfg(windows)]
+    if crate::baketrace::on() {
+        crate::baketrace::fence_set(this as usize, value);
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event, asked)| {

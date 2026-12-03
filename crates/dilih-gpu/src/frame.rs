@@ -315,6 +315,10 @@ pub(crate) extern "system" fn wait(
         // (`DILIH_STREAM_LINE`) The streaming line, once a second.
         #[cfg(windows)]
         crate::streamlog::frame();
+        // (`DILIH_BAKE_TRACE`) The bakes whose fence is set, and a census
+        // frame that is over.
+        #[cfg(windows)]
+        crate::baketrace::frame();
         // The smoothness line counts the same frames (`DILIH_SMOOTH_LINE`).
         #[cfg(windows)]
         crate::smooth::frame();

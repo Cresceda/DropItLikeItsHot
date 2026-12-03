@@ -5402,8 +5402,12 @@ fn make_twinned(
                 {
                     // SAFETY: a live resource.
                     let held = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    let named = crate::filled::first_level(desc);
                     crate::tiles::show_from(desc, filled_from - copy.base, held);
                     crate::filled::made_lower();
+                    // (Counted when the title's view named a level before
+                    // that one; said of an array, `DILIH_FILLED_ARRAYS`.)
+                    crate::filled::view_moved(copy.serial, named, crate::filled::first_level(desc));
                 }
                 // The console's R9G9B9E5 has no alpha: a read gives 1 (component 3
                 // forced to 1: mapping 0, 1, 2, 5).

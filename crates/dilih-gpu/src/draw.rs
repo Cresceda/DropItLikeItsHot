@@ -29,6 +29,8 @@ use crate::object::This;
 mod slab;
 /// A table's slot numbers without a list made for each.
 mod upto;
+/// (`DILIH_BAKE_TRACE`) The textures a draw may pick, and what is held of each.
+mod sources;
 use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -4151,6 +4153,11 @@ impl State {
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
+        // (`DILIH_BAKE_TRACE`) One frame every few seconds: the textures this
+        // draw may pick that the host does not hold whole.
+        if !is_bake && crate::baketrace::census_frame(frame) {
+            self.draw_traced(p);
+        }
         if !is_bake && !(first && early_ms > 0) {
             return;
         }
@@ -4168,6 +4175,11 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            // (`DILIH_BAKE_TRACE`) When the pass begins to read; the terrain's
+            // page writes only where asked for.
+            let traced = crate::baketrace::on() && (!page_write || crate::baketrace::page_writes());
+            let read_us = if traced { crate::baketrace::now_us() } else { 0 };
+            let mut met = (Vec::new(), 0);
             // (`DILIH_BAKE_SYNC`, `crate::bakesync`) The slots the title wrote
             // up to this draw are made known first: a round of the heaps'
             // records, waited for. Without it one written since the last
@@ -4223,6 +4235,9 @@ impl State {
                     let pass_began = std::time::Instant::now();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
                     crate::bakemap::note(|c| c.us = pass_began.elapsed().as_micros() as u64);
+                    if traced {
+                        met = crate::bakesrc::met();
+                    }
                     self.bake_said(p, frame, page_write);
                     PASS_BUDGET.set(None);
                 }
@@ -4244,6 +4259,11 @@ impl State {
                     BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
                 }
                 BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+                // (`DILIH_BAKE_TRACE`) What the draw may pick, as it is now
+                // that the pass's uploads have run and its slots are made.
+                if traced {
+                    self.bake_traced(list, p, heap, host, frame, read_us, &met, run_pass);
+                }
                 return;
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
@@ -4668,9 +4688,9 @@ impl State {
                     } else {
                         crate::bakemap::kept();
                     }
-                    crate::bakesrc::note(|| {
+                    crate::bakesrc::note(index, || {
                         let what = if host.shows_none(index) { "memory away, the slot shows nothing" } else { "memory away, the slot keeps what it showed" };
-                        crate::bakesrc::slot(what, index, &crate::bakesrc::shape(&resource), first, 0, len)
+                        crate::bakesrc::slot(what, index, &crate::bakesrc::shape_viewed(&resource, &desc), first, 0, len)
                     });
                     host.texture_slot_away(index, write, frame, most);
                     continue;
@@ -4678,11 +4698,24 @@ impl State {
                 host.texture_slot_here(index);
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= host.texture_slot_mapped(index) {
+                    // (`DILIH_PART_RECHECK`, `crate::requeue`) With no more of
+                    // it mapped than at its last upload it is left as it is,
+                    // unless the bytes that are mapped are no longer the ones
+                    // its host copy was filled from: the title maps pages
+                    // before it writes them.
+                    let no_more = mapped <= host.texture_slot_mapped(index);
+                    let again = no_more
+                        && crate::requeue::part(crate::requeue::part_recheck(), || {
+                            crate::resource::placed_known(address, &resource).is_some_and(crate::texture::held_differs)
+                        }) == crate::requeue::Part::Again;
+                    if again {
+                        crate::requeue::part_again(index, &crate::bakesrc::shape_viewed(&resource, &desc), mapped, len, frame);
+                    }
+                    if no_more && !again {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         crate::bakemap::note(|c| c.later += 1);
-                        crate::bakesrc::note(|| {
-                            crate::bakesrc::slot("in part, no more than at its last upload: left as it is", index, &crate::bakesrc::shape(&resource), first, mapped, len)
+                        crate::bakesrc::note(index, || {
+                            crate::bakesrc::slot("in part, no more than at its last upload: left as it is", index, &crate::bakesrc::shape_viewed(&resource, &desc), first, mapped, len)
                         });
                         host.texture_slot_later(index, write, frame, most);
                         continue;
@@ -4692,7 +4725,7 @@ impl State {
                     }
                     partly = Some(mapped);
                     crate::bakemap::note(|c| c.partly += 1);
-                    crate::bakesrc::note(|| crate::bakesrc::slot("uploaded in part", index, &crate::bakesrc::shape(&resource), first, mapped, len));
+                    crate::bakesrc::note(index, || crate::bakesrc::slot("uploaded in part", index, &crate::bakesrc::shape_viewed(&resource, &desc), first, mapped, len));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4822,7 +4855,7 @@ impl State {
                         crate::resource::title_fills(resource),
                         crate::resource::retrying(resource),
                     ) == crate::requeue::NoCopy::Again;
-                    crate::bakesrc::note(|| {
+                    crate::bakesrc::note(index, || {
                         let (width, height, format) = crate::resource::texture_kind(resource).unwrap_or((0, 0, 0));
                         let what = if again { "looked at again" } else { "refused for good, or no texture the title fills" };
                         format!("slot {index} {width}x{height} format {format}: no host copy ({what})")

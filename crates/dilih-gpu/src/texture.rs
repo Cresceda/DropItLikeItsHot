@@ -1766,9 +1766,17 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        let us = started.elapsed().as_micros() as u64;
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        preparing[2].fetch_add(us, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        // The frame log's total too: what a batch of refreshes takes off it
+        // afterwards (`crate::host`, `preparing_sub`: the threads' sum made
+        // the time it took) was never added to it, and its "textures: refresh"
+        // was below zero in most lines of run AO26.
+        crate::framelog::add(crate::framelog::T::RefreshUs, us);
+        // (`DILIH_STREAM_LINE`) And a total that only goes up.
+        crate::streamlog::add(crate::streamlog::S::RefreshUs, us);
     }
 
     fn movie_plane(&self) -> bool {
@@ -2248,6 +2256,45 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+}
+
+/// (`DILIH_BAKE_TRACE`, `crate::baketrace`) Title memory of a texture of
+/// `layout` at `memory`, read as an upload reads one not all mapped (what is
+/// there, zeros for the rest), handed to `look` with whether host copy
+/// `copy` was filled from these very bytes ([`unchanged`]'s question, asked
+/// without its notes; `None`: no copy, or one never filled).
+pub(crate) fn read_as_held<R>(
+    memory: *const u8,
+    layout: &dilih_formats::texture::Layout,
+    copy: Option<&crate::resource::HostTexture>,
+    look: impl FnOnce(&[u8], Option<bool>) -> R,
+) -> R {
+    let held = copy.and_then(|copy| *copy.holds.lock().unwrap_or_else(|e| e.into_inner()));
+    with_read(layout.size as usize, |read| {
+        crate::host::read_there(memory, read);
+        let holds = held.map(|(from, held)| {
+            let bytes = (layout.bytes_from(from) as usize).min(read.len());
+            digest(&read[..bytes]) == held
+        });
+        look(&*read, holds)
+    })
+}
+
+/// (`DILIH_PART_RECHECK`, `crate::requeue`) Whether `resource`'s host copy
+/// was filled from other bytes than its title memory holds now, read as an
+/// upload reads a texture not all mapped. False where that cannot be told:
+/// no host copy, one never filled, or a texture of several planes.
+pub(crate) fn held_differs(resource: This) -> bool {
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return false;
+    };
+    let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    let Some(texture) = crate::resource::texture_layout(&desc).filter(|t| t.planes.len() == 1) else {
+        return false;
+    };
+    read_as_held(memory, &texture.planes[0].layout, Some(&*copy), |_, holds| holds == Some(false))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
