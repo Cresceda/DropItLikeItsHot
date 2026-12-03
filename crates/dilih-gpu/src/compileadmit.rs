@@ -11,8 +11,8 @@
 //! - with no other compile running one always starts: loading goes on;
 //! - with others running, one more starts only while the commit left, less
 //!   what the running ones are expected to take, stays above a floor
-//!   (`DILIH_COMPILE_COMMIT_FLOOR_MB`, 4096), and free physical memory, less
-//!   the same, above its own (`DILIH_COMPILE_RAM_FLOOR_MB`, 1024);
+//!   (`DILIH_COMPILE_COMMIT_FLOOR_MB`, 1024), and free physical memory, less
+//!   the same, above its own (`DILIH_COMPILE_RAM_FLOOR_MB`, 512);
 //! - else it waits until a running one ends. A compile is never refused: past
 //!   its patience (60 s on a pipeline worker, 1 s on any other thread, which
 //!   the title may be waiting for) it starts all the same, counted, as it
@@ -60,7 +60,7 @@ fn floors() -> (u64, u64) {
         let mb = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) * MB
         };
-        (mb("DILIH_COMPILE_COMMIT_FLOOR_MB", 4096), mb("DILIH_COMPILE_RAM_FLOOR_MB", 1024))
+        (mb("DILIH_COMPILE_COMMIT_FLOOR_MB", 1024), mb("DILIH_COMPILE_RAM_FLOOR_MB", 512))
     })
 }
 
