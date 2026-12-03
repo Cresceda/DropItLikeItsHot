@@ -5446,7 +5446,8 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    if upcheck::on() {
+                    // (`DILIH_TAKE_BLOCKS=verify`: only blocks takes left out are noted.)
+                    if upcheck::on() || crate::shadow::blocks::verify() {
                         looks = upcheck::record(self, list, &dirty);
                     }
                     // Every copy first, then one barrier call, then every

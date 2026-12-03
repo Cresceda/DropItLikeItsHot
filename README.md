@@ -362,6 +362,16 @@ game run. Each names what turns it off.
   `dilih_hle::modules::xmem::unmapruns`, not in the default filter: add `dilih_hle::modules::xmem=info`), counts the
   scatter calls and their time, their unmappings, the runs the switch joins (or would join), and of every unmapping
   the views it cut and their pages mapped again: with the switch off, many pages mapped again means it has work to do.
+- `DILIH_TAKE_BLOCKS=1` (off, to be measured; from Darner): a copy of a title buffer in the card's memory sends up only
+  the 4 KiB blocks whose bytes the title changed. A refresh reads what the write watch found written, compares it
+  4 KiB at a time with the copy's CPU side (what the card holds) and copies and sends only the blocks that differ;
+  without the switch every byte found written goes up, but for pages only a landing of shader writes touched
+  (`DILIH_LAND_ECHO`). Not for copies whose shader writes stay on the card (`DILIH_WC_NO_BACK`, `DILIH_COHERENT_SET`),
+  nor with `DILIH_UPCOPY_CHECK=1`. `=verify` does the same and, for a sample of the takes, has the up-copy check's pass
+  look at the blocks left out on the card ahead of the sends: words there that are not the CPU side's are bytes a
+  whole send would have changed. A line every 5 s (`dilih_gpu::host`): takes, copies, MB compared, sent and left,
+  the time in them, and with `=verify` the words that differ (must be 0 or near it). Why no changed byte is left out:
+  `crates/dilih-gpu/src/shadow/blocks.rs`.
 - One line a second, `dilih_gpu::streamlog` (`DILIH_STREAM_LINE`, on; `=0` off): megabytes read from disk and written
   by the storage workers, the title's own file reads, mapping calls with their time and the megabytes mapped and
   unmapped, textures uploaded, left as the same and let go, stand-ins shown, the queue (slots, new and due with the

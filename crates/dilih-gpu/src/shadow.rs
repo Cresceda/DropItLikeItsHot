@@ -92,6 +92,11 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether what shaders write in it may stay on the card and never come
+    /// back (`DILIH_WC_NO_BACK`, `DILIH_COHERENT_SET`): its card side may hold
+    /// bytes neither title memory nor the CPU's side has, so it is never
+    /// taken in 4 KiB blocks ([`blocks`]).
+    left: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -3704,7 +3709,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -3712,13 +3717,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100);
-        copy.take_landed(from, to);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -4267,6 +4272,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            left: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -4314,6 +4320,7 @@ impl Shadow {
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
+            self.left.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
@@ -4332,6 +4339,7 @@ impl Shadow {
             let len = len.min(self.left(address));
             if crate::coherent::leave_on_card(address as usize, len as usize) {
                 self.written.store(true, Ordering::Relaxed);
+                self.left.store(true, Ordering::Relaxed);
                 return;
             }
         }
@@ -5759,14 +5767,18 @@ impl Shadow {
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
     /// is written since: where it may be only the landing that wrote it, the
     /// 4 KiB that title memory and the CPU's side have alike are left as they
-    /// are, and nothing of them is sent ([`land_echo`]).
-    fn take_landed(&self, from: usize, to: usize) -> usize {
+    /// are, and nothing of them is sent ([`land_echo`]). With `all`
+    /// (`DILIH_TAKE_BLOCKS`), every 4 KiB of it is looked at so: why that
+    /// leaves out no byte the title changed is at the top of [`blocks`].
+    fn take_landed(&self, from: usize, to: usize, all: bool) -> usize {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let began = all.then(std::time::Instant::now);
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
-        // Runs of pages noted, and not noted (any more).
+        // Runs of pages looked at, and not (pages no landing was noted in,
+        // or not any more, without `all`).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
             let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
@@ -5774,11 +5786,12 @@ impl Shadow {
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
                 // (A page looked at in part is looked at again.)
-                if noted && next - at == KERNEL_PAGE {
+                if landed && next - at == KERNEL_PAGE {
                     bits[page / 64] &= !(1 << (page % 64));
                 }
+                let noted = landed || all;
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
@@ -5786,6 +5799,9 @@ impl Shadow {
                 at = next;
             }
         }
+        // (`DILIH_TAKE_BLOCKS=verify`) Blocks left out, for a look.
+        let mut kept = blocks::Kept::new(all);
+        let (mut compared, mut sent) = (0usize, 0usize);
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5796,6 +5812,9 @@ impl Shadow {
                 title.resize(to - from, 0);
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                // Offsets of the blocks that differ, those that follow each
+                // other as one.
+                let mut differ: Vec<(usize, usize)> = Vec::new();
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
@@ -5804,18 +5823,33 @@ impl Shadow {
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    let same = title == held;
+                    if !all {
+                        ECHO[usize::from(!same)].fetch_add((next - at) as u64, Ordering::Relaxed);
+                    }
+                    if same {
+                        kept.keep(at - start, held);
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        match differ.last_mut() {
+                            Some(last) if last.1 == at - start => last.1 = next - start,
+                            _ => differ.push((at - start, next - start)),
+                        }
+                        sent += next - at;
                     }
                     at = next;
                 }
+                compared += to - from;
+                for &(a, b) in &differ {
+                    self.changed(a, b);
+                }
+                self.card_changed_runs(differ.into_iter());
             }
         });
+        if let Some(began) = began {
+            blocks::taken(self.id, compared, sent, began.elapsed().as_nanos() as u64);
+            kept.note(self.id, sent > 0);
+        }
         to - from
     }
 
@@ -5827,8 +5861,13 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+            if known && self.card.is_some() && !crate::host::upcheck::on() {
+                // (`DILIH_TAKE_BLOCKS`) Not where shader writes stay on the
+                // card: there the CPU's side is not what the card holds.
+                let all = blocks::on() && !self.left.load(Ordering::Relaxed);
+                if all || self.landing.load(Ordering::Acquire) && land_echo() {
+                    return self.take_landed(from, to, all);
+                }
             }
             return self.copy(from, to);
         };
@@ -6738,6 +6777,10 @@ struct Entry {
 
 /// Which title buffer holds a range, found in an index (`DILIH_FIND_INDEX`).
 mod find_index;
+
+/// Copies in the card's memory send up only the 4 KiB blocks the title
+/// changed (`DILIH_TAKE_BLOCKS`).
+pub(crate) mod blocks;
 
 /// Title buffers by (start address, resource), with their copy once made.
 ///
