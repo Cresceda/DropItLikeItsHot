@@ -19,6 +19,10 @@ param(
     [switch]$NoWcBar,
     [switch]$NoTiled,
     [switch]$Tiled,
+    # (mem step 2) The write-combined pool mirrored on the card, kept by region (DILIH_POOL_MIRROR=1), and the
+    # check of the card's images against title memory (DILIH_MIRROR_CHECK=1). Both off until a run checks the picture.
+    [switch]$PoolMirror,
+    [switch]$MirrorCheck,
     [switch]$NoHooks,
     [switch]$Hooks,
     [switch]$ProbeRays,
@@ -259,6 +263,12 @@ if ($NoWcBar) {
 # Only when given: without it the layer leaves no level out on cards of 12 GB or more, one on smaller cards.
 if ($MipDrop -ge 0) {
     $set.DILIH_TEXTURE_MIP_DROP = "$MipDrop"
+}
+if ($PoolMirror) {
+    $set.DILIH_POOL_MIRROR = '1'
+}
+if ($MirrorCheck) {
+    $set.DILIH_MIRROR_CHECK = '1'
 }
 if ($Tiled -and -not $NoTiled) {
     $set.DILIH_TILED = '1'

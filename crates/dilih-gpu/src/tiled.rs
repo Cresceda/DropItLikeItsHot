@@ -28,7 +28,7 @@
 //! keeps the CPU's bytes (they go up at the next submission), every other chunk takes the card's.
 //!
 //! Decisions (see the report that came with this prototype for the reasoning):
-//! - Stretches are cut at [`stretch_max`] (4 GiB by default) from the reservation's base, so a
+//! - Stretches are cut at [`stretch_max`] (1 GiB by default) from the reservation's base, so a
 //!   buffer view's byte offset never needs more than 32 bits of elements; a use that straddles two
 //!   pieces of one reservation is not covered (it gets a copy, counted).
 //! - Many title buffers are one host resource here. Buffers have no layout, and every use of the
@@ -52,12 +52,12 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 /// The card's tile, and the journal's page (`crate::watch::PAGE`).
-const TILE: usize = 0x1_0000;
+pub(crate) const TILE: usize = 0x1_0000;
 /// The kernel's page: the unit of hashing, of the compare and of read-backs.
-const PAGE: usize = 0x1000;
-const PAGES_PER_TILE: usize = TILE / PAGE;
-const CHUNK: usize = 64;
-const CHUNKS: usize = PAGE / CHUNK;
+pub(crate) const PAGE: usize = 0x1000;
+pub(crate) const PAGES_PER_TILE: usize = TILE / PAGE;
+pub(crate) const CHUNK: usize = 64;
+pub(crate) const CHUNKS: usize = PAGE / CHUNK;
 /// Tiles of a heap of the pool (64 MiB).
 const POOL_TILES: u32 = 1024;
 /// Bytes of the upload ring.
@@ -102,10 +102,15 @@ fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
 }
 
-/// The most bytes of one stretch piece (`DILIH_TILED_STRETCH_MB`, 4096), a multiple of 64 KiB.
+/// The most bytes of one stretch piece (`DILIH_TILED_STRETCH_MB`, 1024), a multiple of 64 KiB.
+///
+/// Local (mem step 2): 1 GiB, was 4 GiB. VIctory-SandBar's mirror of the title's 16 GiB arena
+/// lost the device with about 1 GB of tiles mapped into one reserved buffer over all of it
+/// (2026-12-01, twice, the debug layer finding nothing); with a reserved buffer per 1 GiB it
+/// did not. A use across a 1 GiB edge gets a copy (counted: "across a stretch's end").
 fn stretch_max() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| ((env_u64("DILIH_TILED_STRETCH_MB", 4096).max(1) << 20) as usize).next_multiple_of(TILE))
+    *V.get_or_init(|| ((env_u64("DILIH_TILED_STRETCH_MB", 1024).max(1) << 20) as usize).next_multiple_of(TILE))
 }
 
 /// The least reservation covered (`DILIH_TILED_MIN_KB`, 1024).
@@ -124,6 +129,12 @@ fn budget() -> usize {
 /// (`DILIH_TILED_ORDER=1`; off by default, as in the source): an upload of the title's
 /// changes then never lands while a flight still running reads or writes the same bytes.
 /// Costs a gap on the card between submissions; the CPU does not wait either way.
+///
+/// Local (mem step 2, read for making the image the default): left off. Unordered, a chunk the
+/// title changed can reach a flight still running, as the title's store reaches the console's
+/// GPU at once; the title only writes what flights in the air do not read (rings), by the
+/// console's rule. The pool mirror (`crate::pool_mirror`) sends on the host's queue instead,
+/// where order costs nothing.
 fn ordered() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_TILED_ORDER").is_some_and(|v| v == "1"))
@@ -192,6 +203,7 @@ static RESERVED: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 /// (`dilih-hle` xmem `XMemVirtualAlloc`). A reservation that overlaps older ones replaces
 /// them (the title freed those without telling us).
 pub fn reserved(base: usize, len: usize) {
+    crate::pool_mirror::reserved(base, len);
     if on() {
         reserve(base, len);
     }
@@ -243,7 +255,7 @@ fn reservation(start: usize, end: usize) -> Option<(usize, usize)> {
 /// half folded down so that the table's bucket (low bits) and tag (high bits) both change from
 /// one tile to the next.
 #[derive(Default)]
-struct TileHasher(u64);
+pub(crate) struct TileHasher(u64);
 
 impl Hasher for TileHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -263,7 +275,7 @@ impl Hasher for TileHasher {
 }
 
 /// Tile address -> what is known of that tile.
-type TileMap<V> = HashMap<usize, V, BuildHasherDefault<TileHasher>>;
+pub(crate) type TileMap<V> = HashMap<usize, V, BuildHasherDefault<TileHasher>>;
 
 /// One odd multiplier per word of a chunk: all different, about half their bits set.
 const WORD_MUL: [u64; 8] = [
@@ -299,8 +311,8 @@ const fn fingerprint(w: [u64; 8]) -> u64 {
 
 /// The fingerprint of an all-zero chunk, and a page of them: what the card holds where nothing
 /// was sent.
-const BLANK_CHUNK: u64 = fingerprint([0; 8]);
-const BLANK_PAGE: [u64; CHUNKS] = [BLANK_CHUNK; CHUNKS];
+pub(crate) const BLANK_CHUNK: u64 = fingerprint([0; 8]);
+pub(crate) const BLANK_PAGE: [u64; CHUNKS] = [BLANK_CHUNK; CHUNKS];
 
 /// The eight little-endian words of the 64-byte chunk `c`.
 #[inline(always)]
@@ -316,13 +328,13 @@ fn words_of(c: &[u8]) -> [u64; 8] {
 }
 
 #[inline(always)]
-fn fingerprint_of(c: &[u8]) -> u64 {
+pub(crate) fn fingerprint_of(c: &[u8]) -> u64 {
     fingerprint(words_of(c))
 }
 
 /// `[addr, addr + len)` added to the address runs `out`: to the last run when it continues it.
 #[inline(always)]
-fn extend_runs(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
+pub(crate) fn extend_runs(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
     if let Some((a, n)) = out.last_mut()
         && *a + *n == addr
     {
@@ -335,7 +347,7 @@ fn extend_runs(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
 /// The 64-byte chunks of the 4 KiB page `page` (title address `pg`) whose fingerprints differ
 /// from those in `known` (what the card holds; `None`: zeros), added to `out` as runs, and
 /// `known` brought up to date. Zero chunks of a page the card holds as zeros cost no hashing.
-fn changed_chunks(page: &[u8], pg: usize, known: &mut Option<Box<[u64; CHUNKS]>>, out: &mut Vec<(usize, usize)>) {
+pub(crate) fn changed_chunks(page: &[u8], pg: usize, known: &mut Option<Box<[u64; CHUNKS]>>, out: &mut Vec<(usize, usize)>) {
     for (k, c) in page.chunks_exact(CHUNK).enumerate() {
         let w = words_of(c);
         let was = match known.as_deref() {
@@ -354,7 +366,7 @@ fn changed_chunks(page: &[u8], pg: usize, known: &mut Option<Box<[u64; CHUNKS]>>
 /// Local (DILIH_TILED read-back): the 64-byte chunk fingerprints of title memory's 4 KiB pages
 /// `pages` (`None`: not readable), without the image's lock; on the wide threads
 /// (`crate::shadow::wide_run`) when there are many.
-fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
+pub(crate) fn hash_pages(pages: &[usize]) -> Vec<Option<[u64; CHUNKS]>> {
     fn one(pg: usize) -> Option<[u64; CHUNKS]> {
         let mut page = [0u8; PAGE];
         if !crate::host::read_into(pg as *const u8, &mut page) {
@@ -409,7 +421,7 @@ fn ring_place(at: u64, want: usize, cap: usize) -> (u64, usize) {
 /// The 4 KiB pages of the tile at `tile` that cannot be read now, as a mask (bit `i`: page `i`):
 /// pages not committed, and committed pages with no access or a guard. Asked of Windows region
 /// by region (`VirtualQuery` describes the run of like pages from an address on).
-fn unreadable_pages(tile: usize) -> u16 {
+pub(crate) fn unreadable_pages(tile: usize) -> u16 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
     let end = tile.saturating_add(TILE);
     let mut unreadable = u16::MAX;
@@ -441,7 +453,7 @@ fn unreadable_pages(tile: usize) -> u16 {
 /// whose offset 0 is title address `res_base`: per heap, the buffer's tiles in order, cut into
 /// runs in which the buffer's tile and the heap's tile both go up by one, as
 /// heap -> [(first buffer tile, first heap tile, tiles)].
-fn mapping_runs(res_base: usize, tiles: &[(usize, (u32, u32))]) -> BTreeMap<u32, Vec<(u32, u32, u32)>> {
+pub(crate) fn mapping_runs(res_base: usize, tiles: &[(usize, (u32, u32))]) -> BTreeMap<u32, Vec<(u32, u32, u32)>> {
     let mut per_heap: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
     for &(a, (heap, t)) in tiles {
         per_heap.entry(heap).or_default().push((((a - res_base) / TILE) as u32, t));
@@ -462,7 +474,7 @@ fn mapping_runs(res_base: usize, tiles: &[(usize, (u32, u32))]) -> BTreeMap<u32,
         .collect()
 }
 
-fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+pub(crate) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes.max(1),
@@ -590,6 +602,11 @@ struct State {
     compare: Option<Compare>,
     /// frame and time of the last line, and the counters then
     line: (u64, u64, [u64; N_STATS]),
+    /// Local (mem step 2, `DILIH_MIRROR_CHECK`): the check, the ranges shaders were ever declared
+    /// to write (not sampled), and the newest asking of the write watch a scan went by.
+    check: crate::mirrorcheck::Checker,
+    gpu_written: BTreeMap<usize, usize>,
+    last_asking: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the raw pointers (mappings) and the event are used
@@ -750,6 +767,9 @@ fn make_state(dev: &ID3D12Device) -> windows::core::Result<State> {
             graveyard: Vec::new(),
             compare: None,
             line: (crate::frame::current(), crate::host::now_ms(), [0; N_STATS]),
+            check: crate::mirrorcheck::Checker::new("the tiled image (DILIH_TILED)"),
+            gpu_written: BTreeMap::new(),
+            last_asking: 0,
         })
     }
 }
@@ -772,6 +792,12 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<Placed> {
         return None;
     }
     let (start, end) = (start as usize, (start + len.max(1)) as usize);
+    // Local (mem step 2): the write-combined pool is the pool mirror's (`DILIH_POOL_MIRROR`), where
+    // that is on; what it turns down there gets a copy, not a second image of the same bytes.
+    if crate::pool_mirror::owns(start, end) {
+        add(at::NOT_COVERED, 1);
+        return None;
+    }
     let Some((rb, rl)) = reservation(start, end) else {
         add(at::NOT_COVERED, 1);
         return None;
@@ -800,6 +826,19 @@ pub(crate) fn place_for(start: u64, len: u64) -> Option<Placed> {
     if (s.mapped.len() + wanted) * TILE > budget() {
         add(at::OVER_BUDGET, 1);
         return None;
+    }
+    // Local (mem step 2): new heaps only below nine tenths of the card's budget, where the system
+    // starts moving allocations to the PC's memory (`crate::host::vidbook`); checked here, before
+    // the use is placed, so that no use is left with tiles that got no memory.
+    let left = s.fresh.map_or(0, |(_, t)| (POOL_TILES - t) as usize);
+    if wanted > left {
+        let more = ((wanted - left).div_ceil(POOL_TILES as usize) * POOL_TILES as usize * TILE) as u64;
+        if let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory())
+            && !crate::pool_mirror::plan::card_room(used, budget, more)
+        {
+            add(at::OVER_BUDGET, 1);
+            return None;
+        }
     }
     if !s.stretches.contains_key(&pb) {
         let mut res: Option<ID3D12Resource> = None;
@@ -871,6 +910,7 @@ impl State {
             self.fresh = (t + 1 < POOL_TILES).then_some((heap, t + 1));
             return Some((heap, t));
         }
+
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: u64::from(POOL_TILES) * TILE as u64,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -884,7 +924,11 @@ impl State {
             tracing::warn!(error = %e, "DILIH_TILED: no video memory for more tiles");
             return None;
         }
-        self.pools.push(made?);
+        let made = made?;
+        // Local (mem step 2): counted with our video memory, and held on the card first (hot
+        // residency): the image is the card's only copy of what it holds, read every frame.
+        crate::host::vidbook::made_as(&self.dev, &made, crate::host::vidbook::Pool::Mirror);
+        self.pools.push(made);
         let heap = self.pools.len() as u32 - 1;
         self.fresh = (POOL_TILES > 1).then_some((heap, 1));
         Some((heap, 0))
@@ -1267,6 +1311,7 @@ impl State {
                 add(at::UNWATCHED, 1);
                 continue;
             };
+            self.last_asking = self.last_asking.max(now);
             for (p, asking) in written {
                 let t = p * TILE;
                 if t + TILE <= lo || t >= hi {
@@ -1341,6 +1386,27 @@ impl State {
             }
         }
         runs
+    }
+
+    /// Local (mem step 2, `DILIH_MIRROR_CHECK`): pages of `uses` the image holds and shaders were
+    /// never declared to write, copied into read-back memory on our queue behind this
+    /// submission's uploads, beside the title's bytes now (`crate::mirrorcheck`).
+    fn sample(&mut self, uses: &[(usize, usize)]) {
+        let (mapped, written) = (&self.mapped, &self.gpu_written);
+        let picks = self.check.pick(uses, |p| {
+            let t = p & !(TILE - 1);
+            mapped.get(&t).is_some_and(|e| e.holes & (1 << ((p - t) / PAGE)) == 0)
+                && !crate::pool_mirror::plan::meets(written, p, p + PAGE)
+        });
+        let samples: Vec<(usize, ID3D12Resource, u64)> =
+            picks.iter().filter_map(|&p| self.stretch_of(p).map(|(b, _, res)| (p, res.clone(), (p - b) as u64))).collect();
+        if samples.is_empty() {
+            return;
+        }
+        let slot = self.open_slot();
+        let value = self.value + 1;
+        self.check.record(&self.dev, &self.slots[slot].list, &samples, &self.fence, value, self.last_asking);
+        self.close_slot(slot);
     }
 
     /// Clears the sent hashes of the pages of `[a, a + n)` (the card's bytes there are zeros).
@@ -1832,7 +1898,7 @@ impl State {
             "tiled image (DILIH_TILED): {} MB covered in {} stretches ({} MB reserved by the title), {} tiles mapped ({} MB of video memory in {} heaps, {} mapping calls in all); \
              per frame: {:.2} MB uploaded in {:.0} chunks, {:.1} ms scanning, {:.1} compares over {:.1} MB, {:.1} pages read back ({:.2} MB merged, {:.1} MB read back whole), \
              {:.0} chunks the CPU had changed under shader writes; uses on the image {} in all; fell back to copies: {} outside covered memory, {} across a stretch's end, \
-             {} over DILIH_TILED_MB, {} no device or reserved buffer; {} spans not write-watched; {} tiles leaked; per frame: {:.1} ms asking the journal, {:.0} pages hashed, {:.1} ms mapping tiles, {:.1} ms sending up, {:.1} ms landing; {:.0} chunks the card changed handed back, {:.2} compares past their room; {:.0} chunks of copies at their place not sent up; landing: {:.1} ms for the lock, {:.1} ms merging, of which {:.1} ms writing",
+             {} over DILIH_TILED_MB, {} no device or reserved buffer; {} spans not write-watched; {} tiles leaked; per frame: {:.1} ms asking the journal, {:.0} pages hashed, {:.1} ms mapping tiles, {:.1} ms sending up, {:.1} ms landing; {:.0} chunks the card changed handed back, {:.2} compares past their room; {:.0} chunks of copies at their place not sent up; landing: {:.1} ms for the lock, {:.1} ms merging, of which {:.1} ms writing{}",
             used_mb,
             self.stretches.len(),
             reserved_mb,
@@ -1867,6 +1933,7 @@ impl State {
             d[at::LAND_LOCK_US] as f64 / frames / 1000.0,
             d[at::LAND_TAKE_US] as f64 / frames / 1000.0,
             d[at::WRITE_US] as f64 / frames / 1000.0,
+            self.check.line(),
         );
         self.line = (frame, now, s);
     }
@@ -1951,6 +2018,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 /// would read them). What the card makes of them comes back by the compare, as any shader
 /// write. Chunks the range holds in part go up as before.
 pub(crate) fn placed(at: usize, len: usize) {
+    crate::pool_mirror::placed(at, len);
     if !on() || len < CHUNK {
         return;
     }
@@ -2037,6 +2105,16 @@ pub(crate) fn before_execute(
         s.upload_dirty(&runs);
     }
     add(at::UP_US, uploading.elapsed().as_micros() as u64);
+    // Local (mem step 2): the check of the image against title memory (`DILIH_MIRROR_CHECK`).
+    if crate::mirrorcheck::on() {
+        for &(a, n) in writes {
+            crate::pool_mirror::plan::insert(&mut s.gpu_written, a, a + n);
+        }
+        s.check.land();
+        if s.check.due() {
+            s.sample(uses);
+        }
+    }
     if s.value > s.waited {
         // SAFETY: the host's queue and our fence; the value is signalled on our queue already.
         unsafe {

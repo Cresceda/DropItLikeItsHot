@@ -189,6 +189,12 @@ mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
+// (mem step 2) The write-combined pool mirrored on the card, kept by region (`DILIH_POOL_MIRROR`).
+#[cfg(windows)]
+mod pool_mirror;
+// (mem step 2) Samples of the card's images of title memory against it (`DILIH_MIRROR_CHECK`).
+#[cfg(windows)]
+mod mirrorcheck;
 pub mod signature;
 // NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation
 #[cfg(windows)]
