@@ -270,7 +270,7 @@ fn read_ahead(runs: Vec<(String, u64, u64)>) {
     if pieces.is_empty() {
         return;
     }
-    let threads = number("DILIH_PREFETCH_THREADS", 4).clamp(1, 32) as usize;
+    let threads = number("DILIH_PREFETCH_THREADS", dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Prefetch, 4) as u64).clamp(1, 32) as usize;
     tracing::info!(mb = total, pieces = pieces.len(), threads, "prefetch: reading ahead");
     let work: &'static Mutex<(VecDeque<(String, u64, u64)>, u64, usize)> =
         Box::leak(Box::new(Mutex::new((pieces, 0, threads))));

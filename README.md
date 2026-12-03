@@ -71,12 +71,32 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-ArmSpan N` | Joins guard changes over clean gaps of up to N pages (`DILIH_ARM_SPAN`). |
 | `-ListIdle N` | Frees host command lists idle for N seconds (`DILIH_LIST_POOL_IDLE_S`). |
 | `-ThinThreads N` | Threads translating command lists (`DILIH_THIN_THREADS`; the start command's default is 4). |
+| `-ThreadsAuto` | Our thread pools sized from the PC's cores (`DILIH_THREADS_AUTO=1`, see below); the start command's 4 list threads step aside unless `-ThinThreads` is given. |
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
 | `-SubmitSplit` | Prepares the next submission while a thread of its own sends this one (`DILIH_SUBMIT_SPLIT`). |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
 | `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
+
+**Threads by the PC (`DILIH_THREADS_AUTO=1`, off for now).** Off, every pool keeps its fixed size. On, the pools
+are sized from the PC's cores (`crates/dilih-core/src/cpu_budget.rs`): one fast core is kept for the submitting
+thread and half the fast cores (2 to 4) for the title's busiest threads; the pools a frame waits for share what is
+left (`spare`), the streaming ones may use a hybrid processor's E-cores too. Each pool's own switch still wins.
+The start line `threads this PC: 8 cores / 16 threads (all alike, SMT); ...` says what the rule gives and which
+switches win.
+
+| Pool (threads) | Switch | Before | Rule | 4c/8t | 6c/12t | 8c/16t | 16c/32t | 6P+8E |
+|---|---|---|---|---|---|---|---|---|
+| list translation (`dilih-list-N`) | `DILIH_THIN_THREADS` | 8 (start command 4) | spare + 1, 2-8 | 2 | 3 | 4 | 8 | 3 |
+| landing, refreshes, views (`dilih-land`, `-wide`, `-views`) | `DILIH_LAND_THREADS`, -, `DILIH_VIEW_THREADS` | threads / 4; 4 | spare + 1, 2-6 | 2 | 3 | 4 | 6 | 3 |
+| heaps' records, bytes under flights (`dilih-records`, `-under`) | `DILIH_VIEW_THREADS`, `DILIH_UNDER_THREADS` | 6 | 2 x spare, 2-8 | 2 | 4 | 6 | 8 | 4 |
+| storage (`dstorage N`) | `DILIH_DSTORAGE_WORKERS` | every thread | fast cores - 2 (2-12) + E-cores / 2 | 2 | 4 | 6 | 12 | 8 |
+| title's mappings side by side (`mapping N`) | `DILIH_MAP_THREADS` | 8; 16 streaming | threads / 2 (2-8); threads (4-16) | 4; 8 | 6; 12 | 8; 16 | 8; 16 | 8; 16 |
+| prefetch (`prefetch N`) | `DILIH_PREFETCH_THREADS` | 4 | fast cores / 2, 2-4 | 2 | 3 | 4 | 4 | 3 |
+
+`spare` is the fast cores less the submitting thread's and the title's: 1, 2, 3, 11 and 2 in the columns above.
+Pipeline workers already scale (one per logical processor as far as free RAM goes) and are left alone.
 
 ### Ray tracing names
 

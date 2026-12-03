@@ -35,6 +35,22 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// `DILIH_THREADS_AUTO=1` reaches the storage workers through their own
+/// switch, `DILIH_DSTORAGE_WORKERS`, set to the budget's count when it is not
+/// set already, until `dstorage::worker_count` asks
+/// `dilih_core::cpu_budget::pick(Pool::Storage, ..)` itself (then this goes).
+#[cfg(windows)]
+fn storage_by_budget() {
+    use dilih_core::cpu_budget::{Budget, Pool, auto, this_pc};
+    if auto() && std::env::var_os("DILIH_DSTORAGE_WORKERS").is_none() {
+        let workers = Budget::of(this_pc()).threads(Pool::Storage);
+        // SAFETY: at the start, before the title, Streamline or any of our
+        // pools run: no other thread reads the environment yet.
+        unsafe { std::env::set_var("DILIH_DSTORAGE_WORKERS", workers.to_string()) };
+        println!("threads        storage workers {workers} by the budget (DILIH_THREADS_AUTO=1)");
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -60,6 +76,12 @@ pub fn run(
     use dilih_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     println!("dilih        {}", env!("DILIH_COMMIT"));
+    // Our pools' sizes on this PC (`DILIH_THREADS_AUTO`, `dilih_core::cpu_budget`).
+    let threads = dilih_core::cpu_budget::log_line();
+    println!("threads        {threads}");
+    if execute {
+        storage_by_budget();
+    }
     // The steps before the title runs, timed for the start line (`Laps`).
     let mut laps = Laps::new();
     dilih_hle::menu::set_build(env!("DILIH_COMMIT"));

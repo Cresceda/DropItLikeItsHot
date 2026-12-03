@@ -52,7 +52,8 @@ fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("DILIH_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        let today = || std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4);
+        asked.unwrap_or_else(|| dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Land, today())).clamp(1, 16)
     })
 }
 
@@ -374,7 +375,7 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("DILIH_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let threads = std::env::var("DILIH_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Under, 6));
         Pool::new("dilih-under", threads.clamp(1, 16))
     })
     .each(count, f);
@@ -389,7 +390,8 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("DILIH_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let (pool, today) = if records { (dilih_core::cpu_budget::Pool::Records, 6) } else { (dilih_core::cpu_budget::Pool::Views, 4) };
+            let threads = std::env::var("DILIH_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| dilih_core::cpu_budget::pick(pool, today));
             Pool::new(if records { "dilih-records" } else { "dilih-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
