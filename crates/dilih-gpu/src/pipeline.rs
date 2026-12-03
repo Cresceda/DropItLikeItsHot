@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// The reflections' miss program (`crate::ambient::is_miss`).
     #[cfg(windows)]
     pub(crate) sky_miss: bool,
+    /// The sort of the fog and cloud ray tiles (`crate::raytiles`).
+    #[cfg(windows)]
+    pub(crate) ray_tile_sort: bool,
     /// The terrain virtual texture's page write (`crate::vtbake::is_page_write`).
     #[cfg(windows)]
     pub(crate) page_write: bool,
@@ -126,6 +129,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 sky_miss: stage == "compute" && crate::ambient::is_miss(bytes),
+                #[cfg(windows)]
+                ray_tile_sort: stage == "compute" && make::program_name(bytes).is_some_and(|n| crate::raytiles::is_sort(&n)),
                 #[cfg(windows)]
                 page_write: crate::vtbake::is_page_write(stage, bytes),
                 #[cfg(windows)]

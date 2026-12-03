@@ -5343,6 +5343,10 @@ impl State {
             once!("reflections' miss program left out for opaque and transparent surfaces (DILIH_RAYMISS_KEEP=1 runs it)");
             return;
         }
+        // (`DILIH_RAY_TILE_SORT`) The sort of the fog and cloud tiles, which can lose some.
+        if crate::raytiles::left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             note_dropped(self.pipeline, true);
             // A stage of the structure builder that cannot be bound is a
@@ -7463,6 +7467,9 @@ impl State {
         split.part(0);
         if kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (DILIH_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
+        if kind == DISPATCH && crate::raytiles::left_out(p) {
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256

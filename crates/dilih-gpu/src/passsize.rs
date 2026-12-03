@@ -101,6 +101,7 @@ pub(crate) fn part(w: &Watched, runs: u64, groups: [u32; 2], frames: f64) -> Str
 
 /// For the frame lines: the sizes since the last one.
 pub(crate) fn line(frames: f64) {
+    crate::raytiles::line(frames);
     if !on() {
         return;
     }
