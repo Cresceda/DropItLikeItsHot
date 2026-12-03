@@ -460,6 +460,13 @@ pub(crate) fn no_drain_here() {
     behind::no_drain_here();
 }
 
+/// (`DILIH_ASK_AHEAD`) The host lists of the next submissions free to go in the line
+/// ([`behind::free_lists`]); empty off the line's thread.
+#[cfg(windows)]
+pub(crate) fn free_lists(most: usize) -> Vec<*const crate::host::HostList> {
+    if behind::on() { behind::free_lists(most) } else { Vec::new() }
+}
+
 /// Submissions the title made that the host has not begun ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn queued() -> u64 {
