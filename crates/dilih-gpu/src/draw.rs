@@ -2191,7 +2191,7 @@ impl State {
             }
             t => t,
         };
-        // (`DILIH_IA_FILTER`) Left out where the host list has this one.
+        // (`DILIH_IA_FILTER=1`) Left out where the host list has this one.
         if !self.ia.topology_changed(host) {
             return;
         }
@@ -2770,8 +2770,6 @@ impl State {
         let step = LayerStep::begin(list, "vertex and index buffers brought up to date");
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        // (`DILIH_IA_FILTER`) The same views as numbers.
-        let mut given = [(0u64, 0u32, 0u32); crate::iafilter::SLOTS];
         let mut count = 0;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
@@ -2792,10 +2790,12 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
-            given[slot] = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
         }
-        // (`DILIH_IA_FILTER`) Left out where the list holds exactly these.
-        if count > 0 && self.ia.vertex_changed(&given[..count]) {
+        // (`DILIH_IA_FILTER=1`) Left out where the list holds exactly these views. Without the
+        // switch the call is made with every draw, as before, and nothing is compared.
+        if count > 0
+            && self.ia.vertex_changed_of(views[..count].iter().map(|v| (v.BufferLocation, v.SizeInBytes, v.StrideInBytes)))
+        {
             // SAFETY: an open list; the views name live host buffers.
             unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
         }
@@ -2812,7 +2812,7 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // (`DILIH_IA_FILTER`) Left out where the list holds this view.
+            // (`DILIH_IA_FILTER=1`) Left out where the list holds this view.
             if self.ia.index_changed((view.BufferLocation, view.SizeInBytes, view.Format.0)) {
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.IASetIndexBuffer(Some(&view)) };

@@ -54,7 +54,7 @@ pub mod hlehooks; // runtime notes with no GPU function yet (title_memory_unmapp
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
-mod iafilter; // DILIH_IA_FILTER: vertex and index buffer views given to a host list when they change
+mod iafilter; // DILIH_IA_FILTER=1: vertex and index buffer views given to a host list when they change
 mod loadphase; // DILIH_LOAD_PHASES: where a start's time goes, in a line
 #[cfg(windows)]
 mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memory

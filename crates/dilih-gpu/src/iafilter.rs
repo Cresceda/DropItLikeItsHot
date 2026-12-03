@@ -1,6 +1,11 @@
 //! Vertex and index buffer views, and the topology, given to a host list only
-//! when they change (`DILIH_IA_FILTER`, on by default; `=0`: with every draw
-//! and every call of the title's, as before).
+//! when they change (`DILIH_IA_FILTER=1`; off by default: with every draw and
+//! every call of the title's, as before).
+//!
+//! Off until a run has shown the same picture with it: what it leaves out are
+//! calls into a host list, and no run has compared the two. With the switch
+//! unset nothing here is looked at: every call is made as it was, the views'
+//! numbers are not gathered, and the frame line is not written.
 //!
 //! Every draw of the title brought its buffers up to date and then set the
 //! host list's vertex buffer views and its index buffer view again, whatever
@@ -48,14 +53,21 @@ pub(crate) type Index = (u64, u32, i32);
 /// The most vertex buffer slots a call sets (the host's own limit).
 pub(crate) const SLOTS: usize = 32;
 
-/// Whether calls that change nothing are left out.
-pub(crate) fn on() -> bool {
+/// Whether calls that change nothing are left out: only with
+/// `DILIH_IA_FILTER=1`.
+fn on() -> bool {
     #[cfg(test)]
-    if tests::OFF.with(std::cell::Cell::get) {
-        return false;
+    if let Some(forced) = tests::FORCED.with(std::cell::Cell::get) {
+        return forced;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::default_on("DILIH_IA_FILTER"))
+    *ON.get_or_init(|| asked(std::env::var("DILIH_IA_FILTER").ok().as_deref()))
+}
+
+/// Whether the variable's `value` asks for the filter: `1` does, nothing
+/// else.
+fn asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// Since the last frame line: vertex buffer calls given, left out; index
@@ -75,9 +87,13 @@ pub(crate) struct Given {
 impl Given {
     /// Whether a call that sets slots 0.. to `views` must be made: the last
     /// one did not set exactly these. Noted as what the list holds if so.
+    /// Without the switch: always, and nothing is noted.
     pub(crate) fn vertex_changed(&mut self, views: &[Vertex]) -> bool {
+        if !on() {
+            return true;
+        }
         let count = views.len().min(SLOTS);
-        let same = on() && self.vertex.as_ref().is_some_and(|(n, held)| *n == count && held[..count] == views[..count]);
+        let same = self.vertex.as_ref().is_some_and(|(n, held)| *n == count && held[..count] == views[..count]);
         COUNTS[usize::from(same)].fetch_add(1, Relaxed);
         if !same {
             let mut held = [(0, 0, 0); SLOTS];
@@ -87,19 +103,40 @@ impl Given {
         !same
     }
 
+    /// [`Self::vertex_changed`] of the views `views` gives (its first
+    /// [`SLOTS`]). Without the switch none of them is asked for.
+    pub(crate) fn vertex_changed_of(&mut self, views: impl Iterator<Item = Vertex>) -> bool {
+        if !on() {
+            return true;
+        }
+        let mut given = [(0, 0, 0); SLOTS];
+        let mut count = 0;
+        for (at, view) in views.take(SLOTS).enumerate() {
+            given[at] = view;
+            count = at + 1;
+        }
+        self.vertex_changed(&given[..count])
+    }
+
     /// Whether the index buffer view must be set: the list does not hold
-    /// `view`. Noted as what it holds if so.
+    /// `view`. Noted as what it holds if so. Without the switch: always.
     pub(crate) fn index_changed(&mut self, view: Index) -> bool {
-        let same = on() && self.index == Some(view);
+        if !on() {
+            return true;
+        }
+        let same = self.index == Some(view);
         COUNTS[2 + usize::from(same)].fetch_add(1, Relaxed);
         self.index = Some(view);
         !same
     }
 
     /// Whether the host's topology must be set: the list does not have
-    /// `host`. Noted as what it has if so.
+    /// `host`. Noted as what it has if so. Without the switch: always.
     pub(crate) fn topology_changed(&mut self, host: u32) -> bool {
-        let same = on() && self.topology == Some(host);
+        if !on() {
+            return true;
+        }
+        let same = self.topology == Some(host);
         COUNTS[4 + usize::from(same)].fetch_add(1, Relaxed);
         self.topology = Some(host);
         !same
@@ -117,17 +154,16 @@ impl Given {
     }
 }
 
-/// For the frame lines.
+/// For the frame lines (nothing without the switch: nothing is counted).
 pub(crate) fn line(frames: f64) {
     let [vb, vb_out, ib, ib_out, top, top_out] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
     if vb + vb_out + ib + ib_out + top + top_out == 0.0 {
         return;
     }
     tracing::info!(
-        "vertex and index buffer views and topologies per frame (DILIH_IA_FILTER={}): vertex buffers set {vb:.0} times, left \
+        "vertex and index buffer views and topologies per frame (DILIH_IA_FILTER=1): vertex buffers set {vb:.0} times, left \
          out as what the list held {vb_out:.0}; index buffers set {ib:.0} times, left out {ib_out:.0}; topologies set {top:.0} \
-         times, left out {top_out:.0}",
-        u8::from(on())
+         times, left out {top_out:.0}"
     );
 }
 
@@ -136,8 +172,24 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// The switch off, for this test's thread.
-        pub(super) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The switch as a test has it on its thread; `None`: as the
+        /// environment has it, which is what every other module's tests get.
+        pub(super) static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The switch as given on this thread, for as long as this lives.
+    struct Forced(Option<bool>);
+
+    impl Forced {
+        fn set(on: bool) -> Forced {
+            Forced(FORCED.with(|forced| forced.replace(Some(on))))
+        }
+    }
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED.with(|forced| forced.set(self.0));
+        }
     }
 
     const A: Vertex = (0x1000, 64, 16);
@@ -146,6 +198,7 @@ mod tests {
 
     #[test]
     fn the_same_views_are_given_once() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
         assert!(given.vertex_changed(&[A, B]));
         assert!(!given.vertex_changed(&[A, B]));
@@ -161,6 +214,7 @@ mod tests {
     /// slots, or more, is another call, even where the views named agree.
     #[test]
     fn a_call_of_other_slots_is_another_call() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
         assert!(given.vertex_changed(&[A, B]));
         assert!(given.vertex_changed(&[A]));
@@ -175,6 +229,7 @@ mod tests {
 
     #[test]
     fn the_index_view_is_given_when_it_changes() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
         assert!(given.index_changed((0x3000, 600, 57)));
         assert!(!given.index_changed((0x3000, 600, 57)));
@@ -191,6 +246,7 @@ mod tests {
     /// call stale, and leaves the index view.
     #[test]
     fn forgetting_gives_everything_again() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
         assert!(given.vertex_changed(&[A, B]));
         assert!(given.index_changed((0x3000, 600, 57)));
@@ -207,6 +263,7 @@ mod tests {
     /// host list.
     #[test]
     fn the_topology_is_given_when_it_changes() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
         assert!(given.topology_changed(4));
         assert!(!given.topology_changed(4));
@@ -223,6 +280,7 @@ mod tests {
     /// All 32 slots are compared, the last one too.
     #[test]
     fn every_slot_counts() {
+        let _on = Forced::set(true);
         let mut views = [A; SLOTS];
         let mut given = Given::default();
         assert!(given.vertex_changed(&views));
@@ -232,22 +290,57 @@ mod tests {
         assert!(!given.vertex_changed(&views));
     }
 
-    /// With the switch off every call is made, and what was given is still
-    /// noted (nothing rests on it).
+    /// The views a draw gives one by one are compared as the same call's.
     #[test]
-    fn off_gives_every_call() {
-        OFF.with(|off| off.set(true));
+    fn views_given_one_by_one_are_the_same_call() {
+        let _on = Forced::set(true);
         let mut given = Given::default();
-        assert!(given.vertex_changed(&[A]));
+        assert!(given.vertex_changed_of([A, B].into_iter()));
+        assert!(!given.vertex_changed_of([A, B].into_iter()));
+        assert!(!given.vertex_changed(&[A, B]));
+        assert!(given.vertex_changed_of([A, NONE].into_iter()));
+        assert!(given.vertex_changed_of([A].into_iter()));
+        // No more than the host's slots are taken.
+        assert!(given.vertex_changed_of(std::iter::repeat_n(B, SLOTS + 3)));
+        assert!(!given.vertex_changed(&[B; SLOTS]));
+    }
+
+    /// Without the switch every call is made, the views are not asked for,
+    /// and nothing is noted.
+    #[test]
+    fn off_gives_every_call_and_notes_nothing() {
+        let _on = Forced::set(true);
+        let mut given = Given::default();
+        {
+            let _off = Forced::set(false);
+            assert!(!on());
+            assert!(given.vertex_changed(&[A]));
+            assert!(given.vertex_changed(&[A]));
+            let mut asked_for = 0;
+            assert!(given.vertex_changed_of([A].into_iter().inspect(|_| asked_for += 1)));
+            assert_eq!(asked_for, 0);
+            assert!(given.index_changed((0x3000, 600, 57)));
+            assert!(given.index_changed((0x3000, 600, 57)));
+            assert!(given.topology_changed(4));
+            assert!(given.topology_changed(4));
+        }
+        // On again: nothing was noted meanwhile, so the first of each is given.
+        assert!(on());
         assert!(given.vertex_changed(&[A]));
         assert!(given.index_changed((0x3000, 600, 57)));
-        assert!(given.index_changed((0x3000, 600, 57)));
         assert!(given.topology_changed(4));
-        assert!(given.topology_changed(4));
-        OFF.with(|off| off.set(false));
-        // (On again: the list holds what the last call gave.)
         assert!(!given.vertex_changed(&[A]));
-        assert!(!given.index_changed((0x3000, 600, 57)));
-        assert!(!given.topology_changed(4));
+    }
+
+    /// Only `DILIH_IA_FILTER=1` turns it on: unset, it is off.
+    #[test]
+    fn only_one_asks_for_it() {
+        assert!(!asked(None));
+        assert!(!asked(Some("")));
+        assert!(!asked(Some("0")));
+        assert!(!asked(Some("2")));
+        assert!(!asked(Some("on")));
+        assert!(asked(Some("1")));
+        assert!(asked(Some(" 1 ")));
     }
 }
