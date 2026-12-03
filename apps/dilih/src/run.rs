@@ -53,6 +53,7 @@ pub fn run(
     use dilih_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     println!("dilih        {}", env!("DILIH_COMMIT"));
+    dilih_hle::menu::set_build(env!("DILIH_COMMIT"));
     if execute {
         check_cpu_features()?;
     }

@@ -58,7 +58,13 @@ What it does
   changing the PC: DILIH_TEST_RAM_GB, DILIH_TEST_FREE_RAM_GB, DILIH_TEST_PAGEFILE_GB, DILIH_TEST_SYSTEM_FREE_GB.
 
 Left out because DILIH's layer does not read them: the Display mode, the
-VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download. F1 while
-playing opens the settings menu only with a layer that reports the key (not DILIH's yet).
+VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download.
+
+In the game: F1 (or View and Menu held a second on a pad) opens DILIH's own settings menu over the
+picture: ray tracing, DLSS, ray reconstruction, frame generation, sharpening, detail distance, an FPS
+overlay, the low-VRAM profile, motion blur, an INFO page and TOOLS (logs and cache folders, a report
+bundle zipped onto the Desktop for bug reports). Each change is written into launcher.ini, so this
+window shows it when the game has ended; sharpening and the overlay change at once, the rest at the next
+start (README.md, "F1 menu").
 
 Settings: %LOCALAPPDATA%\dilih\launcher.ini. Logs: %LOCALAPPDATA%\dilih\logs.
