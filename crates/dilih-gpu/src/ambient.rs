@@ -152,7 +152,25 @@ fn set() -> Set {
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()
+    ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()) || lifting()
+}
+
+/// `DILIH_RT_DARK_LIFT=<share>` (with native RT; 0.35 when unset, `0` off): the title's traced
+/// diffuse light is kept as it is, and only raised where it is darker than `share` of the estimate
+/// made from the light the visible surfaces send out. Native RT's probes leave shade and rooms
+/// darker than the console's picture (runs AO3-AO9: house fronts and rooms near black); this lifts
+/// the darks without touching what the rays light.
+fn lift() -> f32 {
+    static SHARE: OnceLock<f32> = OnceLock::new();
+    *SHARE.get_or_init(|| match std::env::var("DILIH_RT_DARK_LIFT") {
+        Ok(v) => v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
+        Err(_) => 0.35,
+    })
+}
+
+/// Whether the dark lift runs: native RT on and `DILIH_RT_DARK_LIFT` not 0.
+fn lifting() -> bool {
+    lift() > 0.0 && crate::hwrt::active()
 }
 
 /// `DILIH_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -243,6 +261,12 @@ fn shade() -> [f32; 2] {
 /// - `1`: kept by its brightness alone.
 fn source() -> String {
     const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);\n";
+    if lifting() {
+        // The dark lift: the title's light kept whole (no bound by the estimate, no hue test), raised
+        // to the estimate's share where darker.
+        let text = SOURCE.replace(HUE, "").replace("    was *= min(1.0, top / max(has, 1e-6));\n", "");
+        return format!("#define FLOOR {:?}\n{text}", floor());
+    }
     let text = match std::env::var("DILIH_AMBIENT_LEFTOVER").as_deref().map(str::trim) {
         Ok("0") => SOURCE.replace(HUE, "").replace("float3 was = unpack(light[p]);", "float3 was = float3(0.0, 0.0, 0.0);"),
         Ok("1") => SOURCE.replace(HUE, ""),
@@ -742,13 +766,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
-    let (level, constant) = match (role, set(), specular()) {
+    let (level, constant) = if lifting() {
+        match role {
+            Role::Radiance => (0.0, 0.0),
+            Role::Resolve => (lift(), 0.0f32),
+            _ => return false,
+        }
+    } else {
+        match (role, set(), specular()) {
         (Role::Miss, _, Some(s)) => (s.share, s.sky),
         (Role::Miss, _, None) => return false,
         (Role::Radiance, Set::Off, Some(_)) => (0.0, 0.0),
         (_, Set::Off, _) => return false,
         (_, Set::Estimate(level), _) => (level, 0.0f32),
         (_, Set::Constant(level), _) => (0.0, level),
+        }
     };
     let estimate = role == Role::Miss || constant == 0.0;
     if role != Role::Radiance && estimate && !KEPT.load(Ordering::Relaxed) {

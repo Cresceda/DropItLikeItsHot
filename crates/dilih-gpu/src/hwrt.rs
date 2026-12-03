@@ -4300,7 +4300,23 @@ impl HwRtManager {
                     return;
                 }
                 let live = self.as_map.read().unwrap_or_else(|e| e.into_inner()).len();
+                // Where the first BLAS an instance named but the table lacked is now: recorded
+                // (built, not yet shown to top levels), shown, waiting, evicted, or never seen.
+                let first_missed_in = if first_missed_blas == 0 {
+                    "none"
+                } else if self.shown.read().unwrap_or_else(|e| e.into_inner()).contains_key(&first_missed_blas) {
+                    "shown now"
+                } else if self.as_map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&first_missed_blas) {
+                    "recorded, not shown"
+                } else if self.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.contains(first_missed_blas) {
+                    "waiting"
+                } else if self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.contains_key(&first_missed_blas) {
+                    "evicted"
+                } else {
+                    "never seen"
+                };
                 tracing::info!(
+                    first_missed_in,
                     tlas_builds = tlas_n,
                     blas_builds = STATS[0].load(Ordering::Relaxed),
                     blas_refits = STATS[1].load(Ordering::Relaxed),
