@@ -432,6 +432,10 @@ pub(crate) fn sync_heaps() {
         // Descriptor heap hooks: the slots the title's hooked writers and our own
         // calls wrote records into, in place of the changed pages.
         let hooked = crate::heap_hooks::adopted(start);
+        // (`DILIH_HEAP_HOOKS_MISSED=1`) The slots only the write watch noted,
+        // in order: what changed among them is counted.
+        let missed_on = hooked && crate::heap_hooks::missed_on();
+        let mut watched: Vec<u32> = Vec::new();
         if hooked {
             // First, a block that is not guarded any more (a change of mapping
             // opened it) is guarded again, and what was written there meanwhile is
@@ -439,7 +443,7 @@ pub(crate) fn sync_heaps() {
             let began = std::time::Instant::now();
             crate::heap_hooks::reguard(start, |from, to| written.take(from, to));
             spent[0] += since(began);
-            for (first, n) in crate::heap_hooks::take(start).unwrap_or_default() {
+            for (first, n) in crate::heap_hooks::take_split(start, missed_on.then_some(&mut watched)).unwrap_or_default() {
                 let from = start as usize + first as usize * step as usize;
                 parts.push((from, from + n as usize * step as usize));
             }
@@ -524,6 +528,10 @@ pub(crate) fn sync_heaps() {
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    if missed_on {
+                        out.changed_hooked += changed.len() as u64;
+                        out.missed += changed.iter().filter(|index| watched.binary_search(index).is_ok()).count() as u64;
+                    }
                     records
                 };
                 for &index in &changed {
@@ -572,6 +580,7 @@ pub(crate) fn sync_heaps() {
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
+        let (mut changed_hooked, mut missed) = (0u64, 0u64);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
@@ -579,6 +588,8 @@ pub(crate) fn sync_heaps() {
             bytes += part.bytes;
             looked += part.looked;
             short += part.short;
+            changed_hooked += part.changed_hooked;
+            missed += part.missed;
             tabled += part.tabled;
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
@@ -588,6 +599,9 @@ pub(crate) fn sync_heaps() {
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
+        }
+        if missed_on {
+            crate::heap_hooks::missed_found(changed_hooked, missed);
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
@@ -660,6 +674,10 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// (`DILIH_HEAP_HOOKS_MISSED=1`) Records of the hooked heap not as last
+    /// seen, and of them those in slots the write watch alone noted.
+    changed_hooked: u64,
+    missed: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.

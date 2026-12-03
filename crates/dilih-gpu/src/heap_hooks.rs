@@ -45,6 +45,17 @@
 //! each block written is told to the watch before it answers anything about
 //! title memory ([`tell_watch`]), as `crate::watch::put_beside` tells it.
 //!
+//! With the graphics heap as private write-watched memory (`DILIH_HEAP_TWIN`,
+//! on by default since 2026-12-02) the view heap lies in it, at its first
+//! byte: in no view of a section, so there is no view of ours of its pages
+//! and no way is ever found (a hooked store goes to the title's address,
+//! which is right); nor is it guarded, so a write no hook took does not
+//! fault, and [`reguard`] finds every block open at every round and notes
+//! every slot of the 4 KiB parts the kernel's write watch says were written.
+//! `DILIH_HEAP_WAY_NONE` ([`keepnone`]) keeps "none" in the stubs' entry so
+//! they stop asking; `DILIH_HEAP_HOOKS_MISSED=1` ([`missed`]) counts what the
+//! watch saw that no hook noted.
+//!
 //! Ordering: the journal is taken by a round of the heaps' records that
 //! begins after the title's submission (`crate::descriptor::begin_sync_heaps`,
 //! as before), so every write before the title submitted is in it; the
@@ -59,6 +70,8 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
+mod keepnone;
+mod missed;
 mod noway;
 
 /// Whether the hooks are asked for.
@@ -253,6 +266,7 @@ fn adopt_now(start: usize, count: usize) -> bool {
     CELLS.blocks.store(marks.as_ptr().cast_mut(), Release);
     CELLS.told.store(told.as_ptr().cast_mut(), Release);
     noway::made(blocks);
+    keepnone::made(blocks);
     CELLS.base.store(start as u64, Release);
     // Last: a stub that sees a length sees the rest (the mirror's, which it
     // compares first, after the cells').
@@ -332,22 +346,33 @@ fn way(block: usize) -> u64 {
         return 1;
     }
     let page = base + block * BLOCK;
+    // (`DILIH_HEAP_WAY_NONE`) Kept as none in the stubs' entry from here on;
+    // `=verify` asks the views every time, the memo not used.
+    let keep = keepnone::mode();
+    let count = noway::count(block);
     // (`DILIH_HEAP_WAY_MEMO`) Found in no view, and nothing changed since.
-    if noway::known(block) {
+    if keep != keepnone::VERIFY && noway::known(block) {
+        keepnone::found_uncovered(block, count);
         COUNTS[NO_WAY].fetch_add(1, Relaxed);
         return 1;
     }
-    let count = noway::count(block);
     // No change of mapping meanwhile (the runtime's own change, if one is
     // under way, ends first).
     let _reading = crate::watch::title_memory_reading();
-    let ours = match crate::inplace::beside_page_or_why(page) {
+    let answer = crate::inplace::beside_page_or_why(page);
+    keepnone::check(
+        block,
+        answer != Err(crate::inplace::NoPage::Uncovered),
+        answer.is_ok(),
+    );
+    let ours = match answer {
         Ok((ours, _)) => ours,
         Err(why) => {
             // (Not noted as a way: the page may be shown in a moment. In no
             // view: known so until a view there is told.)
             if why == crate::inplace::NoPage::Uncovered {
                 noway::found_uncovered(block, count);
+                keepnone::found_uncovered(block, count);
             }
             COUNTS[NO_WAY].fetch_add(1, Relaxed);
             return 1;
@@ -402,6 +427,20 @@ fn pieces(at: usize, n: usize, mut put: impl FnMut(usize, usize, usize)) {
 /// Notes the slots of `[at, at + n)` that lie in the heap as `note`, after
 /// their bytes are there: their blocks for the sync and for the watch too.
 fn note(at: usize, n: usize, note: u8) {
+    note_with(at, n, |slot| slot.store(note, Release));
+}
+
+/// (`DILIH_HEAP_HOOKS_MISSED=1`) Notes the slots of `[at, at + n)` that lie in
+/// the heap as written by what the write watch says alone
+/// ([`missed::WATCHED`]), where no other note is; their blocks as [`note`].
+fn note_watched(at: usize, n: usize) {
+    note_with(at, n, |slot| {
+        let _ = slot.compare_exchange(0, missed::WATCHED, AcqRel, Relaxed);
+    });
+}
+
+/// [`note`]'s work, each slot's note made by `put`.
+fn note_with(at: usize, n: usize, put: impl Fn(&AtomicU8)) {
     let (base, len) = heap();
     let (from, to) = (at.max(base), at.saturating_add(n).min(base + len));
     if len == 0 || from >= to {
@@ -416,7 +455,7 @@ fn note(at: usize, n: usize, note: u8) {
     // is of a byte inside the heap.
     unsafe {
         for slot in (from - base) / SLOT..=(to - 1 - base) / SLOT {
-            (*slots.add(slot)).store(note, Release);
+            put(&*slots.add(slot));
         }
         for block in (from - base) / BLOCK..=(to - 1 - base) / BLOCK {
             (*marks.add(block * LINE)).store(1, Release);
@@ -589,6 +628,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
         // SAFETY: the tables are leaked, as long as the length says.
         unsafe { (*deltas.add(block)).store(0, Release) };
     }
+    keepnone::gone((from - base) / BLOCK, (to - 1 - base) / BLOCK + 1);
 }
 
 /// The views' record now says something new of `[at, at + len)`: a view
@@ -601,7 +641,10 @@ pub(crate) fn views_shown(at: usize, len: usize) {
     if n == 0 || from >= to {
         return;
     }
-    noway::changed((from - base) / BLOCK, (to - 1 - base) / BLOCK + 1);
+    let (first, last) = ((from - base) / BLOCK, (to - 1 - base) / BLOCK + 1);
+    noway::changed(first, last);
+    // (After the counts moved: `keepnone`'s order.)
+    keepnone::shown(first, last);
 }
 
 /// Tells the write watch of the heap's blocks written through our view since
@@ -653,7 +696,11 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
     for (from, to) in runs {
         COUNTS[REGUARDED].fetch_add((to - from) as u64, Relaxed);
         for (at, end) in take(from * BLOCK, to * BLOCK) {
-            note(at, end - at, RECORD);
+            if missed::on() {
+                note_watched(at, end - at);
+            } else {
+                note(at, end - at, RECORD);
+            }
         }
     }
 }
@@ -662,11 +709,19 @@ pub(crate) fn reguard(start: u64, take: impl Fn(usize, usize) -> Vec<(usize, usi
 /// call, as runs `(first, count)` within a block each, their notes cleared;
 /// `None` if it is not the hooked heap. Slots noted as no record, or given
 /// back, are cleared and left out: they are not read.
+#[cfg(test)]
 pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
+    take_split(start, None)
+}
+
+/// [`take`], and with `DILIH_HEAP_HOOKS_MISSED=1` (`watched` given) the
+/// slots among those that only the write watch noted ([`missed::WATCHED`]),
+/// in order, into `watched`: they are read as records.
+pub(crate) fn take_split(start: u64, mut watched: Option<&mut Vec<u32>>) -> Option<Vec<(u32, u32)>> {
     let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
     let t = adopted.as_ref().filter(|t| t.start == start as usize)?;
     let mut runs: Vec<(u32, u32)> = Vec::new();
-    let mut seen = [0u64; 4];
+    let mut seen = [0u64; 5];
     let mut blocks = 0;
     for block in 0..t.blocks {
         let mark = &t.marks[block * LINE];
@@ -684,11 +739,16 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
                 continue;
             }
             let state = slot.swap(0, AcqRel);
-            seen[usize::from(state.min(3))] += 1;
-            if state != RECORD {
+            seen[usize::from(state.min(missed::WATCHED))] += 1;
+            if state != RECORD && state != missed::WATCHED {
                 continue;
             }
             let index = (first + i) as u32;
+            if state == missed::WATCHED
+                && let Some(watched) = watched.as_deref_mut()
+            {
+                watched.push(index);
+            }
             match runs.last_mut() {
                 Some((at, n))
                     if *at + *n == index && !(index as usize).is_multiple_of(SLOTS_A_BLOCK) =>
@@ -699,8 +759,9 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             }
         }
     }
+    missed::taken(seen[1], seen[4]);
     for (count, n) in [
-        (RECORDS, seen[1]),
+        (RECORDS, seen[1] + seen[4]),
         (OTHERS, seen[2]),
         (FREES, seen[3]),
         (BLOCKS, blocks),
@@ -710,6 +771,18 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
         COUNTS[count].fetch_add(n, Relaxed);
     }
     Some(runs)
+}
+
+/// Whether `DILIH_HEAP_HOOKS_MISSED=1` is on: a round asks [`take_split`] for
+/// the slots the watch alone noted, and tells [`missed_found`] what it found.
+pub(crate) fn missed_on() -> bool {
+    missed::on()
+}
+
+/// (`DILIH_HEAP_HOOKS_MISSED=1`) A round of the hooked heap found `changed`
+/// records not as last seen, `missed` of them in slots the watch alone noted.
+pub(crate) fn missed_found(changed: u64, missed: u64) {
+    missed::found(changed, missed);
 }
 
 /// Whether a write into the hooked heap that no hook took stops the process
@@ -1108,6 +1181,8 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    keepnone::line(frames);
+    missed::line(frames);
     tracing::info!(
         "heap hooks (DILIH_HEAP_HOOKS=1) per frame: slots taken {:.0} records, {:.0} no records, {:.0} given back; {:.1} blocks in {:.0} runs, {:.1} takings; \
          {:.2} blocks guarded again, {:.1} ranges changed by others; {:.0} records of ours, {:.0} title copies into the heap; {:.2} ways to our view found, {:.2} not; {:.1} blocks told to the watch",

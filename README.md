@@ -421,6 +421,15 @@ Code:
   and searched the views again (163,000 a frame in run AO73). The read-back buffers of textures copied back
   are used again (`DILIH_TEXBACK_POOL`, was off): one committed buffer made per copy before. Unmapping title
   memory lets go of the ray-tracing structures there by address range, not by looking at every one (no switch).
+- Heap hooks with the graphics heap as private memory (`DILIH_HEAP_TWIN`, on by default), both off unless set:
+  the view heap then lies in no view, so its hooked stores never find "a way to our view" and go to the title's
+  address, which is right, but each asked again through the stubs' slow call (123,000 a frame in run AO81).
+  `DILIH_HEAP_WAY_NONE=1` keeps "none" in the stubs' entry for a block in no view until a view is told there, so
+  they store with no call; where the bytes go does not change. `=verify` asks every time and counts where the kept
+  answer would have been wrong (the line `blocks in no view kept as none`: its two "must be 0" before `=1`).
+  `DILIH_HEAP_HOOKS_MISSED=1` (a diagnostic; what is read is as before) counts, of the heap's records found changed,
+  those that only the kernel's write watch saw written and no hook noted (the line `what the write watch saw that no
+  hook noted`): the heap is not guarded then, so the watch is the only thing that sees a writer the hooks miss.
 
 Launcher defaults (`scripts\dilih.ps1`):
 - `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.
