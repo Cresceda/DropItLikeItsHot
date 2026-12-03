@@ -58,6 +58,25 @@
 //! would be lost): stale pipelines (of earlier translations) go, and the
 //! pieces with them. `DILIH_PSO_SAVE_PLAY=1`: the whole library written
 //! while the title plays, at most every 20 s, as before ([`save_in_play`]).
+//!
+//! One library per translation. Every pipeline's name holds its translated
+//! code, so a change of the translator or of a switch it reads makes every
+//! name new, and the old library's pipelines are never loaded again: kept
+//! in one file they grew it to 3.9 GB, most of it stale, and only a tidy at
+//! a clean exit (rare: runs are mostly stopped hard) let them go. The files
+//! are kept in a folder of the translation's own (`library-<key>`,
+//! [`library_dir`]); only that folder is opened, the libraries of the last
+//! other translations are kept on disk for a switch back, older ones are
+//! removed at the start ([`sweep`]). `DILIH_PSO_KEYED=0`: one library in
+//! the cache folder for every translation, as before;
+//! `DILIH_PSO_KEYS_KEPT=<n>` (default 1): other translations' folders kept.
+//!
+//! Within a translation the index says in which run each file (the main
+//! file, each piece) was last loaded from or written; at the start a file
+//! no run loaded from in [`KEEP_RUNS`] runs is removed, and past
+//! `DILIH_PSO_LIBRARY_MB` (default 2048; `0`: no cap) the least recently
+//! used files go too, the most recent one always kept ([`to_drop`]). No
+//! file is written again for it. `DILIH_PSO_PRUNE=0`: nothing removed.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -77,6 +96,121 @@ pub fn use_pipeline_cache(dir: PathBuf) {
 /// The folder the library is kept in.
 pub(super) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
+}
+
+/// Whether each translation has a library of its own ([`library_dir`]). On
+/// by default; `DILIH_PSO_KEYED=0`: one library for all, as before.
+fn keyed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_PSO_KEYED"))
+}
+
+/// The other translations' libraries kept on disk (never loaded):
+/// `DILIH_PSO_KEYS_KEPT=<n>`, default 1 (the one before, for a switch back).
+fn keys_kept() -> usize {
+    std::env::var("DILIH_PSO_KEYS_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
+/// Whether stale files are removed at the start (`None`: not), and the
+/// size past which the least recently used go ([`to_drop`]):
+/// `DILIH_PSO_PRUNE=0` keeps every file; `DILIH_PSO_LIBRARY_MB=<n>`
+/// (default 2048; `0`: no cap).
+fn prune_cap() -> Option<Option<u64>> {
+    if !crate::switch::default_on("DILIH_PSO_PRUNE") {
+        return None;
+    }
+    let mb = std::env::var("DILIH_PSO_LIBRARY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048);
+    Some((mb > 0).then_some(mb << 20))
+}
+
+/// A translation's folder in the cache folder: `library-` and the start of
+/// its key.
+const KEY_PREFIX: &str = "library-";
+/// In a translation's folder: when a run last opened it (ms since 1970).
+const OPENED_FILE: &str = "opened";
+
+fn key_folder(key: &[u8; 32]) -> String {
+    let hex: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{KEY_PREFIX}{hex}")
+}
+
+/// The folder the library's files are kept in: the current translation's
+/// own in the cache folder ([`keyed`]), else the cache folder itself.
+fn library_dir() -> Option<&'static std::path::Path> {
+    static AT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    AT.get_or_init(|| {
+        let dir = DIR.get()?;
+        if !keyed() {
+            return Some(dir.clone());
+        }
+        let name = key_folder(&crate::shader_cache::translation());
+        let at = dir.join(&name);
+        if std::fs::create_dir_all(&at).is_err() {
+            return Some(dir.clone());
+        }
+        let _ = std::fs::write(at.join(OPENED_FILE), run_stamp().to_string());
+        sweep(dir, &name, keys_kept());
+        Some(at)
+    })
+    .as_deref()
+}
+
+/// Removes from the cache folder `dir` the library files kept there before
+/// each translation had a folder (their pipelines mostly of translations
+/// gone), and the other translations' folders but the `keep` opened last;
+/// `current` is this run's.
+fn sweep(dir: &std::path::Path, current: &str, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let (mut removed, mut bytes) = (0usize, 0u64);
+    let mut others: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let path = entry.path();
+        if name.starts_with(KEY_PREFIX) && path.is_dir() {
+            if name != current {
+                let opened = std::fs::read_to_string(path.join(OPENED_FILE))
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                    .unwrap_or(0);
+                others.push((opened, path));
+            }
+        } else if is_library_file(&name) && path.is_file() {
+            let len = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                bytes += len;
+            }
+        }
+    }
+    others.sort_by(|a, b| b.cmp(a));
+    for (_, path) in others.into_iter().skip(keep) {
+        let len = folder_bytes(&path);
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+            bytes += len;
+        }
+    }
+    tracing::info!(
+        folder = current,
+        removed,
+        removed_mb = bytes >> 20,
+        other_translations_kept = keep,
+        "host pipeline library: this translation's own (DILIH_PSO_KEYED=0: one for all, as before; \
+         DILIH_PSO_KEYS_KEPT=<n>: other translations kept on disk)"
+    );
+}
+
+/// Whether a file of the cache folder is one of the library's (the main
+/// file, the one waiting to replace it, the index, a piece, their staging
+/// files), not one of the lists beside them.
+fn is_library_file(name: &str) -> bool {
+    name.starts_with(PIECE_PREFIX) || name.starts_with("host-pipelines.")
+}
+
+fn folder_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+        .unwrap_or(0)
 }
 
 /// Host pipelines created, loaded from the library, and title pipelines
@@ -221,11 +355,8 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
+        take_next(dir);
         let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
-        if next.exists() && std::fs::rename(&next, &path).is_err() {
-            tracing::warn!("the host pipeline library saved last could not take the old one's place");
-        }
         if mapped()
             && let Some(file) = Mapped::open(&path)
         {
@@ -469,6 +600,17 @@ pub(crate) fn trim() {
 struct Part {
     library: ID3D12PipelineLibrary1,
     _blob: Blob,
+    /// Its file's name in the library's folder (empty: no file), and the
+    /// pipelines loaded from it in this run: for the index's last use of
+    /// each file ([`to_drop`]).
+    file: String,
+    hits: AtomicU64,
+}
+
+impl Part {
+    fn new(library: ID3D12PipelineLibrary1, blob: Blob, file: &str) -> Part {
+        Part { library, _blob: blob, file: file.to_owned(), hits: AtomicU64::new(0) }
+    }
 }
 
 struct Library {
@@ -521,7 +663,10 @@ impl Library {
         name: PCWSTR,
     ) -> windows::core::Result<ID3D12PipelineState> {
         let refused = match load(&self.main.library, name) {
-            Ok(pso) => return Ok(pso),
+            Ok(pso) => {
+                self.main.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(pso);
+            }
             Err(e) => e,
         };
         if save_in_play() {
@@ -529,6 +674,7 @@ impl Library {
         }
         for piece in &self.pieces {
             if let Ok(pso) = load(&piece.library, name) {
+                piece.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(pso);
             }
         }
@@ -644,14 +790,13 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let dir = DIR.get();
-            let blob = dir.map_or(Blob::None, |d| Blob::of(d));
-            let main_there = !blob.bytes().is_empty();
+            let dir = library_dir();
+            // Stale files are removed before the main file is mapped.
+            let index = dir.filter(|_| !save_in_play()).map(prepare);
+            let blob = dir.map_or(Blob::None, Blob::of);
             let mut library = open(&device, blob);
-            if let (Some(library), Some(dir)) = (library.as_mut(), dir)
-                && !save_in_play()
-            {
-                begin(&device, dir, library, main_there);
+            if let (Some(library), Some(dir), Some(index)) = (library.as_mut(), dir, index) {
+                begin(&device, dir, library, index);
             }
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -681,7 +826,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 fn open_main(device: &ID3D12Device1, blob: Blob) -> Option<(Part, bool)> {
     if blob.bytes().is_empty() {
         tracing::info!("no host pipeline library yet; starting an empty one");
-        return Some((Part { library: make_library(device, &[]).ok()?, _blob: Blob::None }, false));
+        return Some((Part::new(make_library(device, &[]).ok()?, Blob::None, ""), false));
     }
     match make_library(device, blob.bytes()) {
         Ok(library) => {
@@ -693,14 +838,14 @@ fn open_main(device: &ID3D12Device1, blob: Blob) -> Option<(Part, bool)> {
                 VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                 LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
             }
-            Some((Part { library, _blob: blob }, false))
+            Some((Part::new(library, blob, LIBRARY_FILE), false))
         }
         Err(e) => {
             tracing::info!(error = %e, "host pipeline library rejected; starting an empty one");
             // The rejected bytes are let go (a mapped file is unmapped)
             // before the empty library is made: nothing reads them any more.
             drop(blob);
-            Some((Part { library: make_library(device, &[]).ok()?, _blob: Blob::None }, true))
+            Some((Part::new(make_library(device, &[]).ok()?, Blob::None, ""), true))
         }
     }
 }
@@ -720,27 +865,21 @@ fn open_piece(device: &ID3D12Device1, path: &std::path::Path) -> Option<Part> {
     };
     let library = make_library(device, blob.bytes()).ok()?;
     BLOB.fetch_add(blob.bytes().len() as u64, Ordering::Relaxed);
-    Some(Part { library, _blob: blob })
+    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    Some(Part::new(library, blob, file))
 }
 
-/// The start of a run that writes pieces: the index read and this run
-/// counted, the pieces a tidy put into the main file removed, the others
-/// loaded, and the watch for quiet moments started.
-fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, main_there: bool) {
-    let on_disk = std::fs::read_to_string(dir.join(INDEX_FILE)).ok().and_then(|t| Index::read(&t));
-    let mut index = Index::begin(on_disk, main_there);
+/// The start of a run that writes pieces, with this run's index
+/// ([`prepare`]): the pieces loaded, and the watch for quiet moments
+/// started.
+fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, mut index: Index) {
     if library.main_refused {
         // Of another adapter or driver: nothing in it is used again.
         let _ = std::fs::remove_file(dir.join(LIBRARY_FILE));
         index.forget();
     }
-    let names: Vec<String> = std::fs::read_dir(dir)
-        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-        .unwrap_or_default();
-    let (to_load, covered) = sort_pieces(names, &index.covers);
-    for name in &covered {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
+    // (Those a tidy put into the main file went in `prepare`.)
+    let (to_load, _) = sort_pieces(file_names(dir), &index.covers);
     let mut refused = 0;
     for name in to_load {
         match open_piece(device, &dir.join(&name)) {
@@ -753,7 +892,6 @@ fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, m
     }
     tracing::info!(
         pieces = library.pieces.len(),
-        removed_as_in_the_main_file = covered.len(),
         removed_as_refused = refused,
         run = index.run,
         runs_counted = index.runs(),
@@ -763,6 +901,111 @@ fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, m
     );
     *lock(&INDEX) = Some(index);
     keep_watch();
+}
+
+/// The names of the files in `dir`.
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Before the library is opened: this run's index (the one on disk with
+/// this run counted), the pieces a tidy put into the main file removed,
+/// and the files no recent run loaded from, or past the cap, removed
+/// ([`to_drop`]).
+fn prepare(dir: &std::path::Path) -> Index {
+    take_next(dir);
+    let main_bytes = std::fs::metadata(dir.join(LIBRARY_FILE)).map_or(0, |m| m.len());
+    let on_disk = std::fs::read_to_string(dir.join(INDEX_FILE)).ok().and_then(|t| Index::read(&t));
+    let mut index = Index::begin(on_disk, main_bytes > 0);
+    let (pieces, covered) = sort_pieces(file_names(dir), &index.covers);
+    for name in &covered {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let mut files: Vec<(String, u64)> = pieces
+        .into_iter()
+        .map(|name| {
+            let bytes = std::fs::metadata(dir.join(&name)).map_or(0, |m| m.len());
+            (name, bytes)
+        })
+        .collect();
+    if main_bytes > 0 {
+        files.push((LIBRARY_FILE.to_owned(), main_bytes));
+    }
+    // Files the index does not know yet (of a build before it kept them):
+    // used now, as far as it can tell.
+    index.files.retain(|name, _| files.iter().any(|(f, _)| f == name));
+    for (name, _) in &files {
+        index.files.entry(name.clone()).or_insert(index.run);
+    }
+    let Some(cap) = prune_cap() else { return index };
+    let gone = to_drop(&files, &index.files, index.run, cap);
+    let mut bytes = 0;
+    for name in &gone {
+        if std::fs::remove_file(dir.join(name)).is_ok() {
+            bytes += files.iter().find(|(f, _)| f == name).map_or(0, |f| f.1);
+            index.files.remove(name);
+            if name == LIBRARY_FILE {
+                index.legacy = false;
+            }
+        }
+    }
+    tracing::info!(
+        files = files.len(),
+        mb = files.iter().map(|f| f.1).sum::<u64>() >> 20,
+        removed = gone.len(),
+        removed_mb = bytes >> 20,
+        cap_mb = cap.map_or(0, |c| c >> 20),
+        "host pipeline library: files no run loaded from in {KEEP_RUNS} runs, then the least recently used past the cap, \
+         removed (DILIH_PSO_PRUNE=0: none; DILIH_PSO_LIBRARY_MB=<n>: the cap, 0 none)"
+    );
+    index
+}
+
+/// Of the library's `files` (name, bytes), those to remove at the start of
+/// run `run`, by the run each was last loaded from or written in (`last`):
+/// those of no run in the last [`KEEP_RUNS`], then, from the most recently
+/// used on, each that would take the rest past `cap` bytes. The most
+/// recently used file is always kept: one past the cap alone (the main file
+/// a tidy wrote) is loaded, not removed and made again in every run.
+fn to_drop(
+    files: &[(String, u64)],
+    last: &std::collections::HashMap<String, u64>,
+    run: u64,
+    cap: Option<u64>,
+) -> Vec<String> {
+    let mut gone = Vec::new();
+    let mut live: Vec<(u64, &str, u64)> = Vec::new();
+    for (name, bytes) in files {
+        let at = last.get(name).copied().unwrap_or(run);
+        if at + KEEP_RUNS <= run {
+            gone.push(name.clone());
+        } else {
+            live.push((at, name.as_str(), *bytes));
+        }
+    }
+    let Some(cap) = cap else { return gone };
+    // Most recent first; of one run, the main file, then the later pieces.
+    live.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    let mut total = 0;
+    for (n, (_, name, bytes)) in live.into_iter().enumerate() {
+        if n > 0 && total + bytes > cap {
+            gone.push(name.to_owned());
+        } else {
+            total += bytes;
+        }
+    }
+    gone
+}
+
+/// A library a save left beside the main file ([`NEXT_FILE`]) takes its
+/// place.
+fn take_next(dir: &std::path::Path) {
+    let next = dir.join(NEXT_FILE);
+    if next.exists() && std::fs::rename(&next, dir.join(LIBRARY_FILE)).is_err() {
+        tracing::warn!("the host pipeline library saved last could not take the old one's place");
+    }
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -930,6 +1173,9 @@ struct Index {
     legacy: bool,
     covers: String,
     names: std::collections::HashMap<String, u64>,
+    /// The run each of the library's files was last loaded from or written
+    /// in ([`to_drop`]).
+    files: std::collections::HashMap<String, u64>,
 }
 
 /// A pipeline not used in this many runs is stale: no run asks for it any
@@ -960,6 +1206,11 @@ impl Index {
                         index.names.insert(name.to_owned(), run);
                     }
                 }
+                (Some("file"), Some(name), Some(run)) => {
+                    if let Ok(run) = run.parse() {
+                        index.files.insert(name.to_owned(), run);
+                    }
+                }
                 _ => {}
             }
         }
@@ -975,6 +1226,11 @@ impl Index {
             u8::from(self.legacy),
             self.covers
         );
+        let mut files: Vec<(&String, &u64)> = self.files.iter().collect();
+        files.sort();
+        for (name, run) in files {
+            let _ = writeln!(text, "file {name} {run}");
+        }
         let mut names: Vec<(&String, &u64)> = self.names.iter().collect();
         names.sort();
         for (name, run) in names {
@@ -1001,6 +1257,7 @@ impl Index {
     /// Nothing on disk is usable any more (the host refused the main file).
     fn forget(&mut self) {
         self.names.clear();
+        self.files.remove(LIBRARY_FILE);
         self.legacy = false;
         self.first = self.run;
     }
@@ -1037,6 +1294,7 @@ impl Index {
     fn tidied(&mut self, covers: String) {
         let run = self.run;
         self.names.retain(|_, r| *r == run);
+        self.files.insert(LIBRARY_FILE.to_owned(), run);
         self.legacy = false;
         if covers > self.covers {
             self.covers = covers;
@@ -1208,6 +1466,9 @@ fn write_pieces(dir: &std::path::Path, library: &Library) -> u64 {
                 if let Some(taken) = lock(&library.taken).get_mut(at) {
                     taken.on_disk = true;
                 }
+                if let (Some(index), Some(name)) = (lock(&INDEX).as_mut(), path.file_name().and_then(|n| n.to_str())) {
+                    index.files.insert(name.to_owned(), index.run);
+                }
                 bytes += size as u64;
                 crate::host::trail(|| format!("pipeline library: a piece of {size} bytes written"));
             }
@@ -1218,10 +1479,18 @@ fn write_pieces(dir: &std::path::Path, library: &Library) -> u64 {
 }
 
 /// Writes the index, if this run used a pipeline: a run that used none
-/// (one that ended early) is not counted.
-fn write_index(dir: &std::path::Path) {
+/// (one that ended early) is not counted. The files this run loaded from
+/// are marked as used in it first.
+fn write_index(dir: &std::path::Path, library: &Library) {
     if kept_count() == 0 {
         return;
+    }
+    if let Some(index) = lock(&INDEX).as_mut() {
+        for part in std::iter::once(&library.main).chain(&library.pieces) {
+            if !part.file.is_empty() && part.hits.load(Ordering::Relaxed) > 0 {
+                index.files.insert(part.file.clone(), index.run);
+            }
+        }
     }
     let text = lock(&INDEX).as_ref().map(Index::text);
     if let Some(text) = text
@@ -1239,7 +1508,7 @@ static WRITING: Mutex<()> = Mutex::new(());
 /// `tidy_too`, the main file written anew first if [`tidy_wanted`] says so.
 fn save_pieces(tidy_too: bool) {
     let _one = lock(&WRITING);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let (Some(lists), Some(dir), Some(library)) = (DIR.get(), library_dir(), library()) else { return };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -1252,11 +1521,11 @@ fn save_pieces(tidy_too: bool) {
     if bytes > 0 {
         SAVED.store(bytes, Ordering::Relaxed);
     }
-    write_index(dir);
+    write_index(dir, library);
     if !USED_CHANGED.swap(false, Ordering::Relaxed) && bytes == 0 && !tidied {
         return;
     }
-    match write_lists(dir) {
+    match write_lists(lists) {
         Ok(early) => tracing::info!(
             bytes,
             tidied,
@@ -1440,7 +1709,7 @@ fn write_now() {
     // One writer at a time: the thread of [`async_save`], a worker's, the
     // exit's; they share the staging file.
     let _one = lock(&WRITING);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let (Some(lists), Some(dir), Some(library)) = (DIR.get(), library_dir(), library()) else { return };
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -1492,7 +1761,7 @@ fn write_now() {
             )
         });
     }
-    match library_written.and_then(|()| write_lists(dir)) {
+    match library_written.and_then(|()| write_lists(lists)) {
         Ok(early) => tracing::info!(
             bytes,
             early,
@@ -1513,6 +1782,10 @@ fn write_lists(dir: &std::path::Path) -> std::io::Result<usize> {
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())?;
     write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes())?;
+    if variants_on() {
+        let text = variants().as_ref().map(variants_text).unwrap_or_default();
+        write_atomically(&dir.join(VARIANTS_FILE), text.as_bytes())?;
+    }
     Ok(used.len())
 }
 
@@ -1635,6 +1908,96 @@ pub(crate) fn wanted_early(key: &str) -> bool {
         return true;
     }
     used().as_ref().is_some_and(|s| s.contains(key))
+}
+
+/// Beside the early list: the render target formats each title pipeline
+/// was drawn into that it does not declare (one line each: its key, then
+/// the nine formats as `make::variant` has them), so that the next run
+/// makes those variants at the title's creation as it makes the pipeline
+/// itself ([`variants_of`]). Each variant is in the early list and the
+/// pipeline book by its own key too, so `dilih warm --used` makes them: the
+/// warm-up made only the title's own pipelines, and a run after it still
+/// compiled 1,300 to 1,500 pipelines at their first draws.
+const VARIANTS_FILE: &str = "early-variants.txt";
+
+type Variants = std::collections::HashMap<String, Vec<[u32; 9]>>;
+static VARIANTS: Mutex<Option<Variants>> = Mutex::new(None);
+
+/// Whether the variants drawn are listed, booked and made early
+/// ([`VARIANTS_FILE`]). On by default; `DILIH_PSO_VARIANTS=0`: none of it,
+/// as before.
+pub(crate) fn variants_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_PSO_VARIANTS"))
+}
+
+fn variants() -> MutexGuard<'static, Option<Variants>> {
+    let mut listed = lock(&VARIANTS);
+    if listed.is_none() {
+        let text = DIR.get().and_then(|d| std::fs::read_to_string(d.join(VARIANTS_FILE)).ok()).unwrap_or_default();
+        let read = read_variants(&text);
+        tracing::info!(
+            pipelines = read.len(),
+            variants = read.values().map(Vec::len).sum::<usize>(),
+            "title pipeline variants to make early (DILIH_PSO_VARIANTS=0: none)"
+        );
+        *listed = Some(read);
+    }
+    listed
+}
+
+fn read_variants(text: &str) -> Variants {
+    let mut all = Variants::new();
+    for line in text.lines() {
+        let Some((key, formats)) = line.split_once(' ') else { continue };
+        let numbers: Vec<u32> = formats.split(',').filter_map(|f| f.trim().parse().ok()).collect();
+        if let Ok(formats) = <[u32; 9]>::try_from(numbers) {
+            let of = all.entry(key.to_owned()).or_default();
+            if !of.contains(&formats) {
+                of.push(formats);
+            }
+        }
+    }
+    all
+}
+
+fn variants_text(all: &Variants) -> String {
+    let mut lines: Vec<String> = all
+        .iter()
+        .flat_map(|(key, list)| {
+            list.iter().map(move |f| {
+                let f: Vec<String> = f.iter().map(u32::to_string).collect();
+                format!("{key} {}", f.join(","))
+            })
+        })
+        .collect();
+    lines.sort();
+    lines.join("\n")
+}
+
+/// A draw into views of `formats` made a variant of the title pipeline with
+/// `key` (`make::variant`).
+pub(crate) fn note_variant(key: &str, formats: &[u32; 9]) {
+    if !variants_on() {
+        return;
+    }
+    let mut listed = variants();
+    let all = listed.get_or_insert_with(Variants::new);
+    let count: usize = all.values().map(Vec::len).sum();
+    let of = all.entry(key.to_owned()).or_default();
+    if count < EARLY_MAX && !of.contains(formats) {
+        of.push(*formats);
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The formats of the variants earlier runs drew the title pipeline with
+/// `key` into.
+pub(crate) fn variants_of(key: &str) -> Vec<[u32; 9]> {
+    if !variants_on() {
+        return Vec::new();
+    }
+    variants().as_ref().and_then(|all| all.get(key).cloned()).unwrap_or_default()
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
@@ -1775,6 +2138,121 @@ mod tests {
         assert!(!quiet(60, 0), "playing");
         assert!(!quiet(30, 20), "playing, a few new pipelines");
         assert!(quiet(30, 2_000), "a loading screen creating pipelines");
+    }
+
+    #[test]
+    fn files_no_recent_run_used_go_then_the_oldest_past_the_cap() {
+        let mb = 1u64 << 20;
+        let files: Vec<(String, u64)> = vec![
+            (LIBRARY_FILE.to_owned(), 900 * mb),
+            (piece_name(1, 0), 300 * mb),
+            (piece_name(2, 0), 200 * mb),
+            (piece_name(3, 0), 100 * mb),
+            (piece_name(4, 0), 50 * mb),
+        ];
+        let last: std::collections::HashMap<String, u64> = [
+            (LIBRARY_FILE, 10),
+            (piece_name(1, 0).as_str(), 5), // not used in five runs
+            (piece_name(2, 0).as_str(), 8),
+            (piece_name(3, 0).as_str(), 9),
+        ]
+        .into_iter()
+        .map(|(n, r)| (n.to_owned(), r))
+        .collect();
+        // No cap: only the stale one (a file the index does not know is new).
+        assert_eq!(to_drop(&files, &last, 10, None), [piece_name(1, 0)]);
+        // 1,100 MB: the main file (used last), the unknown piece (now), then the
+        // piece of run 9 fits; that of run 8 does not.
+        assert_eq!(to_drop(&files, &last, 10, Some(1100 * mb)), [piece_name(1, 0), piece_name(2, 0)]);
+        // A cap below the most recently used file alone keeps that file (of
+        // one run, the main file first).
+        let gone = to_drop(&files, &last, 10, Some(10 * mb));
+        assert!(!gone.contains(&LIBRARY_FILE.to_owned()), "the most recently used is kept");
+        assert_eq!(gone.len(), 4);
+        // The main file is stale too once no run loaded from it in five runs.
+        assert!(to_drop(&files, &last, 15, None).contains(&LIBRARY_FILE.to_owned()));
+    }
+
+    #[test]
+    fn the_index_keeps_when_each_file_was_used() {
+        let mut index = Index::begin(None, true);
+        index.files.insert(piece_name(1, 2), 1);
+        index.files.insert(LIBRARY_FILE.to_owned(), 1);
+        let back = Index::read(&index.text()).unwrap();
+        assert_eq!(back, index);
+        let mut next = Index::begin(Some(back), true);
+        next.tidied(piece_name(1, 2));
+        assert_eq!(next.files[LIBRARY_FILE], 2, "a tidy writes the main file in this run");
+        next.forget();
+        assert!(!next.files.contains_key(LIBRARY_FILE));
+    }
+
+    #[test]
+    fn the_start_removes_files_no_recent_run_loaded_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join(LIBRARY_FILE), b"main").unwrap();
+        for n in 0..3 {
+            std::fs::write(d.join(piece_name(7, n)), b"piece").unwrap();
+        }
+        // A piece a tidy put into the main file, and one of no recent run.
+        let mut index = Index { run: 20, first: 1, covers: piece_name(7, 0), ..Index::default() };
+        index.files.insert(LIBRARY_FILE.to_owned(), 19);
+        index.files.insert(piece_name(7, 1), 12);
+        index.files.insert("gone-meanwhile".to_owned(), 20);
+        std::fs::write(d.join(INDEX_FILE), index.text()).unwrap();
+        let index = prepare(d);
+        assert_eq!(index.run, 21);
+        assert!(d.join(LIBRARY_FILE).exists());
+        assert!(!d.join(piece_name(7, 0)).exists(), "covered by the main file");
+        if prune_cap().is_some() {
+            assert!(!d.join(piece_name(7, 1)).exists(), "stale");
+            assert!(!index.files.contains_key(&piece_name(7, 1)));
+        }
+        assert!(d.join(piece_name(7, 2)).exists(), "unknown to the index: kept, as of this run");
+        assert_eq!(index.files.get(&piece_name(7, 2)), Some(&21));
+        assert!(!index.files.contains_key("gone-meanwhile"));
+    }
+
+    #[test]
+    fn the_sweep_keeps_this_translation_and_the_last_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for (name, opened) in [("library-aa", 5), ("library-bb", 9), ("library-cc", 7), ("library-dd", 1)] {
+            std::fs::create_dir(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join(OPENED_FILE), opened.to_string()).unwrap();
+            std::fs::write(d.join(name).join(LIBRARY_FILE), b"x").unwrap();
+        }
+        // The files of one library for all translations, and the lists beside them.
+        for name in [LIBRARY_FILE, NEXT_FILE, INDEX_FILE, &piece_name(1, 0), "host-pipelines.tmp"] {
+            std::fs::write(d.join(name), b"old").unwrap();
+        }
+        for name in [EARLY_FILE, SLOW_FILE, VARIANTS_FILE, "known-pipelines.bin", "warm-done.txt"] {
+            std::fs::write(d.join(name), b"list").unwrap();
+        }
+        sweep(d, "library-dd", 1);
+        let mut left = file_names(d);
+        left.sort();
+        assert_eq!(
+            left,
+            [EARLY_FILE, VARIANTS_FILE, "known-pipelines.bin", "library-bb", "library-dd", SLOW_FILE, "warm-done.txt"]
+        );
+        sweep(d, "library-dd", 0);
+        assert!(!d.join("library-bb").exists());
+        assert!(d.join("library-dd").join(LIBRARY_FILE).exists(), "this run's own is never removed");
+    }
+
+    #[test]
+    fn variants_read_back_as_written() {
+        let mut all = Variants::new();
+        all.insert("k1".to_owned(), vec![[1, 2, 0, 0, 0, 0, 0, 0, 40], [3, 0, 0, 0, 0, 0, 0, 0, 0]]);
+        all.insert("k2".to_owned(), vec![[28; 9]]);
+        let text = variants_text(&all);
+        assert_eq!(read_variants(&text), all);
+        // Damaged lines and repeats are passed over.
+        let read = read_variants(&format!("{text}\nk3 1,2\nk4\nk2 28,28,28,28,28,28,28,28,28\n"));
+        assert_eq!(read, all);
+        assert_eq!(key_folder(&[0xab; 32]), "library-abababababababab");
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

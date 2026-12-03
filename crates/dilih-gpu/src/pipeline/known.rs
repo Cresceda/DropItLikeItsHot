@@ -12,6 +12,10 @@
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
 //! alone and is named in `warm-bad.txt`.
 //!
+//! A pipeline a draw made again for render target formats the title's does
+//! not declare (`make::variant`) is written down too, under its own key, so
+//! that `dilih warm --used` makes it as well (`DILIH_PSO_VARIANTS=0`: not).
+//!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
