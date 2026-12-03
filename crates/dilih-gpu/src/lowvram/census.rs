@@ -68,14 +68,20 @@ pub(crate) fn likely_cause(budget: u64, used: u64, shared_used: u64, h: Holders,
     if s.mode == Mode::Off {
         tries.push("remove DILIH_LOW_VRAM=0 from Further switches (it turns the low-VRAM profile off)");
     }
+    // (a card already tight or minimal has nothing looser to gain from "tight")
+    let looser = s.tier.level() < Tier::Tight.level();
     if s.rt.is_some() {
-        if s.tier != Tier::Tight {
+        if looser {
             tries.push("DILIH_LOW_VRAM=tight in Further switches (smaller ray-tracing structures and texture pools)");
         }
-        tries.push("RTX Off in the launcher if it still falls");
+        tries.push(if s.tier == Tier::Minimal {
+            "RTX Off in the launcher: a 6 GB card has no room for ray tracing"
+        } else {
+            "RTX Off in the launcher if it still falls"
+        });
     }
     if which == 1 {
-        if s.rt.is_none() && s.tier != Tier::Tight {
+        if s.rt.is_none() && looser {
             tries.push("DILIH_LOW_VRAM=tight in Further switches");
         }
         tries.push("Texture loading: Detail on demand");
@@ -232,6 +238,14 @@ mod tests {
         let text = likely_cause(7_300 * MB, 8_000 * MB, 0, h, setup(Some("native"), Tier::Tight)).unwrap();
         assert!(!text.contains("DILIH_LOW_VRAM=tight"), "{text}");
         assert!(text.contains("RTX Off"), "{text}");
+        // A 6 GB card (minimal): tight would be looser, and ray tracing has no room at all.
+        let text = likely_cause(5_600 * MB, 6_100 * MB, 0, h, setup(Some("native"), Tier::Minimal)).unwrap();
+        assert!(!text.contains("DILIH_LOW_VRAM=tight"), "{text}");
+        assert!(text.contains("a 6 GB card has no room for ray tracing"), "{text}");
+        assert!(text.contains("low-VRAM profile minimal"), "{text}");
+        let textures = Holders { rt: 0, textures: 4 * GB, copies: GB / 2 };
+        let text = likely_cause(5_600 * MB, 6_100 * MB, 0, textures, setup(None, Tier::Minimal)).unwrap();
+        assert!(!text.contains("DILIH_LOW_VRAM=tight") && text.contains("Detail on demand"), "{text}");
     }
 
     #[test]

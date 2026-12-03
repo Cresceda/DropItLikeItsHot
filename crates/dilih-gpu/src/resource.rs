@@ -1442,10 +1442,29 @@ fn mip_drop_base(desc: &ResourceDesc) -> u32 {
 
 #[cfg(windows)]
 fn mip_drop_base_with(desc: &ResourceDesc, drop: u32, min_size: u64) -> u32 {
-    if drop == 0 || desc.width < min_size || u64::from(desc.height) < min_size {
+    let drop = mip_drop_levels(desc.width, u64::from(desc.height), drop, min_size, crate::lowvram::caps().mip_drop_big);
+    if drop == 0 {
         return 0;
     }
     base_level(desc, drop.min(u32::from(desc.mip_levels).saturating_sub(2)))
+}
+
+/// The sides from which a texture is big: the low-VRAM profile's minimal tier (6 GB cards)
+/// leaves further levels out of those ([`mip_drop_levels`]).
+#[cfg(any(windows, test))]
+const MIP_DROP_BIG_FROM: u64 = 2048;
+
+/// The top levels left out of the host copy of a placed texture of `width` by `height`:
+/// `drop` (the card's, [`texture_mip_drop`]) from `min_size` on both sides, and `big` more
+/// (`crate::lowvram::Caps::mip_drop_big`, `DILIH_TEXTURE_MIP_DROP_BIG`) from
+/// [`MIP_DROP_BIG_FROM`] on both sides, whatever `drop` is: a 4,096 texture is then a
+/// sixteenth of its bytes where a 1,024 one stays a quarter.
+#[cfg(any(windows, test))]
+pub(crate) fn mip_drop_levels(width: u64, height: u64, drop: u32, min_size: u64, big: u32) -> u32 {
+    let size = width.min(height);
+    let by_card = if size >= min_size { drop } else { 0 };
+    let further = if size >= MIP_DROP_BIG_FROM { big } else { 0 };
+    by_card + further
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -4867,6 +4886,25 @@ mod tests {
         assert_eq!(mip_drop_for_card(12_282 * MB), 0);
         assert_eq!(mip_drop_for_card(12_288 * MB), 0);
         assert_eq!(mip_drop_for_card(16_376 * MB), 0);
+    }
+
+    /// The card's drop from 1,024 texels a side on; the minimal tier's further level only
+    /// from 2,048 on, on top of it (and on its own where the card's drop is switched off).
+    #[test]
+    fn big_textures_start_a_level_further_down_on_a_minimal_card() {
+        // Any other tier: the card's drop alone.
+        assert_eq!(mip_drop_levels(4096, 4096, 1, 1024, 0), 1);
+        assert_eq!(mip_drop_levels(1024, 1024, 1, 1024, 0), 1);
+        assert_eq!(mip_drop_levels(512, 512, 1, 1024, 0), 0);
+        assert_eq!(mip_drop_levels(4096, 4096, 0, 1024, 0), 0);
+        // The minimal tier: one more for 2,048 and up, by the smaller side.
+        assert_eq!(mip_drop_levels(4096, 4096, 1, 1024, 1), 2);
+        assert_eq!(mip_drop_levels(2048, 2048, 1, 1024, 1), 2);
+        assert_eq!(mip_drop_levels(4096, 1024, 1, 1024, 1), 1, "a strip 1,024 high is not big");
+        assert_eq!(mip_drop_levels(1024, 1024, 1, 1024, 1), 1);
+        assert_eq!(mip_drop_levels(512, 512, 1, 1024, 1), 0);
+        assert_eq!(mip_drop_levels(2048, 2048, 0, 1024, 1), 1, "with DILIH_TEXTURE_MIP_DROP=0");
+        assert_eq!(mip_drop_levels(4096, 4096, 3, 1024, 2), 5, "held to the texture's levels where it is used");
     }
     use crate::object::slot;
 

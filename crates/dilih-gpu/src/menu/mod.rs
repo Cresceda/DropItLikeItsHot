@@ -370,6 +370,18 @@ fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
     }
     let profile = crate::lowvram::profile();
     out.push(("LOW-VRAM".to_owned(), format!("{:?} TIER ({:?})", profile.caps.tier, profile.mode)));
+    // (`crate::meshfall`, `crate::hostcaps`) How the title's mesh draws are drawn.
+    let mesh = if crate::meshfall::active() {
+        "MESH FALLBACK (COMPUTE, THEN A DRAW)"
+    } else if host.mesh_shaders() {
+        "MESH SHADERS"
+    } else {
+        "DROPPED (NO MESH SHADERS, FALLBACK OFF)"
+    };
+    out.push(("MESH DRAWS".to_owned(), mesh.to_owned()));
+    if crate::hostcaps::pretend_pascal() {
+        out.push(("PRETEND GPU".to_owned(), "GTX 1080 TI (DILIH_PRETEND_GPU=PASCAL)".to_owned()));
+    }
     let (working, private) = crate::memline::process_memory();
     out.push(("RAM COMMIT".to_owned(), format!("{:.1} GB ({:.1} GB IN MEMORY)", gb(private), gb(working))));
     let running: Vec<String> = SETTINGS
