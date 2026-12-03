@@ -43,8 +43,17 @@ log; just send it.
 
 ## Known issues
 
-- **Native ray tracing can look too dark** in places with RTX On. We know about this and are working on it.
-  Screenshots are welcome, but it is not a problem with your PC.
+- **This package starts with ray tracing off (RTX Off).** Please play one session like that first, then switch
+  RAY TRACING to RTX On in the launcher and play a second session, and send both logs: that tells us how your
+  card's memory holds up with ray tracing.
+- **Native ray tracing was much too dark until this build.** It is fixed here; if a scene still looks very dark
+  with RTX On, a screenshot helps.
+- **Arms can look black** (the arm hair is drawn far too thick) when the game switches to its idle camera with
+  black bars at the top and bottom. Known, being fixed.
+- **Indoors is not finished:** thin blue lines along floor and wall edges, a few bright sparkling pixels,
+  rooms a little dark and windows too bright from inside.
+- **The picture blurs while you move** the camera, sharp again when you stop. Known, being fixed; if the game's
+  own settings have a motion blur option, turning it off may help.
 - **RTX On can fall to 2-3 fps** on some PCs, mostly cards with less than 10-12 GB of memory. This happens when
   the card runs out of memory and Windows moves the overflow into system RAM. This package is mainly here to
   find out why: please send the log of such a run, then try `DILIH_LOW_VRAM=tight`, and then RTX Off.
