@@ -286,6 +286,7 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
+        deferred.digest.placed += 1;
         deferred.title_written();
         self.changed_something();
         true

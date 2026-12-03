@@ -1582,9 +1582,26 @@ fn pass_limit() -> usize {
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-#[derive(Default)]
-struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
+/// ([`State::heap_buffers`]), by slot; and a bit for each slot that has one
+/// ([`heap_ranges_set`]).
+struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>, Vec<u64>);
+
+/// Whether a pass over the heap's buffer views goes through the slots that
+/// have a range by their bits (`DILIH_HEAP_RANGES_SET`, on unless `0`: past
+/// every slot of the heap, as before).
+///
+/// The ranges are kept by slot number, so the table is as long as the highest
+/// slot with a buffer view (24 bytes a slot; the title's heap has 1,245,184
+/// slots, 97,000 of them with a buffer view picked by index). Every pass went
+/// past all of them for the spans of its copies (a part of "their copies' spans
+/// and refreshes", 2.1 ms of a pass of 11 to 18 ms that a list's close and the
+/// submissions that need it wait for; how much of it is the walk is not
+/// measured), and once a second again for its line. The bits name the same
+/// slots in the same order, 64 slots a word.
+fn heap_ranges_set() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HEAP_RANGES_SET").is_none_or(|v| v != "0"))
+}
 
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
@@ -1602,7 +1619,7 @@ impl Default for BufferSweep {
     fn default() -> Self {
         Self {
             passes: 0,
-            ranges: HeapRanges(Vec::new()),
+            ranges: HeapRanges::new(),
             unwatched: Default::default(),
             pending: Vec::new(),
             cursor: 0,
@@ -1611,6 +1628,28 @@ impl Default for BufferSweep {
 }
 
 impl<T> HeapRanges<T> {
+    const fn new() -> Self {
+        HeapRanges(Vec::new(), Vec::new())
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+        self.1.clear();
+    }
+
+    /// Notes whether `slot` has a range.
+    fn mark(bits: &mut Vec<u64>, slot: usize, there: bool) {
+        let (word, bit) = (slot / 64, 1u64 << (slot % 64));
+        if there {
+            if word >= bits.len() {
+                bits.resize(word + 1, 0);
+            }
+            bits[word] |= bit;
+        } else if let Some(w) = bits.get_mut(word) {
+            *w &= !bit;
+        }
+    }
+
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
         let slot = slot as usize;
         if range.is_none() && slot >= self.0.len() {
@@ -1619,17 +1658,39 @@ impl<T> HeapRanges<T> {
         if slot >= self.0.len() {
             self.0.resize_with(slot + 1, || None);
         }
+        Self::mark(&mut self.1, slot, range.is_some());
         self.0[slot] = range;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
-        self.0.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|r| *r = None);
+        for slot in (part as usize..self.0.len()).step_by(parts.max(1) as usize) {
+            self.0[slot] = None;
+            Self::mark(&mut self.1, slot, false);
+        }
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.0.iter().flatten()
+    }
+
+    /// Calls `f` with every range, in the slots' order ([`HeapRanges::ranges`]'s):
+    /// `by_bits`, through the slots that have one only ([`heap_ranges_set`]).
+    fn each(&self, by_bits: bool, mut f: impl FnMut(&(T, u64, u64))) {
+        if !by_bits {
+            return self.ranges().for_each(f);
+        }
+        for (w, &word) in self.1.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let slot = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(Some(range)) = self.0.get(slot) {
+                    f(range);
+                }
+            }
+        }
     }
 }
 
@@ -1642,7 +1703,7 @@ mod heap_range_tests {
     #[test]
     fn every_slot_is_looked_at_again_in_a_round() {
         const SLOTS: u32 = 1000;
-        let mut ranges = HeapRanges(Vec::new());
+        let mut ranges = HeapRanges::new();
         ranges.set(7, None);
         assert_eq!(ranges.ranges().count(), 0);
         for slot in (0..SLOTS).step_by(3) {
@@ -1663,6 +1724,54 @@ mod heap_range_tests {
         assert_eq!(ranges.ranges().count(), SLOTS.div_ceil(3) as usize - 1);
     }
 
+    /// Through the bits the ranges come as past every slot: the same ones in
+    /// the same order, whatever was set, forgotten and cleared before.
+    #[test]
+    fn the_bits_name_the_slots_that_have_a_range() {
+        let mut ranges = HeapRanges::new();
+        let mut seed = 5u64;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as u32) % below
+        };
+        let mut most = 0;
+        for round in 0..4000u32 {
+            match next(24) {
+                0 => {
+                    let part = next(16);
+                    ranges.forget_part(part, 16);
+                }
+                1 if round % 1000 == 999 => ranges.clear(),
+                2..=7 => {
+                    let slot = next(5000);
+                    ranges.set(slot, None);
+                }
+                _ => {
+                    let slot = next(5000);
+                    ranges.set(slot, Some((round, u64::from(slot), u64::from(slot) + 8)));
+                }
+            }
+            if round % 40 == 0 {
+                let (mut past_all, mut by_bits) = (Vec::new(), Vec::new());
+                ranges.each(false, |r| past_all.push(*r));
+                ranges.each(true, |r| by_bits.push(*r));
+                assert_eq!(past_all, by_bits, "round {round}");
+                assert_eq!(past_all.len(), ranges.ranges().count());
+                most = most.max(by_bits.len());
+            }
+        }
+        assert!(most > 100, "the table held ranges ({most} at most)");
+        // A slot never set past the table's end is not there, by either way.
+        ranges.clear();
+        ranges.set(70_000, None);
+        ranges.set(3, Some((0, 1, 2)));
+        ranges.set(130, Some((0, 5, 6)));
+        ranges.set(3, None);
+        let mut by_bits = Vec::new();
+        ranges.each(true, |r| by_bits.push(*r));
+        assert_eq!(by_bits, [(0, 5, 6)]);
+    }
+
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
     /// makes them, by slot and from the table they were in. Run with
     /// `--ignored --nocapture`.
@@ -1672,7 +1781,7 @@ mod heap_range_tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges(Vec::new()));
+        let (mut table, mut slots) = (HashMap::new(), HeapRanges::new());
         for slot in 0..72_000u32 {
             let copy = &copies[slot as usize * 7919 % 4400];
             table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
@@ -1921,7 +2030,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let BufferSweep { passes, ranges, unwatched, pending, .. } = &mut *kept;
     let all = !spread && (*passes == 0 || *passes % parts == 0);
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if spread && first {
         // (`DILIH_HEAP_WRITTEN_FIRST`) The written ones first, then as much
@@ -2041,13 +2150,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
+    ranges.each(heap_ranges_set(), |(shadow, from, to)| {
         views += 1;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
         span.1 = span.1.min(*from);
         span.2 = span.2.max(*to);
-    }
+    });
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -2119,22 +2228,41 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let copied_whole: u64 =
             found.iter().filter(|r| r.0.unwatched() && !r.0.in_place() && !r.0.tiled()).map(|r| r.2 - r.1).sum();
         let kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-        let mut views: Vec<_> = kept.ranges.ranges().map(|(s, a, e)| (std::sync::Arc::as_ptr(s) as usize, *a, *e)).collect();
+        let mut views: Vec<(usize, u64, u64)> = Vec::new();
+        kept.ranges.each(heap_ranges_set(), |(s, a, e)| views.push((std::sync::Arc::as_ptr(s) as usize, *a, *e)));
         drop(kept);
-        tracing::info!(
-            frame,
-            slots = slots.len(),
-            views = views.len(),
-            copies = spans.len(),
-            mb = bytes >> 20,
-            covered_mb = covered(&mut views) >> 20,
-            refreshes = found.len(),
-            refreshed_mb = asked >> 20,
-            unwatched_mb = whole >> 20,
-            copied_whole_mb = copied_whole >> 20,
-            ms = started.elapsed().as_millis(),
-            "buffer views of the heap this second: what the frame's pass asks to refresh"
-        );
+        let (slots, copies, refreshes, ms) = (slots.len(), spans.len(), found.len(), started.elapsed().as_millis());
+        // What the views cover takes them in order: a sort of 97,000 of them (milliseconds, not
+        // measured) where the line is logged, and the pass's list (at its close) and the
+        // submissions that need the pass waited for it once a second. Now behind the pass, on
+        // the thread that does the passes (`DILIH_HEAP_LINE_AFTER=0`: here, as before; `ms`
+        // then counts it too).
+        let mut line = move || {
+            tracing::info!(
+                frame,
+                slots,
+                views = views.len(),
+                copies,
+                mb = bytes >> 20,
+                covered_mb = covered(&mut views) >> 20,
+                refreshes,
+                refreshed_mb = asked >> 20,
+                unwatched_mb = whole >> 20,
+                copied_whole_mb = copied_whole >> 20,
+                ms,
+                "buffer views of the heap this second: what the frame's pass asks to refresh"
+            );
+        };
+        static AFTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AFTER.get_or_init(|| std::env::var_os("DILIH_HEAP_LINE_AFTER").is_none_or(|v| v != "0")) {
+            // (Work of that thread is done one after the other: this pass's is handed over first.)
+            let _ = crate::host::aside::begin(move || {
+                line();
+                Vec::new()
+            });
+        } else {
+            line();
+        }
     }
     found
 }
@@ -3803,7 +3931,15 @@ impl State {
         // (`DILIH_THIN_HEAP_ORDER`) In the gate from before the frame's pass
         // is marked done until what it finds is handed over for the next
         // submission, on whichever thread does the pass (`crate::thinorder`).
-        let ordered = crate::thinorder::heap_entry();
+        // (`DILIH_THIN_HEAP_NEED=1`) A pass over this heap is counted under way
+        // from here, and the list names the heap, whether it does the pass or
+        // leaves it to the list that does: only submissions with such a list
+        // wait for the passes over it.
+        let pass = std::ptr::from_ref(host) as usize;
+        let ordered = crate::thinorder::heap_entry(pass);
+        if ordered.is_some() && crate::thinorder::heap_need_on() {
+            list.need_heap_pass(pass);
+        }
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }

@@ -2984,6 +2984,11 @@ struct Deferred {
     /// (`crate::thinorder`): the next such claim into this list replaces
     /// them, so a list submitted again and again does not gather them.
     claimed_front: usize,
+    /// (`DILIH_THIN_HEAP_NEED`) The heaps the list picks buffers from by index
+    /// ([`HostList::need_heap_pass`]).
+    heap_needs: Vec<crate::thinorder::PassKey>,
+    /// (`DILIH_STEP_DIGEST`) What the refresh steps among `copies` come to.
+    digest: digest::Hulls<std::sync::Arc<crate::shadow::Shadow>>,
 }
 
 impl Deferred {
@@ -3975,29 +3980,9 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    use std::sync::Arc;
-    // Per copy, the span of what is refreshed (a flush brings that much
-    // up to date at most).
-    let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    // Where each copy is in it, if shaders may be writing it (none begins to
-    // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
-            }
-        }
-    }
+    // Per copy shaders may be writing, the span of what is refreshed (a flush
+    // brings that much up to date at most).
+    let mut spans = digest::pending_spans(runs);
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a settle is still due
         // where that could not be done. At most this many changed runs go up to copies in
@@ -4048,7 +4033,7 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| digest::any_title_write(&l.deferred())) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -4655,6 +4640,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod digest;
 mod evenness;
 mod fetchstep;
 mod pace;
@@ -4815,7 +4801,12 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        let deferred = list.deferred();
+        // (`DILIH_STEP_DIGEST`) Most lists give nothing to shaders.
+        if digest::no_writes(&deferred) {
+            continue;
+        }
+        for step in &deferred.copies {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !seen.insert((key, *address, *len)) {
@@ -6765,20 +6756,7 @@ impl Host {
         /// The ranges a submission's one asking takes (`DILIH_ASK_ONCE`): per copy asked
         /// ahead, the span of its refreshed ranges.
         fn ask_spans(runs: &[&HostList]) -> Vec<(usize, usize)> {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
-            }
-            spans.into_values().collect()
+            digest::spans(runs, crate::shadow::Shadow::asked_ahead)
         }
         // With `DILIH_COMING_AT_SUBMIT=1`, what the heap pass beside the
         // recording finds is waited for here, ahead of the submission lock,
@@ -6810,12 +6788,15 @@ impl Host {
         if let Some(first) = runs.first()
             && crate::thinorder::heap_on()
         {
-            let found = crate::thinorder::drain_refreshes();
+            // (`DILIH_THIN_HEAP_NEED=1`) Waiting only for passes over heaps its own lists named.
+            let needs = if crate::thinorder::heap_need_on() { digest::heap_needs(runs) } else { Vec::new() };
+            let found = crate::thinorder::drain_refreshes(&needs);
             if !found.is_empty() {
                 let mut deferred = first.deferred();
                 let before = std::mem::replace(&mut deferred.claimed_front, found.len()).min(deferred.copies.len());
                 let steps = found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize));
                 deferred.copies.splice(0..before, steps);
+                deferred.digest_again();
             }
         }
         // Upscalings these lists recorded, in submission order: the next
@@ -6983,20 +6964,7 @@ impl Host {
             }
             // (Coder W, `DILIH_ASK_ONCE_GUARDS`) The guarded copies' spans, which that asking leaves out.
             if crate::watch::ask_once_guards() != 0 {
-                let mut guarded: ByCopy<(usize, usize)> = ByCopy::default();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len) = step
-                            && shadow.is_guarded()
-                        {
-                            let span = guarded
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
-                        }
-                    }
-                }
-                crate::watch::ask_once_guarded(&guarded.into_values().collect::<Vec<_>>());
+                crate::watch::ask_once_guarded(&digest::spans(runs, crate::shadow::Shadow::is_guarded));
             }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -7807,6 +7775,7 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        deferred.digest_again();
     }
 
     pub(crate) fn leave_open(&self) {
@@ -8561,6 +8530,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
+        deferred.digest.title_writes += 1;
         deferred.title_written();
         self.changed_something();
     }
@@ -8619,6 +8589,7 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+            deferred.digest_refresh(shadow, address, len);
         }
         #[cfg(feature = "diagnostics")]
         refresh_asked(new, len);
@@ -8653,6 +8624,7 @@ impl HostList {
         }
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.digest.writes += 1;
         }
     }
 
@@ -9041,6 +9013,7 @@ impl HostList {
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.digest.title_writes += 1;
         deferred.title_written();
         drop(deferred);
         self.changed_something();
@@ -9125,7 +9098,13 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        // (`DILIH_STEP_DIGEST`) The refresh steps are passed over while they all lie in what was
+        // refreshed in front and no step of the list has written title memory.
+        let covered = digest::covered(batch, &deferred);
+        let (mut pass, mut over) = (covered, 0u64);
+        for (i, step) in deferred.copies.iter().enumerate() {
+            pass &= !matches!(step, Step::Copy(..) | Step::Placed(_) | Step::Run(_));
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -9182,7 +9161,11 @@ impl HostList {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
-                    batch.add(shadow, *address, *len);
+                    if pass && digest::passed(batch, shadow, *address, *len) {
+                        over += 1;
+                    } else {
+                        batch.add(shadow, *address, *len);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -9245,6 +9228,8 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        digest::ran(&deferred, covered, over);
+        drop(deferred);
         preparing(0, us.as_micros() as u64);
         preparing(1, bytes);
         #[cfg(feature = "diagnostics")]
@@ -10003,6 +9988,7 @@ fn front_runs(steps: impl Iterator<Item = Touch>) -> (Vec<(usize, usize, usize)>
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
+#[derive(Clone, Copy)]
 enum Touch {
     /// A refresh of a copy (by address), from, to.
     Refresh(usize, usize, usize),
@@ -10408,37 +10394,11 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut due = Vec::new();
-        let mut touches = Vec::new();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                touches.push(Touch::Part);
-            }
-            let mut last = 0;
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if key != last {
-                            copies.entry(key).or_insert_with(|| shadow.clone());
-                            last = key;
-                        }
-                        touches.push(Touch::Refresh(key, *at, *at + *len));
-                    }
-                    Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging, staging.memory()) {
-                            due.push(staging.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
         // (Coder W, `DILIH_REFRESH_PAGES`) Each range of the union of what the steps named, not
         // the hull: what is in front is what they asked for, and `ahead_runs` says so to `add`.
         let pages = refresh_pages();
+        // (`DILIH_STEP_DIGEST`: lists that give no copy to shaders by their copies' ranges.)
+        let (touches, mut copies, due) = digest::front_touches(self, runs, parts, pages != 0);
         let mut hulls: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         let spans: Vec<_> = if pages != 0 {
             let (runs, hull) = front_runs(touches.into_iter());
@@ -11805,6 +11765,7 @@ impl Meter {
             );
             crate::tiles::status();
             crate::thinorder::line();
+            digest::line();
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
