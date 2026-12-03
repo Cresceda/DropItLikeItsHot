@@ -142,12 +142,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         let run = || dilih_shader::emit::translate(c).map_err(|e| e.to_string());
         // (`DILIH_EXACT64=<hash>,...`, `DILIH_SHADER_LOOP_LIMIT_OF`) the program named as the
         // log names it
-        if dilih_shader::emit::programs_named_by_hash() {
+        let out = if dilih_shader::emit::programs_named_by_hash() {
             let hash = blake3::hash(c).to_hex();
             dilih_shader::emit::with_program(&hash[..16], run)
         } else {
             run()
+        };
+        // (`DILIH_BARRIER_LOOPS`) a program given an exact form for a barrier in a loop: said
+        // where it is translated (a cached translation says nothing)
+        if let Some(route) = dilih_shader::emit::barrier_loops::take_route() {
+            barrier_route_line(c, route);
         }
+        out
     };
     match CACHE.get() {
         // A program with a loop limit of its own (`DILIH_SHADER_LOOP_LIMIT_OF`) has a key of its
@@ -165,6 +171,21 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         },
         None => translate(container),
     }
+}
+
+/// The log line of a program `DILIH_BARRIER_LOOPS` routed, with the totals so far.
+fn barrier_route_line(container: &[u8], route: dilih_shader::emit::barrier_loops::Route) {
+    let hash = blake3::hash(container).to_hex();
+    let name = crate::pipeline::program_name(container).unwrap_or_default();
+    tracing::info!(
+        hash = &hash[..16],
+        program = %name,
+        "barrier loops (DILIH_BARRIER_LOOPS): {name} {}: {}, {}; {}",
+        &hash[..16],
+        route.why.text(),
+        route.form.text(),
+        dilih_shader::emit::barrier_loops::line().unwrap_or_default()
+    );
 }
 
 /// The loop limit `DILIH_SHADER_LOOP_LIMIT_OF` gives the program in `container`, if any

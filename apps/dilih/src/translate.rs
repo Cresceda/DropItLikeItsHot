@@ -380,6 +380,9 @@ pub fn run(
             println!("pair {v} + {p}: {made}");
         }
     }
+    if let Some(line) = emit::barrier_loops::line() {
+        println!("{line}");
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -470,6 +473,11 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    // (`DILIH_BARRIER_LOOPS`) programs translated now that a barrier in a loop sent to an exact
+    // form (those already in the cache are not counted)
+    if let Some(line) = emit::barrier_loops::line() {
+        println!("{line}");
+    }
     let (files, bytes) = memo.left_out();
     if files > 0 {
         println!(

@@ -1891,3 +1891,135 @@ fn a_first_lane_read_where_lanes_have_left_sends_both_values_in_one_round() {
         }
     }
 }
+
+/// One console wave of 64 threads with 256 bytes of LDS: lane 0 zeroes a counter, then every
+/// lane loops `rounds` times, each round a barrier, 1 added to the counter, a barrier and the
+/// counter read; past the loop a barrier and the counter read again. `lanes_apart`: lanes 0-15
+/// go round 3 times and the others once (the loop's branch is the wave's EXEC test, so the
+/// halves of the console wave leave it at different rounds); else every lane 3 times by a
+/// scalar count. Stores (read in the loop's last round, read after the loop, lane, 0).
+fn barrier_loop(lanes_apart: bool) -> NativeProgram {
+    let mut w = vec![
+        vop2(0x1B, 2, k(63), 0), // v_and_b32 v2, 63, v0: the lane
+        vop1(0x01, 11, k(0)),    // v_mov_b32 v11, 0: the counter's address
+        vop1(0x01, 12, k(0)),    // v_mov_b32 v12, 0
+        vop1(0x01, 13, k(1)),    // v_mov_b32 v13, 1
+        sop1(0x04, 22, EXEC),    // s_mov_b64 s[22:23], exec
+        vopc(0xD2, k(0), 2),     // v_cmpx_eq_u32 exec, 0, v2: lane 0
+    ];
+    w.extend(ds(0x0D, 0, 11, 12, 0)); // ds_write_b32 v11, v12
+    w.extend([
+        sop1(0x04, EXEC, 22), // s_mov_b64 exec, s[22:23]
+        sopp(0x0A, 0),        // s_barrier
+    ]);
+    if lanes_apart {
+        w.extend([
+            vopc(0xC1, k(15), 2),   // v_cmp_lt_u32 vcc, 15, v2: lanes 16-63
+            vop2(0x01, 3, k(3), 13), // v_cndmask_b32 v3, 3, v13, vcc: 1 round for them, else 3
+            sop1(0x04, 20, EXEC),   // s_mov_b64 s[20:21], exec
+        ]);
+    } else {
+        w.push(sop1(0x03, 14, k(3))); // s_mov_b32 s14, 3
+    }
+    // loop:
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.extend(ds(0x00, 0, 11, 13, 0)); // ds_add_u32 v11, v13
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.extend(ds(0x36, 5, 11, 0, 0)); // ds_read_b32 v5, v11
+    if lanes_apart {
+        w.extend([
+            vop2(0x25, 3, 193, 3),       // v_add_nc_u32 v3, -1, v3
+            vopc(0xC5, k(0), 3),         // v_cmp_ne_u32 vcc, 0, v3
+            sop2(0x0F, EXEC, EXEC, VCC), // s_and_b64 exec, exec, vcc
+            sopp(0x09, -10),             // s_cbranch_execnz loop
+            sop1(0x04, EXEC, 20),        // s_mov_b64 exec, s[20:21]
+        ]);
+    } else {
+        w.extend([
+            sop2(0x01, 14, 14, k(1)), // s_sub_u32 s14, s14, 1
+            0xBF07_800E,              // s_cmp_lg_u32 s14, 0
+            sopp(0x05, -9),           // s_cbranch_scc1 loop
+        ]);
+    }
+    w.push(sopp(0x0A, 0)); // s_barrier
+    w.extend(ds(0x36, 6, 11, 0, 0)); // ds_read_b32 v6, v11
+    w.push(vop1(0x01, 7, k(0))); // v_mov_b32 v7, 0
+    w.extend(stores([5, 6, 2, 7]));
+    native_with(&w, true, 64, 256)
+}
+
+/// [`barrier_loop`]: the translation [`super::emit`] gives a 32-lane host with
+/// `DILIH_BARRIER_LOOPS` as `on` says, how it was routed, and the paired form's.
+fn barrier_loop_forms(native: &NativeProgram, on: bool) -> (Option<super::barrier_loops::Route>, HostShader, HostShader) {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let _ = super::barrier_loops::take_route();
+    let on_was = super::barrier_loops::TEST_ON.replace(Some(on));
+    let chosen = super::emit(&c, native, &p, &st, &io, &res);
+    let route = super::barrier_loops::take_route();
+    let paired = super::paired(&c, native, &p, &io, &res);
+    super::barrier_loops::TEST_ON.set(on_was);
+    lower::TEST_HOST_WAVE.set(was);
+    let chosen = chosen.expect("emit");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = chosen.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    (route, chosen, paired.expect("the paired form").0)
+}
+
+/// What the console computes for [`barrier_loop`]: per lane (read in its last round, read
+/// after the loop, lane, 0).
+fn barrier_loop_console(lanes_apart: bool) -> Vec<u32> {
+    let rounds = |lane: u32| if !lanes_apart || lane < 16 { 3 } else { 1 };
+    // the counter after round r: every lane still in the loop added 1 in each round up to r
+    let after = |r: u32| (0..64).map(|lane| rounds(lane).min(r)).sum::<u32>();
+    (0..64).flat_map(|lane| [after(rounds(lane)), after(3), lane, 0]).collect()
+}
+
+/// A barrier in a loop whose lanes leave at different rounds (#92, the title's
+/// `CS_SortRayTiles`): the rule finds it, and the program takes the paired form, where one
+/// host wave goes round as the console wave does; on the card it computes the console's
+/// values. With `DILIH_BARRIER_LOOPS=0` it takes the form it had before.
+#[test]
+fn a_barrier_in_a_loop_lanes_leave_apart_takes_the_paired_form() {
+    let native = barrier_loop(true);
+    let (route, chosen, paired) = barrier_loop_forms(&native, true);
+    let route = route.expect("the rule finds the loop");
+    assert_eq!(route.why, super::barrier_loops::Why::LaneExit);
+    assert_eq!(route.form, super::barrier_loops::Form::Paired);
+    assert_eq!(chosen.dxil, paired.dxil, "routed to the paired form");
+    let (off, before, _) = barrier_loop_forms(&native, false);
+    assert!(off.is_none(), "not routed with the switch off");
+    eprintln!("with DILIH_BARRIER_LOOPS=0: {}", if before.dxil == paired.dxil { "the paired form too" } else { "another form" });
+    let want = barrier_loop_console(true);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..8 {
+        let Some(got) = run_paired(&chosen, [0; 4], 256) else { return };
+        same_as_console(&got, &want);
+    }
+    eprintln!("ran on the hardware device: the loop's rounds and barriers as on the console");
+}
+
+/// A barrier in a loop the whole wave leaves together (a scalar count): the rule finds
+/// nothing and the program keeps its own form (not the paired one), which computes the
+/// console's values.
+#[test]
+fn a_barrier_in_a_loop_the_wave_leaves_together_keeps_its_form() {
+    let native = barrier_loop(false);
+    let (route, chosen, paired) = barrier_loop_forms(&native, true);
+    assert_eq!(route, None, "a loop with a scalar exit is not routed");
+    assert_ne!(chosen.dxil, paired.dxil, "not the paired form");
+    let want = barrier_loop_console(false);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..8 {
+        let Some(got) = run_paired(&chosen, [0; 4], 256) else { return };
+        same_as_console(&got, &want);
+    }
+    eprintln!("ran on the hardware device: a scalar loop's barriers in the form it had");
+}
