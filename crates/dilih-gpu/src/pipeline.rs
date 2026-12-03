@@ -950,6 +950,10 @@ pub(crate) mod library;
 mod samplers;
 #[cfg(windows)]
 mod make;
+/// A pipeline worker the driver's compiler faults under is replaced
+/// (`DILIH_COMPILE_GUARD`; on by default on AMD cards).
+#[cfg(windows)]
+mod driver_guard;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

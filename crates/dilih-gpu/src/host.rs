@@ -1072,7 +1072,9 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The default card, or a discrete one on a PC whose default
+            // cannot run the host or is integrated (`DILIH_D3D12_ADAPTER`).
+            device = Some(host_device()?);
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1208,6 +1210,126 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
             ));
         }
         Ok(adapter)
+    }
+}
+
+/// Whether the adapter named `name`, at index `index` of DXGI's list, is the
+/// one `asked` names (`DILIH_D3D12_ADAPTER`): its index as a number, else a
+/// part of its name in any case. Pure, for testing.
+fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
+    match asked.parse::<u32>() {
+        Ok(wanted) => wanted == index,
+        Err(_) => !asked.is_empty() && name.to_lowercase().contains(&asked.to_lowercase()),
+    }
+}
+
+/// What the host needs of a card: shader model 6.6 (the translations' and
+/// mesh shaders' floor); and whether it shares the PC's memory (an
+/// integrated GPU). `None` if the device cannot be asked.
+fn device_traits(device: &ID3D12Device) -> Option<(bool, bool)> {
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: feature structures of the asked kinds and sizes.
+    unsafe {
+        device
+            .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+            .ok()?;
+        device
+            .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
+            .ok()?;
+    }
+    Some((model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0, arch.UMA.as_bool()))
+}
+
+/// The card the host runs on.
+///
+/// `DILIH_D3D12_ADAPTER` names one: its index in DXGI's list or a part of its
+/// name ("1", "Radeon", "RTX"); one that names no card is said and left for
+/// the default. Unset: the system's default card, as before, unless that one
+/// lacks shader model 6.6 or is an integrated GPU; then the first discrete
+/// card with shader model 6.6 in the system's high-performance order, if
+/// there is one. On a PC with one card, or whose default is a capable
+/// discrete card, nothing changes. Laptops whose default is the processor's
+/// own GPU (an AMD or Intel APU beside a discrete card) ran on that one.
+fn host_device() -> windows::core::Result<ID3D12Device> {
+    let make = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation.
+        unsafe {
+            match adapter {
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+        }
+        device.ok_or_else(windows::core::Error::empty)
+    };
+    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let name_of = |d: &DXGI_ADAPTER_DESC1| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
+    // SAFETY: plain factory creation.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
+    let asked = std::env::var("DILIH_D3D12_ADAPTER").unwrap_or_default();
+    let asked = asked.trim();
+    if !asked.is_empty()
+        && let Some(factory) = &factory
+    {
+        for index in 0.. {
+            // SAFETY: plain adapter queries.
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
+            // SAFETY: as above.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+            if !software(&desc) && adapter_named(asked, index, &name_of(&desc)) {
+                tracing::info!(index, adapter = %name_of(&desc), "host card chosen by DILIH_D3D12_ADAPTER");
+                return make(Some(&adapter));
+            }
+        }
+        tracing::warn!(asked, "DILIH_D3D12_ADAPTER names no card: the default one is used");
+    }
+    let default = make(None)?;
+    let Some((capable, integrated)) = device_traits(&default) else { return Ok(default) };
+    if capable && !integrated {
+        return Ok(default);
+    }
+    let Some(factory) = &factory else { return Ok(default) };
+    // SAFETY: a plain query of a live device.
+    let taken = unsafe { default.GetAdapterLuid() };
+    for index in 0.. {
+        // SAFETY: plain adapter queries.
+        let listed = unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) };
+        let Ok(adapter) = listed else { break };
+        // SAFETY: as above.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+        let same = desc.AdapterLuid.LowPart == taken.LowPart && desc.AdapterLuid.HighPart == taken.HighPart;
+        if software(&desc) || same {
+            continue;
+        }
+        let Ok(device) = make(Some(&adapter)) else { continue };
+        if device_traits(&device).is_some_and(|(capable, integrated)| capable && !integrated) {
+            tracing::info!(
+                adapter = %name_of(&desc),
+                default_capable = capable,
+                default_integrated = integrated,
+                "host card: a discrete card with shader model 6.6 in place of the default one (DILIH_D3D12_ADAPTER names another)"
+            );
+            return Ok(device);
+        }
+    }
+    Ok(default)
+}
+
+#[cfg(test)]
+mod adapter_tests {
+    #[test]
+    fn an_asked_adapter_is_found_by_index_or_name() {
+        use super::adapter_named;
+        let discrete = "AMD Radeon RX 7600M XT";
+        let apu = "AMD Radeon(TM) 780M";
+        assert!(adapter_named("1", 1, discrete));
+        assert!(!adapter_named("1", 0, apu));
+        assert!(adapter_named("rx 7600m", 1, discrete));
+        assert!(!adapter_named("rx 7600m", 0, apu));
+        assert!(!adapter_named("", 0, apu));
     }
 }
 

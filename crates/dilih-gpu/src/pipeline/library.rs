@@ -793,7 +793,7 @@ pub(crate) fn pipeline(
         // (`DILIH_COMPILE_ADMIT`) A driver compile starts only with the
         // memory for it (`crate::compileadmit`).
         let _admitted = crate::compileadmit::begin();
-        return create();
+        return super::driver_guard::in_driver(create);
     };
     let began = std::time::Instant::now();
     let loaded = {
@@ -825,7 +825,7 @@ pub(crate) fn pipeline(
         // (`DILIH_COMPILE_ADMIT`) Only with the memory for it.
         let _admitted = crate::compileadmit::begin();
         let _call = call("make", name);
-        create()?
+        super::driver_guard::in_driver(create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     if samplers {

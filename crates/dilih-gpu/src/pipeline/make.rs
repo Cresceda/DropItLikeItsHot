@@ -35,6 +35,10 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// With the driver compile guard running ([`super::driver_guard`]): a
+    /// thread is building it ([`Pending::make`]); given back by
+    /// [`worker_lost`] when that thread's compile faulted.
+    claimed: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -220,6 +224,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            claimed: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -263,21 +268,58 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
-            let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            // A creation that fails is final: `made` holds `None`
-            // (the reason was logged by `HostPipeline::new`), never "being made".
-            if made.is_none() {
-                FAILED.fetch_add(1, Ordering::Relaxed);
-            }
-            MADE_RECENT.fetch_add(1, Ordering::Relaxed);
-            made
-        });
+        if super::driver_guard::installed() {
+            self.make_claimed();
+        } else {
+            self.made.get_or_init(|| self.build());
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    /// The host pipeline's build, timed and counted.
+    fn build(&self) -> Option<HostPipeline> {
+        let began = Instant::now();
+        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+        super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+        // A creation that fails is final: `made` holds `None`
+        // (the reason was logged by `HostPipeline::new`), never "being made".
+        if made.is_none() {
+            FAILED.fetch_add(1, Ordering::Relaxed);
+        }
+        MADE_RECENT.fetch_add(1, Ordering::Relaxed);
+        made
+    }
+
+    /// [`Pending::make`] with the driver compile guard running: not inside
+    /// `OnceLock::get_or_init`, since a worker the driver faulted under never
+    /// leaves the build and anyone else asking would wait on it for good. The
+    /// first thread claims the build; others wait for `made` (as a second
+    /// caller of `get_or_init` would), and are woken when it is set, also by
+    /// [`worker_lost`].
+    fn make_claimed(&self) {
+        if self.made.get().is_some() {
+            return;
+        }
+        if !self.claimed.swap(true, Ordering::AcqRel) {
+            let made = self.build();
+            let _ = self.made.set(made);
+            return;
+        }
+        let (lock, done) = &DONE;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.made.get().is_none() {
+            // (Timed: a claim given back for another worker to build is
+            // looked at again, and so is a wake that came before the wait.)
+            held = done.wait_timeout(held, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            if self.made.get().is_none() && !self.claimed.swap(true, Ordering::AcqRel) {
+                drop(held);
+                let made = self.build();
+                let _ = self.made.set(made);
+                return;
+            }
+        }
     }
 }
 
@@ -779,58 +821,162 @@ fn workers() -> bool {
         tracing::info!(workers, free_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20), "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
+        // Before the first worker: each one takes a slot of the guard as it starts.
+        if super::driver_guard::wanted() {
+            super::driver_guard::install(worker_lost);
+        }
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("dilih-pipelines-{i}"))
-                .spawn(move || {
-                    // Below the title's own threads (loading, recording),
-                    // and the streaming one, which is below normal itself
-                    // (`DILIH_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("DILIH_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                        let _ = SetThreadPriority(GetCurrentThread(), priority);
-                    }
-                    loop {
-                        let p = next(screens_only);
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        // A creation that panics (translator or
-                        // driver wrapper) would end this worker and leave the
-                        // pipeline "being made" for good: it is made final
-                        // without a host pipeline instead, and said once.
-                        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
-                        if made.is_err() {
-                            FAILED.fetch_add(1, Ordering::Relaxed);
-                            tracing::error!(shaders = ?p.shaders, "a host pipeline's creation panicked: it goes without one");
-                            let _ = p.made.set(None);
-                            let (lock, done) = &DONE;
-                            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            done.notify_all();
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+            running |= spawn_worker(i >= workers);
         }
         running
     })
+}
+
+/// Numbers the workers' threads, replacements included.
+static WORKER_NAMES: AtomicU64 = AtomicU64::new(0);
+
+/// With the driver compile guard: what each guarded worker is making now,
+/// and whether it makes passes over the screen alone (by its slot). Only the
+/// workers and the guard's watcher lock it, never its fault handler.
+static WORKER_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+
+/// Starts one worker (one for passes over the screen alone with
+/// `screens_only`); whether it started.
+fn spawn_worker(screens_only: bool) -> bool {
+    let i = WORKER_NAMES.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name(format!("dilih-pipelines-{i}"))
+        .spawn(move || {
+            // Below the title's own threads (loading, recording),
+            // and the streaming one, which is below normal itself
+            // (`DILIH_PIPELINE_LOWEST=0`: level with it, as before).
+            let lowest = !screens_only && std::env::var_os("DILIH_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
+            }
+            let slot = super::driver_guard::enlist();
+            loop {
+                let p = next(screens_only);
+                BUSY.fetch_add(1, Ordering::Relaxed);
+                // (If the driver's compile faults in here, this thread
+                // never comes back: `worker_lost` does the rest for it.)
+                if let Some(slot) = slot {
+                    let mut jobs = WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                    if jobs.len() <= slot {
+                        jobs.resize(slot + 1, None);
+                    }
+                    jobs[slot] = Some((p.clone(), screens_only));
+                }
+                // A creation that panics (translator or
+                // driver wrapper) would end this worker and leave the
+                // pipeline "being made" for good: it is made final
+                // without a host pipeline instead, and said once.
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
+                if let Some(slot) = slot {
+                    WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner())[slot] = None;
+                }
+                if made.is_err() {
+                    FAILED.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(shaders = ?p.shaders, "a host pipeline's creation panicked: it goes without one");
+                    let _ = p.made.set(None);
+                    let (lock, done) = &DONE;
+                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.notify_all();
+                }
+                BUSY.fetch_sub(1, Ordering::Relaxed);
+                if p.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.slow_now -= 1;
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "no pipeline worker");
+            false
+        }
+    }
+}
+
+/// Faults of the driver's compile a pipeline may cause in a run before it
+/// is given up: the first is taken for chance (the faults seen came on
+/// other pipelines in other runs), the second is not.
+const COMPILE_FAULTS_MOST: u32 = 2;
+
+/// The driver compile guard parked the worker at `slot` (see
+/// [`super::driver_guard`]): its pipeline is queued again for another worker,
+/// or given up after [`COMPILE_FAULTS_MOST`] faults, and another worker
+/// takes the parked one's place. Runs on the guard's watcher thread.
+fn worker_lost(slot: usize) {
+    static FAULTS: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
+    let job = WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot).and_then(Option::take);
+    let (at, code) = super::driver_guard::fault_of(slot);
+    let Some((p, screens_only)) = job else {
+        tracing::error!(
+            address = format_args!("{at:#x}"),
+            code = format_args!("{code:#x}"),
+            "driver compile guard: a worker faulted with no pipeline noted; another takes its place"
+        );
+        let _ = spawn_worker(false);
+        return;
+    };
+    let faults = {
+        let mut all = FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+        let n = all.get_or_insert_with(Default::default).entry(p.key.clone()).or_insert(0);
+        *n += 1;
+        *n
+    };
+    BUSY.fetch_sub(1, Ordering::Relaxed);
+    let again = faults < COMPILE_FAULTS_MOST;
+    tracing::error!(
+        key = p.key,
+        shaders = ?p.shaders,
+        faults,
+        address = format_args!("{at:#x}"),
+        code = format_args!("{code:#x}"),
+        "the driver's compiler faulted making a host pipeline; its worker is replaced and the pipeline {}",
+        if again { "made again" } else { "given up for this run" }
+    );
+    {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.was_slow.swap(false, Ordering::Relaxed) {
+            queue.slow_now = queue.slow_now.saturating_sub(1);
+        }
+        if again {
+            // Still counted as waiting (its worker never finished it), and
+            // asked for: the claim on its build goes back with it.
+            p.claimed.store(false, Ordering::Release);
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            let _ = queue.push_as(&p, REQUESTED, false);
+        }
+        AVAILABLE.notify_all();
+    }
+    if !again {
+        FAILED.fetch_add(1, Ordering::Relaxed);
+        MADE_RECENT.fetch_add(1, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            drained();
+        }
+    }
+    if !spawn_worker(screens_only) {
+        tracing::warn!("driver compile guard: no worker to take the parked one's place");
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
