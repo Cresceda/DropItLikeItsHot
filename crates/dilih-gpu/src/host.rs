@@ -4708,6 +4708,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod digest;
+mod overlap;
 mod evenness;
 mod fetchstep;
 mod pace;
@@ -7083,18 +7084,58 @@ impl Host {
         let first_title = usize::from(own.is_some());
         crate::thinonce::begin();
         crate::thinstale::begin(this_submission);
+        // (`DILIH_REFRESH_OVERLAP=1`, [`overlap`]) While the refresh in front still runs a
+        // list's prelude waits for the join; they are made in the lists' order all the same.
+        let overlapping = overlap::mode() == 1;
+        batch.submission = this_submission;
         for (run, list) in runs.iter().enumerate() {
+            if batch.front_task.is_some() {
+                // Uploads claimed fill staging buffers; a list named twice would have its
+                // owed prelude take the lock its steps are gone over under.
+                if run == first_title && !hoisted.is_empty() {
+                    batch.join_front(overlap::UPLOADS);
+                } else if batch.owes(list) {
+                    batch.join_front(overlap::TWICE);
+                }
+            }
             let claimed = if run == first_title && !hoisted.is_empty() {
                 list.claim_uploads(&mut batch, std::mem::take(&mut hoisted))
             } else {
                 Vec::new()
             };
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            if overlapping {
+                if batch.front_running() {
+                    // (Nothing was claimed: a claim joins first.)
+                    batch.owe(list);
+                } else {
+                    batch.preludes.push(list.prelude(this_submission, &claimed));
+                }
+                continue;
+            }
             firsts.push(lists.len());
+            // (`=verify`) A prelude's time is not time the steps were gone over.
+            let timed = batch.front_task.is_some().then(std::time::Instant::now);
             if let Some(prelude) = list.prelude(this_submission, &claimed) {
                 lists.push(Some(prelude));
             }
+            if let Some(timed) = timed {
+                batch.front_prelude(timed.elapsed());
+            }
             lists.push(list.list.cast().ok());
+        }
+        // The end of the steps: every refresh in front is done from here on, and the
+        // preludes owed are made.
+        batch.join_front(overlap::END);
+        if overlapping {
+            let mut preludes = std::mem::take(&mut batch.preludes).into_iter();
+            for list in runs {
+                firsts.push(lists.len());
+                if let Some(prelude) = preludes.next().flatten() {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
+            }
         }
         // (Uploads drained and claimed by no list: counted; their own lists copy them.)
         if !hoisted.is_empty() {
@@ -9316,6 +9357,8 @@ impl HostList {
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
+                    // (`DILIH_REFRESH_OVERLAP`) It writes title memory.
+                    batch.join_front(overlap::COPY);
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9345,11 +9388,13 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
+                    batch.join_front(overlap::FILL);
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     (started, len)
                 }
                 Step::Placed(p) => {
+                    batch.join_front(overlap::PLACED);
                     let started = std::time::Instant::now();
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
@@ -9375,6 +9420,7 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    batch.join_front(overlap::RUN);
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
@@ -9403,6 +9449,8 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
+                    // (`DILIH_REFRESH_OVERLAP`) And every refresh in front.
+                    batch.join_front(overlap::WRITE);
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -9418,12 +9466,14 @@ impl HostList {
                     if batch.texture_due(staging, staging.memory()) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
+                            batch.join_front(overlap::TEXTURE);
                             batch.refresh_textures();
                         }
                     }
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
+                    batch.join_front(overlap::PLANE);
                     let started = std::time::Instant::now();
                     fill();
                     preparing(2, started.elapsed().as_micros() as u64);
@@ -9749,6 +9799,17 @@ struct Batch {
     /// (Coder W, `DILIH_REFRESH_PAGES`) What [`Batch::refresh_front`] brought up to date of
     /// each copy (by address): the ranges themselves, in place of `ahead`'s hull.
     ahead_runs: ByCopy<Vec<(usize, usize)>>,
+    /// (`DILIH_REFRESH_OVERLAP`, [`overlap`]) The refresh in front, still running on the kept
+    /// threads while the lists' steps are gone over (`=verify`: done, kept to measure); joined
+    /// by [`Batch::join_front`] before anything needs the copies' bytes.
+    front_task: Option<overlap::Front>,
+    /// (`DILIH_REFRESH_OVERLAP`) Lists (by address) whose steps ended with the front still
+    /// running: their preludes are made at the join, in this order, into `preludes`.
+    owed: Vec<usize>,
+    /// (`DILIH_REFRESH_OVERLAP=1`) The preludes of the submission's lists, in the lists' order.
+    preludes: Vec<Option<ID3D12CommandList>>,
+    /// (`DILIH_REFRESH_OVERLAP`) The submission's number, for the preludes owed.
+    submission: u64,
 }
 
 /// (Coder W) `DILIH_REFRESH_PAGES`: 0 off, 1 on, 2 verify.
@@ -10360,6 +10421,7 @@ impl Batch {
             // `=verify`: the refresh is done here all the same (the title's
             // bytes are what the flush would find: nothing of ours wrote them
             // since), and what it takes is what the skip would have missed.
+            self.join_front(overlap::GUARD);
             once_verify(shadow, address, len);
             return;
         }
@@ -10389,6 +10451,8 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        // (`DILIH_REFRESH_OVERLAP`) Never beside a refresh in front that is still running.
+        self.join_front(overlap::GUARD);
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
@@ -10456,6 +10520,7 @@ impl Batch {
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
+        self.join_front(overlap::GUARD);
         self.flush();
         self.ahead.clear();
         self.once.clear();
@@ -10469,6 +10534,7 @@ impl Batch {
     /// submission that holds some of those bytes, the larger part beside them
     /// stays so (before: every copy is asked again after every title copy).
     fn title_written_at(&mut self, at: usize, len: usize) {
+        self.join_front(overlap::GUARD);
         self.narrow_verify();
         match narrow_writes() {
             1 => self.written_narrow(at, len),
@@ -10600,6 +10666,11 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        // (`DILIH_WIDE_READY`) The kept threads are told now: the steps are gone over first.
+        crate::shadow::wide_ready();
+        // (`DILIH_REFRESH_OVERLAP`, [`overlap`]) 1: begun here and joined before the first step
+        // that needs the copies; 2 (verify): done here as before, and measured.
+        let overlap = overlap::mode();
         // (Coder W, `DILIH_REFRESH_PAGES`) Each range of the union of what the steps named, not
         // the hull: what is in front is what they asked for, and `ahead_runs` says so to `add`.
         let pages = refresh_pages();
@@ -10651,7 +10722,9 @@ impl Batch {
         }
         // (`DILIH_FRONT_SPLIT`) Long spans in slices.
         cut_long(&mut spans);
-        let many = spans.len() > FEW;
+        // (`DILIH_REFRESH_OVERLAP=1`: the looks of a few are the kept threads' too, beside
+        // the steps; nothing is looked at here.)
+        let many = spans.len() > FEW || overlap == 1;
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
@@ -10666,7 +10739,8 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        let pieces = spans.len() + due.len();
+        let work = move |i: usize| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 let at = std::time::Instant::now();
@@ -10684,21 +10758,49 @@ impl Batch {
             if pages != 0 {
                 PAGES_STATS[2].fetch_add(took as u64, std::sync::atomic::Ordering::Relaxed);
             }
-        });
-        if pages == 2 {
-            // (verify) The hull, as without the switch: what it still takes no step named.
-            crate::shadow::wide_each(hulls.len(), move |i| {
-                let (shadow, from, to) = &hulls[i];
-                let extra = shadow.update(*from, *to - *from);
-                PAGES_STATS[3].fetch_add(extra as u64, std::sync::atomic::Ordering::Relaxed);
-            });
+        };
+        // What follows the refreshes, once every one is done.
+        let finish = move || {
+            if pages == 2 {
+                // (verify) The hull, as without the switch: what it still takes no step named.
+                crate::shadow::wide_each(hulls.len(), move |i| {
+                    let (shadow, from, to) = &hulls[i];
+                    let extra = shadow.update(*from, *to - *from);
+                    PAGES_STATS[3].fetch_add(extra as u64, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+            if pages != 0 {
+                pages_line();
+            }
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
+        };
+        let mut measured = None;
+        match overlap {
+            // The same pieces on the kept threads, and this thread goes on to the steps:
+            // `Batch::join_front` is where it comes back, counts the time and does what
+            // follows ([`overlap`] says why nothing is out of order).
+            1 if pieces > 0 => {
+                let begun = crate::shadow::wide_begin(pieces, work);
+                self.front_task = Some(overlap::Front::begun(begun, Box::new(finish), before, started));
+                return;
+            }
+            // (verify) Begun and joined at once: as `wide_each`, and what the join tells is kept.
+            2 if pieces > 0 => {
+                measured = Some(crate::shadow::wide_begin(pieces, work).join());
+                finish();
+            }
+            _ => {
+                crate::shadow::wide_each(pieces, work);
+                finish();
+            }
         }
-        if pages != 0 {
-            pages_line();
+        if let Some(joined) = &measured {
+            self.front_task = Some(overlap::Front::measured(joined, started.elapsed()));
         }
-        if ahead {
-            crate::watch::ask_ahead_done();
-        }
+        // (`DILIH_WIDE_READY`) The flushes follow the steps.
+        crate::shadow::wide_ready();
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
         let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
@@ -10765,6 +10867,8 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        // (`DILIH_REFRESH_OVERLAP`) A fill may write where a refresh in front does.
+        self.join_front(overlap::GUARD);
         let started = std::time::Instant::now();
         // (`DILIH_PREPARE_WIDE=1`) Wide from 32 fills, as the old tree's P6.
         let few = if prepare_wide() { 32 } else { FEW };
@@ -10788,6 +10892,7 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        self.join_front(overlap::GUARD);
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -10803,6 +10908,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        self.join_front(overlap::GUARD);
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
@@ -11977,6 +12083,7 @@ impl Meter {
             crate::tiles::status();
             crate::thinorder::line();
             digest::line();
+            overlap::line();
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -13450,12 +13557,45 @@ mod refresh_tests {
     /// Prepares as a submission does: one asking for all the ranges, the
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
+        submission_as(ranges, flushes, false);
+    }
+
+    /// [`submission`]; `overlapped` (`DILIH_REFRESH_OVERLAP=1`): everything is refreshed in
+    /// front on the kept threads first, the ranges are then gone over as a list's steps are
+    /// while that runs, and the first flush joins it.
+    fn submission_as(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize, overlapped: bool) {
         // One at a time, as submissions are.
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
+        if overlapped {
+            // As `Batch::refresh_front`: what is in front is noted, then begun.
+            let spans: Vec<_> = ranges.iter().map(|(shadow, at, len)| (shadow.clone(), *at, *at + *len)).collect();
+            batch.front = true;
+            for (shadow, from, to) in &spans {
+                batch.ahead.insert(Arc::as_ptr(shadow) as usize, (*from, *to));
+            }
+            let before = [0, 2].map(|i| super::PREPARING[i].load(std::sync::atomic::Ordering::Relaxed));
+            let started = std::time::Instant::now();
+            let begun = crate::shadow::wide_begin(spans.len(), move |i| {
+                let (shadow, from, to) = &spans[i];
+                if !shadow.nothing_new(*from, *to - *from) {
+                    Batch::update(shadow, *from, *to);
+                }
+            });
+            batch.front_task = Some(super::overlap::Front::begun(begun, Box::new(|| {}), before, started));
+            // The steps gone over beside it: every one lies in what is in front.
+            for (shadow, at, len) in ranges {
+                batch.add(shadow, *at, *len);
+            }
+            assert!(batch.refreshes.is_empty(), "a step in front was noted for a flush");
+            batch.flush();
+            assert!(batch.front_task.is_none(), "the flush left the front running");
+            crate::watch::ask_once_end();
+            return;
+        }
         for part in ranges.chunks(ranges.len().div_ceil(flushes).max(1)) {
             for (shadow, at, len) in part {
                 batch.add(shadow, *at, *len);
@@ -13525,6 +13665,56 @@ mod refresh_tests {
                     std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
                 };
                 assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}; first byte {}", byte(*at));
+            }
+        }
+    }
+
+    /// (`DILIH_REFRESH_OVERLAP=1`) Refreshed in front on the kept threads while the steps are
+    /// gone over, and joined by the flush: a refreshed range holds what title memory holds.
+    #[test]
+    fn ranges_refreshed_beside_the_steps_hold_title_memory() {
+        // SAFETY (all blocks): as in `refreshed_ranges_hold_title_memory`; the threads that
+        // refresh are done when the flush that joins them returns.
+        let mut random = Random(0x0F0E_0D0C_0B0A_0908);
+        const LEN: usize = 24 * PAGE;
+        let regions = [title(LEN, false), title(LEN, true)];
+        let mut copies = Vec::new();
+        for &region in &regions {
+            for (from, to) in [(0, LEN), (100, LEN - 5000), (3 * PAGE + 777, 9 * PAGE + 10), (8 * PAGE, 8 * PAGE + 300), (PAGE, 20 * PAGE)] {
+                let data = memory(to - from);
+                copies.push((Shadow::unbacked((region + from) as u64, data, (to - from) as u64, false), data));
+            }
+        }
+        for round in 0..400 {
+            for _ in 0..random.below(4) {
+                let at = regions[random.below(2)] + random.below(LEN - 64);
+                for i in 0..1 + random.below(60) {
+                    unsafe { ((at + i) as *mut u8).write_volatile(random.below(256) as u8) };
+                }
+            }
+            let mut ranges = Vec::new();
+            for (shadow, _) in &copies {
+                if random.below(3) == 0 {
+                    continue;
+                }
+                let (start, len) = shadow.span();
+                let (start, len) = (start as usize, len as usize);
+                let from = if random.below(2) == 0 { 0 } else { random.below(len) };
+                let n = if random.below(2) == 0 { len - from } else { 1 + random.below(len - from) };
+                ranges.push((shadow.clone(), start + from, n));
+            }
+            if ranges.is_empty() {
+                continue;
+            }
+            // Two rounds in three beside the steps, the third as before.
+            submission_as(&ranges, 1 + random.below(3), round % 3 != 2);
+            for (shadow, at, n) in &ranges {
+                let data = copies.iter().find(|c| Arc::ptr_eq(&c.0, shadow)).unwrap().1;
+                let start = shadow.span().0 as usize;
+                let same = unsafe {
+                    std::slice::from_raw_parts(*at as *const u8, *n) == std::slice::from_raw_parts(data.add(at - start), *n)
+                };
+                assert!(same, "round {round}: {at:#x}+{n:#x} of a copy at {start:#x}");
             }
         }
     }

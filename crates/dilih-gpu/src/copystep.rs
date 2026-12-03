@@ -203,8 +203,32 @@ pub(crate) fn stamp_looked(stamped: bool, same: bool, at: std::time::Instant) {
 /// since the start.
 static STAMP_BYTES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// (`DILIH_CLEAN_STAMP=verify`) Stamped answers the look did not confirm, since the start, by
+/// what the look lacked (`crate::watch::NEW_*`): a range of the copy given to shaders; no
+/// asking and no bits that cover the range; a note of the copy's that it holds the range (the
+/// copy keeps two ranges taken whole, the stamp remembered a third: nothing was written); a
+/// write noted after the copy took the page. Only the last says the stamp answered "clean"
+/// for bytes that changed, and it too can be a write noted between the stamp's answer and
+/// the look (they are not one moment).
+static MISS_WHY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A stamped answer the look did not confirm, for `why` ([`MISS_WHY`]).
+pub(crate) fn stamp_miss(why: usize) {
+    MISS_WHY[why.min(3)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The line of [`MISS_WHY`] and the bytes compared.
+fn miss_text(why: [u64; 4], bytes: [u64; 4]) -> String {
+    format!(
+        "clean stamps the look did not confirm, since the start (DILIH_CLEAN_STAMP=verify), by what the look lacked: a range given \
+         to shaders {}, an asking or bits over the range {}, a note of the copy's (nothing written) {}, MUST BE 0 or a write noted \
+         between the two: a write noted after the copy took the page {}; their bytes against title memory: {} compared, MUST BE 0: \
+         {} differed (where the look agreed, diagnostics builds: {} compared, {} differed)",
+        why[0], why[1], why[2], why[3], bytes[2], bytes[3], bytes[0], bytes[1]
+    )
+}
+
 /// A stamped answer's bytes compared ([`STAMP_BYTES`]).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn stamp_bytes(look: bool, differs: bool) {
     let i = if look { 0 } else { 2 };
     STAMP_BYTES[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -237,14 +261,9 @@ pub(crate) fn flushed(kind: usize, at: std::time::Instant) {
         (frame.saturating_sub(f)).max(1) as f64
     };
     let b: [u64; 4] = std::array::from_fn(|i| STAMP_BYTES[i].load(Relaxed));
-    if b[0] + b[2] > 0 {
-        tracing::info!(
-            "clean stamps' bytes against title memory since the start (DILIH_CLEAN_STAMP=verify): where the look agreed {}              checked, {} differed; where the look disagreed {} checked, {} differed",
-            b[0],
-            b[1],
-            b[2],
-            b[3]
-        );
+    let why: [u64; 4] = std::array::from_fn(|i| MISS_WHY[i].load(Relaxed));
+    if b[0] + b[2] > 0 || why.iter().any(|&n| n != 0) {
+        tracing::info!("{}", miss_text(why, b));
     }
     let f: [u64; 6] = std::array::from_fn(|i| FLUSHED[i].swap(0, Relaxed));
     let s: [u64; 6] = std::array::from_fn(|i| STAMPS[i].swap(0, Relaxed));

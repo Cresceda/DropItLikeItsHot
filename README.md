@@ -371,6 +371,25 @@ game run. Each names what turns it off.
   is the number of a slot with a texture view. Costs a lock at every mapping call and, at the frame looked at, a read
   of up to 128 MB of texture memory: not for a run that measures frame rate.
 
+- `DILIH_REFRESH_OVERLAP=1` (off, to be tried; `=verify` first): the refreshes a submission does in front of its
+  lists' steps (buffer copies and textures, on the kept `dilih-wide` threads) go on while the thread that prepares
+  the submission goes over the steps, and are joined before the first step that needs the copies' bytes (a title
+  buffer copy, a step of ours, a range given to shaders, the end of the steps). Before, that thread stood there
+  until the last refresh was done and only then went over the steps. `=verify` reorders nothing and measures: a line
+  every five seconds, `refresh overlap`, says how long the refreshes in front took, how long the steps were gone
+  over before the first thing that needs the copies, and how much of that could have run beside them (the most `=1`
+  can take off "in the lists' steps"). With `=1` the line says what was overlapped, what joined, how late the kept
+  threads began, and a count that must stay 0 (a join at a place the code did not name). Needs the refreshes in
+  front (`DILIH_JOIN_PARTS`, on in the launcher's fast configuration).
+- `DILIH_WIDE_READY=<microseconds>` (off, to be tried; `1` is 300, at most 2000): the kept threads are woken when a
+  submission is about to refresh in front, and stay awake that long for the work, so they begin a burst at once and
+  not 50 us or more into it. Costs processor time while they wait; the `refresh overlap` line says how much.
+- `DILIH_CLEAN_STAMP=verify` now says, in every build, what the look lacked each time it did not confirm a stamped
+  answer (a range given to shaders, an asking over the range, a note of the copy's, a write noted since), and
+  compares those copies' bytes with title memory: the last count and the bytes that differ must be 0 before
+  `DILIH_CLEAN_STAMP=1` is tried. `DILIH_STEP_DIGEST=verify` asks once per copy whether shaders may be writing it,
+  so a flight landing between its two looks no longer counts as a difference.
+
 ## What is different from earlier builds
 
 Code:

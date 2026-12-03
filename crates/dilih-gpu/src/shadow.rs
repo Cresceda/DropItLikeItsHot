@@ -1718,6 +1718,16 @@ fn workers() -> &'static Workers {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
+                            // (`DILIH_WIDE_READY`) Work was said to be coming: awake until it is
+                            // there or the time said is over, without the queue's lock.
+                            if ready::open() {
+                                drop(jobs);
+                                ready::stay(|| workers.there.load(Ordering::Acquire) > 0);
+                                jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                if !jobs.is_empty() || ready::open() {
+                                    continue;
+                                }
+                            }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
@@ -1840,6 +1850,240 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+}
+
+/// (`DILIH_REFRESH_OVERLAP`) Work begun on the kept threads and not waited for: [`wide_begin`].
+///
+/// [`wide_each`] gives every number under `n` to whichever thread is free and returns when all
+/// are done, the calling thread working with the others from the first number on. Here the
+/// calling thread gives the numbers out and goes on with work of its own; [`Begun::join`]
+/// is where it comes back: it takes numbers too, as long as there are any, and returns when
+/// every one is done. Each number is done exactly once either way (one counter gives them
+/// out), and nothing of the work is ordered among the numbers, as in `wide_each`.
+pub(crate) struct Begun(Arc<BegunWork>);
+
+struct BegunWork {
+    n: usize,
+    /// The next number to give out.
+    next: std::sync::atomic::AtomicUsize,
+    /// Numbers not done yet.
+    left: std::sync::atomic::AtomicUsize,
+    work: Box<dyn Fn(usize) + Send + Sync>,
+    done: (Mutex<bool>, std::sync::Condvar),
+    began: std::time::Instant,
+    /// Microseconds from [`wide_begin`] to the first number a kept thread took
+    /// (`u64::MAX`: none took one).
+    helped_after: AtomicU64,
+    /// Numbers the kept threads did.
+    helped: std::sync::atomic::AtomicUsize,
+}
+
+impl BegunWork {
+    /// Takes numbers until none is left. `helper`: a kept thread.
+    fn run(&self, helper: bool) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                // (Not left to grow: a thread comes here once per call.)
+                self.next.store(self.n, Ordering::Relaxed);
+                return;
+            }
+            if helper && self.helped.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.helped_after.fetch_min(self.began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            (self.work)(i);
+            if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                *self.done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.done.1.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self) {
+        spin(|| self.left.load(Ordering::Acquire) == 0);
+        if self.left.load(Ordering::Acquire) > 0 {
+            let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                finished = self.done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// What a [`Begun::join`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Joined {
+    /// Numbers there were.
+    pub(crate) all: usize,
+    /// Of them, done by the kept threads (the rest by the thread that joined).
+    pub(crate) helped: usize,
+    /// Microseconds from the beginning to a kept thread's first number (`None`: none took one).
+    pub(crate) helped_after_us: Option<u64>,
+}
+
+impl Begun {
+    /// The calling thread takes numbers too, and returns when every number is done.
+    pub(crate) fn join(self) -> Joined {
+        self.0.run(false);
+        self.0.wait();
+        let after = self.0.helped_after.load(Ordering::Relaxed);
+        Joined { all: self.0.n, helped: self.0.helped.load(Ordering::Relaxed), helped_after_us: (after != u64::MAX).then_some(after) }
+    }
+}
+
+impl Drop for Begun {
+    /// Never left behind half done: what is dropped without a [`Begun::join`] is waited for
+    /// here (a join has already waited, and this returns at once).
+    fn drop(&mut self) {
+        self.0.run(false);
+        self.0.wait();
+    }
+}
+
+/// Begins `work` with every number under `n` on the kept threads and returns at once
+/// ([`Begun`]): the calling thread does none of it until it joins.
+pub(crate) fn wide_begin(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Begun {
+    let begun = Arc::new(BegunWork {
+        n,
+        next: std::sync::atomic::AtomicUsize::new(0),
+        left: std::sync::atomic::AtomicUsize::new(n),
+        work: Box::new(work),
+        done: (Mutex::new(n == 0), std::sync::Condvar::new()),
+        began: std::time::Instant::now(),
+        helped_after: AtomicU64::new(u64::MAX),
+        helped: std::sync::atomic::AtomicUsize::new(0),
+    });
+    if n == 0 {
+        return Begun(begun);
+    }
+    let workers = workers();
+    let helpers = wide_threads().min(n);
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..helpers {
+            let begun = begun.clone();
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            // (A job taken after the last number was given out returns at once; one taken by a
+            // thread inside `wide` is that thread helping, as `wide` has it for its own jobs.)
+            queue.push_back(Box::new(move || begun.run(true)));
+        }
+    }
+    if helpers >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..helpers).for_each(|_| workers.more.notify_one());
+    }
+    Begun(begun)
+}
+
+/// (`DILIH_WIDE_READY=<microseconds>`, off unset or 0) The kept threads told that work is on
+/// its way.
+///
+/// A kept thread with nothing to do sleeps, and is at work some 50 us and more after it is
+/// told of a job (`spin`); a submission's refreshes come in a few dozen bursts a frame, most of
+/// them shorter than that, so the thread that gave the work out has done most of a burst
+/// itself before the others begin. `DILIH_WIDE_SPIN` keeps every kept thread awake for a
+/// while after each job, whatever comes next. Here the thread that knows work is coming
+/// (a submission about to refresh in front of its steps: the steps are gone over first) says
+/// so with [`wide_ready`]: the kept threads wake and stay awake, off the queue's lock, until a
+/// job is there or the time given is over. Nothing about what is done, or in which order,
+/// changes: only when the kept threads are awake.
+pub(crate) mod ready {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The time kept threads stay awake for work said to be coming, in microseconds (0: off).
+    pub(crate) fn us() -> u64 {
+        static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *US.get_or_init(|| us_of(std::env::var("DILIH_WIDE_READY").ok().as_deref()))
+    }
+
+    /// [`us`] of the variable's value: a number of microseconds, at most 2,000; `1` is 300.
+    pub(super) fn us_of(value: Option<&str>) -> u64 {
+        match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+            Some(1) => 300,
+            Some(us) => us.min(2_000),
+            None => 0,
+        }
+    }
+
+    fn now_ns() -> u64 {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        // (Never 0: 0 is "no time said".)
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+    }
+
+    /// Until when (as [`now_ns`]) kept threads stay awake.
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    /// Since the last line: times work was said to be coming, stays of kept threads that ended
+    /// with a job there, stays that ended with the time over, nanoseconds awake in all.
+    pub(super) static TOLD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// Whether work was said to be coming and its time is not over.
+    pub(super) fn open() -> bool {
+        let until = UNTIL.load(Relaxed);
+        until != 0 && now_ns() < until
+    }
+
+    /// Work is coming within `us` microseconds: the window is opened (or made longer).
+    pub(super) fn tell(us: u64) {
+        UNTIL.fetch_max(now_ns() + us * 1_000, Relaxed);
+        TOLD[0].fetch_add(1, Relaxed);
+    }
+
+    /// (Tests) The window is closed.
+    #[cfg(test)]
+    pub(super) fn close() {
+        UNTIL.store(0, Relaxed);
+    }
+
+    /// Awake until `there` or the window's end.
+    pub(super) fn stay(there: impl Fn() -> bool) {
+        let began = std::time::Instant::now();
+        let mut found = false;
+        while open() {
+            if there() {
+                found = true;
+                break;
+            }
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        }
+        TOLD[if found { 1 } else { 2 }].fetch_add(1, Relaxed);
+        TOLD[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// The line's part (when on), per frame over `frames`.
+    pub(crate) fn line_part(frames: f64) -> String {
+        if us() == 0 {
+            return String::new();
+        }
+        let [told, found, over, ns] = TOLD.each_ref().map(|n| n.swap(0, Relaxed));
+        text(us(), [told, found, over, ns], frames)
+    }
+
+    pub(super) fn text(us: u64, [told, found, over, ns]: [u64; 4], frames: f64) -> String {
+        let frames = frames.max(1.0);
+        format!(
+            "; kept threads told work is coming (DILIH_WIDE_READY={us}) {:.1} times a frame: they stayed awake {:.1} times and \
+             found a job, {:.1} times for nothing, {:.2} ms awake a frame in all (processor time spent to be there at once)",
+            told as f64 / frames,
+            found as f64 / frames,
+            over as f64 / frames,
+            ns as f64 / 1e6 / frames
+        )
+    }
+}
+
+/// (`DILIH_WIDE_READY`) Work for the kept threads is on its way ([`ready`]): they are woken
+/// now. Nothing when the switch is off.
+pub(crate) fn wide_ready() {
+    let us = ready::us();
+    if us == 0 {
+        return;
+    }
+    ready::tell(us);
+    workers().more.notify_all();
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -2051,6 +2295,131 @@ mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// (`DILIH_REFRESH_OVERLAP`) Work begun and joined later: every number is done exactly
+    /// once, whoever does it, and the join returns only when all are.
+    #[test]
+    fn work_begun_is_all_done_once_at_the_join() {
+        for n in [0usize, 1, 2, 5, 300, 20_000] {
+            let done: Arc<Vec<AtomicUsize>> = Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+            let begun = {
+                let done = done.clone();
+                super::wide_begin(n, move |i| {
+                    done[i].fetch_add(1, Ordering::Relaxed);
+                })
+            };
+            // (The calling thread's own work would be here.)
+            let joined = begun.join();
+            assert_eq!(joined.all, n);
+            assert!(joined.helped <= n);
+            assert!(done.iter().all(|d| d.load(Ordering::Relaxed) == 1), "{n} numbers");
+        }
+    }
+
+    /// The numbers go on beside the thread that began them: with that thread standing still
+    /// (not joining) the kept threads finish them all.
+    #[test]
+    fn work_begun_goes_on_without_the_thread_that_began_it() {
+        let n = 64;
+        let done = Arc::new(AtomicUsize::new(0));
+        let begun = {
+            let done = done.clone();
+            super::wide_begin(n, move |_| {
+                done.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let waited = std::time::Instant::now();
+        while done.load(Ordering::Relaxed) < n && waited.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
+        assert_eq!(done.load(Ordering::Relaxed), n, "the kept threads did not do the work alone");
+        let joined = begun.join();
+        assert_eq!((joined.all, joined.helped), (n, n));
+        assert!(joined.helped_after_us.is_some());
+    }
+
+    /// Dropped without a join, the work is still waited for.
+    #[test]
+    fn work_begun_and_dropped_is_done_at_the_drop() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let begun = {
+            let done = done.clone();
+            super::wide_begin(500, move |_| {
+                done.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        drop(begun);
+        assert_eq!(done.load(Ordering::Relaxed), 500);
+    }
+
+    /// Work begun while other callers use the kept threads: all of it is done, theirs too.
+    #[test]
+    fn work_begun_beside_other_wide_work() {
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for round in 0..50 {
+                        let n = 1 + (t * 37 + round * 11) % 200;
+                        let sum = Arc::new(AtomicUsize::new(0));
+                        if round % 2 == 0 {
+                            let s = sum.clone();
+                            let begun = super::wide_begin(n, move |i| {
+                                s.fetch_add(i + 1, Ordering::Relaxed);
+                            });
+                            begun.join();
+                        } else {
+                            let s = sum.clone();
+                            super::wide_each(n, move |i| {
+                                s.fetch_add(i + 1, Ordering::Relaxed);
+                            });
+                        }
+                        assert_eq!(sum.load(Ordering::Relaxed), n * (n + 1) / 2);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    /// (`DILIH_WIDE_READY`) The value's meaning, the window, and the line.
+    #[test]
+    fn the_ready_window_opens_and_closes() {
+        use super::ready;
+        assert_eq!(ready::us_of(None), 0);
+        assert_eq!(ready::us_of(Some("0")), 0);
+        assert_eq!(ready::us_of(Some("1")), 300);
+        assert_eq!(ready::us_of(Some(" 150 ")), 150);
+        assert_eq!(ready::us_of(Some("999999")), 2_000);
+        assert_eq!(ready::us_of(Some("on")), 0);
+        // A window of 20 ms is open now and closed a little later; a stay ends with it.
+        ready::tell(20_000);
+        assert!(ready::open());
+        let began = std::time::Instant::now();
+        ready::stay(|| false);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(15));
+        assert!(!ready::open());
+        // A stay with a job there ends at once.
+        ready::tell(2_000_000);
+        let began = std::time::Instant::now();
+        ready::stay(|| true);
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        ready::close();
+        ready::tell(50_000);
+        // The kept threads still do their work with a window open.
+        let sum = Arc::new(AtomicUsize::new(0));
+        let s = sum.clone();
+        super::wide_each(100, move |i| {
+            s.fetch_add(i, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 4950);
+        ready::close();
+        assert!(!ready::open());
+        let text = ready::text(300, [40, 120, 40, 8_000_000], 20.0);
+        assert!(text.contains("DILIH_WIDE_READY=300) 2.0 times a frame"), "{text}");
+        assert!(text.contains("6.0 times and found a job, 2.0 times for nothing, 0.40 ms awake"), "{text}");
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -3739,6 +4108,17 @@ unsafe impl Sync for Shadow {}
 /// the journal gave also needs an asking that still covers the range
 /// (`DILIH_CLEAN_STAMP_JOURNAL`, [`crate::watch::journal_still_clean`]).
 fn clean_stamp_holds(c: (u64, usize, usize, bool), from: usize, to: usize) -> bool {
+    if c.0 == 0 || from < c.1 || c.2 < to {
+        return false;
+    }
+    // The heap's blocks written through our view are told to the watch first, as before every
+    // answer it gives about title memory (`crate::watch::published` begins with it): telling
+    // is what moves those blocks' numbers. A stamp given by the bits reads only the numbers
+    // (`blocks_unchanged_since`), and without this it answered "clean" for a copy of the
+    // memory the heap shares while such a write waited to be told, where the look, which
+    // tells first, did not (run AO53, `=verify`: 361 stamped answers the look did not
+    // confirm). A stamp given by the journal tells through `journal_still_clean`.
+    crate::heap_hooks::tell_watch();
     c.0 != 0
         && c.1 <= from
         && to <= c.2
@@ -4809,17 +5189,26 @@ impl Shadow {
             if let Some(looked) = looked {
                 crate::copystep::stamp_looked(stamped, false, looked);
             }
+            if stamped {
+                crate::copystep::stamp_miss(crate::watch::NEW_PENDING);
+            }
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        // (`DILIH_CLEAN_STAMP=verify`) A stamped answer the look did not confirm, by what the
+        // look lacked (looked again for it: rare).
+        if stamped && !same {
+            crate::copystep::stamp_miss(crate::watch::new_why(from, to, start / PAGE, &copied, self.ranged(from, to)));
+        }
         drop(copied);
         if let Some(looked) = looked {
             crate::copystep::stamp_looked(stamped, same, looked);
         }
         // (`DILIH_CLEAN_STAMP=verify`) Of a stamped answer: are the copy's bytes title memory's?
-        #[cfg(feature = "diagnostics")]
-        if stamped && stamp == 2 {
+        // In every build where the look disagreed (a few a second at most); every 8th of the
+        // others with diagnostics only (thousands a frame).
+        if stamped && stamp == 2 && (!same || cfg!(feature = "diagnostics")) {
             self.stamp_bytes_check(from, to, same);
         }
         // An answer the blocks' bits gave; with `DILIH_CLEAN_STAMP_JOURNAL=1` also one the
@@ -4850,7 +5239,6 @@ impl Shadow {
     /// whether the look agreed (`look`). A stamp is sound if it finds bytes that differ no more
     /// often where the look disagreed than where it agreed: a look can say "ask" for want of a
     /// note (`ranged` keeps two ranges) while nothing was written.
-    #[cfg(feature = "diagnostics")]
     fn stamp_bytes_check(&self, from: usize, to: usize, look: bool) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         // (Every answer the look disagreed with; every 8th of the others.)
