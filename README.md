@@ -287,6 +287,28 @@ game run. Each names what turns it off.
 - A slot whose texture got no host copy at the pass's look because there was no memory for one at that moment
   (`DILIH_TEXTURE_RETRY`) is looked at again (`DILIH_NO_COPY_RETRY`, on; `=0` as before: it stayed null where shaders
   pick it by index).
+- `DILIH_THIN_UPLOAD_EXACT=1` or `=2` (off, to be tried; with thin lists and `DILIH_THIN_UPLOAD_ORDER`): an upload of
+  the texture pass is copied ahead by the next submission and again by the pass's own list, up to a frame later, from
+  bytes read at the first copy; what uploaded the same texture in between (a bake's flush, a draw that reads it
+  through a table) was undone by the second. With `1` the own list reads the memory again at its submission, as it did
+  before the gate. With `2` it also leaves its copy out when the bytes are the ones the gate copied and nothing else
+  landed in the host copy since (not a host copy's first upload out of a block of the pool). The "thin upload order"
+  line counts, whatever the switch: the own copies that came after a newer upload of their texture and how many of
+  those carried older bytes; of the own copies looked at (one in 16 with the switch off) those whose memory held other
+  bytes than the gate had copied (read too early); and what a claim found that could leave a texture wrong from its
+  first copy on (a texture mapped in part, a buffer the reading did not fill, a host copy no longer the texture's, an
+  upload left out for a twin's copy or for want of a title list), beside the late rounds it had already.
+- A log line tells of an upload whose reading found nothing but zeros (or nothing) of a texture while its staging
+  buffer was never filled (the first eight, then every power of two): its copy still runs and the texture counts as
+  uploaded, with whatever that piece of the staging pool held before. Nothing is done about it yet; with
+  `DILIH_PART_RECHECK=1` a texture mapped in part is found again once its memory holds other bytes. Two more lines
+  of the kind: an upload of the texture pass whose list was reset without having been submitted (its copy never ran,
+  its slot is out of the queue of due slots), and a slot whose flip to its texture went with such a list.
+- `DILIH_RECHECK_ON=1` (off, to be tried; or a number of frames from 60 on): a texture picked by index is looked at
+  five times after its upload (4, 12, 40, 120 and 400 frames apart) for a title that fills its memory after writing
+  its view, and then never again; with the switch it is looked at every 600 frames from then on, and a look reads all
+  of a texture whose pages the title shows at other addresses too (up to 8 MiB), where it read 48 KiB of it. In run
+  AO27 88 of the 98 findings of those looks came at the last one.
 - `DILIH_PART_RECHECK=1` (off, to be tried): a texture mapped in part is looked at again every few seconds and left as
   it is while no more of it is mapped than at its last upload; with the switch that look also asks whether its host
   copy was filled from the bytes its memory holds now, and uploads it again where it was not (the title maps pages

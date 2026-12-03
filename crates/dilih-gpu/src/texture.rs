@@ -119,6 +119,80 @@ pub(crate) struct Staging {
     /// and whether the filling under way found its memory mapped in part.
     placed: usize,
     part: std::sync::atomic::AtomicBool,
+    /// (`DILIH_THIN_UPLOAD_EXACT`, `crate::thinstale`) Its next refresh
+    /// reads the memory again, though it is one made for one upload and is
+    /// filled: the upload gate copied it, and its own list copies it later.
+    again: std::sync::atomic::AtomicBool,
+    /// The number of the last reading of the memory into it or against it
+    /// (`crate::thinstale::next_read`; 0: none yet), and what the upload
+    /// gate's copy of it took, if one ran.
+    read_seq: std::sync::atomic::AtomicU64,
+    ahead: Mutex<Option<crate::thinstale::Ahead>>,
+    /// What the last reading found ([`READ_WHOLE`], [`READ_PART`],
+    /// [`READ_NOTHING`]; 0: none yet).
+    read_kind: std::sync::atomic::AtomicU8,
+}
+
+/// What a reading of a texture's memory found ([`Staging::read_kind`]): all
+/// of it, or what the write-watch answers for; some of its pages away (they
+/// read as zeros); nothing but zeros, or nothing at all: the buffer was not
+/// written by it.
+pub(crate) const READ_WHOLE: u8 = 1;
+pub(crate) const READ_PART: u8 = 2;
+pub(crate) const READ_NOTHING: u8 = 3;
+
+/// Whether a reading that found `kind` was of a texture not all of whose
+/// memory was there ([`READ_PART`], or [`READ_NOTHING`] of it).
+pub(crate) fn read_in_part(kind: u8) -> bool {
+    kind == READ_PART || kind == READ_NOTHING
+}
+
+/// Since the start: readings for an upload that found nothing but zeros, or
+/// nothing, of a texture whose staging buffer no reading had filled. The
+/// upload's copy still runs (a list's, or the first upload's on its own
+/// queue, `ahead`): the host copy gets what the buffer's memory held before
+/// (a piece of the staging pool: zeros, or another texture's old bytes), and
+/// the texture counts as uploaded. One mapped in part is then left as it is
+/// while no more of it is mapped (`DILIH_PART_RECHECK=1` looks at its bytes).
+static NOTHING_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the `n`th such reading is told in the log: the first eight, then
+/// every power of two.
+pub(crate) fn nothing_read_told(n: u64) -> bool {
+    n <= 8 || n.is_power_of_two()
+}
+
+/// Since the start: uploads of the texture pass recorded in a list that was
+/// then reset without its steps ever having run (the title never submitted
+/// it). Their own copies never ran, and the pass had taken their slots out of
+/// the queue of due slots: nothing uploads the texture again until its slot is
+/// written or its memory mapped anew.
+static NEVER_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Goes with a list's step for a pass upload: when it is dropped it tells
+/// whether the step ever ran ([`NEVER_RUN`]).
+struct Ran {
+    ran: std::sync::atomic::AtomicBool,
+    address: usize,
+    bytes: usize,
+}
+
+impl Drop for Ran {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.ran.load(Relaxed) {
+            return;
+        }
+        let n = NEVER_RUN.fetch_add(1, Relaxed) + 1;
+        if nothing_read_told(n) {
+            tracing::info!(
+                so_far = n,
+                address = format_args!("{:#x}", self.address),
+                bytes = self.bytes,
+                "an upload of the texture pass went with a list that was reset without having been submitted: its own copy never ran (only the upload gate's did, where that is on), and the pass had taken its slot out of the queue of due slots"
+            );
+        }
+    }
 }
 
 /// A staging buffer's detiling on the card ([`crate::gpu_detile`]).
@@ -1136,6 +1210,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     let (source, base) = staging.copy_source();
     let recorded = record_upload(list, resource, texture, &staging, source, base);
+    // (`crate::thinstale`) When this list is submitted: its copy is judged
+    // against the upload gate's copy of the same buffer, if an earlier
+    // submission made one, and noted as landed in the host copy.
+    crate::thinstale::recorded(list, staging.clone(), copy.clone(), recorded.slot, recorded.aliased);
     // (`DILIH_THIN_UPLOAD_ORDER`) An upload of the texture pass is copied by
     // the next submission too, ahead of its lists: one of them may read the
     // slot this pass took out of the queue (`crate::thinorder`). Not one into
@@ -1167,7 +1245,16 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        // (A pass's upload is told of if the list is reset without this ever having run.)
+        let ran = picking.is_some().then(|| Ran {
+            ran: std::sync::atomic::AtomicBool::new(false),
+            address: staging.memory as usize,
+            bytes: staging.read,
+        });
         list.defer_host(move || {
+            if let Some(ran) = &ran {
+                ran.ran.store(true, Relaxed);
+            }
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
         });
@@ -1641,6 +1728,91 @@ impl Staging {
         self.fills.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// (`crate::thinstale`) Its next refresh reads the memory again.
+    pub(crate) fn read_again(&self) {
+        self.again.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The memory was read just now, into the buffer or against it, and
+    /// `kind` is what the reading found ([`READ_WHOLE`] and the others).
+    fn read_noted(&self, kind: u8) {
+        self.read_seq.store(crate::thinstale::next_read(), std::sync::atomic::Ordering::Relaxed);
+        self.read_kind.store(kind, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What its last reading found ([`READ_WHOLE`], [`READ_PART`],
+    /// [`READ_NOTHING`]; 0: none yet).
+    pub(crate) fn read_kind(&self) -> u8 {
+        self.read_kind.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A reading found nothing but zeros, or nothing: counted, and told now
+    /// and then, if the buffer was never filled ([`NOTHING_READ`]).
+    fn nothing_read(&self) {
+        if self.fills() != 0 {
+            return;
+        }
+        let n = NOTHING_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if nothing_read_told(n) {
+            tracing::info!(
+                so_far = n,
+                address = format_args!("{:#x}", self.memory as usize),
+                bytes = self.read,
+                mapped_now = mapped_bytes(self.memory, self.read),
+                first_level = self.first,
+                "an upload read nothing but zeros (or nothing) of a texture and its staging buffer was never filled: its copy puts what the buffer's memory held before in the host copy, and the texture counts as uploaded"
+            );
+        }
+    }
+
+    /// (`crate::thinstale`) Whether `copy`, which an upload from this buffer
+    /// goes into, is no longer its texture's host copy: let go, or replaced by
+    /// another. Told only of a texture the title placed in memory (its
+    /// resource is kept for the run), and only when its host side can be
+    /// asked without waiting; false of any other.
+    pub(crate) fn copy_replaced(&self, copy: &crate::resource::HostTexture) -> bool {
+        self.placed != 0 && crate::resource::copy_is(self.placed as This, copy.serial) == Some(false)
+    }
+
+    /// The number of its last reading (`crate::thinstale::next_read`; 0: none).
+    pub(crate) fn read_seq(&self) -> u64 {
+        self.read_seq.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// (`crate::thinstale`) Whether the memory holds other bytes now than
+    /// the buffer was last filled from or found equal to: one reading and
+    /// digest of it, as an upload reads a texture not all mapped. `None`: no
+    /// digest of the buffer's bytes is kept (the write-watch answers for it).
+    pub(crate) fn memory_differs(&self) -> Option<bool> {
+        let held = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash?;
+        Some(with_read(self.read, |read| {
+            crate::host::read_there(self.memory, read);
+            digest(read) != held
+        }))
+    }
+
+    /// (`crate::thinstale`) Its own list's check read other bytes than the
+    /// upload gate had copied, after that list had noted what its copy puts
+    /// in the host copy ([`Staging::note_held`]): noted again, as the bytes
+    /// are now. (Not with a delta plan, which that note settles.)
+    pub(crate) fn held_now(&self) {
+        if self.delta.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return;
+        }
+        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+    }
+
+    /// What the upload gate's copy of it took ([`Staging::set_ahead`]).
+    pub(crate) fn ahead(&self) -> Option<crate::thinstale::Ahead> {
+        *self.ahead.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The upload gate's copy of it was recorded.
+    pub(crate) fn set_ahead(&self, ahead: crate::thinstale::Ahead) {
+        *self.ahead.lock().unwrap_or_else(|e| e.into_inner()) = Some(ahead);
+    }
+
     /// Whether no submitted list has uploaded it yet (its first upload
     /// begins with an aliasing barrier, as in [`record_upload`]).
     pub(crate) fn never_uploaded(&self) -> bool {
@@ -1807,8 +1979,13 @@ impl Staging {
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // (`DILIH_THIN_UPLOAD_EXACT`, `crate::thinstale`) Read again though
+        // filled: the upload gate copied it in an earlier submission, and
+        // this is the check of its own list, whose copy is to carry what the
+        // memory holds now.
+        let again = self.again.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.hash.is_some() {
+        if alone && !exact && !again && last.hash.is_some() {
             return 0;
         }
         self.fill_began.store(crate::watch::asking_now(), std::sync::atomic::Ordering::Relaxed);
@@ -1828,6 +2005,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                self.read_noted(READ_WHOLE);
                 // (coder K) What the host copy is to hold, for the safety net and `unchanged`.
                 if untracked {
                     last.hash = Some(digest(read));
@@ -1914,7 +2092,7 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            if !exact && !again && last.partial.is_some_and(|at| frame < at + 30) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -1922,12 +2100,18 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                self.read_noted(READ_PART);
                 let (hash, any) = if fused { digest_and_any(read) } else { (digest(read), true) };
                 if last.hash == Some(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
                 if !any || !fused && read.iter().all(|&b| b == 0) {
+                    // (`crate::thinstale`) Nothing but zeros: the buffer is
+                    // left as it is, and one never filled holds nothing of
+                    // this texture.
+                    self.read_kind.store(READ_NOTHING, std::sync::atomic::Ordering::Relaxed);
+                    self.nothing_read();
                     return false;
                 }
                 // (`DILIH_FILLED_LEVELS`) Its levels are asked whether their
@@ -1956,6 +2140,7 @@ impl Staging {
         if through_copy() || crate::watch::soft_any(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
+                self.read_noted(READ_WHOLE);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1977,6 +2162,7 @@ impl Staging {
         // after it is let go).
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = digest(tiled);
+        self.read_noted(READ_WHOLE);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -2012,6 +2198,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
+            self.read_noted(READ_WHOLE);
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
@@ -2053,7 +2240,13 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
+            if got == 0 {
+                // (`crate::thinstale`) Nothing of it could be read.
+                self.read_kind.store(READ_NOTHING, std::sync::atomic::Ordering::Relaxed);
+                self.nothing_read();
+            }
             if got != 0 {
+                self.read_noted(if (got as usize) < size { READ_PART } else { READ_WHOLE });
                 last.hash = Some(digest(read));
                 // (`DILIH_FILLED_LEVELS`) Less than all of it was there.
                 self.part.store((got as usize) < size, std::sync::atomic::Ordering::Relaxed);
@@ -2225,16 +2418,30 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let len = len as usize;
+    // (`DILIH_RECHECK_ON`, `crate::requeue`) All of a texture whose pages
+    // the title shows at other addresses too: it writes them there, with
+    // nothing to tell of it here, and a write between the three windows was
+    // never found.
+    let whole = fingerprint_whole(crate::requeue::recheck_on() != 0, len, || {
+        !crate::inplace::shown_elsewhere(at as usize & !0xffff, at as usize + len).is_empty()
+    });
+    // (One seen through many slots is read once a frame: [`FramePrints`].)
+    let frame = crate::frame::current();
+    if whole
+        && let Some(print) = WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).get(frame, (at, len as u64))
+    {
+        return print;
+    }
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        read.resize(3 * WINDOW, 0);
+        read.resize(if whole { len } else { 3 * WINDOW }, 0);
         let mut take = |from: usize, bytes: usize| {
             read[..bytes].fill(0);
             crate::host::copy_mapped(read.as_mut_ptr(), (at as usize + from) as *const u8, bytes, false);
             print = print.rotate_left(37) ^ digest(&read[..bytes]).0;
         };
-        if len <= 3 * WINDOW {
+        if len <= 3 * WINDOW || whole {
             take(0, len);
         } else {
             take(0, WINDOW);
@@ -2243,7 +2450,48 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    let print = u64::from_le_bytes(first) | 1;
+    if whole {
+        WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).put(frame, (at, len as u64), print);
+    }
+    print
+}
+
+/// (`DILIH_RECHECK_ON`) The prints [`fingerprint`] took of whole textures in
+/// one frame, by span (address, bytes): a texture seen through many slots
+/// (two textures of 2.2 MB through 83 slots in run AO27) is read once a
+/// frame, not once for each slot's look.
+struct FramePrints {
+    frame: u64,
+    prints: Vec<((u64, u64), u64)>,
+}
+
+impl FramePrints {
+    /// The print taken of `span` in `frame`, if one was; what an earlier
+    /// frame took is forgotten.
+    fn get(&mut self, frame: u64, span: (u64, u64)) -> Option<u64> {
+        if self.frame != frame {
+            self.frame = frame;
+            self.prints.clear();
+        }
+        self.prints.iter().find(|(of, _)| *of == span).map(|&(_, print)| print)
+    }
+
+    /// Notes the print taken of `span` in `frame` (not one of a frame that is over).
+    fn put(&mut self, frame: u64, span: (u64, u64), print: u64) {
+        if self.frame == frame && self.get(frame, span).is_none() {
+            self.prints.push((span, print));
+        }
+    }
+}
+
+static WHOLE_PRINTS: Mutex<FramePrints> = Mutex::new(FramePrints { frame: 0, prints: Vec::new() });
+
+/// Whether [`fingerprint`] reads all `len` bytes of a texture larger than
+/// its three windows: with the switch `on`, up to 8 MiB, and only one whose
+/// pages are shown at other addresses too (`elsewhere`, asked last).
+fn fingerprint_whole(on: bool, len: usize, elsewhere: impl FnOnce() -> bool) -> bool {
+    on && len > 48 << 10 && len <= 8 << 20 && elsewhere()
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
@@ -2757,6 +3005,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         fills: std::sync::atomic::AtomicU64::new(0),
         placed: if crate::resource::placed(resource) { resource as usize } else { 0 },
         part: std::sync::atomic::AtomicBool::new(false),
+        again: std::sync::atomic::AtomicBool::new(false),
+        read_seq: std::sync::atomic::AtomicU64::new(0),
+        ahead: Mutex::new(None),
+        read_kind: std::sync::atomic::AtomicU8::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2765,6 +3017,58 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// The readings that fill nothing are told one by one at first, then at
+    /// every power of two.
+    #[test]
+    fn a_reading_of_nothing_is_told_at_first_and_then_now_and_then() {
+        let told: Vec<u64> = (1..=40).filter(|&n| super::nothing_read_told(n)).collect();
+        assert_eq!(told, vec![1, 2, 3, 4, 5, 6, 7, 8, 16, 32]);
+    }
+
+    /// The look reads all of a texture only with the switch, within its
+    /// size, and when its pages are shown at other addresses too.
+    #[test]
+    fn a_look_reads_all_of_a_texture_shown_elsewhere_only_with_the_switch() {
+        assert!(super::fingerprint_whole(true, 2_228_224, || true));
+        assert!(!super::fingerprint_whole(true, 2_228_224, || false));
+        assert!(!super::fingerprint_whole(false, 2_228_224, || unreachable!("not asked with the switch off")));
+        assert!(!super::fingerprint_whole(true, 48 << 10, || unreachable!("read whole anyway")));
+        assert!(!super::fingerprint_whole(true, (8 << 20) + 1, || unreachable!("too large")));
+    }
+
+    /// A whole texture's print is kept for the frame it was taken in.
+    #[test]
+    fn a_whole_print_is_kept_for_its_frame() {
+        let mut prints = super::FramePrints { frame: 0, prints: Vec::new() };
+        assert_eq!(prints.get(7, (0x1000, 64)), None);
+        prints.put(7, (0x1000, 64), 11);
+        prints.put(7, (0x2000, 64), 13);
+        assert_eq!(prints.get(7, (0x1000, 64)), Some(11));
+        assert_eq!(prints.get(7, (0x2000, 64)), Some(13));
+        // Another span of the same start is another texture's.
+        assert_eq!(prints.get(7, (0x1000, 128)), None);
+        // The first print of a frame stays.
+        prints.put(7, (0x1000, 64), 99);
+        assert_eq!(prints.get(7, (0x1000, 64)), Some(11));
+        // The next frame reads again, and a print of the frame before is not noted in it.
+        assert_eq!(prints.get(8, (0x1000, 64)), None);
+        prints.put(7, (0x1000, 64), 11);
+        assert_eq!(prints.get(8, (0x1000, 64)), None);
+    }
+
+    /// A pass upload's step that is dropped without having run is counted,
+    /// one that ran is not.
+    #[test]
+    fn a_step_dropped_unrun_is_counted() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let step = |ran: bool| super::Ran { ran: std::sync::atomic::AtomicBool::new(ran), address: 0x1000, bytes: 64 };
+        let before = super::NEVER_RUN.load(Relaxed);
+        drop(step(true));
+        assert_eq!(super::NEVER_RUN.load(Relaxed), before);
+        drop(step(false));
+        assert_eq!(super::NEVER_RUN.load(Relaxed), before + 1);
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

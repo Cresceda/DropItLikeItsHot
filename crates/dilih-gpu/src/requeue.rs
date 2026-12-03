@@ -98,6 +98,55 @@ pub(crate) fn takes_over(on: bool, staged: bool, idle: bool) -> bool {
     on && staged && idle
 }
 
+/// `DILIH_RECHECK_ON`: frames between the looks at a texture picked by index
+/// after the last of its five looks found its memory as it was at its upload
+/// (0, unset or anything else: none, the slot leaves the queue as before; `1`:
+/// 600; a number from 60 on: that many).
+///
+/// The five looks come 4, 12, 40, 120 and 400 frames apart, 576 frames after
+/// the upload in all, for a title that writes a texture's view first and
+/// fills its memory later with nothing to tell of it. In runs AO26, AO27 and
+/// AO30 they found a texture changed 93, 98 and 67 times (one seen through
+/// several slots is found once for each); 88 of AO27's 98 at the last look,
+/// 576 to 616 frames after the upload. One written later than that kept what
+/// its memory held at its upload for the rest of the run. (With the switch a
+/// look also reads all of a texture whose pages are shown at other addresses
+/// too: `crate::texture::fingerprint`.)
+fn parse_recheck_on(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(1) => 600,
+        Some(frames) if frames >= 60 => frames,
+        _ => 0,
+    }
+}
+
+pub(crate) fn recheck_on() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let frames = parse_recheck_on(std::env::var("DILIH_RECHECK_ON").ok().as_deref());
+        if frames != 0 {
+            tracing::info!(
+                frames,
+                "a texture picked by index is looked at again every so many frames after its five looks (DILIH_RECHECK_ON)"
+            );
+        }
+        frames
+    })
+}
+
+/// After the `looks`-th look at a slot uploaded whole found its memory
+/// unchanged: the frames until the next look and that look's number, or
+/// `None` when the slot leaves the queue. `schedule` holds the looks'
+/// distances, each from the one before; past it there is a look every `on`
+/// frames if that is not 0, all with the number of the schedule's length.
+pub(crate) fn next_look(schedule: &[u64], looks: u8, on: u64) -> Option<(u64, u8)> {
+    let next = usize::from(looks) + 1;
+    match schedule.get(next) {
+        Some(&wait) => Some((wait, next as u8)),
+        None => (on != 0).then_some((on, schedule.len().min(usize::from(u8::MAX)) as u8)),
+    }
+}
+
 /// `DILIH_PART_RECHECK` (off unless `1`).
 pub(crate) fn part_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -155,6 +204,28 @@ pub(crate) fn count(i: usize, n: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_looks_end_with_their_schedule_unless_the_switch_keeps_them_on() {
+        const SCHEDULE: [u64; 5] = [4, 12, 40, 120, 400];
+        // The first look is due 4 frames after the upload (number 0); each next one by the schedule.
+        assert_eq!(next_look(&SCHEDULE, 0, 0), Some((12, 1)));
+        assert_eq!(next_look(&SCHEDULE, 3, 0), Some((400, 4)));
+        // After the fifth the slot leaves the queue, as before.
+        assert_eq!(next_look(&SCHEDULE, 4, 0), None);
+        // With the switch: on and on, every look numbered as past the schedule.
+        assert_eq!(next_look(&SCHEDULE, 3, 600), Some((400, 4)));
+        assert_eq!(next_look(&SCHEDULE, 4, 600), Some((600, 5)));
+        assert_eq!(next_look(&SCHEDULE, 5, 600), Some((600, 5)));
+        assert_eq!(next_look(&SCHEDULE, 5, 0), None);
+        // The switch: off unless 1 (600 frames) or a number of frames from 60 on.
+        assert_eq!(parse_recheck_on(None), 0);
+        assert_eq!(parse_recheck_on(Some("0")), 0);
+        assert_eq!(parse_recheck_on(Some("yes")), 0);
+        assert_eq!(parse_recheck_on(Some("30")), 0);
+        assert_eq!(parse_recheck_on(Some("1")), 600);
+        assert_eq!(parse_recheck_on(Some(" 240 ")), 240);
+    }
 
     #[test]
     fn a_slot_without_a_host_copy_is_looked_at_again_if_the_title_fills_its_texture() {

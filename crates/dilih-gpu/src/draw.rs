@@ -4781,9 +4781,12 @@ impl State {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     crate::bakemap::note(|c| c.unchanged += 1);
-                    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => {
-                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
+                    // (`DILIH_RECHECK_ON`, `crate::requeue`) Past the last of
+                    // these looks the slot left the queue for good; with the
+                    // switch it is looked at on and on.
+                    match crate::requeue::next_look(&RECHECK_FRAMES, looks, crate::requeue::recheck_on()) {
+                        Some((wait, looks)) => {
+                            host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
                         None => host.texture_slot_done(index, write, None),
                     }

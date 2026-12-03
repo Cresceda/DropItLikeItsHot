@@ -7018,6 +7018,7 @@ impl Host {
         let mut hoisted = if crate::thinorder::uploads_on() { crate::thinorder::drain_uploads() } else { Vec::new() };
         let first_title = usize::from(own.is_some());
         crate::thinonce::begin();
+        crate::thinstale::begin(this_submission);
         for (run, list) in runs.iter().enumerate() {
             let claimed = if run == first_title && !hoisted.is_empty() {
                 list.claim_uploads(&mut batch, std::mem::take(&mut hoisted))
@@ -7031,6 +7032,10 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // (Uploads drained and claimed by no list: counted; their own lists copy them.)
+        if !hoisted.is_empty() {
+            crate::thinorder::uploads_unclaimed(hoisted.len());
+        }
         // (`DILIH_THIN_UPLOAD_ONCE`) Own copies of uploads copied ahead left out.
         crate::thinonce::settle();
         batch.fill();
@@ -7039,6 +7044,11 @@ impl Host {
         }
         stage.next("submit: the last refreshes");
         batch.flush();
+        // (`crate::thinstale`) The own copies of uploads the gate copied in an
+        // earlier submission, now that their buffers are as this submission
+        // leaves them: counted, and left out where `DILIH_THIN_UPLOAD_EXACT=2`
+        // says so. The lists have not gone to the card.
+        crate::thinstale::settle();
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
@@ -8203,13 +8213,23 @@ impl HostList {
     /// list leaves it out then too); those claimed are held until the list
     /// is reset.
     fn claim_uploads(&self, batch: &mut Batch, uploads: Vec<crate::thinorder::Upload>) -> Vec<crate::thinorder::Upload> {
-        let total = uploads.len();
         let mut seen = std::collections::HashSet::new();
         // (The last of each staging buffer: a pass may have recorded it twice.)
+        let (mut twice, mut written) = (0, 0);
         let mut claimed: Vec<_> = uploads
             .into_iter()
             .rev()
-            .filter(|u| seen.insert(std::sync::Arc::as_ptr(&u.staging) as usize) && !crate::texture::host_wrote(u.resource))
+            .filter(|u| {
+                if !seen.insert(std::sync::Arc::as_ptr(&u.staging) as usize) {
+                    twice += 1;
+                    return false;
+                }
+                if crate::texture::host_wrote(u.resource) {
+                    written += 1;
+                    return false;
+                }
+                true
+            })
             .collect();
         claimed.reverse();
         batch.fill();
@@ -8219,7 +8239,29 @@ impl HostList {
             }
         }
         batch.refresh_textures();
-        crate::thinorder::uploads_claimed(claimed.len(), total - claimed.len());
+        // (`crate::thinstale`) What could leave a texture wrong from this
+        // first copy on, counted (nothing is done about it here): a texture
+        // mapped in part when it was read just now, a buffer the reading did
+        // not fill (all it read was zeros, or nothing could be read: the
+        // prelude copies what the buffer's memory held before), a host copy
+        // that is no longer the texture's.
+        let (mut part, mut unfilled, mut replaced) = (0, 0, 0);
+        for upload in &claimed {
+            part += usize::from(crate::texture::read_in_part(upload.staging.read_kind()));
+            unfilled += usize::from(upload.staging.fills() == 0);
+            replaced += usize::from(upload.staging.copy_replaced(&upload.copy));
+        }
+        crate::thinorder::uploads_found(part, unfilled, replaced);
+        // (`DILIH_THIN_UPLOAD_EXACT`) Each buffer claimed is read again when
+        // its own list is submitted: that list's copy then carries what the
+        // memory holds at its own submission, not what this one read, and
+        // cannot put older bytes over an upload that landed in between.
+        if crate::thinstale::rereads() {
+            for upload in &claimed {
+                upload.staging.read_again();
+            }
+        }
+        crate::thinorder::uploads_claimed(claimed.len(), written, twice);
         for upload in &claimed {
             self.hold(Box::new((upload.staging.clone(), upload.copy.clone())));
         }
@@ -8309,7 +8351,10 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             match copying.get(&key).copied() {
                 Some(COPY_DEST) => {}
-                Some(_) => continue,
+                Some(_) => {
+                    crate::thinorder::upload_skipped();
+                    continue;
+                }
                 None => {
                     copying.insert(key, COPY_DEST);
                     let real = copy.state.load(Ordering::Relaxed);
@@ -8382,6 +8427,7 @@ impl HostList {
         }
         for upload in &ahead {
             crate::thinonce::copied_ahead(&upload.staging, &upload.copy.texture);
+            crate::thinstale::copied_ahead(&upload.staging, &upload.copy, submission);
         }
         list.cast().ok()
     }
