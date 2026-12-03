@@ -26,9 +26,9 @@
 #       and builds with them (-Cprofile-use=<PgoDir>\dilih.profdata) into target\fast\dilih.exe as above.
 #   -PgoDir <folder>     where the counts are (default target\pgo\profiles)
 #   -TargetDir <folder>  cargo's folder for the build (default target\fastbuild; target\pgo\build with -Pgo instrument)
-#   -OutDir <folder>     where dilih.exe is copied (default target\fast; target\release-<Cpu> with -Profile release;
-#                        target\pgo with -Pgo instrument). The exe is dilih.exe in every folder: what waits for a
-#                        game to end looks for that name.
+#   -OutDir <folder>     where dilih.exe is copied, its symbols (dilih.pdb) beside it (default target\fast;
+#                        target\release-<Cpu> with -Profile release; target\pgo with -Pgo instrument). The exe is
+#                        dilih.exe in every folder: what waits for a game to end looks for that name.
 #   -Mimalloc            the cargo feature `mimalloc` (--features mimalloc): mimalloc linked in, and chosen at the
 #                        start with DILIH_ALLOC=mimalloc; without that switch the exe still runs on the Windows heap
 #   -Package             no path of this PC in the program (as scripts\package-testers.ps1 builds)
@@ -164,6 +164,11 @@ if ($built -ne 0) { throw 'the layer did not build' }
 $exe = Join-Path $build "$triple\$Profile\dilih.exe"
 New-Item -ItemType Directory -Force -Path (Split-Path $out -Parent) | Out-Null
 Copy-Item -LiteralPath $exe -Destination $out -Force
+# Its symbols beside it (dilih.pdb): the builds share cargo's folder, where the next one's take their place, and
+# what names the frames of a crash report or a profile looks beside the exe when the place it was built in has
+# other symbols or none.
+$symbols = [System.IO.Path]::ChangeExtension($exe, 'pdb')
+if (Test-Path -LiteralPath $symbols) { Copy-Item -LiteralPath $symbols -Destination ([System.IO.Path]::ChangeExtension($out, 'pdb')) -Force }
 Write-Host ("built in {0:N0} s: {1} ({2:N1} MB)" -f ((Get-Date) - $began).TotalSeconds, $out, ((Get-Item -LiteralPath $out).Length / 1MB)) -ForegroundColor Green
 if ($Pgo -eq 'instrument') {
     Write-Host "Now run the bench once with $out (its counts go to $PgoDir), then: scripts\build-fast.ps1 -Pgo use" -ForegroundColor Green
