@@ -210,6 +210,12 @@ mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order
 #[cfg(windows)]
 mod thinorder;
+// DILIH_THIN_HEAP_FRAMES: the heap pass's refreshes waited for and taken by the frame of the pass
+#[cfg(windows)]
+mod thinframes;
+// DILIH_THREAD_CPU: processor time by thread every 5 s
+#[cfg(windows)]
+mod threadcpu;
 // DILIH_THIN_UPLOAD_ONCE: a claimed upload's own copy left out when its prelude copied the same bytes
 #[cfg(windows)]
 mod thinonce;

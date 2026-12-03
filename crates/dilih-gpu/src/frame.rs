@@ -297,6 +297,8 @@ pub(crate) extern "system" fn wait(
         // never called: `DILIH_FRAME_LOG=1` printed nothing).
         #[cfg(windows)]
         crate::framelog::frame();
+        #[cfg(windows)]
+        crate::threadcpu::note_frame_thread();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
