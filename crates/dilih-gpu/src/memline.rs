@@ -74,6 +74,8 @@ pub(crate) fn line() {
         crate::host::LISTS[0].load(Relaxed)
     );
     tracing::info!(target: "dilih_gpu::framelog", "{}", text(private, working, free, &owners, &tail));
+    // (#170) The RAM plan's pools and switches.
+    crate::memplan::line();
     // Diagnostics builds walk with their own memory lines (`crate::copystat`).
     #[cfg(not(feature = "diagnostics"))]
     crate::holders::walk_now_and_then();

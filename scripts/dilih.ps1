@@ -379,6 +379,9 @@ if ($LowRam) {
         DILIH_LIST_SCRATCH_MB       = '32'
         DILIH_POOL_DISCARD_BELOW_MB = '8192'
         DILIH_HEAP_PACK             = '1'
+        # (#170) The layer's RAM plan items that wait for a game test: staging blocks at most 512 MB, snapshot pool
+        # 256 MB, idle host lists gone after 2 min (on PCs of 32 GB or less), windows let go on the title's unmap.
+        DILIH_MEM_PLAN              = '1'
     }
     foreach ($k in $low.Keys) { if (-not $set.Contains($k)) { $set[$k] = $low[$k] } }
     # (Windows on the card stay when the card's memory sized them: 12 GB or more, see above.)
