@@ -1,5 +1,10 @@
 //! A list's dynamic slots given back under one hold of the heap's slot lock
-//! (`DILIH_RELEASE_BATCH`, on; `=0`: a hold per range, as before).
+//! (`DILIH_RELEASE_BATCH=1`; off by default, a hold per range, as before).
+//!
+//! Off by default since AO21 (the three draw shortcuts off) brought the deck's
+//! balusters back to shaded wood; the batch gives back what the ranges one by
+//! one do (tested), so only the timing differs. No verify mode: nothing it
+//! answers differs to compare.
 //!
 //! Why: a list gives back every table it made when its submission has run
 //! (`crate::draw::State::tables_done`), each range on its own: the title
@@ -17,9 +22,10 @@
 use super::HostHeap;
 
 /// Whether a list's dynamic slots go back under one hold of the lock
-/// (`DILIH_RELEASE_BATCH=0`: a hold per range, as before).
+/// (`DILIH_RELEASE_BATCH=1`; unset: a hold per range, as before).
 pub(crate) fn release_batch() -> bool {
-    crate::toggled!("DILIH_RELEASE_BATCH")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_RELEASE_BATCH"))
 }
 
 /// Marks the slots of `ranges` (first, count; heap indices, slots from

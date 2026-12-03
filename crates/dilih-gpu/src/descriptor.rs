@@ -889,7 +889,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 }
 
 /// Gives back the dynamic slots `ranges` (title heap, first, count) holds,
-/// of the heaps that still exist: with `DILIH_RELEASE_BATCH` (on) the heaps'
+/// of the heaps that still exist: with `DILIH_RELEASE_BATCH=1` (off by default) the heaps'
 /// lock taken once and each heap's slot lock once
 /// (`host::dyn_back`), else [`release_dynamic`] for each.
 #[cfg(windows)]

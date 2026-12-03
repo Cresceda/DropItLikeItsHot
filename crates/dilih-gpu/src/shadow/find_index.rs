@@ -1,5 +1,12 @@
 //! Which title buffer holds a range, found in an index of the buffers
-//! (`DILIH_FIND_INDEX`, on; `=0`: the walk through the map, as before).
+//! (`DILIH_FIND_INDEX=1`; off by default, the walk through the map, as before;
+//! `=verify`: the walk's answer is used, the index asked too, and any answer
+//! that differs is counted and the first are logged).
+//!
+//! Off by default since AO21 (the three draw shortcuts off) brought the deck's
+//! balusters back to shaded wood that AO19b / AO20 drew flat and dark; no
+//! answer that differs was found by reading (the test compares the two), so
+//! `verify` is there to tell in a run.
 //!
 //! Why: a view's range is looked up by walking the map of title buffers
 //! down from its address, up to 64 of them, to the first that reaches the
@@ -33,10 +40,14 @@ use super::Entry;
 /// How far the walk goes: buffers at or below the address.
 const WALK: usize = 64;
 
-/// Whether lookups go by the index (`DILIH_FIND_INDEX=0`: the walk, as before).
-fn find_index() -> bool {
-    crate::toggled!("DILIH_FIND_INDEX")
+/// `DILIH_FIND_INDEX`: 0 the walk (default), 1 the index, 2 verify.
+fn find_index() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| crate::switch::off_on_verify("DILIH_FIND_INDEX"))
 }
+
+/// (`verify`) Answers the index gave that the walk did not.
+static DIFFERED: AtomicU64 = AtomicU64::new(0);
 
 /// Changes to the map's buffers (one came, went, or was named again with
 /// another length): counted under the map's write lock ([`keys_changed`]).
@@ -66,9 +77,27 @@ pub(super) fn walk(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) 
 /// unless that is switched off. `map` is [`super::BUFFERS`]'s, its lock
 /// (read or write) held by the caller.
 pub(super) fn holder(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
-    if !find_index() {
-        return walk(map, address, end);
+    match find_index() {
+        0 => walk(map, address, end),
+        1 => indexed(map, address, end),
+        _ => {
+            let (walked, indexed) = (walk(map, address, end), indexed(map, address, end));
+            if walked != indexed {
+                let n = DIFFERED.fetch_add(1, Relaxed) + 1;
+                if n <= 20 || n.is_power_of_two() {
+                    tracing::warn!(
+                        "DILIH_FIND_INDEX=verify: the index gave {indexed:x?} for {address:#x}..{end:#x}, the walk {walked:x?} ({n} so far; {} buffers)",
+                        map.len()
+                    );
+                }
+            }
+            walked
+        }
     }
+}
+
+/// [`holder`] by the index.
+fn indexed(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
     // (Stable while the caller holds the map's lock: it changes under the
     // write lock only.)
     let keys = KEYS.load(Relaxed);

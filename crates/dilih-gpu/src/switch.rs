@@ -20,6 +20,21 @@ pub(crate) fn default_on(name: &str) -> bool {
     std::env::var_os(name).is_none_or(|v| v != "0")
 }
 
+/// A switch that is off unless given: `0` off (unset too), `1` (or `on`) on,
+/// `verify` (2): the old way's answer is used and the new way's is compared
+/// with it.
+pub(crate) fn off_on_verify(name: &str) -> u8 {
+    tri_of(std::env::var(name).ok().as_deref())
+}
+
+fn tri_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1" | "on") => 1,
+        Some("verify") => 2,
+        _ => 0,
+    }
+}
+
 /// A switch that is on unless its variable is `0`, read once; with
 /// `DILIH_AB` naming it (diagnostics builds, `crate::ab`), on and off while
 /// the title runs.
@@ -51,6 +66,15 @@ macro_rules! toggled {
 mod tests {
     use super::value_is_on;
     use std::ffi::OsStr;
+
+    #[test]
+    fn off_on_verify_reads_its_three_values() {
+        use super::tri_of;
+        assert_eq!(tri_of(None), 0);
+        assert_eq!(tri_of(Some("0")), 0);
+        assert_eq!(tri_of(Some("1")), 1);
+        assert_eq!(tri_of(Some("verify ")), 2);
+    }
 
     #[test]
     fn unset_is_off() {
