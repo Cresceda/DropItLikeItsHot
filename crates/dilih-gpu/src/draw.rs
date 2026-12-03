@@ -3786,13 +3786,23 @@ impl State {
         // texture the host writes: copied from it, once a frame, before this
         // list's draws pick them (`crate::texture::PICKED_ALIASES`).
         if crate::texture::picked_alias_on() {
+            // (`DILIH_PSO_PROF`) The frame's copies are a run of their own in the
+            // profile, not the pipeline's whose draw happened to find them due.
+            let mut marked = false;
             crate::texture::picked_aliases_due(crate::frame::current(), |resource| {
                 if crate::resource::alias_of(resource).is_none() {
                     return false;
                 }
+                if !marked {
+                    marked = true;
+                    list.prof_ours(crate::texture::direct::RUN);
+                }
                 readable(list, ResourceType::Srv, &View::Shader(resource as usize, None), 0);
                 true
             });
+            if marked {
+                list.prof_back(crate::texture::direct::RUN);
+            }
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every

@@ -8430,6 +8430,23 @@ impl HostList {
         }
     }
 
+    /// Work of the layer's own named `name` is about to be recorded in a
+    /// title list (`DILIH_PSO_PROF=1`): a run of its own, until
+    /// [`HostList::prof_back`].
+    pub(crate) fn prof_ours(&self, name: &'static str) {
+        if psoprof::on() {
+            psoprof::mark(&self.prof, &self.list, name.as_ptr() as usize, psoprof::Class::Title, || std::sync::Arc::from(name));
+        }
+    }
+
+    /// The work of [`HostList::prof_ours`] is recorded: the run before it
+    /// goes on.
+    pub(crate) fn prof_back(&self, name: &'static str) {
+        if psoprof::on() {
+            psoprof::back(&self.prof, &self.list, name.as_ptr() as usize);
+        }
+    }
+
     /// The command of [`HostList::pass_begin`] is recorded: its stamp
     /// after.
     #[cfg(feature = "diagnostics")]
@@ -11847,6 +11864,7 @@ impl Meter {
                     crate::pipeline::variants_made(),
                     crate::tiles::KEPT_MIN_LOD.load(Ordering::Relaxed)
                 );
+                crate::texture::direct::line();
                 tracing::info!(
                     "since the start: {} table slots made with the unsigned twin of a 16-bit float buffer view, for shaders that move halves as integers (the face programs; DILIH_HALF_VIEWS=0: off)",
                     crate::draw::HALF_VIEWS_SHOWN.load(Ordering::Relaxed)

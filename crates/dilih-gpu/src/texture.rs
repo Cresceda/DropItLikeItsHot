@@ -18,6 +18,7 @@
 pub(crate) mod ahead;
 pub(crate) mod cause;
 pub(crate) mod delta;
+pub(crate) mod direct;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -176,9 +177,10 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
 /// it out for a copy (the same bytes: the texels are as wide), the written
-/// texture's layout first.
+/// texture's layout first. Without a buffer: the two formats are copied
+/// texture to texture ([`direct`], `DILIH_ALIAS_DIRECT=1`).
 struct Through {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -199,8 +201,9 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// Brings `placed`, the texture of a view the title placed in the memory of
 /// `source` in another format (`crate::resource::alias_of`), up to date with
 /// what the host wrote to `source`: the texels of every level and layer are
-/// copied as they are, through a buffer (the host copies between two formats of
-/// one texel width in no other way). Recorded the first time the list reads the
+/// copied as they are: through a buffer, or with `DILIH_ALIAS_DIRECT=1` texture to
+/// texture where the host copies between the two formats ([`direct`]: the title's
+/// R32_UINT read as R9G9B9E5). Recorded the first time the list reads the
 /// view and again whenever the list used `source` in another way since (wrote
 /// it, or read it itself). Leaves `placed` in the copy destination state, as
 /// [`upload`] does. False if the copy cannot be made: the caller fills the
@@ -285,15 +288,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
+                // (`DILIH_ALIAS_DIRECT`) The pairs the host copies texture to
+                // texture need no buffer between.
+                let straight = direct::on() && direct::copies(of_from.Format, of_to.Format);
+                let buffer = if straight {
+                    None
+                } else {
+                    let Some(buffer) = host.uav_buffer(bytes[0]) else {
+                        return false;
+                    };
+                    crate::host::name(&buffer, || {
+                        format!(
+                            "alias copy {}x{} f{} to f{}",
+                            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                        )
+                    });
+                    Some(buffer)
                 };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
                 tracing::info!(
                     view = ?placed,
                     texture = ?source,
@@ -302,6 +313,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     parts,
                     written_as = of_from.Format.0,
                     read_as = of_to.Format.0,
+                    straight,
                     "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
                 );
                 let [of_written, of_read] = rows;
@@ -351,40 +363,57 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+    match &through.buffer {
+        // (`DILIH_ALIAS_DIRECT`) Texture to texture: the same texels, moved once.
+        None => {
+            direct::COPIES[0].fetch_add(through.parts.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: an open list and live textures in the copy states; every
+            // level and layer of the one has its like in the other.
+            unsafe {
+                for index in 0..through.parts.len() {
+                    list.list
+                        .CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None);
+                }
+            }
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+        Some(buffer) => {
+            direct::COPIES[1].fetch_add(through.parts.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: *row,
+                },
+            };
+            let (common, read, written) = (
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            // SAFETY: an open list and live resources; the buffer is as big as
+            // the footprints and rests in the common state between copies.
+            unsafe {
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
+                for (index, (of_written, _)) in through.parts.iter().enumerate() {
+                    list.list
+                        .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                }
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+                for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                    list.list
+                        .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                }
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+            }
+            list.keep(buffer);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
-    list.keep(&through.buffer);
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
