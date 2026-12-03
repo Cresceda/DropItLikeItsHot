@@ -649,7 +649,7 @@ struct Lower<'a> {
     /// is left out (empty when not linking).
     drop_in: Vec<bool>,
     drop_out: Vec<bool>,
-    /// The lifted ray queries (`DILIH_HW_RT=1`, [`lift`]); empty otherwise.
+    /// The lifted ray queries (native RT, `DILIH_RT_NATIVE=1`, [`lift`]); empty otherwise.
     rq: lift::Plan,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,

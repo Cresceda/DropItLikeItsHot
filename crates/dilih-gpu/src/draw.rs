@@ -3202,7 +3202,7 @@ impl State {
                             .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu == 0 {
-                            once!(slot, "a lifted ray query without hardware ray tracing on: the dispatch is dropped");
+                            once!(slot, "a lifted ray query without native ray tracing on: the dispatch is dropped");
                             return false;
                         }
                         // (`tlas_gpu_va` keeps the host structure on the list.)
@@ -5607,7 +5607,7 @@ impl State {
         // walk does not resolve reach the miss program and take the sky's light. Without it the
         // house's floor is plain wood again.
         if !(p.stages.first().is_some_and(|s| s.shader.sky_miss)
-            // With RT v2 the rays hit real structures, so a miss is a real miss: run it there.
+            // With native RT the rays hit real structures, so a miss is a real miss: run it there.
             && !crate::hwrt::active()
             && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP")))
         {

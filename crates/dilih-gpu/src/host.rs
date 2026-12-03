@@ -11481,7 +11481,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            // "ray queries: lifted..." and "hardware RT: BLAS live...".
+            // "ray queries: lifted..." and "native RT: BLAS live...".
             #[cfg(windows)]
             crate::hwrt::report_line(frames);
             #[cfg(feature = "diagnostics")]

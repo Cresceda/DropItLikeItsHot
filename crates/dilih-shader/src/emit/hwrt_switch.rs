@@ -1,4 +1,4 @@
-//! The native ray-tracing rewrite's sub-switches (EXP-0115): kept apart from `mod.rs` so that
+//! The legacy DXR rewrite's sub-switches (EXP-0115): kept apart from `mod.rs` so that
 //! adding or changing one keys only the programs that walk ray-tracing structures again
 //! (`DILIH_TRANSLATOR_HWRT`, the build script's walker hash), not every translation.
 

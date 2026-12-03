@@ -92,8 +92,10 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&dilih_shader::emit::shader_opt().to_le_bytes());
-        // Traversal loops lifted to `RayQuery`, and the unlifted ones always missing.
-        // Only when on, so every other run keeps its keys.
+        // Native RT (`DILIH_RT_NATIVE=1`, or its aliases `DILIH_RT_V2` / `DILIH_HW_RT`):
+        // traversal loops lifted to `RayQuery`, and the unlifted ones always missing.
+        // Only when on, so every other run keeps its keys. (The marker's text is the
+        // switch's first name; it stays so for every alias.)
         if dilih_shader::emit::hw_rt() {
             bytes.extend_from_slice(b"DILIH_HW_RT=1\0");
             // `DILIH_HW_RT_LIFT=0` (diagnostic): no loop lifted. Only when set.

@@ -130,7 +130,7 @@ fn coverage_on() -> bool {
 }
 
 /// (Diagnostics) `DILIH_DXR_ALL_MISS=1`: the same-frame top level is built with every instance
-/// inactive (the kernel is given an empty table), so every native ray misses while the rest of
+/// inactive (the kernel is given an empty table), so every legacy DXR ray misses while the rest of
 /// the path (decode, builds, splices) runs as before. A picture that does not change with it
 /// says the rays were not hitting anything.
 fn all_miss() -> bool {

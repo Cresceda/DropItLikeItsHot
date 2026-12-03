@@ -687,7 +687,7 @@ impl HostPipeline {
                             || slot == dilih_shader::emit::SLOT_DXR_NODES
                             || slot == dilih_shader::emit::SLOT_DXR_MAP
                             || slot == dilih_shader::emit::SLOT_DXR_MAP_B
-                            // (`DILIH_HW_RT`) A lifted query's structure is bound as a root
+                            // (`DILIH_RT_NATIVE`) A lifted query's structure is bound as a root
                             // acceleration-structure SRV (`draw.rs`), never a one-view table.
                             || dilih_shader::emit::is_tlas_slot(slot)
                     };

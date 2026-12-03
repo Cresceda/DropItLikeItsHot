@@ -1,6 +1,6 @@
-//! Native hardware ray tracing by candidate injection (design `native-rt.md` sections 5 and 5a,
-//! RT-2), the lowering's part: a 64-bit walk loop ([`crate::hwrt::Walk`]) gets an inline ray
-//! query (DXR 1.1) that picks its nodes, while the title's own code visits them.
+//! Legacy DXR: hardware ray tracing by candidate injection (design `native-rt.md` sections 5
+//! and 5a, RT-2), the lowering's part: a 64-bit walk loop ([`crate::hwrt::Walk`]) gets an
+//! inline ray query (DXR 1.1) that picks its nodes, while the title's own code visits them.
 //!
 //! The four points, per lane, with a loop-carried `mode` and `step`:
 //!

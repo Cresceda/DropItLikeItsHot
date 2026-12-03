@@ -262,10 +262,14 @@ pub fn group_sync() -> u8 {
     })
 }
 
-/// (DILIH) Whether "RT v2" is asked for: `DILIH_RT_V2=1`, or its first name `DILIH_HW_RT=1`.
-/// The environment only; [`hw_rt`] adds tests' choices.
-pub fn rt_v2_set() -> bool {
-    ["DILIH_RT_V2", "DILIH_HW_RT"].iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
+/// (DILIH) The names of the native ray tracing switch: `DILIH_RT_NATIVE`, and its earlier
+/// names `DILIH_RT_V2` and `DILIH_HW_RT`, kept as aliases (any of them `=1` is the same).
+pub const RT_NATIVE_SWITCHES: [&str; 3] = ["DILIH_RT_NATIVE", "DILIH_RT_V2", "DILIH_HW_RT"];
+
+/// (DILIH) Whether native ray tracing is asked for: `DILIH_RT_NATIVE=1`, or an alias of it
+/// ([`RT_NATIVE_SWITCHES`]). The environment only; [`hw_rt`] adds tests' choices.
+pub fn rt_native_set() -> bool {
+    RT_NATIVE_SWITCHES.iter().any(|k| std::env::var_os(k).is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -274,22 +278,22 @@ thread_local! {
     pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_HW_RT=1`: hardware ray tracing, the HLE builder's way (not
-/// `DILIH_RT_INJECT`'s). The console's traversal loops of the title's ray-tracing
-/// compute programs (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are
-/// lifted to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
-/// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
-/// (`intersect.rs`). The host builds the acceleration structures from the title's
-/// `XboxBvhBuilder` calls (`dilih-gpu` `hwrt.rs`) and reads this same variable
+/// `DILIH_RT_NATIVE=1` (or its aliases `DILIH_RT_V2`, `DILIH_HW_RT`): native ray
+/// tracing, the HLE builder's way (not legacy DXR's `DILIH_RT_INJECT`). The console's
+/// traversal loops of the title's ray-tracing compute programs (`image_bvh64_intersect_ray`,
+/// `image_bvh_intersect_ray` pairs) are lifted to DXR 1.1 `RayQuery` where every value
+/// they leave behind is accounted for (`lower/rayquery.rs`); a loop that is not keeps the
+/// software traversal (`intersect.rs`). The host builds the acceleration structures from
+/// the title's `XboxBvhBuilder` calls (`dilih-gpu` `hwrt.rs`) and reads these same variables
 /// (`dilih_gpu::hwrt::requested`). Not with `DILIH_BVH_BUILDER=1` (the host keeps
-/// hardware RT and says so). Part of the translation: the shader cache keys on it.
+/// native RT and says so). Part of the translation: the shader cache keys on it.
 pub fn hw_rt() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_HW_RT.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(rt_v2_set)
+    *ON.get_or_init(rt_native_set)
 }
 
 #[cfg(test)]
@@ -406,7 +410,7 @@ pub fn nan_origin(code: &[u8]) -> Option<u32> {
 /// title's traversal then ends at its first node with the miss it computes for a ray that
 /// finds nothing, instead of walking a structure that was never built.
 ///
-/// On by default when no ray tracing is asked for (neither `DILIH_BVH_BUILDER=1` nor RT v2):
+/// On by default when no ray tracing is asked for (neither `DILIH_BVH_BUILDER=1` nor native RT):
 /// left off, the probes' activation is left out by name and thin surfaces that read the
 /// probes directly (leaves, fabric blinds; the stand-in for the indirect light only raises
 /// the resolved image) showed whatever memory the probes' buffers held, violet.
@@ -418,7 +422,7 @@ pub fn probe_rays() -> bool {
     *ON.get_or_init(|| match std::env::var("DILIH_PROBE_RAYS").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !rt_v2_set() && std::env::var_os("DILIH_BVH_BUILDER").is_none_or(|v| v != "1"),
+        _ => !rt_native_set() && std::env::var_os("DILIH_BVH_BUILDER").is_none_or(|v| v != "1"),
     })
 }
 
@@ -602,7 +606,10 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 pub fn switch_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("DILIH_SHADER_SOURCE_HASH").as_bytes());
-    for name in env!("DILIH_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("DILIH_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n))
+    {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -610,6 +617,11 @@ pub fn switch_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
+    // Native ray tracing by its effect, not by which of its names was set: a run with
+    // `DILIH_RT_NATIVE=1` is served what one with `DILIH_RT_V2=1` or `DILIH_HW_RT=1` cached.
+    out.extend_from_slice(b"rt native=");
+    out.push(u8::from(rt_native_set()));
+    out.push(0);
     out
 }
 
@@ -624,7 +636,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("DILIH_SHADER_SOURCE_HASH").as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("DILIH_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
+    for name in env!("DILIH_SHADER_SWITCHES")
+        .split(',')
+        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n))
+    {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
         if let Some(value) = std::env::var_os(name) {
@@ -632,6 +647,11 @@ pub fn translation_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
+    // Native ray tracing by its effect, not by which of its names was set: a run with
+    // `DILIH_RT_NATIVE=1` is served what one with `DILIH_RT_V2=1` or `DILIH_HW_RT=1` cached.
+    out.extend_from_slice(b"rt native=");
+    out.push(u8::from(rt_native_set()));
+    out.push(0);
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());

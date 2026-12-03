@@ -85,7 +85,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
-    // Hardware ray tracing: the title's `XboxBvhBuilder.dll` is ours.
+    // Native ray tracing: the title's `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
     if dilih_gpu::hwrt::requested() {
         all.push(xboxbvh::module());

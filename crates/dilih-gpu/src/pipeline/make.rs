@@ -51,7 +51,7 @@ pub(crate) struct Pending {
     /// Left out only for want of ray-tracing structures (one of [`FAMILIES`]:
     /// a material's `CS_RaytracingResolve`, the probes' ray activation), not
     /// by `DILIH_LEAVE_OUT`: a request for it is listed as a use all the same
-    /// ([`ready`]), so that `dilih warm --used` makes it and a run with RT v2
+    /// ([`ready`]), so that `dilih warm --used` makes it and a run with native RT
     /// starts it early instead of compiling ~1,000 of them at their first hits.
     for_rays: bool,
     /// Which of the programs left out by name ([`FAMILIES`]) it is
@@ -143,7 +143,7 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        // (RT v2: real structures, so the probes' rays are activated as with the builder.)
+        // (Native RT: real structures, so the probes' rays are activated as with the builder.)
         let builder = std::env::var_os("DILIH_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::requested();
         if builder {
             return std::env::var_os("DILIH_ACTIVATE_RAYS").is_some_and(|v| v == "0");

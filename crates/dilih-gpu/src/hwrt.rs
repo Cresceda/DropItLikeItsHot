@@ -1,8 +1,9 @@
-//! Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via
+//! Native ray tracing (DXR 1.1: host BLAS/TLAS builds via
 //! `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery`
 //! execution on the host GPU's RT cores).
 //!
-//! Gated behind `DILIH_HW_RT=1`. When enabled and the host GPU supports
+//! Gated behind `DILIH_RT_NATIVE=1` (aliases: `DILIH_RT_V2=1`, `DILIH_HW_RT=1`).
+//! When enabled and the host GPU supports
 //! `D3D12_RAYTRACING_TIER_1_1`, DILIH intercepts `XboxBvhBuilder.dll` via
 //! HLE, builds native host BLASes and TLASes keyed by console GPU VA, remaps
 //! TLAS `D3D12_RAYTRACING_INSTANCE_DESC::AccelerationStructure` addresses on
@@ -40,26 +41,27 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
-/// (DILIH) "RT v2": `DILIH_RT_V2=1`, or its first name `DILIH_HW_RT=1`.
-pub(crate) fn rt_v2_switch() -> bool {
-    dilih_shader::emit::rt_v2_set()
+/// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
+/// `DILIH_HW_RT=1` (aliases).
+pub(crate) fn rt_native_switch() -> bool {
+    dilih_shader::emit::rt_native_set()
 }
 
-/// `DILIH_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// `DILIH_RT_NATIVE=1` (off by default): native ray tracing.
 /// The title's `XboxBvhBuilder` calls (`dilih-hle`'s `xboxbvh` module, in
 /// place of the title's DLL) become DXR 1.1 structures built by the host, and
 /// the translator lifts the console's traversal loops to `RayQuery`
-/// (`dilih_shader::emit::hw_rt`, the same variable). Not with
+/// (`dilih_shader::emit::hw_rt`, the same variables). Not with
 /// `DILIH_BVH_BUILDER=1`: the DLL is replaced, so its builder never runs;
-/// with both set hardware ray tracing is kept and `DILIH_BVH_BUILDER` is
+/// with both set native ray tracing is kept and `DILIH_BVH_BUILDER` is
 /// made `0` here, at load, before anything reads it.
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = rt_v2_switch();
+        let on = rt_native_switch();
         if on && std::env::var_os("DILIH_BVH_BUILDER").is_some_and(|v| v == "1") {
             tracing::warn!(
-                "DILIH_HW_RT=1 with DILIH_BVH_BUILDER=1: hardware ray tracing kept, the title's structure builder off"
+                "DILIH_RT_NATIVE=1 with DILIH_BVH_BUILDER=1: native ray tracing kept, the title's structure builder off"
             );
             // SAFETY: read once at load (the HLE module list), before the
             // threads that read the builder's switch run.
@@ -67,7 +69,7 @@ pub fn requested() -> bool {
         }
         if on && std::env::var_os("DILIH_BVH_MISS").is_some_and(|v| v != "1") {
             tracing::warn!(
-                "DILIH_BVH_MISS=0 overridden: with DILIH_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
+                "DILIH_BVH_MISS=0 overridden: with native RT (DILIH_RT_NATIVE=1) the console structures are never written, so loops left on the software walk miss every node"
             );
         }
         if on && !dilih_shader::emit::hw_rt_lift() {
@@ -114,7 +116,7 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
         && device.cast::<ID3D12Device5>().is_ok()
 }
 
-/// Whether hardware RT is both requested and active on the host GPU.
+/// Whether native RT is both requested and active on the host GPU.
 pub(crate) fn active() -> bool {
     requested() && manager().is_some()
 }
@@ -1972,7 +1974,7 @@ pub(crate) fn report_line(frames: f64) {
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
     let Some(mgr) = manager() else {
-        tracing::info!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
+        tracing::info!("native RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
     let (blas, tlas) = {
@@ -1981,7 +1983,7 @@ pub(crate) fn report_line(frames: f64) {
     };
     let s = |i: usize| STATS[i].load(Ordering::Relaxed);
     tracing::info!(
-        "hardware RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
+        "native RT: BLAS live {blas} (built {}, refit {}, refit->rebuild {}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} misses (console TLAS with no host one), copies {}, evicted {}, \
          quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, TLAS prep {} ms, AS memory {} MB",
         s(0),
@@ -2003,7 +2005,7 @@ pub(crate) fn report_line(frames: f64) {
     let z = |i: usize| SANITY[i].load(Ordering::Relaxed);
     let spare = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
     tracing::info!(
-        "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
+        "native RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \
          ({} MB), spare {} MB",
         z(0),
@@ -2019,7 +2021,7 @@ pub(crate) fn report_line(frames: f64) {
         (cache.entries.len(), cache.bytes)
     };
     tracing::info!(
-        "hardware RT meshlet index cache: {meshlets} buffers, {} MB kept of {} MB",
+        "native RT meshlet index cache: {meshlets} buffers, {} MB kept of {} MB",
         meshlet_bytes >> 20,
         MESHLET_CACHE_BYTES >> 20,
     );
@@ -2035,7 +2037,7 @@ pub(crate) fn report_line(frames: f64) {
     let b = |i: usize| BUDGET[i].load(Ordering::Relaxed);
     let most = |i: usize| BUDGET[i].swap(0, Ordering::Relaxed);
     tracing::info!(
-        "hardware RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
+        "native RT budget (per frame {BUILDS_PER_FRAME} builds+rehydrates / {} MB inputs, {REFITS_PER_FRAME} refits): \
          deferred builds {}, rehydrates {}, refits {}; per frame at most {} given, {} deferred; at most {} waiting, \
          {waiting} now; frames with a backlog {}; chunks {}; past the budget (postbuild/copy) {}; instances masked \
          for a BLAS not built yet {masked}",
@@ -2067,7 +2069,7 @@ pub(crate) fn report_line(frames: f64) {
     };
     let l = |i: usize| LRU[i].load(Ordering::Relaxed);
     tracing::info!(
-        "hardware RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
+        "native RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
         l(4) >> 20,
         live_bytes >> 20,
         alive.saturating_sub(live_bytes) >> 20,
@@ -2258,7 +2260,7 @@ impl HwRtManager {
         tracing::info!(
             tier = raytracing_tier(device).0,
             empty_tlas = format_args!("{:#x}", empty_tlas.gpu_va),
-            "hardware DXR 1.1 RT manager initialized (DILIH_HW_RT=1)"
+            "native RT: DXR 1.1 manager initialized (DILIH_RT_NATIVE=1)"
         );
 
         Ok(HwRtManager {
@@ -3362,7 +3364,7 @@ impl HwRtManager {
                 let first = chunk.first().map_or(0, |c| c.0.dest_va);
                 list.note_op(|| {
                     format!(
-                        "hardware RT: BLAS chunk {} of {count}: {builds} builds, {rehydrates} rehydrates, {refits} \
+                        "native RT: BLAS chunk {} of {count}: {builds} builds, {rehydrates} rehydrates, {refits} \
                          refits, {mb:.1} MB inputs, first {first:#x}",
                         k + 1
                     )
@@ -3394,7 +3396,7 @@ impl HwRtManager {
         if let Some((b, _, _)) = from {
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
+            list.note_op(|| format!("native RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
             self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
         }
     }
@@ -3763,7 +3765,7 @@ impl HwRtManager {
                 }
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
+                list.note_op(|| format!("native RT: index clamp, {tris} triangles, {eff_vc} vertices"));
                 self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
@@ -3787,7 +3789,7 @@ impl HwRtManager {
             let dst = self.work(list, work, u64::from(vcount_eff) * 12)?;
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
+            list.note_op(|| format!("native RT: vertex copy, {vcount_eff} vertices"));
             self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
@@ -3953,7 +3955,7 @@ impl HwRtManager {
                 // Run GPU instance-VA remapping compute shader right before TLAS build.
                 let params: [u32; 4] = [n, cap - 1, src_bias, stamp];
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("hardware RT: instance remap, {n} instances (table {cap})"));
+                list.note_op(|| format!("native RT: instance remap, {n} instances (table {cap})"));
                 let inst_to_read = D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -4148,7 +4150,7 @@ impl HwRtManager {
                     live_as = live,
                     instances = inputs.NumDescs,
                     dest_va = format_args!("{:#x}", b.dest_va),
-                    "hwrt: built native DXR TLAS"
+                    "native RT: built TLAS"
                 );
             }
         }
@@ -4277,7 +4279,7 @@ fn manager() -> Option<&'static HwRtManager> {
         if !supported(&host.device) {
             tracing::warn!(
                 tier = raytracing_tier(&host.device).0,
-                "DILIH_HW_RT=1 requested, but host GPU lacks DXR 1.1"
+                "native RT (DILIH_RT_NATIVE=1) requested, but host GPU lacks DXR 1.1"
             );
             return None;
         }
@@ -4587,13 +4589,13 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
             let tlas = builds.iter().filter(|b| b.is_tlas).count();
             let rehydrates = builds.iter().filter(|b| b.is_rehydrate).count();
             format!(
-                "hardware RT: {} structure builds recorded ({tlas} TLAS, {rehydrates} rehydrates), list {:#x}",
+                "native RT: {} structure builds recorded ({tlas} TLAS, {rehydrates} rehydrates), list {:#x}",
                 builds.len(),
                 std::ptr::from_ref(list) as usize
             )
         }
         HwRtOp::Copy { dest, src, mode } => {
-            format!("hardware RT: structure copy recorded {src:#x} to {dest:#x} (mode {mode})")
+            format!("native RT: structure copy recorded {src:#x} to {dest:#x} (mode {mode})")
         }
     });
     match op {
@@ -4615,7 +4617,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
                 #[cfg(feature = "diagnostics")]
                 {
                     let (dest, source) = (b.dest_va, b.source_va);
-                    list.note_op(|| format!("hardware RT: TLAS build {dest:#x} (from {source:#x}, instance remap first)"));
+                    list.note_op(|| format!("native RT: TLAS build {dest:#x} (from {source:#x}, instance remap first)"));
                 }
                 mgr.execute_build(list, &mut bound, &b);
             }
@@ -4707,7 +4709,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[allow(dead_code)] // (called from diagnostics-only paths)
 fn note_answer(builder: &'static str, what: &'static str, key: Option<u64>, sizes: [u64; 3]) {
-    tracing::trace!(builder, what, ?key, ?sizes, "hardware RT: size answer");
+    tracing::trace!(builder, what, ?key, ?sizes, "native RT: size answer");
 }
 
 /// (DILIH) A short label for a program container in the log: its FNV-1a hash.
