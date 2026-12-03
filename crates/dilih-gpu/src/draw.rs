@@ -3771,6 +3771,10 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         let frame = crate::frame::current();
+        // (`DILIH_THIN_HEAP_ORDER`) In the gate from before the frame's pass
+        // is marked done until what it finds is handed over for the next
+        // submission, on whichever thread does the pass (`crate::thinorder`).
+        let ordered = crate::thinorder::heap_entry();
         if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -3779,16 +3783,24 @@ impl State {
         if crate::host::aside::on() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
-                crate::descriptor::with_heap(at, |heap| {
+                let found = crate::descriptor::with_heap(at, |heap| {
                     // The list retains the original stride buffer. A newly
                     // allocated heap at the same CPU address has another one.
                     heap.host().filter(|h| h.strides_gpu() == Some(gpu)).map(|h| heap_buffer_pass(heap, h, frame))
                 })
                     .flatten()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                if let Some(entry) = ordered {
+                    crate::thinorder::hand_refreshes(entry, &found);
+                }
+                found
             });
         } else {
-            for (shadow, from, to) in heap_buffer_pass(heap, host, frame) {
+            let found = heap_buffer_pass(heap, host, frame);
+            if let Some(entry) = ordered {
+                crate::thinorder::hand_refreshes(entry, &found);
+            }
+            for (shadow, from, to) in found {
                 #[cfg(feature = "diagnostics")]
                 crate::host::refresh_kind(5);
                 shadow.refresh(list, from, to - from);
@@ -4303,7 +4315,15 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // (`DILIH_THIN_UPLOAD_ORDER`) In the gate from before slots are taken
+        // out of the queue until the pass ends: a submission first claims the
+        // uploads recorded here, ahead of a list that reads a slot taken out
+        // (`crate::thinorder`). Not for a bake's pass, whose list runs at once.
+        let mut ordered = if sync.is_none() && !baking { crate::thinorder::upload_pass() } else { None };
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+        if due.is_empty() {
+            drop(ordered.take());
+        }
         // (Those that are due later after all that are due.)
         let on_time = due.len();
         if baking {
