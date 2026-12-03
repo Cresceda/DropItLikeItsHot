@@ -2820,3 +2820,44 @@ fn v_mad_u64_u32_gives_the_whole_sum() {
 /// The exact ALU results (`lower/exact_alu.rs`), with this module's builders.
 #[path = "exact_alu_tests.rs"]
 mod exact_alu_tests;
+
+/// `DILIH_NAN_SCRUB`: the bent cones pass's neighbour gather, `sum += (w * v) * rsq(|v|^2)`
+/// with a zero vector, is `fma(0, inf, sum)`: NaN on the card (and the console), the sum
+/// itself scrubbed. Every number stays as it was; infinities too.
+#[test]
+fn the_nan_scrub_stops_a_nan_where_it_is_made() {
+    use super::lower::nan_scrub::TEST_SCRUB;
+    let f = f32::to_bits;
+    let inf = f(f32::INFINITY);
+    // v_rsq_f32 v5, v1; v_mov_b32 v0, v3; v_fmac_f32 v0, v2, v5 (VOP3)
+    let mut gather = vec![vop1(0x2E, 5, vgpr(1)), vop1(0x01, 0, vgpr(3))];
+    gather.extend(vop3(0x12B, 0, vgpr(2), vgpr(5), 0));
+    let programs: [(&str, Vec<u32>, [u32; 4], f32); 7] = [
+        ("sum + 0 * rsq(0)", gather.clone(), [0, 0, f(2.0), 0], 2.0),
+        ("sum + 3 * rsq(1)", gather, [f(1.0), f(3.0), f(2.0), 0], 5.0),
+        // v_mul_f32 v0, v1, v2
+        ("0 * inf", vop3(0x108, 0, vgpr(1), vgpr(2), 0).to_vec(), [0, inf, 0, 0], 0.0),
+        // v_sqrt_f32 v0, v1
+        ("sqrt(-1)", vec![vop1(0x33, 0, vgpr(1))], [f(-1.0), 0, 0, 0], 0.0),
+        // v_fma_f32 v0, v1, v2, v3
+        ("fma(0, inf, 1)", vop3(0x14B, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(), [0, inf, f(1.0), 0], 1.0),
+        ("fma(2, 3, 1)", vop3(0x14B, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(), [f(2.0), f(3.0), f(1.0), 0], 7.0),
+        // v_rsq_f32 v0, v1: an infinity is a number here, and stays.
+        ("rsq(0)", vec![vop1(0x2E, 0, vgpr(1))], [0, 0, 0, 0], f32::INFINITY),
+    ];
+    for (what, body, case, want) in programs {
+        let was = TEST_SCRUB.replace(Some(true));
+        let shader = build_valu_cs(&body);
+        TEST_SCRUB.set(Some(false));
+        let plain = build_valu_cs(&body);
+        TEST_SCRUB.set(was);
+        run_cases(&shader, &[case], |backend, _, _, got| {
+            assert_eq!(got, want.to_bits(), "{backend}: {what} = {got:#010x}, want {want}");
+        });
+        // Without the scrub, the NaNs are there (the card's is 0x7FFFFFFF).
+        run_cases(&plain, &[case], |backend, _, _, got| {
+            let nan = f32::from_bits(got).is_nan();
+            assert_eq!(nan, got != want.to_bits(), "{backend}: {what} unscrubbed = {got:#010x}");
+        });
+    }
+}

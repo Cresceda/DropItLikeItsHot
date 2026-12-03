@@ -164,7 +164,10 @@ pub fn with_container<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let was = UNFOLD.replace(on);
     // (`DILIH_HDR_MAX_OF`) the program's bound for its colours, if named.
     let bound_was = super::PROGRAM.with_borrow(|hash| super::hdr_max::enter(program_name(container), hash));
+    // (`DILIH_NAN_SCRUB`) the program's name, for the programs it names by name.
+    let scrub_was = super::lower::nan_scrub::enter(program_name(container));
     let r = f();
+    super::lower::nan_scrub::leave(scrub_was);
     super::hdr_max::leave(bound_was);
     UNFOLD.set(was);
     r
