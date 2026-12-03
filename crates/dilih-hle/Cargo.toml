@@ -53,6 +53,8 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["dilih-gpu/diagnostics", "dilih-loader/diagnostics", "dep:windows", "dep:windows-core"]
+# mimalloc linked in, chosen with `DILIH_ALLOC=mimalloc` (`dilih-gpu`'s `heap_switch`); off by default.
+mimalloc = ["dilih-gpu/mimalloc"]
 
 [lints]
 workspace = true

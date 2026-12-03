@@ -36,6 +36,10 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+# mimalloc (MIT), only in builds with `--features mimalloc` (off by default): there our own
+# allocations come from it with `DILIH_ALLOC=mimalloc` (`dilih-gpu`'s `heap_switch`). Its C sources
+# are built by the C++ compiler the MSVC toolchain brings.
+mimalloc = { version = "0.1.52", default-features = false }
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
