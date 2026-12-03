@@ -7,6 +7,8 @@
 
 /// (From another DILIH fork, GPL-3.0: `DILIH_LIST_VIEWS_KEEP`.)
 pub(crate) mod list_keep;
+/// The list views themselves ([`ListViews`]).
+mod list_made;
 
 use std::sync::Mutex;
 
@@ -3585,8 +3587,13 @@ impl HostHeap {
                 // `recording`'s own brought back ([`list_keep`]).
                 list_keep::switch(views, recording);
             }
+            // (A constant buffer's record: never one of the list's, below.)
+            if super::names_constant(words[2]) {
+                return None;
+            }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            let known = views.made.place(words);
+            if known.is_none() {
                 let began = list_keep::began();
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
@@ -3602,21 +3609,24 @@ impl HostHeap {
                 let twin = twinned(&view);
                 // (rv47, `DILIH_MOVE_CACHED_TWINS`: its twin slot is this thread's own while it is made.)
                 let raw_slot = views.slot(at + 1);
-                let kept = with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), Some(raw_slot)))?;
+                let kept = with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), twins_shown().then_some(raw_slot)))?;
                 let stride_word = view_stride_word(&view) | take_twin_shift();
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
+                    ..Listed::unknown()
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed, list_kept: false });
+                views.made.put(words, view, twin, stride_word, kept, listed);
+                #[cfg(feature = "diagnostics")]
+                LISTED_NEW.with(|n| n.set(n.get() + 1));
                 list_keep::made(began);
             }
-            let at = views.made.get(&words)?.at;
+            // (New: the last put there.)
+            let place = known.unwrap_or(views.made.len() as u32 - 1);
+            let at = 2 * place;
             views.stint.reused(at);
             let (slot0, slot1) = (views.slot(at), views.slot(at + 1));
-            let made = views.made.get_mut(&words)?;
+            let made = views.made.at(place)?;
             match batch {
                 None => {
                     self.copy_from(index, slot0);
@@ -3963,6 +3973,12 @@ impl HostHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    /// Tests: where slot `index`'s descriptor is.
+    #[cfg(test)]
+    pub(crate) fn cpu_in_test(&self, index: u32) -> usize {
+        self.cpu(index).ptr
     }
 
     /// The records last seen of the title's heap, `step` bytes each, held for
@@ -7471,18 +7487,27 @@ pub(crate) struct Listed {
     pub(crate) ready: (u64, usize, bool),
     /// The title's slot last noted for it, and whether the draw read it.
     pub(crate) tabled: Option<(u32, bool)>,
+    /// (`DILIH_ALIAS_STAMP`) When it was last seen to show no aliased
+    /// texture.
+    pub(crate) plain: crate::draw::quick::Stamp,
+    /// Its place among the list's views ([`listed_view`], [`note_listed`]).
+    /// The descriptor is at twice that in [`ListViews`], its raw twin next.
+    place: u32,
 }
 
-struct ListView {
-    view: View,
-    /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
-    at: u32,
-    twin: bool,
-    stride_word: u32,
-    kept: Kept,
-    listed: Listed,
-    /// The list of this recording holds `kept`.
-    list_kept: bool,
+impl Listed {
+    /// Of a view just made.
+    fn unknown() -> Listed {
+        Listed { kind: None, texture: false, ready: (0, 0, false), tabled: None, plain: Default::default(), place: 0 }
+    }
+}
+
+/// Whether raw twins are made beside the list's views: not where no host heap
+/// has them ([`raw_twins`]; NVIDIA: a descriptor made for each of some 19,000
+/// buffer views a frame, and copied nowhere). `DILIH_TWIN_OFFSET` as before:
+/// making the twin is what says the shift in the slot's word.
+fn twins_shown() -> bool {
+    dilih_shader::emit::raw_views() != 0 || dilih_shader::emit::twin_offset()
 }
 
 /// The descriptor copies of a new table's slots made from views made before
@@ -7580,7 +7605,7 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: list_made::ListMade,
     /// Since its views were last brought back ([`list_keep`]).
     stint: list_keep::Stint,
 }
@@ -7614,14 +7639,18 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    /// Views this thread made new to a list's views, since it began.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) static LISTED_NEW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+/// The view the record `words` names, as this thread made it for `recording`
+/// (`listed`: what it answered, [`HostHeap::make_listed`]).
+pub(crate) fn listed_view(recording: u64, words: [u32; 3], listed: &Listed) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views.made.described(listed.place, words).cloned()
     })
 }
 
@@ -7629,11 +7658,84 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.at_if(listed.place, words)
         {
             made.listed = listed;
         }
     });
+}
+
+#[cfg(test)]
+mod list_views_tests {
+    use super::*;
+
+    fn placed(unordered: bool, format: u32, stride: u32, at: u64) -> View {
+        let resource: [u32; 14] = [1, 0, 0, 0, 8192, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&if unordered {
+            [format, 1, 2, 0, 64, stride, 0, 0, 0, 0]
+        } else {
+            [format, 1, 5768, 0, 2, 0, 64, stride, 0, 0]
+        });
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        View::Placed(unordered, resource, desc)
+    }
+
+    /// A buffer view's own descriptor is the same whether a raw twin is made
+    /// beside it or not; and through the list's views (with none made on a
+    /// host whose heaps have none) a slot holds the descriptor, the stride and
+    /// the resource it has when it is made by itself.
+    #[test]
+    fn a_views_descriptor_does_not_depend_on_its_twin() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let views = ListViews::new().unwrap();
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut of = [0u8; 32];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut of));
+            of
+        };
+        let memory = vec![0u64; 4096];
+        let at = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let first = heap.dynamic(8).unwrap();
+        let word = |slot: u32| {
+            let data = heap.strides.as_ref().unwrap().2;
+            // SAFETY: inside the mapping of the strides.
+            unsafe { *(data as *const u32).add(slot as usize) }
+        };
+        for (i, (unordered, format, stride)) in
+            [(false, 0, 16), (false, 0, 20), (false, 28, 0), (false, 57, 0), (true, 0, 16), (true, 42, 0), (true, 12, 0)].into_iter().enumerate()
+        {
+            let view = placed(unordered, format, stride, at);
+            assert!(twinned(&view));
+            let with = make_twinned(&view, views.slot(0), Some(views.slot(1)));
+            let without = make_twinned(&view, views.slot(2), None);
+            assert_eq!(with, without);
+            assert!(with.is_some(), "{view:?}");
+            assert_eq!(bytes(views.slot(0)), bytes(views.slot(2)), "{view:?}");
+            // By itself, new to the list, and found there.
+            let mut record = [0u32; 8];
+            crate::descriptor::record(record.as_mut_ptr() as u64, view.clone());
+            let words = [record[0], record[1], record[2]];
+            heap.make_at(first, &view);
+            for k in 1..3 {
+                let listed = heap.make_listed(0xabcd + i as u64, words, first + k).unwrap();
+                assert_eq!(listed_view(0xabcd + i as u64, words, &listed), Some(view.clone()));
+                assert_eq!(bytes(heap.cpu(first + k)), bytes(heap.cpu(first)), "{view:?}");
+                assert_eq!(word(first + k), word(first));
+                assert_eq!(heap.kept_in(first + k), heap.kept_in(first));
+            }
+        }
+        // A constant buffer is never one of the list's, whichever way its
+        // record names it.
+        for size in [256, 0x40_0100] {
+            let mut record = [0u32; 8];
+            crate::descriptor::record(record.as_mut_ptr() as u64, View::Constant(at, size));
+            assert!(heap.make_listed(0xabcd, [record[0], record[1], record[2]], first).is_none());
+        }
+        heap.release(first, 8);
+    }
 }
 
 /// Whether a list makes a view its tables hold once (`DILIH_LIST_VIEWS=0`:
