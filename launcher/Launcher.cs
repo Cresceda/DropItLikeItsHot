@@ -638,6 +638,12 @@ namespace Dilih
                     "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
                     "RTX Off: a lighting stand-in, the lightest. " +
                     "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
+                new Opt("rr", "Ray reconstruction", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off", "On: Ray reconstruction (DLSS, RTX)" },
+                    "NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution: the card's network upscales the scene with the title's surface colours, normals and roughness as guides, which can sharpen ray-traced reflections and light. " +
+                    "Only with DLSS on and Ray tracing on (RTX On or Legacy DXR), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
+                    "Experimental, not yet checked in the game: if anything it needs is missing, the layer says so in its log and DLSS Super Resolution upscales as before."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -739,7 +745,7 @@ namespace Dilih
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
-            "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
+            "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_DLSS_RR", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
@@ -802,6 +808,20 @@ namespace Dilih
         public static bool DlssUsable(Store s, Card card)
         {
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
+        }
+
+        // DLSS Ray Reconstruction's plugin and network, NVIDIA's (never shipped here), in the Streamline folder.
+        public static bool RrFiles(Store s)
+        {
+            string dir = StreamlineDir(s);
+            return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.dlss_d.dll")) && File.Exists(Path.Combine(dir, "nvngx_dlssd.dll"));
+        }
+
+        // Ray reconstruction applies: DLSS usable and on, ray tracing on (native or legacy DXR), its files there.
+        public static bool RrUsable(Store s, Card card)
+        {
+            string rt = RayTracing(s);
+            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && (rt == "native" || rt == "legacy") && RrFiles(s);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -876,6 +896,8 @@ namespace Dilih
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
                     if (fg != "1" && card.Rtx50) env["DILIH_FRAMEGEN_FRAMES"] = fg;
                 }
+                // DLSS Ray Reconstruction (the layer falls back to Super Resolution if it cannot run).
+                if (s.Get("rr", "off") == "on" && RrUsable(s, card)) env["DILIH_DLSS_RR"] = "1";
             }
             string textures = s.Get("textures", "auto");
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
@@ -1966,6 +1988,7 @@ namespace Dilih
             }
             bool dlss = Settings.DlssUsable(store, card);
             boxes["dlss"].Enabled = dlss;
+            boxes["rr"].Enabled = Settings.RrUsable(store, card);
             // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
             boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
@@ -1987,6 +2010,10 @@ namespace Dilih
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+            if (o.Key == "rr" && !Settings.RrUsable(store, card))
+                more = !Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off" ? " (Needs DLSS on.)"
+                    : Settings.RayTracing(store) != "native" && Settings.RayTracing(store) != "legacy" ? " (Needs Ray tracing on: RTX On or Legacy DXR, on a card with DirectX Raytracing 1.1.)"
+                    : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the Streamline folder.)";
             Help.Set(o.Label, o.Hint + more);
         }
 
