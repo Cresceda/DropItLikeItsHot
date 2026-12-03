@@ -4708,6 +4708,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod digest;
+pub(crate) mod inair;
 mod overlap;
 mod evenness;
 mod fetchstep;
@@ -12638,6 +12639,7 @@ impl Host {
                 Some(i) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    inair::present_sent(flown);
                     flown
                 }
                 None => {
