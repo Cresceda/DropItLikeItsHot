@@ -29,7 +29,8 @@
 //! submitted that pass is in a round the drain closes: the drain waits for it
 //! (at most [`wait_limit`]) and gets its work. The pass's own list still does
 //! its part, later: the work is done twice, the second time with what
-//! changed since.
+//! changed since (an upload's own copy is left out when nothing changed:
+//! `crate::thinonce`).
 //!
 //! The wait has a limit because a pass may stand at something only the
 //! submitting thread lets go (room for staging, the texture pass's
@@ -343,6 +344,7 @@ pub(crate) fn drain_refreshes() -> Refreshes {
 
 /// The five-second lines (when on).
 pub(crate) fn line() {
+    crate::thinonce::line();
     if uploads_on() {
         let [handed, claimed, left, waits, wait_us, longest, late] = UPLOAD_STATS.each_ref().map(|s| s.swap(0, Relaxed));
         tracing::info!(

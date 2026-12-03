@@ -109,6 +109,10 @@ pub(crate) struct Staging {
     /// holds the texture's memory as the title laid it out, and the tables
     /// after it; the list copies from [`Card::rows`].
     card: Option<Card>,
+    /// How many times its bytes were written ([`Staging::detile`]): two
+    /// copies out of it with the same count between them copy the same
+    /// bytes (`crate::thinonce`).
+    fills: std::sync::atomic::AtomicU64,
 }
 
 /// A staging buffer's detiling on the card ([`crate::gpu_detile`]).
@@ -1018,7 +1022,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, texture, &staging, &source, 0);
+        let _ = record_upload(list, resource, texture, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         return;
     }
@@ -1088,7 +1092,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         );
     }
     let (source, base) = staging.copy_source();
-    record_upload(list, resource, texture, &staging, source, base);
+    let recorded = record_upload(list, resource, texture, &staging, source, base);
     // (`DILIH_THIN_UPLOAD_ORDER`) An upload of the texture pass is copied by
     // the next submission too, ahead of its lists: one of them may read the
     // slot this pass took out of the queue (`crate::thinorder`). Not one into
@@ -1105,6 +1109,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             copy: copy.clone(),
             resource: resource as usize,
         });
+        // (`DILIH_THIN_UPLOAD_ONCE`) This list's own copy is left out at
+        // submission when that one copied the same bytes ahead of it.
+        if let Some(slot) = recorded.slot {
+            crate::thinonce::own_copy(list, staging.clone(), texture, slot, recorded.aliased);
+        }
     }
     // (`DILIH_GPU_DETILE`) The rows it copies are detiled in its prelude.
     if staging.on_card() {
@@ -1153,6 +1162,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
+/// What [`record_upload`] recorded besides the copies: the host address of
+/// the slot its copies are predicated on (none: not predicated), and whether
+/// an aliasing barrier goes before them.
+struct Recorded {
+    slot: Option<usize>,
+    aliased: bool,
+}
+
 fn record_upload(
     list: &HostList,
     resource: This,
@@ -1160,7 +1177,7 @@ fn record_upload(
     staging: &Staging,
     source: &ID3D12Resource,
     base: u64,
-) {
+) -> Recorded {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     // (C3) `DILIH_PARTIAL_DELTA`: the parts left out (none without it).
@@ -1175,7 +1192,8 @@ fn record_upload(
     // holds of that one is done with before the first upload into this one.
     // (Not before one that leaves parts out: this host copy was uploaded
     // before, and the parts left out are its contents.)
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty() {
+    let aliased = crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty();
+    if aliased {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1290,6 +1308,7 @@ fn record_upload(
         // SAFETY: an open list; predication off again.
         unsafe { list.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
     }
+    Recorded { slot: predicate.map(|(_, _, at)| at), aliased }
 }
 
 /// Uploads left out at submission ([`record_upload`]).
@@ -1572,6 +1591,11 @@ impl Staging {
     /// Whether this staging buffer is detiled on the card (`DILIH_GPU_DETILE`).
     pub(crate) fn on_card(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// How many times its bytes have been written so far ([`Staging::fills`]).
+    pub(crate) fn fills(&self) -> u64 {
+        self.fills.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether no submitted list has uploaded it yet (its first upload
@@ -1995,6 +2019,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         self.filled_at.store(self.fill_began.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
@@ -2581,6 +2606,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         fill_began: std::sync::atomic::AtomicU64::new(0),
         filled_at: std::sync::atomic::AtomicU64::new(0),
         card,
+        fills: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

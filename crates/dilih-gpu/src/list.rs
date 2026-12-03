@@ -1152,8 +1152,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             if crate::texture::title_written(from) {
                 crate::texture::upload(list, src, from);
             }
-            // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
+            // Depth textures shaders also write: what they wrote, first (not
+            // into a destination the copy writes whole, `DILIH_TWIN_WHOLE`).
+            let whole = if same { 0 } else { crate::twinwhole::ALL };
+            crate::twinwhole::overwriting(whole, || list.twin_use(dst, false, true));
             list.twin_use(src, false, false);
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
@@ -1451,7 +1453,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
-    let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    let buffer = crate::backpool::take(host, size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1672,8 +1674,12 @@ extern "system" fn clear_dsv(
         });
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        // clear may be of one slice or of some rectangles; not before one
+        // over all of what that would bring, `DILIH_TWIN_WHOLE`).
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        let whole = crate::twinwhole::clear_mask(flags, rects.is_some(), desc.MipLevels, desc.DepthOrArraySize);
+        crate::twinwhole::overwriting(whole, || list.twin_use(record.resource, false, true));
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
