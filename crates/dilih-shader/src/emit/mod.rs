@@ -96,6 +96,8 @@ mod rayquery_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod idiom;
+mod hdr_max;
+pub use hdr_max::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, huge_threshold};
 mod levers;
 mod link;
 mod lower;
@@ -1125,9 +1127,11 @@ pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// The programs `DILIH_EXACT64` folds by default: the two temporal resolves. Folding every
-/// eligible program (`1`) also folds the screen-space reflection pre-pass (34992f2b65a789a5),
-/// which washed out phone screens and glass in per-program runs.
+/// The programs `DILIH_EXACT64` folds by default. By the names in their containers these are
+/// `CS_TemporalResolve2_Opaque_FrameStatistics` (71883e40620a567a) and `CS_RayPrePass_Opaque_SSR`
+/// (7168dd781ca7efb9); the one left out, 34992f2b65a789a5, is `CS_TemporalResolve1_Alpha`. The
+/// choice was made by hash (folding 34992f2b65a789a5 washed out phone screens and glass in
+/// per-program runs elsewhere) and was described with the last two names swapped.
 const EXACT64_DEFAULT: [&str; 2] = ["71883e40620a567a", "7168dd781ca7efb9"];
 
 /// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (`1`), the
