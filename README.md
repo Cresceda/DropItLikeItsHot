@@ -572,6 +572,25 @@ cargo xtask cpu-report <run folder, piece of its name, or the file>
 - It does not start together with `DILIH_RIP_SAMPLE`, `DILIH_PROFILE`, `DILIH_STACKS` or `DILIH_TIMELINE`. Why
   stopping threads cannot hang the game is written at the top of `crates/dilih-gpu/src/cpusample.rs`.
 
+**Frames in flight** (with `DILIH_ASYNC_SUBMIT=1`, which the start command sets). The title's Present returns once
+the present before it has been sent by our submitting thread, so the title records the next frame while we prepare
+this one. That is one frame of overlap; the card runs each submission right behind its preparing.
+
+| Switch | What it does |
+|---|---|
+| `DILIH_SUBMIT_FRAMES=N` | Presents that may wait in the line when the title's Present returns (1 if unset; 0: none). `2` lets the title run one more frame ahead, with one frame more input latency. Launcher: `-SubmitFrames 2`. |
+| `DILIH_SUBMIT_DEPTH=N` | Submissions that may wait in the line before a submit call waits for room (64 if unset). The title makes about 34-38 a frame, so with `DILIH_SUBMIT_FRAMES=2` set this to 128, or the room wait takes the present wait's place. |
+| `DILIH_WAIT_SENT=1` | (off) A queue's wait for a fence goes as soon as the signal stands behind flights already sent to our one queue: what goes next runs on the card after them anyway. Unset, our thread stands until the relay has landed those flights and set the fence, and the card may run dry meanwhile. Not tried in a game yet. |
+
+- The frame log's "frames in the air at present" counts, at each title present, that present and those before it
+  not sent yet, plus presents sent whose copy the card has not run. Before 2026-12-03 nothing fed it and it always
+  read 0.
+- The line "our thread stood, per frame" (every 5 s, beside "submissions prepared by a thread of ours") splits the
+  time the submitting thread had nothing free to go: nothing in the line (it waits for the title), lists still
+  being translated, a fence wait whose signal stands behind flights sent (what `DILIH_WAIT_SENT=1` would let go),
+  another fence wait, a memory value. It ends with the fence waits that went before the fence was set (0 unless
+  `DILIH_WAIT_SENT=1`).
+
 ## Known limits
 
 - About 1,100 pipelines are rebuilt at every start: loading them from

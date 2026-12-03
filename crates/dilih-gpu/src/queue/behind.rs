@@ -40,7 +40,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -101,7 +101,27 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// What the line stands at when the oldest entry asks `ask` and nothing
+    /// is free to go: one of the `STAND_` kinds, for the meter of the time
+    /// our thread stands ([`Lane::take_stands`]).
+    fn stands_at(_ask: &Self::Ask) -> usize {
+        STAND_OTHER
+    }
 }
+
+/// What our thread stood at while the line had nothing free to go, for its
+/// line: nothing in the line (the title's next call); the oldest entry's
+/// lists still being translated; a fence wait whose signal waits behind
+/// flights sent already (met in the card's order: `DILIH_WAIT_SENT=1` lets it
+/// go); another fence wait (the card has not reached the signal, or the
+/// title's CPU signals it); a wait for a memory value; something else.
+const STAND_EMPTY: usize = 0;
+const STAND_LISTS: usize = 1;
+const STAND_FENCE_SENT: usize = 2;
+const STAND_FENCE: usize = 3;
+const STAND_VALUE: usize = 4;
+const STAND_OTHER: usize = 5;
+const STANDS: usize = 6;
 
 struct Entry<W> {
     number: u64,
@@ -152,6 +172,10 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// What the last look found the line standing at (`STAND_`), and the
+    /// microseconds our thread stood at each since [`Lane::take_stands`].
+    stood: AtomicUsize,
+    stand_us: [AtomicU64; STANDS],
 }
 
 impl<W: Work> Lane<W> {
@@ -169,7 +193,24 @@ impl<W: Work> Lane<W> {
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            stood: AtomicUsize::new(STAND_EMPTY),
+            stand_us: [const { AtomicU64::new(0) }; STANDS],
         }
+    }
+
+    /// Presents in the line or being done.
+    pub(super) fn presents(&self) -> usize {
+        self.lock().presents
+    }
+
+    /// The microseconds our thread stood, by `STAND_` kind, since the last
+    /// call.
+    pub(super) fn take_stands(&self) -> [u64; STANDS] {
+        std::array::from_fn(|i| self.stand_us[i].swap(0, Relaxed))
+    }
+
+    fn stand(&self, kind: usize, since: Instant) {
+        self.stand_us[kind.min(STANDS - 1)].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
@@ -264,14 +305,17 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let began = Instant::now();
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        self.stand(STAND_EMPTY, began);
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        self.stand(self.stood.load(Relaxed), began);
                         if out.timed_out() {
                             break;
                         }
@@ -322,6 +366,7 @@ impl<W: Work> Lane<W> {
             }
         }
         let Some(&(first, ..)) = heads.first() else {
+            self.stood.store(STAND_EMPTY, Relaxed);
             return false;
         };
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
@@ -336,11 +381,14 @@ impl<W: Work> Lane<W> {
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
+                let oldest = heads[0].2.as_ref().map_or(STAND_OTHER, W::stands_at);
                 if folded {
+                    self.stood.store(oldest, Relaxed);
                     return false;
                 }
                 let state = self.lock();
                 if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
+                    self.stood.store(oldest, Relaxed);
                     return false;
                 }
                 (first, true)
@@ -532,9 +580,18 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    fn stands_at(ask: &Ask) -> usize {
+        match ask {
+            Ask::Lists(_) => STAND_LISTS,
+            &Ask::Wait(fence, value) if crate::host::inair::signal_pending(fence, value) => STAND_FENCE_SENT,
+            Ask::Wait(..) => STAND_FENCE,
+            Ask::Value(_) => STAND_VALUE,
+        }
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => fence_met(fence, value),
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -569,8 +626,13 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return Err(next);
+                if !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    if !fence_met(fence, value) {
+                        return Err(next);
+                    }
+                    if crate::fence::completed(fence as This) < value {
+                        STATS[WAIT_AHEAD].fetch_add(1, Relaxed);
+                    }
                 }
             }
             Job::Signal(..) => {}
@@ -623,8 +685,15 @@ impl Work for Job {
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
         match self {
+            // (`DILIH_WAIT_SENT`) Gone before the relay set the fence: on the
+            // card's order alone.
+            Job::Wait(fence, value) => {
+                if !forced && crate::fence::completed(fence as This) < value {
+                    STATS[WAIT_AHEAD].fetch_add(1, Relaxed);
+                }
+            }
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Lists(..) | Job::Value(..) => {}
+            Job::Lists(..) | Job::Value(..) => {}
             Job::Run(_queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(_queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
@@ -687,8 +756,9 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
-/// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// lists of submissions whose translation was done out of the line; fence
+/// waits that went before the relay set the fence ([`fence_met`]).
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -704,6 +774,33 @@ const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
+/// Fence waits that went (or were taken along) before the fence was set.
+const WAIT_AHEAD: usize = 12;
+
+/// Whether a queue's wait for `fence` to reach `value` is met: the fence is
+/// there, or (`DILIH_WAIT_SENT=1`) a signal of it waits behind flights sent
+/// to our one queue already, so what goes now runs on the card after them
+/// (`crate::host::inair`). Without the switch our thread stands until the
+/// relay has landed those flights and set the fence, and the card may run
+/// dry meanwhile.
+fn fence_met(fence: usize, value: u64) -> bool {
+    crate::fence::completed(fence as This) >= value || (wait_sent() && crate::host::inair::signal_pending(fence, value))
+}
+
+/// `DILIH_WAIT_SENT=1` (off): see [`fence_met`]. A line at the start says it
+/// is on.
+fn wait_sent() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DILIH_WAIT_SENT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "a queue's fence wait goes once the signal stands behind flights sent to our queue, not when they have landed (DILIH_WAIT_SENT=1)"
+            );
+        }
+        on
+    })
+}
 
 /// How many submissions may be in the line when a submit call returns
 /// (`DILIH_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -924,6 +1021,12 @@ pub(super) fn present(
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
+    // The frame log's "frames in the air at present": this one and those
+    // before it not sent yet, and those sent whose copy has not landed.
+    crate::framelog::add(
+        crate::framelog::T::FramesInAir,
+        LANE.presents() as u64 + crate::host::inair::presents_on_card(),
+    );
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
@@ -952,6 +1055,21 @@ pub(super) fn line(frames: f64) {
         s[DRAINS] / frames,
         s[FORCED] / frames,
         s[JOINED] / frames
+    );
+    let stood = LANE.take_stands().map(|us| us as f64 / 1000.0 / frames);
+    tracing::info!(
+        "our thread stood, per frame (the line had nothing free to go): {:.1} ms with nothing in it (the title's next call), \
+         {:.1} at lists still being translated, {:.1} at a fence wait whose signal stands behind flights sent \
+         (DILIH_WAIT_SENT=1 lets those go: {}), {:.1} at another fence wait, {:.1} at a memory value, {:.1} other; \
+         fence waits gone before the fence was set {:.1} a frame",
+        stood[STAND_EMPTY],
+        stood[STAND_LISTS],
+        stood[STAND_FENCE_SENT],
+        if wait_sent() { "on" } else { "off" },
+        stood[STAND_FENCE],
+        stood[STAND_VALUE],
+        stood[STAND_OTHER],
+        s[WAIT_AHEAD] / frames
     );
 }
 
@@ -1117,6 +1235,44 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// A look that finds nothing free notes what the oldest entry stands at
+    /// (here the default kind), an empty line that nothing is in it; the
+    /// times stood are kept by kind until taken.
+    #[test]
+    fn a_look_that_finds_nothing_free_says_what_it_stands_at() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(1, [T::Wait(f, 1), T::Run("behind", log.clone())]);
+        look(&lane);
+        assert_eq!(lane.stood.load(Relaxed), STAND_OTHER);
+        assert!(log.lock().unwrap().is_empty());
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["behind"]);
+        assert_eq!(lane.stood.load(Relaxed), STAND_EMPTY);
+        lane.stand(STAND_FENCE, Instant::now() - Duration::from_millis(3));
+        lane.stand(STANDS + 4, Instant::now());
+        let stands = lane.take_stands();
+        assert!(stands[STAND_FENCE] >= 3000, "{stands:?}");
+        assert_eq!(lane.take_stands(), [0; STANDS]);
+    }
+
+    /// The frame log's presents in the line: this one and those not done.
+    #[test]
+    fn presents_in_the_line_are_counted_until_done() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(1, [T::Wait(f, 1), T::Present("one", log.clone())]);
+        lane.push(1, [T::Present("two", log.clone())]);
+        assert_eq!(lane.presents(), 2);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(lane.presents(), 0);
+        assert_eq!(*log.lock().unwrap(), ["one", "two"]);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only
