@@ -1265,11 +1265,29 @@ fn guide_textures(
     }
     let found = rr::guides(camera.render, map)?;
     let wanted = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32;
+    // Every target looked at before anything is recorded: a host copy made
+    // already (none is asked for here: the card may have no room for it) that
+    // is still what a guide's target is.
+    let decode_reads = found.decode.iter().flat_map(|(inputs, _)| inputs.iter().copied());
+    for resource in found.tags.iter().map(|t| t.0).chain(decode_reads) {
+        let copy = crate::resource::made_copy(resource).ok_or("a guide has no host copy")?;
+        // SAFETY: a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        rr::guide_fits(d.Dimension.0, d.SampleDesc.Count, d.Format.0 as u32, [d.Width as u32, d.Height], camera.render)?;
+        if crate::host::legal_state(&copy.texture, wanted) != wanted {
+            return Err("a guide cannot be read by a shader");
+        }
+    }
     let read = |resource: crate::object::This| -> Result<ID3D12Resource, &'static str> {
         crate::external::prepare_input(host, resource).ok_or("a guide could not be prepared")?;
         let (texture, legal) = crate::external::host_texture(host, resource, wanted).ok_or("a guide has no host copy")?;
         if legal != wanted {
             return Err("a guide cannot be read by a shader");
+        }
+        // (The list holds the copy its states name: it must be this one, or
+        // the texture could go while the list still names it.)
+        if crate::resource::made_copy(resource).is_none_or(|held| held.texture.as_raw() != texture.as_raw()) {
+            return Err("a guide's host copy was replaced meanwhile");
         }
         Ok(texture)
     };
@@ -1391,7 +1409,10 @@ fn record(
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    // (The title names its far plane first; ray reconstruction gets a projection
+    // made of the planes in order. Super resolution alone: as before.)
+    let named = if guides.is_some() { camera.planes_in_order() } else { *camera };
+    let constants = named.constants(plan.asked.jitter, plan.asked.mvec);
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {

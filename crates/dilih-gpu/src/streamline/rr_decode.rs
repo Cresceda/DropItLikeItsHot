@@ -263,6 +263,11 @@ struct Outputs {
 unsafe impl Send for Outputs {}
 
 static OUTPUTS: Mutex<Option<Outputs>> = Mutex::new(None);
+/// Outputs of another size, replaced, with the moment they were: recorded
+/// lists and the card may still name them ([`GONE_MS`], [`GONE_FRAMES`]).
+static REPLACED: Mutex<Vec<(u64, Outputs)>> = Mutex::new(Vec::new());
+const GONE_MS: u64 = 2000;
+const GONE_FRAMES: u64 = 16;
 struct Heaps(Vec<ID3D12DescriptorHeap>);
 // SAFETY: as above.
 unsafe impl Send for Heaps {}
@@ -331,7 +336,10 @@ pub(crate) fn record(
         if outputs.as_ref().is_none_or(|o| o.size != size) {
             let n = output(device, size).map_err(|_| "no texture for the decoded guides")?;
             let s = output(device, size).map_err(|_| "no texture for the decoded guides")?;
-            *outputs = Some(Outputs { size, normal_roughness: n, specular: s });
+            let old = outputs.replace(Outputs { size, normal_roughness: n, specular: s });
+            let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+            replaced.retain(|(at, _)| !crate::host::long_ago(*at, GONE_MS, GONE_FRAMES));
+            replaced.extend(old.map(|o| (crate::host::moment(), o)));
         }
         let o = outputs.as_ref().ok_or("no texture for the decoded guides")?;
         (o.normal_roughness.clone(), o.specular.clone())
