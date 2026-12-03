@@ -549,6 +549,9 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// A folded program ([`with_folded`]): per IR block whether every lane of the host wave,
+    /// which is the whole console wave, runs it.
+    every_lane: Option<Vec<bool>>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1079,6 +1082,25 @@ thread_local! {
     static LDS_LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_paired_lanes`].
     static PAIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the program lowered as a folded one (`crate::fold`, `DILIH_EXACT64`): a
+/// wave32 program in which one host wave is one whole console wave. Two things follow.
+/// A lane mask written in a block every lane runs is the ballot of every console lane's bit,
+/// whatever lanes it holds outside EXEC ([`Lower::mask_dword`]). And the console ran each LDS
+/// instruction on all 64 lanes before the next, where these programs exchange through LDS
+/// without `s_barrier` (one wave a group): the host orders no thread's groupshared access
+/// before another thread's without a barrier, even within a warp (independent thread
+/// scheduling, and a compiler free to keep LDS values in registers), so each LDS access gets
+/// a group barrier where every lane gets there and the group is that one wave, a groupshared
+/// fence elsewhere.
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    let was = FOLDED.replace(true);
+    let r = f();
+    FOLDED.set(was);
+    r
 }
 
 /// Runs `f` with LDS reads and writes inside one lane-branch region accepted
@@ -1724,6 +1746,22 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // (`with_folded`) the blocks every lane runs; LDS accesses ordered across the wave
+        let mut every_lane = None;
+        if FOLDED.get()
+            && let Some(all) = all_lane_blocks(x.st)
+        {
+            if s.lds_dwords > 0 && !split_lds {
+                // a barrier only where the group is the one wave: with several, a scalar
+                // branch one wave takes and another does not would leave a barrier waiting
+                let one_wave = s.threads.is_some_and(|t| t.iter().product::<u32>() <= 32);
+                let n = all.len();
+                let meets = if one_wave { all.clone() } else { vec![false; n] };
+                split_lds = true;
+                lds_meet = Some((meets, vec![(false, false); n]));
+            }
+            every_lane = Some(all);
+        }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
@@ -1877,6 +1915,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            every_lane,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -4054,8 +4093,13 @@ impl<'a> Lower<'a> {
         // host waves know every lane runs that block, and in the paired form, whose host wave
         // runs every block with all its lanes.
         let made = self.def_block.get(&lo).copied();
+        // (and in a folded program, where a block every lane runs has the whole console wave)
         let whole = self.twin.is_some()
-            || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+            || self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self
+                .every_lane
+                .as_ref()
+                .is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
@@ -6250,6 +6294,15 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             let mode = self.s.m.i32(meeting_mode());
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if self.split_lds
+            && FOLDED.get()
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+        {
+            // (`with_folded`: where no barrier may stand, a groupshared fence; no wait)
+            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -13822,7 +13875,14 @@ impl<'a> Lower<'a> {
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let strict = *STRICT.get_or_init(|| std::env::var_os("DILIH_STRICT_JOINS").is_some());
-        let mut work: Vec<Value> = if strict {
+        // A folded program (`with_folded`) reads its EXEC pair as a number where the console
+        // reads a first lane (which half has it). Where that pair comes through a join only a
+        // loop header's join reads, the zero above would say "no lane in the low half" from
+        // the second time round on, and the read would take a stale lane of the high half.
+        // So there the joins of lane masks are read too (a mask has a form in DXIL: the
+        // ballot of its lanes).
+        let folded = FOLDED.get();
+        let mut work: Vec<Value> = if strict || folded {
             self.read_phis.iter().copied().collect()
         } else {
             Vec::new()
@@ -13832,7 +13892,8 @@ impl<'a> Lower<'a> {
                 continue;
             };
             for &a in &p.blocks[b].phis[i].args {
-                if self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
+                let followed = strict || st.masks.contains_key(&a) || st.highs.contains_key(&a);
+                if followed && self.phi_at.contains_key(&a) && self.read_phis.insert(a) {
                     work.push(a);
                 }
             }

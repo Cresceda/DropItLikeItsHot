@@ -48,24 +48,25 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
-/// `DILIH_CAS=<0.0..1.0>` (0 by default): AMD FidelityFX Contrast Adaptive
-/// Sharpening strength applied to the game plane before UI compositing.
+/// The strength of AMD FidelityFX Contrast Adaptive Sharpening on the game plane before the
+/// interface goes over it: `DILIH_SHARPEN=cas[:<0..1>]`, or `DILIH_CAS=<0..1>` with
+/// `DILIH_SHARPEN` unset (0, off, by default; [`crate::nis::choice`]).
 fn cas_strength() -> f32 {
-    static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *STRENGTH.get_or_init(|| {
-        std::env::var("DILIH_CAS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map_or(0.0, |v| v.clamp(0.0, 1.0))
-    })
+    match crate::nis::choice() {
+        crate::nis::Sharpen::Cas(v) => v,
+        _ => 0.0,
+    }
 }
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// Per presenter slot: the compose's two views (0, 1), then the NIS pass's input and
+    /// output (2, 3).
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    /// (`DILIH_SHARPEN=nis`) Per presenter slot: the sharpened scene and its size.
+    sharp: Vec<Option<(ID3D12Resource, u32, u32)>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -139,6 +140,7 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                sharp: Vec::new(),
             })
         }
     }
@@ -160,7 +162,7 @@ impl Composer {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 2,
+                        NumDescriptors: 4,
                         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                         NodeMask: 0,
                     })?
@@ -193,6 +195,98 @@ impl Composer {
                 host.device
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
+            // (`DILIH_SHARPEN=nis`) The scene sharpened into a texture of ours, which the
+            // compose reads in its place; none until the pass is compiled.
+            let sharp = match crate::nis::choice() {
+                crate::nis::Sharpen::Nis(strength) => {
+                    let scene = planes[0];
+                    let d = scene.0.GetDesc();
+                    let (w, h) = (d.Width as u32, d.Height);
+                    let hdr = crate::nis::is_float(scene.1);
+                    match (crate::nis::pass(hdr), crate::nis::constants(strength, w, h, hdr)) {
+                        (Some(pass), Some(words)) => {
+                            while self.sharp.len() <= slot {
+                                self.sharp.push(None);
+                            }
+                            let fits = matches!(&self.sharp[slot], Some((_, tw, th)) if (*tw, *th) == (w, h));
+                            if !fits {
+                                self.sharp[slot] = match crate::nis::target(&host.device, w, h) {
+                                    Ok(t) => Some((t, w, h)),
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, w, h, "DILIH_SHARPEN=nis: no texture for the sharpened scene");
+                                        None
+                                    }
+                                };
+                            }
+                            self.sharp[slot].as_ref().map(|(t, _, _)| (pass, words, t.clone(), w, h))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let rgba16f = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            let slot_at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu.ptr + i * self.step as usize,
+            };
+            if let Some((pass, words, texture, w, h)) = &sharp {
+                let scene = planes[0];
+                // the compose's first view is the sharpened scene; the pass reads the scene
+                // (view 2) and writes ours (view 3)
+                host.device
+                    .CreateShaderResourceView(Some(texture), Some(&rgba16f), slot_at(0));
+                let scene_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: scene.1,
+                    ..rgba16f
+                };
+                host.device
+                    .CreateShaderResourceView(Some(scene.0), Some(&scene_view), slot_at(2));
+                let output = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
+                    },
+                };
+                host.device.CreateUnorderedAccessView(
+                    Some(texture),
+                    None::<&ID3D12Resource>,
+                    Some(&output),
+                    slot_at(3),
+                );
+                // a compute shader reads the scene too while it is in the pixel shaders' state
+                let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                let both = D3D12_RESOURCE_STATES(read.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+                list.ResourceBarrier(&[crate::host::transition(scene.0, read, both)]);
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRoot32BitConstants(0, crate::nis::WORDS as u32, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(
+                    1,
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: gpu.ptr + 2 * u64::from(self.step),
+                    },
+                );
+                list.Dispatch(w.div_ceil(crate::nis::BLOCK), h.div_ceil(crate::nis::BLOCK), 1);
+                list.ResourceBarrier(&[
+                    crate::host::transition(scene.0, both, read),
+                    crate::host::transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read),
+                ]);
+            }
             let rtv = host.rtv(Some(back), None);
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
@@ -216,6 +310,14 @@ impl Composer {
                 bottom: height as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
+            if let Some((_, _, texture, _, _)) = &sharp {
+                // (back to the state the next pass writes it in)
+                list.ResourceBarrier(&[crate::host::transition(
+                    texture,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
         }
         Ok(())
     }

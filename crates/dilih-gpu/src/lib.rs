@@ -21,6 +21,8 @@ mod ambient;
 mod capture;
 #[cfg(windows)]
 mod compose;
+#[cfg(windows)]
+mod nis; // DILIH_SHARPEN=nis|cas: the composed picture's sharpening
 mod ripsample; // where the presenting thread runs (DILIH_RIP_SAMPLE, diagnostics)
 pub mod console;
 mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
