@@ -2896,34 +2896,15 @@ impl Blocks {
 
     /// Whether every block of `[first, last)` is there: what
     /// `range(first..last).count() == last - first` says, a word at a time
-    /// (`DILIH_CLEAN_WORDS=1`; off by default since AO21, see
-    /// `crate::shadow` `find_index`: that count, as before; `=verify` counts and
-    /// logs where the two differ). The asking looked so
+    /// (`DILIH_CLEAN_WORDS=0`: that count, as before). The asking looked so
     /// at whether its whole range is clean, block by block under the guards'
     /// lock: 2,800 blocks for the title's 174 MB heap.
     fn all(&self, first: usize, last: usize) -> bool {
-        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let mode = *MODE.get_or_init(|| crate::switch::off_on_verify("DILIH_CLEAN_WORDS"));
-        let counted = || self.range(first..last).count() == last.saturating_sub(first);
-        // (`Bits::all` is not so of none; the count is.)
-        let by_words = || last <= first || self.0.all(first, last);
-        match mode {
-            0 => counted(),
-            1 => by_words(),
-            _ => {
-                let (counted, by_words) = (counted(), by_words());
-                if counted != by_words {
-                    static DIFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let n = DIFFERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n <= 20 || n.is_power_of_two() {
-                        tracing::warn!(
-                            "DILIH_CLEAN_WORDS=verify: blocks {first:#x}..{last:#x} clean by the count {counted}, by the words {by_words} ({n} so far)"
-                        );
-                    }
-                }
-                counted
-            }
+        if !crate::toggled!("DILIH_CLEAN_WORDS") {
+            return self.range(first..last).count() == last.saturating_sub(first);
         }
+        // (`Bits::all` is not so of none; the count is.)
+        last <= first || self.0.all(first, last)
     }
 }
 
@@ -7699,8 +7680,6 @@ mod clean_words_tests {
             let first = base - 70 + (seed % 800) as usize;
             let last = first + (seed >> 32) as usize % 300;
             let count = blocks.range(first..last).count() == last - first;
-            // (The word way itself: the switch is off by default.)
-            assert_eq!(last <= first || blocks.0.all(first, last), count, "{first}..{last}");
             assert_eq!(blocks.all(first, last), count, "{first}..{last}");
         }
         assert!(blocks.all(base + 10, base + 10));
