@@ -629,14 +629,15 @@ namespace Dilih
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside dilih.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
-                new Opt("raytracing", "Ray tracing", false, "on",
+                new Opt("raytracing", "Ray tracing", false, RtDefault(card),
                     new string[] { "on", "legacy", "off" },
                     new string[] { "RTX On", "Legacy DXR", "RTX Off" },
                     "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
                     "RTX On: on a card with DirectX Raytracing 1.1, native ray tracing, DILIH's main ray tracing: the card's ray-tracing hardware traces the title's rays against structures built from the title's real geometry. " +
                     "Legacy DXR: the earlier path, which decodes the title's console structures on the card each frame, with the settings measured best for it (at Jason's house 14.0 fps against 7.3 for the title's own ray casting, runs J1); kept for comparison. " +
                     "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
-                    "RTX Off: a lighting stand-in, the lightest. " +
+                    "RTX Off: a lighting stand-in, the lightest, and the default on cards under 10 GB: there RTX On runs out of the card's memory and can fall to 2-3 fps. " +
+                    "The layer's low-VRAM profile (cards under 12 GB: smaller texture pools and ray-tracing structures, memory given back past the card's budget) is on either way; DILIH_LOW_VRAM=0 in Further switches turns it off. " +
                     "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
                 new Opt("rr", "Ray reconstruction", false, "off",
                     new string[] { "off", "on" },
@@ -698,9 +699,9 @@ namespace Dilih
         /// ray tracing ("native") and Legacy DXR the earlier path that decodes the title's console structures
         /// ("legacy"); on another card either is the title's own ray casting ("emulated"); RTX Off is off.
         /// (Values saved by earlier launchers, auto, native and emulated, are On.)
-        public static string RayTracing(Store s)
+        public static string RayTracing(Store s, Card card)
         {
-            string v = s.Get("raytracing", "on");
+            string v = s.Get("raytracing", RtDefault(card));
             if (v == "off") return "off";
             if (!Dxr.Native()) return "emulated";
             return v == "legacy" ? "legacy" : "native";
@@ -749,6 +750,7 @@ namespace Dilih
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
+            "DILIH_LOW_VRAM",
         };
 
         // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
@@ -805,6 +807,19 @@ namespace Dilih
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
+        /// Ray tracing when nobody chose: off on a card under 10 GB (the layer's low-VRAM profile's tight tier, where
+        /// RTX On ran out of the card's memory: 2-3 fps), on elsewhere (the recommendations say the same).
+        public static string RtDefault(Card card)
+        {
+            return SmallCard(card) ? "off" : "on";
+        }
+
+        /// A card under 10 GB (0: not found, not small).
+        public static bool SmallCard(Card card)
+        {
+            return card.Gb > 0 && card.Gb < 10;
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
@@ -834,7 +849,7 @@ namespace Dilih
             // -RayTracing, with the switches the test runs use (set here too, for a start without the script);
             // legacy DXR, the script's -Dxr (the structure builder and the DXR mirror), with the layer's splices,
             // each element's switch 0 where it keeps the title's walks; the title's own ray casting, -Raycast.
-            string rt = RayTracing(s);
+            string rt = RayTracing(s, card);
             Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), SeriesS(s) ? "series-s" : "series-x", mip, rt);
             if (rt == "native")
             {
@@ -1144,6 +1159,7 @@ namespace Dilih
             // (RAM and page file only warn: the rule above stays the card's.)
             foreach (string said in MemoryCheck.Notices(rtFits)) notes.Add(said);
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
+            if (card.Gb > 0 && card.Gb < 12) notes.Add(string.Format("{0:0} GB of card memory: the layer's low-VRAM profile is on (smaller texture pools and ray-tracing structures; past the card's budget it gives memory back instead of letting the driver page). DILIH_LOW_VRAM=0 in Further switches turns it off.", card.Gb));
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
@@ -2567,8 +2583,11 @@ namespace Dilih
         // RAM, page file or system drive short (MemoryCheck.Notices), in the accent colour when there is any.
         void ShowNotice()
         {
-            bool rt = store.Get("raytracing", "on") != "off";
+            bool rt = store.Get("raytracing", Settings.RtDefault(card)) != "off";
             List<string> lines = MemoryCheck.Notices(rt);
+            // (#48) RTX On on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
+            if (rt && Settings.SmallCard(card))
+                lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: once the card's memory runs out, ray tracing falls to 2-3 fps. RTX Off is the default for cards under 10 GB.", card.Gb));
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());

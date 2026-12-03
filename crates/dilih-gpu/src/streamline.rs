@@ -202,6 +202,8 @@ macro_rules! once {
 
 pub(crate) mod fg_rect;
 pub(crate) mod fsr;
+/// DLSS asked for on a PC without an NVIDIA card: Streamline left out, FSR instead.
+pub mod vendor;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -463,6 +465,12 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 pub fn init(asked: &Asked) -> Available {
     let available = if !asked.any() {
         Available::default()
+    } else if vendor::no_nvidia_card() {
+        tracing::warn!(
+            vendors = ?vendor::vendors().iter().map(|v| format!("{v:#06x}")).collect::<Vec<_>>(),
+            "DLSS / DLSS Frame Generation asked for, but this PC has no NVIDIA card: Streamline is not loaded; the title's own              FidelityFX upscaling is used instead (at the DLSS mode's scale on the Series X profile unless DILIH_FSR_PATH=0),              and AMD FSR 3 frame generation can be asked for with DILIH_FSR_FRAMEGEN=1 (Series S profile)"
+        );
+        Available::default()
     } else {
         match load_and_init(asked, true) {
             Ok(available) => available,
@@ -588,7 +596,10 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
     );
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, rr });
+    // Nothing this card supports: Streamline is given no device and no swap chain.
+    if dlss || framegen {
+        let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, rr });
+    }
     Ok(Available { dlss, framegen, fsr_framegen: false })
 }
 

@@ -73,6 +73,7 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
+| `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 ### Ray tracing names
@@ -133,6 +134,21 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   not for `DILIH_SLOT_RELEASE_FRAMES` (900) frames are released and the idle copies only they showed let go;
   slots only shaders pick by index are never released. Its line in the log (`dilih_gpu::governor`, every
   10 s): budget, in use, line, parked textures and MB, released slots.
+- The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight`, #48), chosen once from the card's budget
+  at the start: 10,240 MB or more normal (the layer as before), under that low (10-11 GB cards), under 8,704 MB
+  tight (8 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6
+  (`DILIH_TEXTURE_SPARE_BLOCKS`, 64 before), new texture blocks under 92 / 88 % of the budget (`DILIH_POOL_CAP`,
+  `DILIH_POOL_RAW_PCT`), 768 / 1024 MB kept free (`DILIH_VRAM_KEEP_FREE_MB`), BLAS budget 8 % up to 768 MB /
+  6 % up to 448 MB (`DILIH_BLAS_BUDGET_SHARE`, `_LEAST_MB`, `_MB`), staging spares 4 / 2
+  (`DILIH_STAGING_SPARE_BLOCKS`), spares by headroom on, ray-tracing structures at high residency priority
+  (`DILIH_AS_RESIDENCY_HIGH`); tight also leaves out the graphics heap's 174 MB mirror (`DILIH_TWIN_MIRROR`),
+  caps the pipeline library at 1024 MB (`DILIH_PSO_LIBRARY_MB`) and parked textures at 3072 MB. Low RAM:
+  parked at most 2048 MB, staging spares 2, library 1024 MB. A switch given wins. Its line in the log
+  (`dilih_gpu::lowvram`) says the tier and each cap, and warns when ray tracing is on in the low or tight tier.
+- Past the card's budget (`DILIH_VRAM_EVICT`, on; `=0` off): once the card's use passes its budget the pools keep
+  only two empty blocks, the BLAS budget is cut to four fifths of what is alive (least recently named go),
+  again every 5 s still over (three steps at most), until the use is under 95 % of the budget; each change is
+  logged once (`dilih_gpu::lowvram::evict`).
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

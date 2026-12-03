@@ -119,7 +119,12 @@ fn prune_cap() -> Option<Option<u64>> {
     if !crate::switch::default_on("DILIH_PSO_PRUNE") {
         return None;
     }
-    let mb = std::env::var("DILIH_PSO_LIBRARY_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048);
+    // Unset: the low-VRAM profile's (2048; 1024 on a tight card or a PC of
+    // 16 GB or less, `crate::lowvram`).
+    let mb = std::env::var("DILIH_PSO_LIBRARY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(crate::lowvram::caps().pso_library_mb);
     Some((mb > 0).then_some(mb << 20))
 }
 

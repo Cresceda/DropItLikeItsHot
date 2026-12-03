@@ -47,7 +47,10 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
+    // (`DILIH_VRAM_EVICT`) Past the card's budget the pools let go as under
+    // the PC's memory pressure (`crate::lowvram::evict`).
+    crate::lowvram::evict::tick(memory);
+    let pressure = crate::residency::pressured() || crate::lowvram::evict::over();
     if let Some([budget, used, ..]) = memory {
         CARD[0].store(budget, Ordering::Relaxed);
         CARD[1].store(used, Ordering::Relaxed);
@@ -124,13 +127,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 /// device-loss guard of [`crate::host::keep_freed`] is about texture blocks;
 /// run-101 held 2,560 MB of staging blocks at 37 GB private on a 32 GB PC.
 /// A/B candidate: 8 (`STAGING_KEPT`, 512 MiB).
+/// Unset: the low-VRAM profile's (`crate::lowvram`; none on a normal card).
 fn staging_spares() -> Option<usize> {
     static MOST: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("DILIH_STAGING_SPARE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
+    *MOST.get_or_init(|| {
+        std::env::var("DILIH_STAGING_SPARE_BLOCKS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .or(crate::lowvram::caps().staging_spares)
+    })
 }
 
+/// [`spares_of`], at most the low-VRAM profile's empty texture blocks
+/// (`DILIH_TEXTURE_SPARE_BLOCKS`; [`SPARE_KEPT`] on a normal card).
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    spares_of(memory, keep, by_headroom())
+    spares_of(memory, keep, by_headroom()).min(crate::lowvram::caps().texture_spares).max(SPARE)
 }
 
 /// Whether the empty blocks kept follow the card's room below 85 % of its budget
@@ -139,7 +150,11 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// `DILIH_STAGING_SPARE_BLOCKS` says less, and they are the PC's memory.
 fn by_headroom() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_SPARES_BY_HEADROOM"))
+    *ON.get_or_init(|| match std::env::var_os("DILIH_SPARES_BY_HEADROOM") {
+        Some(v) => v != "0",
+        // Unset: the low-VRAM profile's (on for cards under 10 GB).
+        None => crate::lowvram::caps().spares_by_headroom,
+    })
 }
 
 /// [`spares`], the choice made for it.
@@ -1124,10 +1139,20 @@ pub(crate) fn drain() -> Option<u64> {
 pub(crate) fn cap() -> Option<Cap> {
     static ON: std::sync::OnceLock<Option<Cap>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("DILIH_POOL_CAP").is_ok_and(|v| v.trim() == "1") && drain().is_none() {
+        // Unset: on with the low-VRAM profile's share (cards under 10 GB).
+        let profile = crate::lowvram::caps().pool_raw_pct;
+        let asked = match std::env::var("DILIH_POOL_CAP") {
+            Ok(v) => v.trim() == "1",
+            Err(_) => profile.is_some(),
+        };
+        if !asked && drain().is_none() {
             return None;
         }
-        let pct = std::env::var("DILIH_POOL_RAW_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(95u64).min(100);
+        let pct = std::env::var("DILIH_POOL_RAW_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(profile.unwrap_or(95u64))
+            .min(100);
         tracing::info!(pct, "new texture blocks only under {pct} % of the card's budget while a block has room (DILIH_POOL_CAP)");
         Some(Cap { pct })
     })

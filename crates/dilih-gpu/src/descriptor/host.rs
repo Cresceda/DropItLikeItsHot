@@ -4520,11 +4520,16 @@ thread_local! {
 
 /// Whether a raw twin made in a slot of this thread's list views is moved where its view
 /// begins when that is not on 16 bytes, as a twin made in its staged slot is
-/// (`DILIH_MOVE_CACHED_TWINS=1`; off: made null there, as before: shaders that pick their
+/// (`DILIH_MOVE_CACHED_TWINS=1`; `=0`: made null there, as before: shaders that pick their
 /// buffers by index read zeros through them, 300-920 a frame in the fork's benches).
+/// Unset: on with an AMD card, the only one whose descriptors [`move_raw`] can move (it checks
+/// the layout first; elsewhere every move is refused and the twin made null, as with it off).
 fn move_cached_twins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DILIH_MOVE_CACHED_TWINS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| match std::env::var("DILIH_MOVE_CACHED_TWINS") {
+        Ok(v) => v.trim() == "1",
+        Err(_) => crate::host::made_host().is_some_and(|h| crate::indirect::amd(&h.device)),
+    })
 }
 
 /// Runs `make` with `twin`, a slot of this thread's list views, as the twin being made there.

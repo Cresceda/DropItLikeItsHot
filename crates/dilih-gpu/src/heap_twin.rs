@@ -236,6 +236,11 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     if !host.mapped_card_memory() {
         return Err("the driver offers no GPU upload heap (resizable BAR)".into());
     }
+    // (`DILIH_TWIN_MIRROR`) Off with the low-VRAM profile's tight tier: its
+    // card memory goes to textures.
+    if !crate::lowvram::caps().twin_mirror {
+        return Err("the low-VRAM profile keeps its card memory for textures (DILIH_TWIN_MIRROR=1 makes it)".into());
+    }
     if crate::watch::writes(start, end, false).is_none() {
         return Err("the kernel does not watch its writes".into());
     }
@@ -251,6 +256,8 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     // SAFETY: plain creation.
     unsafe { host.device.CreateHeap(&desc, &mut heap) }.map_err(|e| format!("no GPU upload heap of {} MB: {e}", len >> 20))?;
     let heap = heap.ok_or("no heap")?;
+    // Written by the CPU before every submission: never the memory the driver moves out first.
+    crate::lowvram::raise(&host.device, &heap);
     let buffer = buffer_in(&host.device, &heap, 0, len as u64).map_err(|e| format!("no buffer over the heap: {e}"))?;
     let mut cpu: *mut std::ffi::c_void = std::ptr::null_mut();
     let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };

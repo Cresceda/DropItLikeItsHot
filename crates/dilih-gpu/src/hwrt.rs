@@ -989,12 +989,11 @@ unsafe impl Sync for BlasRefs {}
 // the table slots it finds ([`REMAP_HLSL`], `g_used`), copied back and read
 // once the list is reset after its last execution ([`Feedback`]).
 
-/// The BLAS budget: this share (percent) of the card's local budget (DXGI)...
-const BLAS_BUDGET_SHARE: u64 = 10;
-/// ...at most...
-const BLAS_BUDGET_MOST: u64 = 1536 << 20;
-/// ...and at least (before the budget is known too).
-const BLAS_BUDGET_LEAST: u64 = 256 << 20;
+// The BLAS budget: a share (percent) of the card's local budget (DXGI), at
+// most and at least (before the budget is known too) a size: 10 %, 1,536 and
+// 256 MB, less with the low-VRAM profile (`crate::lowvram`: 8 GB cards 6 %,
+// 448 and 128 MB; `DILIH_BLAS_BUDGET_SHARE`, `_MB`, `_LEAST_MB`). Past the
+// card's own budget it is cut further (`crate::lowvram::evict::squeezed`).
 /// Past the budget, BLASes go until live is this share (percent) of it.
 const BLAS_EVICT_DOWN_TO: u64 = 90;
 /// A BLAS named by an instance (or asked for by the title) in the last this
@@ -1010,7 +1009,19 @@ const BUDGET_LOOK_FRAMES: u64 = 300;
 
 /// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
 fn blas_budget(local: u64) -> u64 {
-    (local / 100 * BLAS_BUDGET_SHARE).clamp(BLAS_BUDGET_LEAST, BLAS_BUDGET_MOST)
+    let c = crate::lowvram::caps();
+    blas_budget_of(local, c.blas_share, c.blas_least_mb << 20, c.blas_most_mb << 20)
+}
+
+/// [`blas_budget`] from its parts: `share` percent of `local`, between
+/// `least` and `most` (`most` no less than `least`).
+fn blas_budget_of(local: u64, share: u64, least: u64, most: u64) -> u64 {
+    (local / 100 * share).clamp(least, most.max(least))
+}
+
+/// The least BLAS budget (before the card's budget is known).
+fn blas_budget_least() -> u64 {
+    crate::lowvram::caps().blas_least_mb << 20
 }
 
 /// BLAS memory since the start: made, and let go after the last fence that
@@ -2038,8 +2049,10 @@ struct HwRtManager {
     lru: Mutex<BlasLru>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
-    /// The BLAS budget in bytes and the frame it was looked at.
-    blas_budget: Mutex<(u64, u64)>,
+    /// The BLAS budget in bytes, the frame it was looked at, the generation
+    /// of `crate::lowvram::evict` then, and the cut of the last step past the
+    /// card's budget (`u64::MAX`: none).
+    blas_budget: Mutex<[u64; 4]>,
 }
 
 // SAFETY: D3D12 devices, roots, PSOs and synchronized maps are free-threaded.
@@ -2439,7 +2452,7 @@ impl HwRtManager {
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
-            blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
+            blas_budget: Mutex::new([blas_budget_least(), u64::MAX, 0, u64::MAX]),
         })
     }
 
@@ -2588,14 +2601,26 @@ impl HwRtManager {
     /// looked at every [`BUDGET_LOOK_FRAMES`] frames.
     fn blas_budget_now(&self, frame: u64) -> u64 {
         let mut b = self.blas_budget.lock().unwrap_or_else(|e| e.into_inner());
-        if b.1 == u64::MAX || frame.saturating_sub(b.1) >= BUDGET_LOOK_FRAMES {
+        // (`DILIH_VRAM_EVICT`) Each step past the card's budget cuts the
+        // budget to four fifths of the BLASes alive then, until it is under.
+        let generation = crate::lowvram::evict::generation();
+        let stepped = b[2] != generation;
+        if b[1] == u64::MAX || frame.saturating_sub(b[1]) >= BUDGET_LOOK_FRAMES || stepped {
             if let Some([local, ..]) = host().and_then(|h| h.video_memory()) {
-                b.0 = blas_budget(local);
+                b[0] = blas_budget(local);
             }
-            b.1 = frame;
-            LRU[4].store(b.0, Ordering::Relaxed);
+            if crate::lowvram::evict::level() == 0 {
+                b[3] = u64::MAX;
+            } else if stepped {
+                let alive = LEDGER.alive.load(Ordering::Relaxed);
+                b[3] = crate::lowvram::evict::squeezed(b[0], alive, blas_budget_least());
+            }
+            b[0] = b[0].min(b[3]);
+            b[1] = frame;
+            b[2] = generation;
+            LRU[4].store(b[0], Ordering::Relaxed);
         }
-        b.0
+        b[0]
     }
 
     /// Past the BLAS budget, the least recently named BLASes go from the
@@ -2798,6 +2823,9 @@ impl HwRtManager {
         )
         .ok()?;
         crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+        // (`DILIH_AS_RESIDENCY_HIGH`, on with the low-VRAM profile) Past the
+        // budget the driver moves other memory out before a structure.
+        crate::lowvram::raise(&self.device, &buffer);
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5220,7 +5248,7 @@ mod tests {
 
     // --- BLAS budget, least recently used out (#3706) ---
 
-    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, marked};
+    use super::{BlasLru, BlasMemory, Ledger, LiveBlas, OwnedBuild, OwnedGeometry, blas_budget, blas_budget_of, marked};
 
     fn blas(dest: u64, flags: u32) -> OwnedBuild {
         OwnedBuild {
@@ -5249,6 +5277,24 @@ mod tests {
         assert_eq!(blas_budget(0), 256 << 20, "unknown: the least");
         assert_eq!(blas_budget(10_000 << 20), 1000 << 20);
         assert_eq!(blas_budget(22_000 << 20), 1536 << 20, "RTX 4090: capped");
+    }
+
+    #[test]
+    fn the_low_vram_profile_gives_smaller_cards_a_smaller_budget() {
+        use crate::lowvram::{Tier, caps_of};
+        let budget = |tier: Tier, local_mb: u64| {
+            let c = caps_of(tier, false);
+            blas_budget_of(local_mb << 20, c.blas_share, c.blas_least_mb << 20, c.blas_most_mb << 20) >> 20
+        };
+        // 8 GB card (budget 7,620 MB): 448 MB against 761 MB before.
+        assert_eq!(budget(Tier::Tight, 7_620), 448);
+        assert_eq!(budget(Tier::Normal, 7_620), 761);
+        // 10 GB card (9,500 MB): 8 %, 760 MB.
+        assert_eq!(budget(Tier::Low, 9_500), 760);
+        // Unknown: the tier's least.
+        assert_eq!(budget(Tier::Tight, 0), 128);
+        // A least past the most (switches given so): the least.
+        assert_eq!(blas_budget_of(0, 10, 512 << 20, 256 << 20), 512 << 20);
     }
 
     /// Nothing is judged on a frame whose TLASes have not come back: a BLAS
