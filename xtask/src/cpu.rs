@@ -165,6 +165,10 @@ struct Group {
 /// says more).
 fn library(name: &str) -> bool {
     let name = name.trim_start_matches('<');
+    // (A library's function made for a closure of ours, `FnOnce::call_once<dilih_gpu::...>`.)
+    if name.contains("dilih_") {
+        return false;
+    }
     [
         "alloc::",
         "core::",
@@ -177,6 +181,15 @@ fn library(name: &str) -> bool {
     ]
     .iter()
     .any(|p| name.starts_with(p))
+}
+
+/// A function's name, cut where its generic arguments run on.
+fn cut(name: &str) -> String {
+    const LONGEST: usize = 160;
+    match name.char_indices().nth(LONGEST) {
+        Some((at, _)) => format!("{}...", &name[..at]),
+        None => name.into(),
+    }
 }
 
 fn short(module: &str) -> &str {
@@ -279,7 +292,7 @@ fn parts(m: &HashMap<String, f64>, of: f64, n: usize) -> String {
         .iter()
         .filter(|p| p.1 >= of * 0.05)
         .take(n)
-        .map(|(k, v)| format!("{k} {:.0} %", 100.0 * v / of.max(1e-9)))
+        .map(|(k, v)| format!("{} {:.0} %", cut(k), 100.0 * v / of.max(1e-9)))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -371,7 +384,7 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
         if !g.functions.is_empty() {
             let _ = writeln!(o, "\nOur functions by their own time:\n\n```");
             for (f, e) in entries(&g.functions).into_iter().take(top) {
-                let _ = writeln!(o, "{} {f}", ms(e.ms));
+                let _ = writeln!(o, "{} {}", ms(e.ms), cut(f));
                 let (inlined, callers) = (parts(&e.parts, e.ms, 4), parts(&e.callers, e.ms, 3));
                 if !inlined.is_empty() {
                     let _ = writeln!(o, "          inlined in it: {inlined}");
