@@ -8,7 +8,8 @@
 //! go by the commit left alone: under 1.5 GB of it the pass over the textures shaders pick
 //! by index is cut to 16 MiB a frame, under 1 GB it gets no new staging block, under 512 MB
 //! it makes no texture (`crate::residency`; `DILIH_TEXTURE_RAM_CAPS=0` lifts none of those
-//! three), and the commit guard ([`super::guard`]) lets idle copies go under 2 GB. On a PC
+//! three), and the commit guard ([`super::guard`], when on) lets idle copies go under its
+//! floor. On a PC
 //! whose page file had room to grow those fired for most of a run (AO21: 9,982 frames cut,
 //! 777 MB of commit left) while Windows had hardly been asked to grow the file.
 //!

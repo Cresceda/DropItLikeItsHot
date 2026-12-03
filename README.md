@@ -193,7 +193,8 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   (`dilih_gpu::host::vidbook`, "video memory by pool") says the card's own and the PC's shared memory, in use
   against budget, ours by pool meant for the card and for the PC, and how much of ours meant for the card the
   system moved to the PC's memory (at least / at most); a warning, at most once a minute, when it moved 64 MB or more.
-- The commit guard (`DILIH_COMMIT_ROOM_MB`, 2048; `0` off): every allocation of ours on the card or shared with
+- The commit guard (`DILIH_COMMIT_ROOM_MB=<MB>`; off unless given, until a game run has tested it; 2048 is the
+  floor it was written for): every allocation of ours on the card or shared with
   it is commit of the process too, so a card filled to its line has emptied the PC's commit by as much. While
   the PC has less commit left than the floor, host copies of textures that no descriptor slot shows and no list
   holds, not asked for in `DILIH_COMMIT_IDLE_S` (120) seconds and whose title memory is all mapped (the next
@@ -208,10 +209,11 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   have left to their maximum as Windows reports it, and no more than the disk has free less
   `DILIH_PAGEFILE_MARGIN_MB` (8192, never less). A fixed page file or a disk without that room counts for
   nothing: the floors are as before. The memory-by-owner line says the page files' size, maximum and room.
-- Spare ray-tracing build memory (`DILIH_RT_LEASE_IDLE_S`, 8; `0`: kept for the run, as before): a spare piece
-  of the builds' scratch, instance or read-back memory that no build took for that long is let go. At most
-  `DILIH_RT_LEASE_SPARE_MB` of them are kept: 256 as before, 128 / 64 on the low / tight low-VRAM tier.
-- The BLAS budget in card bytes (`DILIH_BLAS_REAL_BYTES`, on; `=0`: the bytes asked for, as before): every
+- Spare ray-tracing build memory (`DILIH_RT_LEASE_IDLE_S=<s>`; off unless given, until a game run has tested it:
+  kept for the run, as before; 8 is the time it was written for): a spare piece of the builds' scratch, instance
+  or read-back memory that no build took for that long is let go. `DILIH_RT_LEASE_SPARE_MB=<MB>` sets the most
+  kept (256 as before unless given); `=tier`: 256 / 128 / 64 by the low-VRAM tier.
+- The BLAS budget in card bytes (`DILIH_BLAS_REAL_BYTES=1`; off, until a game run has tested it): every
   structure is a buffer of its own and the host gives a buffer whole 64 KiB, so the budget's count, the
   eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
 - Memory by owner (`DILIH_MEMORY_OWNERS`, on; `=0` off; `dilih_gpu::lowvram::owners`, info): every 5 s one line
