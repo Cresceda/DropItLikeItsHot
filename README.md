@@ -109,7 +109,7 @@ Nothing changes unless one of these is set:
 | `DILIH_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. |
 | `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
-| `DILIH_NATIVE_1440P=1` | Series X with a native 2560x1440 output instead of 4K. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB. |
 | `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the

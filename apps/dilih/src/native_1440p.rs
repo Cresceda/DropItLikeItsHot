@@ -5,7 +5,9 @@
 //! scene scaled to 1440p), the image's SDR display mode, the scanout
 //! reservation, the temporal scene scale and the Settings viewport load are
 //! patched before it is mapped: the title then makes a 1440p output, and no
-//! 4K pass runs.
+//! 4K pass runs. On the Series S profile the title reserves its output
+//! buffers by a size of its own, which is grown as well (`prepare`'s
+//! `series_s`).
 //!
 //! Every field is checked against the stock bytes first: another build is
 //! refused, not patched.
@@ -27,13 +29,26 @@ pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf";
+/// `mov ecx, 0x4000000`: the output buffers' reservation the title picks on
+/// Series X (two 3840x2160 surfaces).
 const SCANOUT_RESERVATION: u32 = 0x0247_ad4a;
+const STOCK_SCANOUT_RESERVATION: [u8; 5] = [0xb9, 0, 0, 0, 4];
+/// `mov eax, 0x5200000`, the instruction before: the reservation the title's
+/// console check picks on Series S (`cmovne`). There it holds two 3840x2160
+/// legacy interface surfaces and two output-sized buffers, 1920x1080 ones
+/// at stock: 1440p buffers do not fit. Written on Series S only, so a
+/// Series X image is the same as before byte for byte.
+const SERIES_S_RESERVATION: u32 = 0x0247_ad45;
+const STOCK_SERIES_S_RESERVATION: [u8; 5] = [0xb8, 0, 0, 0x20, 5];
+const LEGACY_UI: (u32, u32) = (3840, 2160);
 const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 
 /// Patches `image` for a 2560x1440 output; the scene is drawn at 2560x1440,
-/// or at 1920x1080 with `render_1080p`. Returns the scene's size.
-pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(u32, u32)> {
+/// or at 1920x1080 with `render_1080p`. With `series_s` (the Series S
+/// profile) its own reservation is grown to two legacy interface surfaces
+/// and two 1440p buffers. Returns the scene's size.
+pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: bool) -> Result<(u32, u32)> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
         "1440p output is only known for the retail build {RETAIL_BUILD}"
@@ -44,24 +59,18 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     mode[..4].copy_from_slice(&WIDTH.to_le_bytes());
     mode[4..8].copy_from_slice(&HEIGHT.to_le_bytes());
 
-    // Two 64 KiB-aligned, tiled RGBA8 scanout buffers. The reservation is
-    // rounded to 2 MiB, matching the title's allocation check.
-    let texture = Texture::new(&TextureDesc {
-        dimension: Dimension::Tex2d,
-        width: WIDTH,
-        height: HEIGHT,
-        depth_or_array: 1,
-        mips: 1,
-        format: 28,
-        samples: 1,
-        swizzle: Swizzle::SW_64KB_D_X,
-    })
-    .map_err(|error| anyhow::anyhow!("1440p scanout layout: {error:?}"))?;
-    let pool_size =
-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
-    let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
-    ensure!(*reservation == [0xb9, 0, 0, 0, 4], "unexpected Series X scanout reservation");
-    reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+    // Series X: two 1440p scanout buffers.
+    let series_x_size = reservation(&[(WIDTH, HEIGHT)])?;
+    let series_s_size = if series_s { Some(reservation(&[LEGACY_UI, (WIDTH, HEIGHT)])?) } else { None };
+    // Both checked before either is written.
+    ensure!(*field::<5>(image, SCANOUT_RESERVATION)? == STOCK_SCANOUT_RESERVATION, "unexpected Series X scanout reservation");
+    if series_s {
+        ensure!(*field::<5>(image, SERIES_S_RESERVATION)? == STOCK_SERIES_S_RESERVATION, "unexpected Series S scanout reservation");
+    }
+    set_size(field::<5>(image, SCANOUT_RESERVATION)?, &STOCK_SCANOUT_RESERVATION, series_x_size, "Series X")?;
+    if let Some(size) = series_s_size {
+        set_size(field::<5>(image, SERIES_S_RESERVATION)?, &STOCK_SERIES_S_RESERVATION, size, "Series S")?;
+    }
 
     let scale = field::<4>(image, TEMPORAL_SCALE)?;
     ensure!(*scale == (2.0f32 / 3.0).to_le_bytes(), "unexpected Series X temporal scene scale");
@@ -79,6 +88,40 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
     viewport[4..].copy_from_slice(&displacement.to_le_bytes());
     Ok((render_width, render_height))
+}
+
+/// Bytes of one 64 KiB-aligned, tiled RGBA8 surface of `width` x `height`.
+fn surface_bytes(width: u32, height: u32) -> Result<u64> {
+    let texture = Texture::new(&TextureDesc {
+        dimension: Dimension::Tex2d,
+        width,
+        height,
+        depth_or_array: 1,
+        mips: 1,
+        format: 28,
+        samples: 1,
+        swizzle: Swizzle::SW_64KB_D_X,
+    })
+    .map_err(|error| anyhow::anyhow!("{width}x{height} scanout layout: {error:?}"))?;
+    Ok(texture.size.next_multiple_of(64 * 1024))
+}
+
+/// A reservation of two surfaces of each size in `sizes`, rounded to 2 MiB
+/// as the title's allocation check is.
+fn reservation(sizes: &[(u32, u32)]) -> Result<u32> {
+    let mut bytes = 0u64;
+    for &(width, height) in sizes {
+        bytes += surface_bytes(width, height)? * 2;
+    }
+    Ok(u32::try_from(bytes.next_multiple_of(2 << 20))?)
+}
+
+/// Writes `size` as the immediate of a five-byte `mov reg, imm32` that must
+/// still be `stock`; nothing is written otherwise.
+fn set_size(instruction: &mut [u8; 5], stock: &[u8; 5], size: u32, profile: &str) -> Result<()> {
+    ensure!(*instruction == *stock, "unexpected {profile} scanout reservation");
+    instruction[1..].copy_from_slice(&size.to_le_bytes());
+    Ok(())
 }
 
 /// The title's renderer selection: `mov eax, 6; cmovne eax, ecx` (the
@@ -154,6 +197,60 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 mod tests {
     use super::*;
 
+    /// The surface model gives back both stock reservations: Series X's two
+    /// 3840x2160 surfaces, and Series S's two legacy interface surfaces and
+    /// two 1920x1080 buffers. Series S at 1440p takes 94 MiB.
+    #[test]
+    fn reservations_match_the_stock_sizes() {
+        let stock = |bytes: [u8; 5]| u32::from_le_bytes(bytes[1..].try_into().unwrap());
+        assert_eq!(reservation(&[LEGACY_UI]).unwrap(), stock(STOCK_SCANOUT_RESERVATION));
+        assert_eq!(reservation(&[LEGACY_UI, (1920, 1080)]).unwrap(), stock(STOCK_SERIES_S_RESERVATION));
+        assert_eq!(reservation(&[LEGACY_UI, (WIDTH, HEIGHT)]).unwrap(), 94 << 20);
+        assert_eq!(reservation(&[(WIDTH, HEIGHT)]).unwrap(), 30 << 20);
+    }
+
+    /// The size goes into the stock instruction's immediate, its opcode kept;
+    /// an instruction that is not the stock one is refused and left alone.
+    #[test]
+    fn sets_a_size_only_over_the_stock_instruction() {
+        let mut instruction = STOCK_SERIES_S_RESERVATION;
+        set_size(&mut instruction, &STOCK_SERIES_S_RESERVATION, 94 << 20, "Series S").unwrap();
+        assert_eq!(instruction, [0xb8, 0, 0, 0xe0, 5]);
+        // Patched once: no longer stock.
+        assert!(set_size(&mut instruction, &STOCK_SERIES_S_RESERVATION, 94 << 20, "Series S").is_err());
+        assert_eq!(instruction, [0xb8, 0, 0, 0xe0, 5]);
+        // The other profile's instruction is not this one's.
+        let mut other = STOCK_SCANOUT_RESERVATION;
+        assert!(set_size(&mut other, &STOCK_SERIES_S_RESERVATION, 94 << 20, "Series S").is_err());
+        assert_eq!(other, STOCK_SCANOUT_RESERVATION);
+        let mut x = STOCK_SCANOUT_RESERVATION;
+        set_size(&mut x, &STOCK_SCANOUT_RESERVATION, 30 << 20, "Series X").unwrap();
+        assert_eq!(x, [0xb9, 0, 0, 0xe0, 1]);
+    }
+
+    /// With the retail executable (as below): Series X leaves the Series S
+    /// reservation stock; Series S grows it to 94 MiB, and writes the
+    /// Series X one as Series X does.
+    #[test]
+    fn grows_the_series_s_reservation_for_1440p() {
+        let Some(path) = std::env::var_os("DILIH_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut series_x = dilih_loader::prepare(&bytes).unwrap();
+        prepare(&mut series_x, false, false).unwrap();
+        assert_eq!(*field::<5>(&mut series_x, SERIES_S_RESERVATION).unwrap(), STOCK_SERIES_S_RESERVATION);
+        let mut series_s = dilih_loader::prepare(&bytes).unwrap();
+        prepare(&mut series_s, false, true).unwrap();
+        let s = *field::<5>(&mut series_s, SERIES_S_RESERVATION).unwrap();
+        assert_eq!(s, [0xb8, 0, 0, 0xe0, 5]);
+        assert_eq!(field::<5>(&mut series_s, SCANOUT_RESERVATION).unwrap(), field::<5>(&mut series_x, SCANOUT_RESERVATION).unwrap());
+        // Only the Series S reservation tells the two images apart.
+        let at = series_s.info.rva_to_file_offset(SERIES_S_RESERVATION).unwrap() as usize;
+        assert_eq!(series_s.bytes[..at], series_x.bytes[..at]);
+        assert_eq!(series_s.bytes[at + 5..], series_x.bytes[at + 5..]);
+    }
+
     /// With the retail executable named by `DILIH_DISPLAY_PROFILE_TEST_IMAGE`
     /// (not part of the repository): the four fields hold what a 1440p
     /// output needs, for both scene sizes; without it, nothing is checked.
@@ -165,7 +262,7 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         for (render_1080p, scene) in [(false, (2560, 1440)), (true, (1920, 1080))] {
             let mut image = dilih_loader::prepare(&bytes).unwrap();
-            assert_eq!(prepare(&mut image, render_1080p).unwrap(), scene);
+            assert_eq!(prepare(&mut image, render_1080p, false).unwrap(), scene);
             let mode = *field::<16>(&mut image, SDR_MODE).unwrap();
             assert_eq!(mode[..4], WIDTH.to_le_bytes());
             assert_eq!(mode[4..8], HEIGHT.to_le_bytes());
@@ -175,7 +272,7 @@ mod tests {
             let disp = i32::from_le_bytes(load[4..].try_into().unwrap());
             assert_eq!(UI_VIEWPORT_LOAD.wrapping_add(8).wrapping_add_signed(disp), SDR_MODE);
             // Patched once, the image is no longer the stock one: refused.
-            assert!(prepare(&mut image, render_1080p).is_err());
+            assert!(prepare(&mut image, render_1080p, false).is_err());
         }
     }
 
@@ -193,7 +290,7 @@ mod tests {
             for mode in [Mode::Dlaa, Mode::Quality, Mode::Balanced, Mode::Performance, Mode::UltraPerformance] {
                 let mut image = dilih_loader::prepare(&bytes).unwrap();
                 if native {
-                    prepare(&mut image, false).unwrap();
+                    prepare(&mut image, false, false).unwrap();
                 }
                 prepare_upscaler(&mut image, mode).unwrap();
                 assert_eq!(*field::<8>(&mut image, RENDERER_SELECTION).unwrap(), [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90]);
