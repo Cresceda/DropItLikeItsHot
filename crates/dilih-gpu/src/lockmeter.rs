@@ -226,6 +226,8 @@ fn now() -> u64 {
 pub fn locked(object: u64, sub: u32, mode: u8, caller: u64, ok: bool, ptr: u64, pitch: u64, bytes: u64) {
     let _ = sub;
     crate::knownwrites::locked(object, mode, ok, ptr, bytes);
+    // (Plan step 3, `DILIH_COHERENT_SET`) The CPU on a range whose shader writes were left on the card.
+    crate::coherent::locked(ptr, bytes, ok);
     if !on() {
         return;
     }

@@ -30,7 +30,11 @@ extern "system" fn create_device(
     {
         dilih_gpu::shell::use_title_dir(dir);
     }
-    // (Hang watch, DILIH_HANG_WATCH_S) every thread's stack after its report.
+    // (Hang watch, DILIH_HANG_WATCH_S) Where its report goes with DILIH_HANG_CRASH_LOG=1 (the
+    // crash log), in every build; every thread's stack follows the report in diagnostics
+    // builds (the loader's dumper is theirs).
+    #[cfg(windows)]
+    dilih_gpu::hangwatch::set_report(dilih_loader::log_crash);
     #[cfg(all(windows, feature = "diagnostics"))]
     dilih_gpu::hangwatch::set_stacks(dilih_loader::dump_stacks);
     device::create(adapter, parameters, iid, out)

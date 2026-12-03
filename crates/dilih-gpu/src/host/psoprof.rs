@@ -9,7 +9,11 @@
 //! and read at its reset, when every submission of it has run: nothing
 //! waits for them. Every 5 s, the 15 pipelines that took the card longest,
 //! per frame, by program names and shader hashes; the longest single run;
-//! the families (names without group and hash) that add up most.
+//! the families (names without group and hash) that add up most; and what
+//! all the runs are made of (draws, mesh draws, dispatches, the title's
+//! copies, clears and waits, the layer's own work), each kind by how long
+//! its runs are: a frame is a few long passes and thousands of short runs,
+//! which no list of the longest shows.
 //!
 //! What it costs, on: one timestamp per run (a few hundred to a few thousand
 //! a frame, against one per command with `DILIH_PASS_TIMES`; on cards that
@@ -170,6 +174,24 @@ pub(crate) fn mark(
     r.runs.push(run);
 }
 
+/// Work of the layer's own was recorded as the run `key` (a [`Class::Title`] run named for
+/// it, such as the copies into aliased views): the run that was going on before it goes
+/// on from here, as a run of its own, so that what follows is the pipeline's again and
+/// the layer's work is told apart from it. Nothing unless the last run is that one.
+pub(crate) fn back(slot: &Slot, list: &ID3D12GraphicsCommandList, key: usize) {
+    let before = {
+        let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(r)) = slot.as_ref() else { return };
+        match r.runs.as_slice() {
+            [.., before, last] if last.key == key && last.class == Class::Title && before.class != Class::Overflow => {
+                (before.key, before.class, before.name.clone())
+            }
+            _ => return,
+        }
+    };
+    mark(slot, list, before.0, before.1, || before.2);
+}
+
 /// The list is about to close: the close's stamp, and all resolved.
 pub(crate) fn close(slot: &Slot, list: &ID3D12GraphicsCommandList) {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,9 +226,23 @@ struct Took {
     longest: u64,
 }
 
+/// The lengths runs are told apart by, in microseconds: under the first, under the
+/// second, under the third, and longer.
+const LENGTHS_US: [f64; 3] = [5.0, 20.0, 100.0];
+const LENGTH_WORDS: [&str; 4] = ["under 5 us", "5-20 us", "20-100 us", "100 us and more"];
+
+/// Which of [`LENGTH_WORDS`] a run of `ticks` is.
+fn length(ticks: u64, ticks_per_ms: f64) -> usize {
+    let us = ticks as f64 * 1000.0 / ticks_per_ms.max(1e-9);
+    LENGTHS_US.iter().position(|&l| us < l).unwrap_or(LENGTHS_US.len())
+}
+
 #[derive(Default)]
 struct Sums {
     by: HashMap<(Class, Arc<str>), Took>,
+    /// By what the runs are made of, and how long each run was ([`length`]): a frame is
+    /// a few long passes and thousands of short runs, which no list of the longest shows.
+    kinds: HashMap<Class, [Took; 4]>,
     /// Lists read, and the ticks from their first stamp to their close.
     lists: u64,
     spans: u64,
@@ -268,11 +304,16 @@ pub(crate) fn reset(slot: &Slot) {
         sums.longest_list = sums.longest_list.max(span);
     }
     let mut list_longest: (u64, Option<(Class, Arc<str>)>) = (0, None);
+    let per_ms = ticks_per_ms();
     for (run, ticks) in runs.into_iter().take(n).zip(durations(&starts, close)) {
         let Some(t) = ticks else {
             sums.empty += 1;
             continue;
         };
+        let kind = &mut sums.kinds.entry(run.class).or_default()[length(t, per_ms)];
+        kind.runs += 1;
+        kind.ticks += t;
+        kind.longest = kind.longest.max(t);
         if t >= list_longest.0 {
             list_longest = (t, Some((run.class, run.name.clone())));
         }
@@ -372,6 +413,39 @@ pub(crate) fn line(frames: f64) {
         sums.missed as f64 / frames,
         sums.empty as f64 / frames,
     );
+    // What the runs are made of, the kinds that took longest first; and the title's
+    // copies, clears and waits and the layer's own work by name (a few names).
+    let mut kinds: Vec<(Class, [Took; 4])> = sums.kinds.iter().map(|(class, k)| (*class, *k)).collect();
+    kinds.sort_by_key(|(class, k)| (std::cmp::Reverse(k.iter().map(|t| t.ticks).sum::<u64>()), class.word()));
+    for (class, k) in kinds {
+        let (ticks, n) = k.iter().fold((0u64, 0u64), |all, t| (all.0 + t.ticks, all.1 + t.runs));
+        let lengths: Vec<String> = k
+            .iter()
+            .zip(LENGTH_WORDS)
+            .filter(|(t, _)| t.runs > 0)
+            .map(|(t, word)| format!("{word}: {:.2} ms in {:.1}", ms(t.ticks), t.runs as f64 / frames))
+            .collect();
+        tracing::info!(
+            "  runs by kind: {} {:.2} ms a frame ({:.1} %) in {:.1} runs, {:.1} us each; by length of run: {}",
+            class.word(),
+            ms(ticks),
+            share(ticks),
+            n as f64 / frames,
+            once(ticks) * 1000.0 / n.max(1) as f64,
+            lengths.join(", ")
+        );
+    }
+    let mut named: Vec<(&Arc<str>, &Took)> =
+        sums.by.iter().filter(|((class, _), _)| *class == Class::Title).map(|((_, name), t)| (name, t)).collect();
+    named.sort_by(|a, b| b.1.ticks.cmp(&a.1.ticks).then_with(|| a.0.cmp(b.0)));
+    if !named.is_empty() {
+        let each: Vec<String> = named
+            .iter()
+            .take(16)
+            .map(|(name, t)| format!("{} {:.2} ms in {:.1}", clip(name), ms(t.ticks), t.runs as f64 / frames))
+            .collect();
+        tracing::info!("  runs of the title's copies, clears and waits and of the layer's own work, by name: {}", each.join("; "));
+    }
     let mut by: Vec<(&(Class, Arc<str>), &Took)> = sums.by.iter().collect();
     by.sort_by(|a, b| b.1.ticks.cmp(&a.1.ticks).then_with(|| a.0.1.cmp(&b.0.1)));
     for (rank, ((class, name), t)) in by.iter().take(TOP).enumerate() {
@@ -422,7 +496,21 @@ fn clip(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{durations, family};
+    use super::{durations, family, length};
+
+    #[test]
+    fn runs_are_told_apart_by_their_length() {
+        // 10,000 ticks a millisecond: 10 ticks a microsecond.
+        let per_ms = 10_000.0;
+        assert_eq!(length(0, per_ms), 0);
+        assert_eq!(length(49, per_ms), 0, "4.9 us");
+        assert_eq!(length(50, per_ms), 1, "5 us");
+        assert_eq!(length(199, per_ms), 1);
+        assert_eq!(length(200, per_ms), 2, "20 us");
+        assert_eq!(length(999, per_ms), 2);
+        assert_eq!(length(1_000, per_ms), 3, "100 us");
+        assert_eq!(length(u64::MAX, per_ms), 3);
+    }
 
     #[test]
     fn a_run_lasts_to_the_next_stamp_and_the_last_to_the_close() {

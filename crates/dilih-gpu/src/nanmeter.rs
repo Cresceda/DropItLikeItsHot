@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dilih_shader::emit::{NAN_ORIGINS, NAN_ORIGIN_DWORDS, NAN_SLOTS};
+use dilih_shader::emit::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, NAN_ORIGINS, NAN_ORIGIN_DWORDS, NAN_SLOTS};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 /// `DILIH_NAN_METER=1` (the translator reads the same switch).
@@ -33,7 +33,9 @@ fn counts() -> Option<&'static Counts> {
     static MADE: OnceLock<Option<Counts>> = OnceLock::new();
     MADE.get_or_init(|| {
         let host = crate::host::host()?;
-        let bytes = (u64::from(NAN_SLOTS) * 4 + u64::from(NAN_ORIGINS * NAN_ORIGIN_DWORDS)) * 4;
+        // (`DILIH_NAN_METER_HUGE`) the huge counts after the origins.
+        let bytes = (u64::from(NAN_HUGE_FIRST) + u64::from(NAN_SLOTS * NAN_HUGE_DWORDS)) * 4;
+        const { assert!(NAN_HUGE_FIRST == NAN_SLOTS * 4 + NAN_ORIGINS * NAN_ORIGIN_DWORDS) };
         let (buffer, data) = host.shared_buffer(bytes)?;
         // SAFETY: a fresh mapping of that many bytes.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
@@ -109,6 +111,7 @@ pub(crate) fn line(frames: f64) {
         ));
     }
     origins(c, frames);
+    huge(c, &names, frames);
     if rows.is_empty() {
         return;
     }
@@ -123,6 +126,57 @@ pub(crate) fn line(frames: f64) {
         rows.len(),
         rows.iter().take(12).map(|r| r.1.as_str()).collect::<Vec<_>>().join("; ")
     );
+}
+
+/// (`DILIH_NAN_METER_HUGE`) The programs that exported or stored finite floats past the
+/// threshold since the last line, the most first.
+fn huge(c: &Counts, names: &[Arc<str>], frames: f64) {
+    let Some(threshold) = dilih_shader::emit::huge_threshold() else { return };
+    let mut rows: Vec<(u64, u32, u32, &str)> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        // SAFETY: inside the mapping (after the origins); read and cleared as `line` does.
+        let v: [u32; 2] = unsafe {
+            let at = (c.data as *mut u32).add(NAN_HUGE_FIRST as usize + i * NAN_HUGE_DWORDS as usize);
+            let v = [at.read_volatile(), at.add(1).read_volatile()];
+            if v != [0; 2] {
+                std::ptr::write_bytes(at, 0, 2);
+            }
+            v
+        };
+        if v != [0; 2] {
+            rows.push((u64::from(v[0]) + u64::from(v[1]), v[0], v[1], name));
+        }
+    }
+    if let Some(text) = huge_text(&mut rows, threshold, frames) {
+        tracing::info!("{text}");
+    }
+}
+
+/// The huge meter's line from its rows (total, stores, exports, program), the most first;
+/// `None` when no program counted. Pure, for testing.
+fn huge_text(rows: &mut [(u64, u32, u32, &str)], threshold: f32, frames: f64) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let f = frames.max(1.0);
+    let list: Vec<String> = rows
+        .iter()
+        .take(12)
+        .map(|&(_, stores, exports, name)| {
+            format!(
+                "{} (stores {:.0}, colour exports {:.0})",
+                name.chars().take(140).collect::<String>(),
+                f64::from(stores) / f,
+                f64::from(exports) / f
+            )
+        })
+        .collect();
+    Some(format!(
+        "finite floats past {threshold} written per frame (DILIH_NAN_METER_HUGE; DILIH_HDR_MAX_OF=<name>:<max> holds a program's): by {} programs, the most first: {}",
+        rows.len(),
+        list.join("; ")
+    ))
 }
 
 /// (`DILIH_NAN_ORIGIN`) Per named program: the instruction dwords whose float
@@ -152,5 +206,18 @@ fn origins(c: &Counts, frames: f64) {
             "NaN origins of program {k} of DILIH_NAN_ORIGIN per frame (instruction byte offset: NaN results; the first is where they start): {}",
             text.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_huge_line_names_the_programs_the_most_first() {
+        assert_eq!(super::huge_text(&mut [], 1e4, 1.0), None);
+        let mut rows = [(4, 4, 0, "CS_A"), (30, 10, 20, "CS_B")];
+        let text = super::huge_text(&mut rows, 10000.0, 2.0).unwrap();
+        assert!(text.contains("past 10000"), "{text}");
+        let (b, a) = (text.find("CS_B (stores 5, colour exports 10)").unwrap(), text.find("CS_A (stores 2").unwrap());
+        assert!(b < a, "{text}");
     }
 }

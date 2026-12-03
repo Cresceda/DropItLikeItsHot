@@ -162,7 +162,37 @@ fn set() -> Set {
 /// set, and the title's rays find nothing; or, with native RT, the dark lift
 /// or the band.
 pub(crate) fn on() -> bool {
-    ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()) || lifting() || banding().is_some()
+    ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found())
+        || lifting()
+        || banding().is_some()
+        || rt_specular().is_some()
+}
+
+/// `DILIH_AMBIENT_RT_SPECULAR=1` (off by default, for one run's A/B): with native RT, the
+/// stand-in for reflections (`DILIH_AMBIENT_SPECULAR=<share>[,<sky>]`, which must be set too)
+/// follows the title's miss program as it does without rays: the rays that found nothing take
+/// the estimate along the reflected direction, `sky` of the title's sky kept. Made to test a
+/// guess, not proven: that the wet sheen on rough wood (run AO17, the railing) is the miss
+/// program's sky. AO16, without rays and with this stand-in, shows matte wood, but from
+/// another place and in the sun. Water's rays stay the title's. Unset: the title's sky with
+/// native RT, as before.
+fn rt_specular() -> Option<Specular> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = rt_specular_switch(std::env::var("DILIH_AMBIENT_RT_SPECULAR").ok().as_deref());
+        if on && specular().is_none() {
+            tracing::warn!("DILIH_AMBIENT_RT_SPECULAR=1 needs DILIH_AMBIENT_SPECULAR=<share>[,<sky>]: the title's sky kept");
+        } else if on {
+            tracing::info!("ambient stand-in: with native RT reflections that found nothing take the estimate (DILIH_AMBIENT_RT_SPECULAR)");
+        }
+        on
+    });
+    if on && crate::hwrt::active() { specular() } else { None }
+}
+
+/// [`rt_specular`]'s switch from its text: on only for `1`. Pure, for testing.
+fn rt_specular_switch(text: Option<&str>) -> bool {
+    text.is_some_and(|v| v.trim() == "1")
 }
 
 /// `DILIH_RT_DARK_LIFT=<share>` (with native RT; off when unset or `0`): the title's traced
@@ -885,17 +915,28 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
     let band = banding();
+    // (`DILIH_AMBIENT_RT_SPECULAR`) with native RT, the reflections' stand-in too.
+    let rt_spec = rt_specular();
     let (level, constant) = if let Some((_, share)) = band {
         // The band: the keep and the resolve's raise only; reflections and the air stay the title's.
-        match role {
-            Role::Radiance => (0.0, 0.0),
-            Role::Resolve => (share, 0.0f32),
+        match (role, rt_spec) {
+            (Role::Radiance, _) => (0.0, 0.0),
+            (Role::Resolve, _) => (share, 0.0f32),
+            (Role::Miss, Some(sp)) => (sp.share, sp.sky),
             _ => return false,
         }
     } else if lifting() {
+        match (role, rt_spec) {
+            (Role::Radiance, _) => (0.0, 0.0),
+            (Role::Resolve, _) => (lift(), 0.0f32),
+            (Role::Miss, Some(sp)) => (sp.share, sp.sky),
+            _ => return false,
+        }
+    } else if let Some(sp) = rt_spec {
+        // Native RT without the band or the lift: the keep and the reflections' stand-in only.
         match role {
             Role::Radiance => (0.0, 0.0),
-            Role::Resolve => (lift(), 0.0f32),
+            Role::Miss => (sp.share, sp.sky),
             _ => return false,
         }
     } else {
@@ -989,6 +1030,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rt_reflection_stand_in_is_on_only_for_1() {
+        assert!(rt_specular_switch(Some("1")));
+        assert!(rt_specular_switch(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("yes")] {
+            assert!(!rt_specular_switch(off), "{off:?}");
+        }
+    }
 
     #[test]
     fn settings() {

@@ -1528,24 +1528,28 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
-/// one go on showing it until that is done).
+/// one go on showing it until that is done). Not one the host wrote by a
+/// copy (`crate::hostwhole`, `DILIH_HOST_WRITTEN_WHOLE`): title memory holds
+/// none of it. Whether a copy is to be made or made again from `first` on.
 #[cfg(windows)]
-pub(crate) fn want_level(this: This, first: u32) {
+pub(crate) fn want_level(this: This, first: u32) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() || !held_only() {
-        return;
+        return false;
     }
     let r = resource(this);
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
-        return;
+        return false;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
-        r.host.wanted.fetch_min(first, Relaxed);
-        return;
+        return r.host.wanted.fetch_min(first, Relaxed) > first;
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc)) {
-        return;
+        return false;
+    }
+    if crate::hostwhole::keep(this, host.base, first) {
+        return false;
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
@@ -1555,6 +1559,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+    true
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1705,6 +1710,14 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether `this` is a texture the title placed in memory and views without
+/// a resource object of its own ([`PLACED_TEXTURES`]): its slots are found by
+/// its address.
+#[cfg(windows)]
+pub(crate) fn placed(this: This) -> bool {
+    !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the idle sweep's part starts again from the first texture when
@@ -3697,6 +3710,8 @@ impl Drop for HostTexture {
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         crate::pagekinds::copy_gone(self.serial);
+        // (`DILIH_FILLED_LEVELS`) What was noted of its levels goes with it.
+        crate::filled::copy_gone(self.serial);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);

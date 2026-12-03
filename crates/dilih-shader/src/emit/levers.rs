@@ -5,6 +5,7 @@
 //! - `DILIH_SHADER_LOOP_LIMIT_OF`: loop limits of their own ([`program_loop_limits`]).
 //! - `DILIH_UNFOLD`: console wave64 programs that take the paired form before the exact
 //!   fold on a host of 32-lane waves ([`unfolded_here`]).
+//! - `DILIH_EXACT_NOT_APPROX`: an exact form before an approximate one ([`exact_not_approx`]).
 
 /// The switch of [`program_loop_limits`]. Not in [`super::switch_fingerprint`]: the shader
 /// cache keys the programs it names apart instead (`dilih-gpu`'s `host_shader`), so the
@@ -65,7 +66,7 @@ fn limit_in(limits: &[(String, u32)], hash: &str) -> Option<u32> {
 /// Whether the caller of [`super::translate`] must name each program by its hash
 /// ([`super::with_program`]): a switch picks programs so.
 pub fn programs_named_by_hash() -> bool {
-    super::exact64_by_hash() || !program_loop_limits().is_empty()
+    super::exact64_by_hash() || !program_loop_limits().is_empty() || super::hdr_max::named_by_hash()
 }
 
 /// The loop limit of the program being translated on this thread: `DILIH_SHADER_LOOP_LIMIT`
@@ -161,7 +162,10 @@ thread_local! {
 pub fn with_container<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let on = super::PROGRAM.with_borrow(|hash| named_in(unfold_list(), container, hash));
     let was = UNFOLD.replace(on);
+    // (`DILIH_HDR_MAX_OF`) the program's bound for its colours, if named.
+    let bound_was = super::PROGRAM.with_borrow(|hash| super::hdr_max::enter(program_name(container), hash));
     let r = f();
+    super::hdr_max::leave(bound_was);
     UNFOLD.set(was);
     r
 }
@@ -172,9 +176,55 @@ pub(super) fn unfolded_here() -> bool {
     UNFOLD.get()
 }
 
+/// `DILIH_EXACT_NOT_APPROX` (on; `=0`, or `DILIH_EXACT64=0`, as before): a console wave64
+/// compute program that on a host of 32-lane waves would take an approximate form (each
+/// half-wave counting, ORing or electing over its own 32 lanes) takes an exact one first,
+/// the paired form where [`unfolded_here`] names it, else the exact fold, whatever
+/// `DILIH_EXACT64` names. Until `DILIH_EXACT64` named only two programs by default, it
+/// folded every eligible one, and these were among them; since, 19 of the programs a run in
+/// the house binds ran approximate: the irradiance cache's shading, its secondary shading and
+/// its SH integration, the diffusion gather, the tiled shadow cascades and the hair shadow
+/// masks among them (blotchy light on walls and ceilings, a lit patch on the beard). A
+/// program with an exact form that costs group barriers keeps it, as `DILIH_EXACT64` wants.
+/// Part of the translation: the shader cache keys on it by name.
+pub(super) fn exact_not_approx() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NOT_APPROX.get() {
+        return on;
+    }
+    if cfg!(test) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        not_approx_on(std::env::var("DILIH_EXACT_NOT_APPROX").ok().as_deref(), std::env::var("DILIH_EXACT64").ok().as_deref())
+    })
+}
+
+/// [`exact_not_approx`] from the two switches' values. Pure, for testing.
+fn not_approx_on(own: Option<&str>, exact64: Option<&str>) -> bool {
+    own.is_none_or(|v| v.trim() != "0") && exact64.is_none_or(|v| v.trim() != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`exact_not_approx`], for its thread only (off unless a test asks,
+    /// so the forms other tests check stay those they were written for).
+    pub(super) static TEST_NOT_APPROX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_before_approximate_unless_either_switch_is_0() {
+        assert!(not_approx_on(None, None));
+        assert!(not_approx_on(Some("1"), Some("71883e40620a567a")));
+        assert!(not_approx_on(None, Some("1")));
+        assert!(!not_approx_on(Some(" 0 "), None));
+        assert!(!not_approx_on(None, Some("0")));
+    }
 
     #[test]
     fn loop_limits_of_programs_are_found_by_their_hash() {
