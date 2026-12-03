@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// The terrain virtual texture's page write (`crate::vtbake::is_page_write`).
     #[cfg(windows)]
     pub(crate) page_write: bool,
+    /// Its part in the title's culling on the card (`crate::cullwatch`), by its program's name.
+    #[cfg(windows)]
+    pub(crate) cull: crate::cullwatch::Role,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -125,6 +128,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 sky_miss: stage == "compute" && crate::ambient::is_miss(bytes),
                 #[cfg(windows)]
                 page_write: crate::vtbake::is_page_write(stage, bytes),
+                #[cfg(windows)]
+                cull: if matches!(stage, "compute" | "pixel") {
+                    make::program_name(bytes).map_or(crate::cullwatch::Role::None, |n| crate::cullwatch::role_of(&n))
+                } else {
+                    crate::cullwatch::Role::None
+                },
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -375,6 +384,12 @@ pub(crate) fn counted_name(this: This) -> Option<Arc<str>> {
     (!this.is_null()).then(|| pipeline(this).tracer.clone()).flatten()
 }
 
+/// The part of the title's pipeline `this` in its culling on the card (`crate::cullwatch`).
+#[cfg(windows)]
+pub(crate) fn cull_role(this: This) -> crate::cullwatch::Role {
+    if this.is_null() { crate::cullwatch::Role::None } else { pipeline(this).cull }
+}
+
 /// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
 #[cfg(windows)]
 pub(crate) fn note_trace(this: This) {
@@ -544,6 +559,9 @@ struct Pipeline {
     /// dispatches are counted under ([`tracer`]).
     #[cfg(windows)]
     tracer: Option<Arc<str>>,
+    /// Its part in the title's culling on the card: its first program's that has one.
+    #[cfg(windows)]
+    cull: crate::cullwatch::Role,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -767,6 +785,8 @@ fn hand_out(
     }
     #[cfg(windows)]
     let tracer = tracer(&shaders);
+    #[cfg(windows)]
+    let cull = shaders.iter().map(|s| s.cull).find(|r| *r != crate::cullwatch::Role::None).unwrap_or(crate::cullwatch::Role::None);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -776,6 +796,8 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         tracer,
+        #[cfg(windows)]
+        cull,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

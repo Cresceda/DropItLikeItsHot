@@ -11640,6 +11640,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         passtimes::line(frames);
         psoprof::line(frames);
+        crate::cullwatch::line(frames);
         crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);
         #[cfg(feature = "diagnostics")]

@@ -68,6 +68,8 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// The title's culling on the card and its level-of-detail inputs (DILIH_CULL_LINE, DILIH_CULL_FIRST).
+mod cullwatch;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
