@@ -2705,3 +2705,7 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
 }
+
+/// The exact ALU results (`lower/exact_alu.rs`), with this module's builders.
+#[path = "exact_alu_tests.rs"]
+mod exact_alu_tests;
