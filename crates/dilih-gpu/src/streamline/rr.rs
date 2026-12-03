@@ -25,16 +25,19 @@
 //! ## The title's G-buffer (task #81: read, not measured in a frame)
 //!
 //! From `known-pipelines.bin` (the pipelines the title creates): its opaque
-//! deferred pipelines (5,427) declare `[29, 28, 28, 28, 34, 28]` with depth,
-//! no blending: RGBA8 sRGB, RGBA8 x3, RG16F, RGBA8; write masks 15, 15, 15,
-//! 15, 3 (red and green) and 15 or 0. Its decal pipelines blend (source
-//! alpha) into six RGBA8 targets with masks 7, 1, 7, 0..3, 15, 8. Earlier
-//! notes had five RGBA8 then RG16F: no pipeline declares that order.
+//! deferred pipelines (5,427) declare `[29, 28, 28, 28, 34, 28]` with depth
+//! (180 of them blend): RGBA8 sRGB, RGBA8 x3, RG16F, RGBA8; the rest mostly
+//! with write masks 15, 15, 15, 15, 3 (red and green) and 15 or 0. 1,498
+//! more (decals, by the look of them) all blend into six RGBA8 targets,
+//! mostly with masks 7, 1, 7, 0..3, 15, 8. Earlier notes had five RGBA8 then
+//! RG16F: none of the 90,906 graphics pipelines in the file declares that.
 //!
-//! From the translations of the G-buffer pixel shaders in the shader cache
-//! (`dxc -dumpbin`, twelve sampled from the 2,158 six-target ones of the
-//! current translator, and two traced by hand), every one alike in targets
-//! 0 to 3:
+//! From the translations of six-target pixel shaders in the shader cache
+//! (`dxc -dumpbin`; twelve taken at random from a scan of part of the cache,
+//! by file time, so not a census): all twelve end in the same operations for
+//! targets 0 to 2. The encodings below were followed by hand in one of them,
+//! and the normal's bytes in a second. Which title program each is, the
+//! cache does not say.
 //!
 //! - 0 (sRGB): `base * (1 - metalness)`, the diffuse albedo, linear.
 //! - 1: red `1 - roughness` (smoothness; the decals blend this channel
@@ -54,11 +57,20 @@
 //! - 5: four further terms (opaque); the decals write their normal as
 //!   `n * 0.5 + 0.5` into their target 4 and only alpha into 5.
 //!
-//! Confidence: high for targets 0 to 2 and the RG16F slot (every sample and
-//! the pipelines agree), medium for the axis order of the normal (the
-//! decoded axes are the encoder's `(u, v, z)`, the title's world axes in
-//! some order; ray reconstruction is given identity view matrices, so it
-//! takes them as they are).
+//! The readers: of 444 compute translations that decode a 12-bit octahedral
+//! normal (a partial scan), 54 take it from the green, blue and alpha of one
+//! load, low byte in green, as target 1 is written; the others read repacked
+//! copies. That confirms the normal. No reader was found or followed that
+//! confirms smoothness in red or the code of target 2: those two rest on the
+//! writers.
+//!
+//! Open: the normals are in the title's world space while ray reconstruction
+//! is given identity view matrices, which is wrong as soon as the camera
+//! turns. The title does have the matrices: one reader binds a 64 KB constant
+//! buffer, subtracts register 13 from a position (32-unit cells beside it)
+//! and multiplies by registers 22 to 25 (row vectors) before dividing by w.
+//! Whether that is this frame's camera or the last one's, and where the
+//! buffer is bound at run time, is not known yet.
 //!
 //! What ray reconstruction is given as its noisy colour is what the title
 //! hands its own upscaler: the lit scene after the title's own denoisers
@@ -396,6 +408,25 @@ pub fn usable(seen: u64, now: u64, size: [u32; 2], render: [u32; 2]) -> Result<(
     Ok(())
 }
 
+/// Whether a texture can be a guide of a `render`-sized scene: a plain 2D
+/// colour target of 8 bits a channel, not smaller than the scene. (A slot is
+/// a title resource noted up to [`FRESH_FRAMES`] ago; the title may have let
+/// it go and made another at its address since.) `dimension`: D3D12's, 3 for
+/// 2D; `format`: typeless, UNORM or sRGB RGBA8.
+pub fn guide_fits(dimension: i32, samples: u32, format: u32, size: [u32; 2], render: [u32; 2]) -> Result<(), &'static str> {
+    const RGBA8_TYPELESS: u32 = 27;
+    if dimension != 3 || samples != 1 {
+        return Err("a guide's target is no plain 2D texture any more");
+    }
+    if !matches!(format, RGBA8_TYPELESS | RGBA8_UNORM | RGBA8_UNORM_SRGB) {
+        return Err("a guide's target is no RGBA8 texture any more");
+    }
+    if size[0] < render[0] || size[1] < render[1] {
+        return Err("a guide's target is smaller than the scene");
+    }
+    Ok(())
+}
+
 /// Ray reconstruction loaded and its functions found ([`set_ready`]).
 static READY: AtomicBool = AtomicBool::new(false);
 /// G-buffer binds are watched (ray reconstruction was asked for and is to
@@ -629,6 +660,20 @@ mod tests {
         assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 45]));
         assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 45]));
         assert!(slot_holds_rgba8(5) && !slot_holds_rgba8(MOTION_SLOT) && !slot_holds_rgba8(6));
+    }
+
+    #[test]
+    fn a_guide_is_still_the_target_it_was() {
+        let r = [1706, 960];
+        for format in [27, 28, 29] {
+            assert!(guide_fits(3, 1, format, r, r).is_ok());
+        }
+        // A buffer, a volume, multisampled, another format, too small.
+        assert!(guide_fits(1, 1, 0, [4096, 1], r).is_err());
+        assert!(guide_fits(4, 1, 28, r, r).is_err());
+        assert!(guide_fits(3, 4, 28, r, r).is_err());
+        assert!(guide_fits(3, 1, 34, r, r).is_err());
+        assert!(guide_fits(3, 1, 28, [853, 480], r).is_err());
     }
 
     #[test]
