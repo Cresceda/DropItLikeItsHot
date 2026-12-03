@@ -429,6 +429,17 @@ game run. Each names what turns it off.
   have left as it was. With any of them set, a line at the frame lines, `tables taken as known per frame`, says the
   hits, the sampled nanoseconds of both ways and the milliseconds saved by them (all recording threads, not frame
   time); its three "must be 0" counts have to be 0 before `=1`.
+- `DILIH_RANGE_MEMO=1` (off, to be tried; `=verify` first; after Tidewalk's `TIDEWALK_RANGE_MEMO`): each host copy
+  over 4 KiB remembers up to 64 ranges it took whole, a slot each picked by a hash of the range's ends, beside the two
+  it remembered before (the last and the longest). A page a range holds only in part is never noted as taken, so a
+  range asked for again after other ranges of the copy had taken those two places was read again from title memory at
+  every refresh, written or not: the clean looks that found nothing were most of the submit thread's copies (11-12 ms
+  and 32-33 MB a frame in AO97). A remembered range rests on the same proof as the two places: a page written since
+  is taken as before. `=verify` uses none of the memo's answers; a refresh it would have spared pages of compares those
+  pages with title memory first (every 4th, 256 KiB at most), and bytes that differ with no later title write are a
+  disagreement, which must be 0 before `=1`. A line every five seconds, `range memo`, gives the looks it found clean,
+  the bytes it spared, the ranges it holds and an estimate of the milliseconds saved (or, with `=verify`, what it
+  compared, its disagreements and what it would save). 2 KiB of memory per copy while on.
 
 ## What is different from earlier builds
 
