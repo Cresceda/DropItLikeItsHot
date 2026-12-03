@@ -136,6 +136,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_SUBMIT_FRAMES` | per present, for its own wait (with `DILIH_ASYNC_SUBMIT`) |
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
+| `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -598,6 +599,15 @@ game run. Each names what turns it off.
   disagreement, which must be 0 before `=1`. A line every five seconds, `range memo`, gives the looks it found clean,
   the bytes it spared, the ranges it holds and an estimate of the milliseconds saved (or, with `=verify`, what it
   compared, its disagreements and what it would save). 2 KiB of memory per copy while on.
+- `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
+  `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
+  title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the
+  heaps' records (together the frame-rate line's "preparing"), and ahead of them the submission lock, the card steps
+  planned, the flights waited for, the heaps' records and the sweep, then the sending. Each piece in ms of the wall
+  clock and of the thread on the processor (its cycle count), so a piece that grows by waiting (the address space's
+  lock, page faults, other threads) is told from one that grows by work; also the kernel write-watch askings of the
+  turn (count, ms, MB walked, pages found written) and preparing per submission. Costs one cycle-count read per piece
+  (some 250 a frame); changes nothing else.
 
 ## What is different from earlier builds
 

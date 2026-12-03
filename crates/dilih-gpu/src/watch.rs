@@ -585,6 +585,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         // (`DILIH_ASK_COST`: every call that answers is timed for the fit.)
         let timed = crate::askfit::learning().then(std::time::Instant::now);
         let bench = crate::subrec::clock();
+        // (`DILIH_PREP_SPLIT`) The submitting thread's askings in its turn.
+        let split = crate::host::prepsplit::ask_begin();
         let zone = crate::timeline::span("write watch: an ask");
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -598,6 +600,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             )
         } != 0;
         zone.end();
+        crate::host::prepsplit::ask_end(split, (last - first) as u64, if failed { 0 } else { count as u64 });
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
