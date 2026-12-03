@@ -7,6 +7,8 @@ mod parse;
 mod render;
 mod run;
 
+pub use run::resolve as run_folder;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

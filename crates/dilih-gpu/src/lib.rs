@@ -273,6 +273,9 @@ mod thinorder;
 // DILIH_THIN_HEAP_FRAMES: the heap pass's refreshes waited for and taken by the frame of the pass
 #[cfg(windows)]
 mod thinframes;
+// DILIH_CPU_SAMPLE: which functions the processor time goes to (cargo xtask cpu-report)
+#[cfg(windows)]
+mod cpusample;
 // DILIH_THREAD_CPU: processor time by thread every 5 s
 #[cfg(windows)]
 mod threadcpu;
