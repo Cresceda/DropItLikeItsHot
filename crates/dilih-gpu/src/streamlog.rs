@@ -65,6 +65,18 @@ pub enum S {
     /// over a second was below zero in most seconds of run AO26 (printed as
     /// 18446744073709504 ms).
     RefreshUs,
+    /// DirectStorage requests ([`disk_waits`]): microseconds from the title's
+    /// submit to a worker's start and to the finish, summed; microseconds
+    /// held back for a late frame; nanoseconds inflating and unpacking;
+    /// requests whose source was decompressed before (in the last 30 to 60
+    /// s), their bytes written, and requests served from the cache.
+    DiskQueuedUs,
+    DiskWaitUs,
+    DiskHeldUs,
+    DiskDecodeNs,
+    DiskRepeats,
+    DiskRepeatBytes,
+    DiskCached,
     Count,
 }
 
@@ -88,6 +100,29 @@ pub fn disk_request(file: u64, written: u64, ns: u64) {
     crate::framelog::add(crate::framelog::T::DiskReads, 1);
     crate::framelog::add(crate::framelog::T::DiskBytes, written);
     crate::framelog::add(crate::framelog::T::DiskUs, ns / 1000);
+}
+
+/// The longest submit-to-finish wait since the last line, in microseconds.
+static DISK_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// A DirectStorage request's times ([`S::DiskQueuedUs`] and on): from the
+/// title's submit to a worker's start (`queued_us`) and to the finish
+/// (`wait_us`), held back for a late frame, inflating and unpacking; the
+/// bytes it wrote if the same source was decompressed a little before, and
+/// whether the cache served it.
+pub fn disk_waits(queued_us: u64, wait_us: u64, held_us: u64, decode_ns: u64, repeat: Option<u64>, cached: bool) {
+    add(S::DiskQueuedUs, queued_us);
+    add(S::DiskWaitUs, wait_us);
+    add(S::DiskHeldUs, held_us);
+    add(S::DiskDecodeNs, decode_ns);
+    if let Some(bytes) = repeat {
+        add(S::DiskRepeats, 1);
+        add(S::DiskRepeatBytes, bytes);
+    }
+    if cached {
+        add(S::DiskCached, 1);
+    }
+    DISK_WAIT_MAX_US.fetch_max(wait_us, Relaxed);
 }
 
 /// The title read `bytes` from a file itself.
@@ -162,6 +197,14 @@ pub(crate) struct Totals {
     pub disk_file_bytes: u64,
     pub disk_written_bytes: u64,
     pub disk_ns: u64,
+    /// [`disk_waits`].
+    pub disk_queued_us: u64,
+    pub disk_wait_us: u64,
+    pub disk_held_us: u64,
+    pub disk_decode_ns: u64,
+    pub disk_repeats: u64,
+    pub disk_repeat_bytes: u64,
+    pub disk_cached: u64,
     pub file_read_bytes: u64,
     pub map_calls: u64,
     pub map_us: u64,
@@ -233,7 +276,8 @@ impl Totals {
             };
         }
         minus!(
-            disk_requests, disk_file_bytes, disk_written_bytes, disk_ns, file_read_bytes, map_calls, map_us, map_notes_ns,
+            disk_requests, disk_file_bytes, disk_written_bytes, disk_ns, disk_queued_us, disk_wait_us, disk_held_us,
+            disk_decode_ns, disk_repeats, disk_repeat_bytes, disk_cached, file_read_bytes, map_calls, map_us, map_notes_ns,
             mapped_bytes, unmapped_bytes, uploads, picked, picked_bytes, same, refresh_us, copies_made, let_go, let_go_bytes,
             stand_ins, made_null, parked, held_back, given_back, watch, views_moved, arrays_held_back, array_views_moved,
             no_copy, tabled, taken_over, part_again, audit, pipelines_made,
@@ -258,6 +302,8 @@ pub(crate) struct Now {
     /// The lesser of the PC's free memory and what it can still commit, in
     /// megabytes (`crate::residency::headroom`; 0: not known).
     pub headroom_mb: u64,
+    /// The longest DirectStorage submit-to-finish wait since the last line, in microseconds.
+    pub disk_wait_max_us: u64,
 }
 
 /// The line: what `d` counts over `seconds` and `frames`, and what is so now.
@@ -268,7 +314,9 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
     let oldest_s = if fps > 0.0 { oldest as f64 / fps } else { 0.0 };
     format!(
         "streaming, last {seconds:.1} s ({frames} frames): disk {:.1} MB read in {} requests ({:.1} MB written, workers {:.0} ms), \
-         the title's own reads {:.1} MB | memory: {} mapping calls {:.1} ms ({:.1} ms our notes), {:.1} MB mapped, {:.1} MB unmapped | \
+         the title's own reads {:.1} MB; requests from submit to done {:.1} ms mean (most {:.0}), to start {:.1} ms mean, \
+         held for late frames {:.0} ms, inflating and unpacking {:.0} ms, sources decompressed again {} ({:.1} MB), \
+         from the cache {} | memory: {} mapping calls {:.1} ms ({:.1} ms our notes), {:.1} MB mapped, {:.1} MB unmapped | \
          textures: {} uploads ({} picked by index, {:.1} MB), {} left as the same, {:.0} ms reading and detiling (all threads); copies made {}, \
          let go {} ({:.1} MB); stand-ins shown {}, slots made null {}, parked {} ({} textures {} MB in the PC's memory now) | \
          queue: {slots} slots, {new_due} new and due (the oldest {oldest} frames, {oldest_s:.1} s), {again_due} due again, \
@@ -281,6 +329,14 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
         mb(d.disk_written_bytes),
         d.disk_ns as f64 / 1e6,
         mb(d.file_read_bytes),
+        d.disk_wait_us as f64 / 1e3 / d.disk_requests.max(1) as f64,
+        now.disk_wait_max_us as f64 / 1e3,
+        d.disk_queued_us as f64 / 1e3 / d.disk_requests.max(1) as f64,
+        d.disk_held_us as f64 / 1e3,
+        d.disk_decode_ns as f64 / 1e6,
+        d.disk_repeats,
+        mb(d.disk_repeat_bytes),
+        d.disk_cached,
         d.map_calls,
         d.map_us as f64 / 1e3,
         d.map_notes_ns as f64 / 1e6,
@@ -337,6 +393,13 @@ fn totals() -> Totals {
         disk_file_bytes: fed(S::DiskFileBytes),
         disk_written_bytes: fed(S::DiskWrittenBytes),
         disk_ns: fed(S::DiskNs),
+        disk_queued_us: fed(S::DiskQueuedUs),
+        disk_wait_us: fed(S::DiskWaitUs),
+        disk_held_us: fed(S::DiskHeldUs),
+        disk_decode_ns: fed(S::DiskDecodeNs),
+        disk_repeats: fed(S::DiskRepeats),
+        disk_repeat_bytes: fed(S::DiskRepeatBytes),
+        disk_cached: fed(S::DiskCached),
         file_read_bytes: fed(S::FileReadBytes),
         map_calls: crate::framelog::total(T::Remaps),
         map_us: crate::framelog::total(T::RemapUs),
@@ -388,6 +451,7 @@ fn now() -> Now {
         parked_textures: park.parked,
         parked_mb: park.parked_bytes >> 20,
         headroom_mb: crate::residency::headroom().map_or(0, |bytes| bytes >> 20),
+        disk_wait_max_us: DISK_WAIT_MAX_US.swap(0, Relaxed),
     }
 }
 
@@ -476,6 +540,13 @@ mod tests {
             disk_file_bytes: 12 << 20,
             disk_written_bytes: 38 << 20,
             disk_ns: 210_000_000,
+            disk_queued_us: 90_000,
+            disk_wait_us: 450_000,
+            disk_held_us: 12_000,
+            disk_decode_ns: 150_000_000,
+            disk_repeats: 4,
+            disk_repeat_bytes: 1 << 20,
+            disk_cached: 2,
             file_read_bytes: 1 << 19,
             map_calls: 320,
             map_us: 4100,
@@ -516,11 +587,12 @@ mod tests {
             capped: 19,
         };
         let now =
-            Now { queue: [5100, 120, 14, 110, 3900, 4], shown_later: 3, making: 11, parked_textures: 0, parked_mb: 0, headroom_mb: 430 };
+            Now { queue: [5100, 120, 14, 110, 3900, 4], shown_later: 3, making: 11, parked_textures: 0, parked_mb: 0, headroom_mb: 430, disk_wait_max_us: 61_400 };
         assert_eq!(
             text(&d, &now, 1.0, 20),
             "streaming, last 1.0 s (20 frames): disk 12.0 MB read in 45 requests (38.0 MB written, workers 210 ms), \
-             the title's own reads 0.5 MB | memory: 320 mapping calls 4.1 ms (1.2 ms our notes), 18.0 MB mapped, 6.0 MB unmapped | \
+             the title's own reads 0.5 MB; requests from submit to done 10.0 ms mean (most 61), to start 2.0 ms mean, \
+             held for late frames 12 ms, inflating and unpacking 150 ms, sources decompressed again 4 (1.0 MB), from the cache 2 | memory: 320 mapping calls 4.1 ms (1.2 ms our notes), 18.0 MB mapped, 6.0 MB unmapped | \
              textures: 412 uploads (380 picked by index, 41.0 MB), 95 left as the same, 80 ms reading and detiling (all threads); copies made 120, \
              let go 3 (1.5 MB); stand-ins shown 60, slots made null 1, parked 2 (0 textures 0 MB in the PC's memory now) | \
              queue: 5100 slots, 120 new and due (the oldest 14 frames, 0.7 s), 110 due again, \

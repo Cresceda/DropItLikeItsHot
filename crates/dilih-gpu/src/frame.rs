@@ -128,6 +128,25 @@ pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// Microseconds from the first call ([`ms_into_frame`]'s clock).
+fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// When the title's current frame began (its frame wait ended), on [`clock_us`]; 0 before the first.
+static BEGUN_US: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the title's current frame began (its last frame wait
+/// ended); 0 before the first frame. The storage workers hold back while a
+/// frame runs late (`DILIH_DSTORAGE_LATE_DECODERS`).
+pub fn ms_into_frame() -> u64 {
+    match BEGUN_US.load(Ordering::Relaxed) {
+        0 => 0,
+        begun => clock_us().saturating_sub(begun) / 1000,
+    }
+}
+
 /// At the first frame wait after the gameplay clock started ([`gameplay_ms`]), the title's
 /// thread is held, once, until no host pipeline has been waiting to be made for 1 s, at most
 /// `DILIH_HOLD_FOR_PIPELINES_S` seconds (180 unless given). Held, the screen stays on that
@@ -317,6 +336,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        BEGUN_US.store(clock_us(), Ordering::Relaxed);
         pace::begun();
         // Frame generation's latency markers: the simulation begins.
         #[cfg(windows)]
