@@ -2024,7 +2024,8 @@ fn scatter_plain(addresses: *const *mut c_void, n: usize, pages: *const usize) -
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _timed = soft::Timed::copies();
     let _entry = notejoin::Entry::begin(notejoin::Kind::Copies, (len as usize).div_ceil(PAGE));
-    map_alias_in(to, from, len, true)
+    // (`DILIH_HW_RT_FREED_GATHERED=1`) What it unmaps leaves the RT tables once, at its end.
+    dilih_gpu::hwrt::freed_gathered(|| map_alias_in(to, from, len, true))
 }
 
 /// [`map_alias`]; `alone`: not a range of [`map_aliases_now`], which counts
@@ -2117,6 +2118,12 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _timed = soft::Timed::copies();
     let _entry = notejoin::Entry::begin(notejoin::Kind::Copies, ranges.iter().map(|r| (r.2 as usize).div_ceil(PAGE)).sum());
     notejoin::copy_ranges(ranges.len());
+    // (`DILIH_HW_RT_FREED_GATHERED=1`) What the copies unmap leaves the RT tables once, at their end.
+    dilih_gpu::hwrt::freed_gathered(|| map_aliases_in(ranges))
+}
+
+/// [`map_aliases`] past its counting.
+fn map_aliases_in(ranges: &[(u64, u64, u64)]) -> bool {
     if dilih_gpu::loadmeter::on() || super::pagekinds::on() {
         for &(to, from, len) in ranges {
             if from != 0 {

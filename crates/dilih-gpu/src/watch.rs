@@ -4959,8 +4959,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     let _notes = NotesTimed::new();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
+    // (`DILIH_HW_RT_FREED_GATHERED=1`) Inside a page-mapping copy: at its end, with its other ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    crate::hwrt::title_memory_unmapping(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
