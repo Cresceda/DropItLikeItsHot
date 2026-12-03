@@ -22,7 +22,14 @@ param(
     [switch]$NoHooks,
     [switch]$Hooks,
     [switch]$ProbeRays,
+    # Native ray tracing, DILIH's main ray tracing (DILIH_RT_NATIVE=1; its earlier names DILIH_RT_V2 and
+    # DILIH_HW_RT still work): the card's ray-tracing hardware traces the title's rays against structures built
+    # from its real geometry. With DILIH_HEAP_HOOKS=1 and DILIH_BARRIER_MERGE=1, as the test runs use; no
+    # lighting stand-in. Needs DirectX Raytracing 1.1. With -Dxr, -Dxr wins (legacy DXR).
     [switch]$RayTracing,
+    # The title's own ray casting: its structure builder and its software walk on the card (DILIH_BVH_BUILDER=1;
+    # slow), for a card without DirectX Raytracing 1.1. No lighting stand-in. -RayTracing or -Dxr win over it.
+    [switch]$Raycast,
     # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
     [switch]$ComputeFirst,
     # (#86) Colour draws over a depth pass (G-buffer after its prepass) waited for, not dropped to black.
@@ -31,8 +38,9 @@ param(
     [switch]$ParkUnmapped,
     # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
     [switch]$NarrowWrites,
-    # (#127) Ray tracing (DXR) on the host: logs the tier, mirrors the title's structures and checks them with a
-    # few test rays (a ten-second `dxr:` line). Costs some card time; the picture does not change yet.
+    # (#127) Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each
+    # frame: the title's structure builder, the DXR mirror (logs the tier, a ten-second `dxr:` line), and the
+    # splice set the launcher's Legacy DXR choice uses. No lighting stand-in. With or without -RayTracing.
     [switch]$Dxr,
     # (#127) With -Dxr: trace program hashes (from the `dxr: trace program` lines, comma-separated) whose
     # dispatches the ten-second `dxr:` line counts (DILIH_DXR_REPLACE). Not swapped yet.
@@ -264,8 +272,34 @@ if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_ROOM_FOR_TARGETS_MB 
 # less) before the upscaler's 24 MB network is made, which then runs from PC memory. 256 MB past the
 # cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
 if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_BIG_ROOM = '256' }
+# Ray tracing, one mode: legacy DXR (-Dxr), else native ray tracing (-RayTracing), else the title's own ray
+# casting (-Raycast). Any of them leaves the lighting stand-in out.
+$rtNative = $RayTracing -and -not $Dxr
+$rtRaycast = $Raycast -and -not $Dxr -and -not $RayTracing
+$rtAny = $Dxr -or $RayTracing -or $Raycast
+if ($rtNative) {
+    $set.DILIH_RT_NATIVE = '1'
+    $set.DILIH_HEAP_HOOKS = '1'
+    $set.DILIH_BARRIER_MERGE = '1'
+}
 if ($Dxr) {
     $set.DILIH_DXR = '1'
+    $set.DILIH_BVH_BUILDER = '1'
+    # The launcher's Legacy DXR set (its comments say what each measured): every splice native with its
+    # candidate streams, bottom levels decoded at the builder call, the other walks driven by ray queries,
+    # the shadow / probe / irradiance splices left to the injection (alpha tests), early compacted sizes,
+    # pooled decode tables, merged waits.
+    $set.DILIH_DXR_SPLICE = '1'
+    $set.DILIH_DXR_DECODE = '1'
+    $set.DILIH_DXR_STREAM = '1'
+    $set.DILIH_RT_INJECT = '1'
+    $set.DILIH_UAV_GLOBAL = '1'
+    $set.DILIH_RT_SHADOWS = '0'
+    $set.DILIH_RT_PROBES = '0'
+    $set.DILIH_RT_IRRADIANCE = '0'
+    $set.DILIH_DXR_POST_EARLY = '1'
+    $set.DILIH_DECODE_UPLOAD_POOL = '1'
+    $set.DILIH_BARRIER_MERGE = '1'
     # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
     # logged at info by these modules; DILIH_LOG=error left them all out of the report.
     $dxrLog = 'dilih_gpu::dxr=info,dilih_gpu::dxr_build=info,dilih_gpu::pipeline=info,dilih_gpu::host=info'
@@ -340,11 +374,11 @@ if ($Hooks -and -not $NoHooks) {
     $set.DILIH_GPU_ONLY = '1'
     $set.DILIH_KNOWN_WRITES = '1'
 }
-if ($ProbeRays -and -not $RayTracing) {
+if ($ProbeRays -and -not $rtAny) {
     $set.DILIH_PROBE_RAYS = '1'
     $set.DILIH_PLANE_NOW = '1'
     $set.DILIH_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
-} elseif (-not $RayTracing) {
+} elseif (-not $rtAny) {
     $set.DILIH_AMBIENT = '0.8'
     $set.DILIH_AMBIENT_AIR = '0.6'       # trimmed from 1.5 to reduce washed-out haze and deepen blacks
     $set.DILIH_AMBIENT_ALPHA = '1'       # dust and particles held to the light around: no white specks indoors
@@ -352,7 +386,7 @@ if ($ProbeRays -and -not $RayTracing) {
     $set.DILIH_AMBIENT_FLOOR = '0.035'   # subtle moonlit floor so night ground doesn't crush to pitch black
     $set.DILIH_AMBIENT_SPECULAR = '1'    # reflections stand-in
 }
-if ($RayTracing) { $set.DILIH_BVH_BUILDER = '1' }
+if ($rtRaycast) { $set.DILIH_BVH_BUILDER = '1' }
 if ($AutoA -gt 0) { $set.DILIH_AUTO_A = "$AutoA" }
 if ($VramGovernor) {
     $set.DILIH_VRAM_GOVERNOR = '1'

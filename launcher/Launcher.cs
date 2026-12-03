@@ -91,7 +91,7 @@ namespace Dilih
             return tier;
         }
 
-        /// Native DXR on this card: tier 1.1 or higher.
+        /// DirectX Raytracing tier 1.1 or higher on this card: what native ray tracing and legacy DXR need.
         public static bool Native() { return Tier() >= 11; }
     }
 
@@ -628,12 +628,12 @@ namespace Dilih
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("raytracing", "Ray tracing", false, "on",
-                    new string[] { "on", "off" },
-                    new string[] { "RTX On", "RTX Off" },
+                    new string[] { "on", "legacy", "off" },
+                    new string[] { "RTX On", "Legacy DXR", "RTX Off" },
                     "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
-                    "RTX On: on a card with DirectX Raytracing 1.1, native DXR with the settings measured best: the card's ray-tracing hardware traces the rays against structures decoded on the card each frame " +
-                    "(global light, sun and irradiance shadows native; reflections stay the title's own until their native walk is as fast). At Jason's house 14.0 fps against 7.3 for the title's own ray casting, with 8x fewer freezes (runs J1). " +
-                    "On a card without DirectX Raytracing 1.1, the title's own ray casting (slow). " +
+                    "RTX On: on a card with DirectX Raytracing 1.1, native ray tracing, DILIH's main ray tracing: the card's ray-tracing hardware traces the title's rays against structures built from the title's real geometry. " +
+                    "Legacy DXR: the earlier path, which decodes the title's console structures on the card each frame, with the settings measured best for it (at Jason's house 14.0 fps against 7.3 for the title's own ray casting, runs J1); kept for comparison. " +
+                    "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
                     "RTX Off: a lighting stand-in, the lightest. " +
                     "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
                 new Opt("textures", "Texture loading", false, "auto",
@@ -686,15 +686,29 @@ namespace Dilih
             return null;
         }
 
-        /// The Ray tracing switch as it applies: RTX On is native DXR where the card supports it, else the title's
-        /// own ray casting; RTX Off is off. (Values saved by earlier launchers, auto, native and emulated, are On.)
+        /// The Ray tracing switch as it applies: where the card supports DirectX Raytracing 1.1, RTX On is native
+        /// ray tracing ("native") and Legacy DXR the earlier path that decodes the title's console structures
+        /// ("legacy"); on another card either is the title's own ray casting ("emulated"); RTX Off is off.
+        /// (Values saved by earlier launchers, auto, native and emulated, are On.)
         public static string RayTracing(Store s)
         {
-            if (s.Get("raytracing", "on") == "off") return "off";
-            return Dxr.Native() ? "native" : "emulated";
+            string v = s.Get("raytracing", "on");
+            if (v == "off") return "off";
+            if (!Dxr.Native()) return "emulated";
+            return v == "legacy" ? "legacy" : "native";
         }
 
-        static Dictionary<string, string> BaseSwitches(string game, string console, string mipDrop, bool rayTracing)
+        // The script's switches for a Ray tracing mode (RayTracing above): -RayTracing native ray tracing,
+        // -Dxr legacy DXR, -Raycast the title's own ray casting, none for off.
+        static string RayTracingArgs(string rt)
+        {
+            if (rt == "native") return " -RayTracing";
+            if (rt == "legacy") return " -Dxr";
+            if (rt == "emulated") return " -Raycast";
+            return "";
+        }
+
+        static Dictionary<string, string> BaseSwitches(string game, string console, string mipDrop, string rt)
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string script = LauncherScript();
@@ -702,7 +716,7 @@ namespace Dilih
             try
             {
                 ProcessStartInfo i = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + (rayTracing ? " -RayTracing -Dxr" : "") + " -ColourFirst -ComputeFirst -PrintEnv");
+                    "-NoProfile -ExecutionPolicy Bypass -File \"" + script + "\" -Game \"" + game + "\" -Console " + console + " -MipDrop " + mipDrop + RayTracingArgs(rt) + " -ColourFirst -ComputeFirst -PrintEnv");
                 i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true; i.RedirectStandardError = true;
                 using (Process p = Process.Start(i))
                 {
@@ -793,11 +807,19 @@ namespace Dilih
             // Full texture detail with 12 GB of card memory or more (the script's -MipDrop 0), else its default.
             string textureChoice = s.Get("textures", "auto");
             string mip = textureChoice == "sharp" || (textureChoice == "auto" && card.Gb >= 12) ? "0" : "1";
-            // (#127) Ray tracing: the script's -RayTracing -Dxr (the structure builder; no lighting stand-in),
-            // and with native DXR the layer's splices, each element's switch 0 where it keeps the title's walks.
+            // (#127) Ray tracing (no lighting stand-in with any of it): native ray tracing, the script's
+            // -RayTracing, with the switches the test runs use (set here too, for a start without the script);
+            // legacy DXR, the script's -Dxr (the structure builder and the DXR mirror), with the layer's splices,
+            // each element's switch 0 where it keeps the title's walks; the title's own ray casting, -Raycast.
             string rt = RayTracing(s);
-            Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), res == "1080" ? "series-s" : "series-x", mip, rt != "off");
+            Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), res == "1080" ? "series-s" : "series-x", mip, rt);
             if (rt == "native")
+            {
+                env["DILIH_RT_NATIVE"] = "1";
+                env["DILIH_HEAP_HOOKS"] = "1";
+                env["DILIH_BARRIER_MERGE"] = "1";
+            }
+            if (rt == "legacy")
             {
                 env["DILIH_DXR_SPLICE"] = "1";
                 // Bottom levels decoded and built on the card at the title's builder call: coverage
@@ -1086,7 +1108,7 @@ namespace Dilih
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
-            // Ray tracing: the tested RTX On set needs about 11.6 GB of card memory at 1440p and costs ~25-28%
+            // Ray tracing (RTX On: native ray tracing): the set tested with legacy DXR needs about 11.6 GB of card memory at 1440p and costs ~25-28%
             // of the frame rate on an RTX 5080; under 10 GB (the Series S profile) or without an RTX card it is off.
             bool rtFits = card.Gb >= 10 && (series >= 20 || card.Amd);
             picks.Add(new KeyValuePair<string, string>("raytracing", rtFits ? "on" : "off"));
