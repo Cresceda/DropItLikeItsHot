@@ -208,6 +208,8 @@ mod heatmap;
 mod nanmeter;
 mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame line
 #[cfg(windows)]
+mod raytiles; // DILIH_RAY_TILE_SORT: the sort of the fog and cloud tiles left out with DLSS
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
