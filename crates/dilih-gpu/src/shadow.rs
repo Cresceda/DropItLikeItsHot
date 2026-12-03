@@ -4802,16 +4802,21 @@ impl Shadow {
             crate::copystep::stamp_count(crate::copystep::S_HIT, 1);
             return true;
         }
-        let looked = std::time::Instant::now();
+        // (CPU round 2) Timed and counted only for the line that tells of it.
+        let looked = crate::copystep::looks_counted().then(std::time::Instant::now);
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
-            crate::copystep::stamp_looked(stamped, false, looked);
+            if let Some(looked) = looked {
+                crate::copystep::stamp_looked(stamped, false, looked);
+            }
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         drop(copied);
-        crate::copystep::stamp_looked(stamped, same, looked);
+        if let Some(looked) = looked {
+            crate::copystep::stamp_looked(stamped, same, looked);
+        }
         // (`DILIH_CLEAN_STAMP=verify`) Of a stamped answer: are the copy's bytes title memory's?
         #[cfg(feature = "diagnostics")]
         if stamped && stamp == 2 {
