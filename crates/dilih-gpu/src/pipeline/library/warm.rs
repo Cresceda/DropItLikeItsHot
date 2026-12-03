@@ -345,8 +345,16 @@ mod tests {
 
     // ---- With the host: pipelines of our own making -----------------------
 
+    /// The host's device. Where there is none the tests below pass without
+    /// having tested anything, and say so; with `DILIH_TEST_NEEDS_HOST=1`
+    /// they fail instead, so that a pass is known to be one.
     fn device() -> Option<ID3D12Device1> {
-        crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())
+        let device = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok());
+        if device.is_none() {
+            assert!(std::env::var_os("DILIH_TEST_NEEDS_HOST").is_none_or(|v| v != "1"), "no host device, and DILIH_TEST_NEEDS_HOST=1");
+            eprintln!("no host GPU here: nothing tested");
+        }
+        device
     }
 
     fn bytes(code: &ID3DBlob) -> &[u8] {
