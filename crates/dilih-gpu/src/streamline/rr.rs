@@ -64,15 +64,13 @@
 //! confirms smoothness in red or the code of target 2: those two rest on the
 //! writers.
 //!
-//! Open: the normals are in the title's world space while ray reconstruction
-//! is given identity view matrices, which is wrong as soon as the camera
-//! turns. One reader subtracts register 13 of a constant buffer from a
-//! position (32-unit cells beside it) and multiplies by registers 22 to 25
-//! (row vectors) before dividing by w. Whether that is this frame's camera or
-//! the last one's, and where the buffer is bound, is not known yet:
-//! `DILIH_RR_CAMERA_LOG=1` (`crate::draw::camera_log`) logs it. (The 64 KB
-//! once given here as its size is what the translator declares for every
-//! constant buffer.)
+//! The normals are in the title's world space while ray reconstruction is
+//! given identity view matrices, which is wrong as soon as the camera turns;
+//! `DILIH_DLSS_CAMERA=1` gives the title's own ([`super::title_camera`]). One
+//! reader subtracts register 13 of a constant buffer from a position
+//! (32-unit cells beside it) and multiplies by registers 22 to 25 (row
+//! vectors) before dividing by w: the log of `DILIH_RR_CAMERA_LOG=1`
+//! (`crate::draw::camera_log`) shows these to be this frame's camera.
 //!
 //! What ray reconstruction is given as its noisy colour is what the title
 //! hands its own upscaler: the lit scene after the title's own denoisers
