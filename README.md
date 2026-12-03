@@ -199,6 +199,9 @@ Code:
 - Window title with the shader state.
 - More switches that are off unless set: `DILIH_TILED`, `DILIH_ASK_QUIET`, `DILIH_VIEW_KNOWN`,
   `DILIH_ARM_SPAN`, `DILIH_AMBIENT_ONCE`, `DILIH_AMBIENT_LEFTOVER`.
+- The write-combined pool mirrored on the card and kept by region, one sweep and one upload per submission
+  (`DILIH_POOL_MIRROR`, launcher `-PoolMirror`; off), and a check of the card's images against title memory
+  (`DILIH_MIRROR_CHECK`, launcher `-MirrorCheck`; off).
 
 Launcher defaults (`scripts\dilih.ps1`):
 - `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.

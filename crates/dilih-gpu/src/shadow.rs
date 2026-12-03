@@ -2312,7 +2312,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
-fn is_write_combined(start: u64, len: u64) -> bool {
+pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .any(|&(from, to)| from <= start && start + len <= to)
@@ -6538,7 +6538,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
-        if let Some(placed) = crate::tiled::place_for(key.0, len) {
+        // (mem step 2) The write-combined pool's mirror (`DILIH_POOL_MIRROR`) first.
+        if let Some(placed) = crate::pool_mirror::place_for(key.0, len).or_else(|| crate::tiled::place_for(key.0, len)) {
             entry.shadow = Some(Arc::new(Shadow::tiled_image(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -6952,7 +6953,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    if let Some(placed) = crate::tiled::place_for(start, len) {
+    if let Some(placed) = crate::pool_mirror::place_for(start, len).or_else(|| crate::tiled::place_for(start, len)) {
         let shadow = Arc::new(Shadow::tiled_image(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

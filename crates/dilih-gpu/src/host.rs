@@ -6492,6 +6492,8 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // (mem step 2) The pool mirror's new tiles, mapped by the thread that sends, before the lists.
+        crate::pool_mirror::map_pending(&self.queue);
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
@@ -7111,9 +7113,17 @@ impl Host {
             lists.push(Some(check));
         }
         // (The first run's group keeps the list in front: `firsts[0]` stays.)
+        let images = crate::tiled::on() || crate::pool_mirror::on();
+        let (image_uses, image_writes) = if images { (tiled_uses(runs), tiled_writes(&declared, &picked)) } else { (Vec::new(), Vec::new()) };
+        // (mem step 2, `DILIH_POOL_MIRROR`) The pool mirror's one upload, first in the submission.
+        if let Some(up) = crate::pool_mirror::before_execute((&self.fence, *submitted), &image_uses, &image_writes) {
+            lists.insert(0, Some(up));
+            for first in firsts.iter_mut().skip(1) {
+                *first += 1;
+            }
+        }
         if crate::tiled::on()
-            && let Some((pre, check)) =
-                crate::tiled::before_execute(&self.queue, (&self.fence, *submitted), &tiled_uses(runs), &tiled_writes(&declared, &picked))
+            && let Some((pre, check)) = crate::tiled::before_execute(&self.queue, (&self.fence, *submitted), &image_uses, &image_writes)
         {
             lists.insert(0, Some(pre));
             for first in firsts.iter_mut().skip(1) {
@@ -7192,6 +7202,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
+            crate::pool_mirror::map_pending(&self.queue);
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -7248,6 +7259,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        crate::pool_mirror::map_pending(&self.queue);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
