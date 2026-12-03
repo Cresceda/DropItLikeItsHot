@@ -179,6 +179,7 @@ mod heatmap;
 // DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
+mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame line
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
