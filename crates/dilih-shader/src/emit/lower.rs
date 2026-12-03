@@ -40,6 +40,8 @@ mod halves;
 /// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
 #[path = "colour_guard.rs"]
 mod colour_guard;
+#[path = "hdr_watch.rs"]
+mod hdr_watch;
 
 /// Whether table places that move 16-bit halves are lowered as unsigned integers and named
 /// to the host ([`super::HostShader::half_views`]; `DILIH_HALF_VIEWS=0`: as before, the
@@ -8314,6 +8316,7 @@ impl<'a> Lower<'a> {
         if !super::nan_meter() || self.s.mesh.is_some() {
             return;
         }
+        self.huge_count(f, guard, class);
         let c = self.cur;
         let bits = self.as_int(f);
         let mag = self.s.m.i32(0x7FFF_FFFF);
@@ -12051,7 +12054,7 @@ impl<'a> Lower<'a> {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
             // (`DILIH_NAN_GUARD_STORES=1` only)
-            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
+            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13483,7 +13486,7 @@ impl<'a> Lower<'a> {
             if target {
                 self.nan_meter(x, None, 2);
             }
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target { let x = self.hdr_max_of(x, true); self.nan_guard(x, true) } else { x };
             let sig = if primitive { id as u32 } else { self.sig_id(false, id) };
             let mut args = vec![
                 self.s.m.i32(sig),

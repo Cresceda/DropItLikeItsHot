@@ -33,6 +33,8 @@ use crate::structure::{Atom, Bool, LaneExit};
 pub(super) mod lift_flags;
 #[path = "lift_min_t.rs"]
 mod lift_min_t;
+#[path = "lift_tmin.rs"]
+mod lift_tmin;
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
@@ -6947,6 +6949,8 @@ impl<'a> Lower<'a> {
                 self.as_float(tv)
             }
         };
+        // `DILIH_HW_RT_TMIN_BIAS` ([`lift_tmin`]): off unless set.
+        let tmin = self.biased_tmin(tmin, origin, dir, tmax);
         let entry_blk = self.cur;
         let instance_mask = match q.instance_mask {
             InstanceMask::Const(m) => self.s.m.i32(u32::from(m)),

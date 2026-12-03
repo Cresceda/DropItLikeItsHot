@@ -65,7 +65,7 @@ fn limit_in(limits: &[(String, u32)], hash: &str) -> Option<u32> {
 /// Whether the caller of [`super::translate`] must name each program by its hash
 /// ([`super::with_program`]): a switch picks programs so.
 pub fn programs_named_by_hash() -> bool {
-    super::exact64_by_hash() || !program_loop_limits().is_empty()
+    super::exact64_by_hash() || !program_loop_limits().is_empty() || super::hdr_max::named_by_hash()
 }
 
 /// The loop limit of the program being translated on this thread: `DILIH_SHADER_LOOP_LIMIT`
@@ -161,7 +161,10 @@ thread_local! {
 pub fn with_container<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let on = super::PROGRAM.with_borrow(|hash| named_in(unfold_list(), container, hash));
     let was = UNFOLD.replace(on);
+    // (`DILIH_HDR_MAX_OF`) the program's bound for its colours, if named.
+    let bound_was = super::PROGRAM.with_borrow(|hash| super::hdr_max::enter(program_name(container), hash));
     let r = f();
+    super::hdr_max::leave(bound_was);
     UNFOLD.set(was);
     r
 }
