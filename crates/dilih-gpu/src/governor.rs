@@ -62,14 +62,15 @@ pub(crate) fn on() -> bool {
 }
 
 /// Bytes of the card's budget the governor's line leaves free
-/// (`DILIH_VRAM_KEEP_FREE_MB`, default 512, at most 4096).
+/// (`DILIH_VRAM_KEEP_FREE_MB`, default 512, at most 4096; 768 / 1024 with
+/// the low-VRAM profile's low / tight tier, `crate::lowvram`).
 pub(crate) fn keep_free() -> u64 {
     static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
         std::env::var("DILIH_VRAM_KEEP_FREE_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(512 * MB, |mb| mb.min(4096) * MB)
+            .map_or(crate::lowvram::caps().keep_free_mb * MB, |mb| mb.min(4096) * MB)
     })
 }
 
@@ -170,14 +171,15 @@ pub(crate) fn park_room(pc: Pc, parked: u64, most: u64) -> u64 {
     room
 }
 
-/// The most bytes of parked blocks (`DILIH_VRAM_PARK_MAX_MB`, default 4096).
+/// The most bytes of parked blocks (`DILIH_VRAM_PARK_MAX_MB`, default 4096;
+/// the low-VRAM profile's tight tier 3072, a PC of 16 GB or less 2048).
 pub(crate) fn park_max() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("DILIH_VRAM_PARK_MAX_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(4096 * MB, |mb| mb * MB)
+            .map_or(crate::lowvram::caps().park_max_mb * MB, |mb| mb * MB)
     })
 }
 

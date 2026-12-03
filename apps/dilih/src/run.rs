@@ -68,7 +68,13 @@ pub fn run(
     // `DILIH_FSR_PATH=1`: the title's FidelityFX path at DILIH_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
-    let fsr_path = std::env::var_os("DILIH_FSR_PATH").is_some_and(|v| v == "1");
+    // DLSS asked for on a PC without an NVIDIA card (Streamline is then not
+    // loaded): the same path on the Series X profile (`DILIH_FSR_PATH=0`: not).
+    let fsr_instead = !asked.series_s && dilih_hle::streamline::vendor::fsr_instead(asked.dlss, available.dlss);
+    if fsr_instead {
+        println!("upscaling      no NVIDIA card: the title's own FidelityFX in place of DLSS (DILIH_FSR_PATH=0: not)");
+    }
+    let fsr_path = fsr_instead || std::env::var_os("DILIH_FSR_PATH").is_some_and(|v| v == "1");
     let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (DILIH_FSR_PATH=1)", asked.mode.name());

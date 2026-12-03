@@ -75,6 +75,11 @@ param(
     # scratch, pool pages discarded from 8 GB free RAM on, no windows on the card (unless -CardWindowsMB is
     # given) and texture blocks packed. Not -ListIdle (#138).
     [switch]$LowRam,
+    # (#48) The layer's low-VRAM / low-RAM profile (DILIH_LOW_VRAM): auto (the default) picks it from the card's
+    # budget at the start (under 10,240 MB low, under 8,704 MB tight: smaller texture pools, BLAS budget and spare
+    # blocks, no graphics heap mirror on tight, memory given back past the card's budget); 0 off; 1 at least low;
+    # tight to try the tight caps on a bigger card. Each cap is a DILIH_* switch of its own (the layer's log says which).
+    [ValidateSet('auto', '0', '1', 'tight')][string]$LowVram = 'auto',
     # Shaders are translated before the start whenever this build, the game folder or the switches changed since
     # the last translation (a stamp in %LOCALAPPDATA%\dilih), and the pipelines earlier runs asked for are
     # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
@@ -99,6 +104,9 @@ try {
             if ($bytes -and [int64]($bytes / 1MB) -gt $cardMB) { $cardMB = [int64]($bytes / 1MB) }
         }
 } catch { $cardMB = 0 }
+# The PC's memory (MB; 0: not known), for the low-RAM side of the low-VRAM profile (#48).
+$ramMB = 0
+try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { $ramMB = 0 }
 if ($cardMB -ge 12000) {
     if (-not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 4096 }
     if (-not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 4096 }
@@ -277,6 +285,12 @@ if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_BIG_ROOM = '256' }
 $rtNative = $RayTracing -and -not $Dxr
 $rtRaycast = $Raycast -and -not $Dxr -and -not $RayTracing
 $rtAny = $Dxr -or $RayTracing -or $Raycast
+if ($LowVram -ne 'auto') { $set.DILIH_LOW_VRAM = $LowVram }
+# (#48) Ray tracing is asked for by hand here (it is off unless -RayTracing / -Dxr / -Raycast is given): on a card
+# under 10 GB it runs out of the card's memory and can fall to 2-3 fps. Said, not overruled.
+if ($rtAny -and $cardMB -gt 0 -and $cardMB -lt 10000 -and $LowVram -ne '0') {
+    Write-Host ("Ray tracing on a {0:0} GB card: once the card's memory runs out it can fall to 2-3 fps. The layer's low-VRAM profile caps its structures; leave out -RayTracing / -Dxr / -Raycast if it still falls (the launcher's default under 10 GB)." -f ($cardMB / 1024)) -ForegroundColor Yellow
+}
 if ($rtNative) {
     $set.DILIH_RT_NATIVE = '1'
     $set.DILIH_HEAP_HOOKS = '1'
@@ -364,7 +378,12 @@ if (-not $NoWhip) {
     $set.DILIH_SPARES_BY_HEADROOM = '1'
     $set.DILIH_HELPER_PRIORITY = '0'
     $set.DILIH_TEXTURE_STAGE_MS = '16'
-    $set.DILIH_STAGING_SPARE_BLOCKS = '8'
+    # (#48) Staging blocks are the PC's memory: on a card under 10 GB or a PC of 16 GB or less the layer's
+    # low-VRAM profile picks fewer (4 / 2), as with -LowVram 1 or tight.
+    $smallCard = $cardMB -gt 0 -and $cardMB -lt 10000
+    $smallPc = $ramMB -gt 0 -and $ramMB -le 16896
+    $profiled = ($smallCard -or $smallPc -or $LowVram -eq '1' -or $LowVram -eq 'tight') -and $LowVram -ne '0'
+    if (-not $profiled) { $set.DILIH_STAGING_SPARE_BLOCKS = '8' }
 }
 if ($NoThin) {
     $set.Remove('DILIH_THIN')
@@ -408,7 +427,7 @@ if (-not $NoPrewarm) {
         'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
-        'DILIH_COMPILE_ADMIT'
+        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
     $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
