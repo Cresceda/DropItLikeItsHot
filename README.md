@@ -334,6 +334,43 @@ Launcher defaults (`scripts\dilih.ps1`):
   they leave dark tiles and black foam on open water. The water is a little darker and bluer without them.
 - `DILIH_COPY_BESIDE=1`, `DILIH_STORE_BESIDE=1`, `DILIH_GPU_BACK_MAX_KB=1024`, `DILIH_AMBIENT_SPECULAR=1`.
 
+## Analysing runs
+
+Three `cargo xtask` commands read a harness run folder (`xcl-harness\runs\<YYYYMMDD-HHMMSS-TAG>\`: `stderr.txt`,
+`shots.log`, `meta.json`, `status.json`, `stdout.txt`). A run can be named by its folder or by a piece of its
+name (`AO16`, `RO2-house`): the newest match under `DILIH_RUNS_DIR` (default `%USERPROFILE%\xcl-harness\runs`).
+Nothing here runs the game.
+
+```
+cargo xtask perf-report AO16 [--from-secs 120] [--md|--json] [--all]
+cargo xtask perf-diff RO2-house AO16 [--from-secs 120] [--md|--json] [--all] [--repo <path>]
+cargo xtask perf-trend '*AO1*' '*RO*' [--json]
+```
+
+- `perf-report`: medians, p10 and p90 over the warm part (from `--from-secs`, 120 s by default, measured from
+  the log's first line) of fps and frame ms from the window captions and from the `dilih_gpu::host` frame line;
+  every number of the frame line (preparing, copies, textures, GPU wait, copy-back, write faults, ...) and of
+  the periodic lines on submit stages and threads (the submitting thread's turn, the async submit thread, list
+  translation, the relay, the heap mirror, texture refreshes, the card's clock); the top 20 pipelines and
+  pipeline families by card ms per frame with their share of the total (needs `DILIH_PSO_PROF=1`); ray tracing
+  counters (last value and per second); video memory; the run's switches (meta.json env with `VICTORY_*` folded
+  into `DILIH_*`, launcher, launcher arguments), what the launcher script at that commit sets (meta.json keeps
+  only the count; `?` marks values that depend on an option or the PC) and the switch values the log prints;
+  warnings by kind. Fields that stayed 0 are hidden unless `--all`.
+- `perf-diff A B`: key metrics and the CPU's ms fields first, then the same numbers side by side, sorted by the
+  size of the change in each section (counters compare their rate per second), switches only in A, only in B or
+  different, and the commits: the binary's own commit (first line of `stdout.txt`) when this repository has it,
+  else meta.json's; `git log --oneline A..B` and the files changed under `crates/`. Runs with different
+  `DILIH_LOG` levels are pointed out: a field in one run only may just not have been logged in the other.
+- `perf-trend`: one line per run (time, tag, commit, fps, CPU preparing, GPU busy) for a quick history; a run
+  that ended before its warm part is marked SHORT RUN (its numbers are the loading screens'). Globs match the
+  last path component; a bare `'*AO1*'` looks in the runs folder. Quote globs in shells that expand them.
+
+Fields are found by shape, not by a fixed list: each periodic log line is cut at `; , ( ) : |` and each number
+is named by its piece with that number as `_` (`copies _ ms # MB`; a bare `_ MB` gets the piece before it), so
+new log fields show up without code changes and keep their names across runs. A run shorter than `--from-secs`
+falls back to its second half (the report says so).
+
 ## Known limits
 
 - About 1,100 pipelines are rebuilt at every start: loading them from
