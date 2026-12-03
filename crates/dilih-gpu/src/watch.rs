@@ -603,6 +603,8 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
 /// (`DILIH_COLD_WW`) Blocks no asking found written for many frames.
 mod cold;
+/// What an asking made clean published under the guards' lock shared (`DILIH_FAST_PUBLISH`).
+mod fast_publish;
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -2641,11 +2643,14 @@ pub(crate) fn fault_line(frames: f64) -> String {
         n[LN_WAITS],
         n[LN_WAIT_NS] / 1e6,
         n[LN_RESCUED],
-    )
+    ) + &fast_publish::stale_line().map(|line| format!("; {line}")).unwrap_or_default()
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    if fast_publish::mode() != 0 {
+        return fast_publish::publish_shared(pages);
+    }
     let g = guards();
     for &page in pages {
         // (Not a block being opened loose, nor another view of one: `LOOSE`.)
@@ -2887,6 +2892,19 @@ impl Blocks {
 
     fn len(&self) -> usize {
         self.0.count()
+    }
+
+    /// Whether every block of `[first, last)` is there: what
+    /// `range(first..last).count() == last - first` says, a word at a time
+    /// (`DILIH_CLEAN_WORDS=0`: that count, as before). The asking looked so
+    /// at whether its whole range is clean, block by block under the guards'
+    /// lock: 2,800 blocks for the title's 174 MB heap.
+    fn all(&self, first: usize, last: usize) -> bool {
+        if !crate::toggled!("DILIH_CLEAN_WORDS") {
+            return self.range(first..last).count() == last.saturating_sub(first);
+        }
+        // (`Bits::all` is not so of none; the count is.)
+        last <= first || self.0.all(first, last)
     }
 }
 
@@ -3462,7 +3480,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -7637,5 +7655,35 @@ mod loose_tests {
         });
         assert_eq!(MOST.load(SeqCst), 1);
         assert!(OWNED.load(SeqCst) > 0 && !LOOSE.any(B, B + 1));
+    }
+}
+
+#[cfg(test)]
+mod clean_words_tests {
+    use super::Blocks;
+
+    /// `Blocks::all` says what counting the range's blocks says: full and
+    /// part words, ranges across a piece's end and into pieces never made,
+    /// empty ranges.
+    #[test]
+    fn all_says_what_the_count_says() {
+        let blocks = Box::new(Blocks::new());
+        let piece = 1usize << 16;
+        let base = 5 * piece - 300;
+        blocks.insert_all(base..base + 600);
+        blocks.remove(base + 450);
+        let mut seed = 0x0123_4567_89AB_CDEF_u64;
+        for _ in 0..5000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let first = base - 70 + (seed % 800) as usize;
+            let last = first + (seed >> 32) as usize % 300;
+            let count = blocks.range(first..last).count() == last - first;
+            assert_eq!(blocks.all(first, last), count, "{first}..{last}");
+        }
+        assert!(blocks.all(base + 10, base + 10));
+        assert!(blocks.all(base, base + 450) && !blocks.all(base, base + 451));
+        assert!(!blocks.all(7 * piece, 7 * piece + 1));
     }
 }

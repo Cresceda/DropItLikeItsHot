@@ -22,6 +22,11 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+
+/// Small tables' slots from a run the list holds (`DILIH_DYNAMIC_SLAB=1`).
+mod slab;
+/// A table's slot numbers without a list made for each.
+mod upto;
 use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -581,6 +586,8 @@ pub(crate) struct State {
     fresh_contents: std::collections::HashSet<(u32, u64)>,
     /// Reused for each new table's copies.
     copy_batch: crate::descriptor::host::CopyBatch,
+    /// The run of dynamic slots small tables are made in (`DILIH_DYNAMIC_SLAB`).
+    slab: slab::Slab,
 }
 
 /// A table entry as [`readable`] takes it: the descriptor's address and its
@@ -1247,9 +1254,7 @@ fn mix(h: &mut u64, x: u64) {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&self.dynamic);
     }
 }
 
@@ -1341,9 +1346,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        crate::descriptor::release_dynamic_all(&self.dynamic);
+        self.dynamic.clear();
+        self.slab = slab::Slab::default();
         self.fresh_tables.clear();
         self.entry_memo.clear();
         self.view_memo.clear();
@@ -2941,7 +2946,7 @@ impl State {
                     return true;
                 }
                 // Verify: the whole bind, and what it changed.
-                let (copies, dynamic) = (list.deferred_steps(), self.dynamic.len());
+                let (copies, dynamic) = (list.deferred_steps(), self.slab.takes);
                 ROOT_DIFFS.set(0);
                 #[cfg(feature = "diagnostics")]
                 let done = self.bind_rest(list, p, compute, &mut split);
@@ -2953,7 +2958,7 @@ impl State {
                 if list.deferred_steps() != copies {
                     same_count(3);
                 }
-                if self.dynamic.len() != dynamic {
+                if self.slab.takes != dynamic {
                     same_count(4);
                 }
                 if ROOT_DIFFS.get() != 0 {
@@ -3606,13 +3611,21 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.slab.take(
+                    slab::dynamic_slab(),
+                    key.0,
+                    1,
+                    |k| host.dynamic(k),
+                    |k| {
+                        host.dynamic(k).or_else(|| {
+                            crate::host::settle_for_fence();
+                            host.dynamic(k)
+                        })
+                    },
+                    &mut self.dynamic,
+                ) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -3692,13 +3705,21 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = self.slab.take(
+                    slab::dynamic_slab(),
+                    key.0,
+                    1,
+                    |k| host.dynamic(k),
+                    |k| {
+                        host.dynamic(k).or_else(|| {
+                            crate::host::settle_for_fence();
+                            host.dynamic(k)
+                        })
+                    },
+                    &mut self.dynamic,
+                ) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -6173,13 +6194,10 @@ impl State {
                 if table_named_only() != 0
                     && let Some(built) = known.built.as_mut()
                 {
-                    let all: Vec<u32>;
+                    let mut spare = Vec::new();
                     let need: &[u32] = match named_need(group, n) {
                         Some(need) => need,
-                        None => {
-                            all = (0..n).collect();
-                            &all
-                        }
+                        None => upto::upto(n, &mut spare),
                     };
                     let missing: Vec<u32> = need.iter().copied().filter(|&k| !bit(built, k)).collect();
                     if !missing.is_empty() {
@@ -6273,10 +6291,19 @@ impl State {
                 }
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = self.slab.take(
+                slab::dynamic_slab(),
+                std::ptr::from_ref(heap) as usize,
+                n,
+                |k| host.dynamic(k),
+                |k| {
+                    host.dynamic(k).or_else(|| {
+                        crate::host::settle_for_fence();
+                        host.dynamic(k)
+                    })
+                },
+                &mut self.dynamic,
+            ) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -6322,9 +6349,8 @@ impl State {
                 _ => None,
             };
             named_count(7, 1);
+            // (Its slots are the list's already: `slab::Slab::take`.)
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), built });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -6336,16 +6362,13 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
-            let all: Vec<u32>;
+            let mut spare = Vec::new();
             let ks: &[u32] = match named_need(group, n) {
                 Some(need) if table_named_only() == 1 => {
                     named_count(0, u64::from(n) - need.len() as u64);
                     need
                 }
-                _ => {
-                    all = (0..n).collect();
-                    &all
-                }
+                _ => upto::upto(n, &mut spare),
             };
             self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, ks, &mut ts);
             // (`DILIH_TABLE_NAMED_ONLY=1`) The slots left as they are: of a

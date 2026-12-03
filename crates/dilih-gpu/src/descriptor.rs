@@ -888,6 +888,35 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back the dynamic slots `ranges` (title heap, first, count) holds,
+/// of the heaps that still exist: with `DILIH_RELEASE_BATCH` (on) the heaps'
+/// lock taken once and each heap's slot lock once
+/// (`host::dyn_back`), else [`release_dynamic`] for each.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(ranges: &[(usize, u32, u32)]) {
+    if !host::dyn_back::release_batch() {
+        for &(heap, first, n) in ranges {
+            release_dynamic(heap, first, n);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // (A list's tables are in one or two heaps.)
+    let mut done: Vec<usize> = Vec::new();
+    for &(heap, _, _) in ranges {
+        if done.contains(&heap) {
+            continue;
+        }
+        done.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(ranges.iter().filter(|r| r.0 == heap).map(|r| (r.1, r.2)));
+        }
+    }
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

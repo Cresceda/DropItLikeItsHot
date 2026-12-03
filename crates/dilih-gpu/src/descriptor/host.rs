@@ -20,6 +20,10 @@ use crate::host::host;
 pub(crate) mod slot_fast;
 /// The gray stand-ins of slots whose texture is not there yet (`DILIH_NEUTRAL_ALL_KINDS`).
 mod neutral;
+/// A list's dynamic slots given back under one hold of the lock (`DILIH_RELEASE_BATCH`).
+pub(crate) mod dyn_back;
+/// A dynamic slot's constant buffer view made in place (`DILIH_DIRECT_DYNAMIC_CBV=1`).
+mod direct_cbv;
 use neutral::neutral_for;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
@@ -3670,14 +3674,20 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        // (`DILIH_DIRECT_DYNAMIC_CBV=1`: a dynamic slot's made in place.)
+        let in_place = self.cbv_in_place(index);
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+                .CreateConstantBufferView(Some(&desc), if in_place { self.cpu(index) } else { self.at(index) })
         };
-        self.put(index);
+        if in_place {
+            self.written_in_place(index);
+        } else {
+            self.put(index);
+        }
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        let twin = if in_place { self.twin_in_place(index) } else { self.twin(index) }.filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
@@ -3697,7 +3707,12 @@ impl HostHeap {
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
-        self.twin_made(index, twin.is_some());
+        if in_place && twin.is_some() {
+            self.written_in_place(self.raw + index);
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.twin_made(index, twin.is_some());
+        }
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
@@ -7173,6 +7188,12 @@ pub(crate) struct CopyBatch {
     /// The copies done at once, one by one, as without a batch: only the
     /// holds go to the list.
     pub(crate) now: bool,
+    /// The call's arguments, kept for the next table's ([`flush_copies`]:
+    /// no lists made for each table).
+    dest_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    dest_sizes: Vec<u32>,
+    src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ones: Vec<u32>,
 }
 
 /// `DILIH_LIST_HOLD=1` (default off): the half of [`list_batch`] that holds
@@ -7204,9 +7225,10 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
     static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     // SAFETY: a plain query.
     let step = *STEP.get_or_init(|| unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize);
-    let mut dest_starts = Vec::with_capacity(batch.copies.len());
-    let mut dest_sizes: Vec<u32> = Vec::with_capacity(batch.copies.len());
-    for &(dst, _) in &batch.copies {
+    let CopyBatch { copies, dest_starts, dest_sizes, src_starts, ones, .. } = batch;
+    dest_starts.clear();
+    dest_sizes.clear();
+    for &(dst, _) in copies.iter() {
         match (dest_starts.last(), dest_sizes.last_mut()) {
             (Some(&D3D12_CPU_DESCRIPTOR_HANDLE { ptr }), Some(size)) if ptr + *size as usize * step == dst.ptr => *size += 1,
             _ => {
@@ -7215,8 +7237,9 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
             }
         }
     }
-    let src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = batch.copies.iter().map(|c| c.1).collect();
-    let ones = vec![1u32; src_starts.len()];
+    src_starts.clear();
+    src_starts.extend(copies.iter().map(|c| c.1));
+    ones.resize(src_starts.len(), 1);
     // SAFETY: slots of our heap and of this thread's, as `copy_from` takes them.
     unsafe {
         host.device.CopyDescriptors(
@@ -7230,8 +7253,8 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
         )
     };
     LIST_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    LIST_BATCHED.fetch_add(batch.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    batch.copies.clear();
+    LIST_BATCHED.fetch_add(copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    copies.clear();
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
