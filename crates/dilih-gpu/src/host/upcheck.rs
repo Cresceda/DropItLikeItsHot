@@ -96,6 +96,9 @@ pub(crate) struct Taken {
     at: usize,
     was: Vec<u8>,
     new: Vec<u8>,
+    /// (`DILIH_TAKE_BLOCKS=verify`) Blocks a take left out, not sent: what
+    /// the look finds is told to `crate::shadow::blocks`.
+    kept: bool,
 }
 
 /// Refreshes since the last send, per copy (by its number).
@@ -107,6 +110,19 @@ const MOST: usize = 128 << 20;
 /// Offsets `[at, at + was.len())` of `copy`'s CPU side held `was` and hold
 /// `new` from here on. (Whole words: a word only partly in it is left out.)
 pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
+    note_as(copy, at, was, new, false);
+}
+
+/// (`DILIH_TAKE_BLOCKS=verify`) Offsets `[at, at + held.len())` of `copy`
+/// were left out of a take in blocks: its CPU side held `held` and holds it
+/// still, and nothing of it is sent. The look ahead of the sends counts the
+/// card's words there that are not `held`'s: those a whole send would have
+/// changed.
+pub(crate) fn note_kept(copy: u64, at: usize, held: &[u8]) {
+    note_as(copy, at, held, held, true);
+}
+
+fn note_as(copy: u64, at: usize, was: &[u8], new: &[u8], kept: bool) {
     let skip = at.wrapping_neg() & 3;
     let n = was.len().min(new.len()).saturating_sub(skip) & !3;
     if n == 0 {
@@ -126,15 +142,16 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
             t.new[a - t.at..b - t.at].copy_from_slice(&new[a - at..b - at]);
         }
     }
-    noted.push(Taken { at, was, new });
+    noted.push(Taken { at, was, new, kept });
 }
 
 /// A submission's look at what it sends up, until it has run.
 pub(super) struct Looks {
     found: (ID3D12Resource, usize),
     _bytes: ID3D12Resource,
-    /// Per answer: the copy, and the bytes looked at.
-    of: Vec<(std::sync::Arc<Shadow>, usize)>,
+    /// Per answer: the copy, the bytes looked at, and whether they are
+    /// blocks a take left out (`Taken::kept`).
+    of: Vec<(std::sync::Arc<Shadow>, usize, bool)>,
 }
 
 /// Per copy, since the last line: sends looked at, their bytes, words an
@@ -206,14 +223,14 @@ pub(super) fn record(
     Some(Looks {
         found: (found, answers as usize),
         _bytes: bytes,
-        of: all.into_iter().map(|(s, t)| (s, t.was.len())).collect(),
+        of: all.into_iter().map(|(s, t)| (s, t.was.len(), t.kept)).collect(),
     })
 }
 
 impl Looks {
     /// Whether `shadow` was looked at: it is left in `COPY_DEST`.
     pub(super) fn hold(&self, shadow: &Shadow) -> bool {
-        self.of.iter().any(|(s, _)| s.id() == shadow.id())
+        self.of.iter().any(|(s, ..)| s.id() == shadow.id())
     }
 
     /// The submission has run: what it found is counted.
@@ -221,7 +238,11 @@ impl Looks {
         // SAFETY: the mapping holds an answer for each; the card has run.
         let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        for ((shadow, bytes), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
+        for ((shadow, bytes, kept), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
+            if *kept {
+                crate::shadow::blocks::looked(shadow.span(), *bytes, words, at, card, cpu);
+                continue;
+            }
             let (start, len) = shadow.span();
             let e = stale.entry((start, len)).or_default();
             e.looked += 1;
@@ -234,7 +255,10 @@ impl Looks {
                 }
             }
         }
-        line(&mut stale);
+        // (Not with `DILIH_TAKE_BLOCKS=verify` alone: its own line tells.)
+        if on() {
+            line(&mut stale);
+        }
     }
 }
 
