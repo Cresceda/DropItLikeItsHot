@@ -201,6 +201,7 @@ macro_rules! once {
 }
 
 pub(crate) mod fg_rect;
+mod fg_status;
 pub(crate) mod fsr;
 /// DLSS asked for on a PC without an NVIDIA card: Streamline left out, FSR instead.
 pub mod vendor;
@@ -260,6 +261,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -289,6 +291,52 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 /// generation's, or the present hook's).
 pub(crate) fn swap_chain_is_proxy() -> bool {
     SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire)
+}
+
+/// `DILIH_FRAMEGEN_TEARING` (on unless `0`): with DLSS Frame Generation, the
+/// swap chain made through Streamline's proxy allows tearing and its presents
+/// ask for it, as the programming guide's "VSync off" is (sync interval 0 with
+/// tearing allowed): its pacer then shows each generated frame when it is due,
+/// not at the compositor's next refresh. Off: as before (no tearing flag).
+pub(crate) fn framegen_tearing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    FG_READY.load(Acquire) && *ON.get_or_init(|| std::env::var_os("DILIH_FRAMEGEN_TEARING").is_none_or(|v| v != "0"))
+}
+
+/// Our presents through frame generation's swap chain may ask to tear
+/// ([`framegen_tearing`]; the swap chain was made allowing it).
+pub(crate) fn framegen_presents_tear() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire) && FG_TEARS.load(Relaxed)
+}
+
+/// Frame generation's swap chain was made allowing tearing.
+static FG_TEARS: AtomicBool = AtomicBool::new(false);
+/// The back buffer's size at the last present with frame generation
+/// (width in the high half), and the most frames it can generate for each
+/// rendered one as it last said: for the five-second line.
+static FG_SIZE: AtomicU64 = AtomicU64::new(0);
+static FG_MOST: AtomicU32 = AtomicU32::new(0);
+
+/// `DILIH_FRAMEGEN_SLEEP` (on unless `0`): Reflex's sleep (`slReflexSleep`)
+/// at the start of each frame's simulation, as Streamline's Reflex guide
+/// asks of every integration with frame generation (its pacing and the
+/// driver's take the frame's timing from it); before, it was never called.
+fn reflex_sleep_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_FRAMEGEN_SLEEP").is_none_or(|v| v != "0"))
+}
+
+/// Reflex's sleep for frame `frame`, on the thread that begins its simulation.
+fn reflex_sleep(frame: u32) {
+    if !reflex_sleep_on() {
+        return;
+    }
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return };
+    let Some(token) = frame_token(sl, frame) else { return };
+    let began = std::time::Instant::now();
+    // SAFETY: a token of ours, used at once.
+    unsafe { sleep(token) };
+    fg_status::note_sleep(began.elapsed().as_micros() as u64);
 }
 
 /// Library calls that are not thread safe, and what the upscaling keeps
@@ -414,7 +462,12 @@ fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {
 /// The title's frame begins: its simulation does, for its next present
 /// (`presented`: the presents so far).
 pub(crate) fn title_frame_begins(presented: u64) {
-    mark_title(M_SIMULATION_START, abi::SIMULATION_START, presented.wrapping_add(1) as u32);
+    let frame = presented.wrapping_add(1) as u32;
+    // Reflex's sleep first, once a frame ([`reflex_sleep_on`]).
+    if title_markers() && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) && !marked(M_SIMULATION_START, frame) {
+        reflex_sleep(frame);
+    }
+    mark_title(M_SIMULATION_START, abi::SIMULATION_START, frame);
 }
 
 /// The title submits lists: at the first since its last present its
@@ -530,6 +583,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     }
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+        fg_status::warn_if_hags_off();
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -657,6 +711,11 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     match kind {
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
+        // Frame generation's state changes (Streamline's info level): ours
+        // too, one of a kind every five seconds ([`fg_status::fg_message`]).
+        _ if fg_status::fg_message(text).is_some_and(|kind| fg_status::forward(kind, fg_status::now_ms())) => {
+            tracing::info!("Streamline says: {text}")
+        }
         _ => tracing::debug!(target: "streamline", "{text}"),
     }
 }
@@ -829,6 +888,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        // (Not required: without it frame generation runs as before, without Reflex's sleep.)
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         let have = functions.dlssg_set_options.is_some()
@@ -935,8 +996,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 
 /// The swap chain was made through the proxy (or not, after all: then
 /// frame generation stays off).
-pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
+pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>, hwnd: usize, tears: bool) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
+    fg_status::set_window(hwnd);
+    FG_TEARS.store(proxied && tears, Relaxed);
     HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
     if proxied {
         tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
@@ -1699,7 +1762,6 @@ pub(crate) struct Planes<'a> {
 
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
-    token: *mut abi::FrameToken,
     frame: u32,
 }
 
@@ -1725,11 +1787,17 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
     let frame = frame as u32;
-    let token = frame_token(sl, frame)?;
+    // (Streamline keeps six tokens in a ring and takes the next for an index
+    // other than the last one asked for; the title's thread asks for the next
+    // frame's meanwhile: a token is asked for right before each use, never
+    // held across calls of another thread's.)
+    frame_token(sl, frame)?;
     let mark = |m: u32| {
         let began = std::time::Instant::now();
-        // SAFETY: a marker for a token of ours.
-        unsafe { marker(m, token) };
+        if let Some(token) = frame_token(sl, frame) {
+            // SAFETY: a marker for a token of ours, used at once.
+            unsafe { marker(m, token) };
+        }
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
@@ -1765,6 +1833,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
         let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let token = frame_token(sl, frame)?;
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -1824,8 +1893,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             // no longer hold what it did.
             let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
                 .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::default()));
-            // SAFETY: null tags.
-            unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            if let Some(token) = frame_token(sl, frame) {
+                // SAFETY: null tags.
+                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            }
         }
         false
     };
@@ -1865,6 +1936,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         }
     }
     if calls.framegen_on {
+        FG_SIZE.store((u64::from(planes.size[0]) << 32) | u64::from(planes.size[1]), Relaxed);
         FG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
         // some seconds of presents later.
@@ -1885,7 +1957,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { frame })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -1932,33 +2004,58 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
+    let Some(Presenting { frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
-    // SAFETY: a marker for this frame's token.
-    unsafe { marker(abi::PRESENT_END, token) };
+    // (A token asked for again: the one of the present's start may have gone
+    // round Streamline's ring while the present ran.)
+    if let Some(token) = frame_token(sl, frame) {
+        // SAFETY: a marker for this frame's token, used at once.
+        unsafe { marker(abi::PRESENT_END, token) };
+    }
     let mut calls = calls();
     // (With the title's markers its frame's begin sets the next one's, unless
     // it began already: then the present of this one is too late for it.)
-    if !title_markers()
-        && let Some(next) = frame_token(sl, frame.wrapping_add(1))
-    {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
+    if !title_markers() {
+        reflex_sleep(frame.wrapping_add(1));
+        if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
+            // SAFETY: as above, for the next frame.
+            unsafe { marker(abi::SIMULATION_START, next) };
+            calls.simulating = Some(frame.wrapping_add(1));
+        }
     }
     spent(T_MARKERS, began);
+    let now = std::time::Instant::now();
+    let mut said_vram = None;
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+        // Once a five-second line: with its estimate of the card's memory
+        // (too dear to ask for at every present, the guide says).
+        let estimate = fg_status::due(now).then(|| {
+            let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+            let size = FG_SIZE.load(Relaxed);
+            options.num_frames_to_generate = FG_FRAMES_ASKED.load(Relaxed).max(1);
+            options.flags = abi::DLSSG_REQUEST_VRAM_ESTIMATE | abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+            options.num_back_buffers = 2;
+            options.color_width = (size >> 32) as u32;
+            options.color_height = size as u32;
+            options
+        });
         let asked = std::time::Instant::now();
-        // SAFETY: a structure to fill, no options (no estimate asked).
-        let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+        let options = estimate.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: a structure to fill; options only to ask for the estimate.
+        let code = unsafe { get_state(&viewport, &mut state, options) };
         spent(T_STATE, asked);
         if code == 0 {
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            fg_status::note_present(true, state.num_frames_actually_presented);
+            FG_MOST.store(state.num_frames_to_generate_max, Relaxed);
+            if estimate.is_some() && state.estimated_vram_usage_in_bytes > 0 {
+                said_vram = Some(state.estimated_vram_usage_in_bytes);
+            }
             // More generated frames possible than were asked for when it was
             // switched on, and more wanted: asked for at the next present.
             let generating = FG_FRAMES_ASKED.load(Relaxed);
@@ -1973,6 +2070,21 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                 );
             }
         }
+    } else {
+        fg_status::note_present(false, 1);
+    }
+    drop(calls);
+    // The five-second line ([`fg_status`]).
+    if let Some((period, secs)) = fg_status::take(now) {
+        let said = fg_status::Said {
+            status: FG_STATUS.load(Relaxed),
+            vram: said_vram,
+            asked: FG_FRAMES_ASKED.load(Relaxed),
+            most: FG_MOST.load(Relaxed),
+            tearing: framegen_presents_tear(),
+            hags: fg_status::hags(),
+        };
+        tracing::info!("{}", fg_status::line(&period, secs, &said));
     }
     spent(T_AFTER, began);
 }

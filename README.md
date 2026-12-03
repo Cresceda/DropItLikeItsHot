@@ -132,6 +132,8 @@ Nothing changes unless one of these is set:
 | `DILIH_DLSS_RR_PRESET` | `default`, `d`, `e`, `f`: the ray reconstruction model. |
 | `DILIH_DLSS_RR_GBUFFER` | Which G-buffer target holds which guide, e.g. `albedo=0,specular=2,normals=1,roughness=a` (the default; `a`: roughness in the normals' alpha, a number: that target's red channel). Not yet confirmed against a capture of the title. |
 | `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
+| `DILIH_FRAMEGEN_FRAMES` | Frames shown for each rendered one: `2` (default), `3` or `4` (DLSS Multi Frame Generation, RTX 50). The start command's `-FrameGen -FrameGenFrames 4` sets it with DLSS. Needs hardware-accelerated GPU scheduling and the game's window in front (no generated frame is shown for a window without focus). Every 5 s the log says `frame generation: base fps X, presented fps Y, generated per present Z, status ...`. |
+| `DILIH_FRAMEGEN_SLEEP=0` / `DILIH_FRAMEGEN_TEARING=0` | Frame generation without Reflex's sleep at each frame's start / with its swap chain not allowing tearing (both on by default). |
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
 | `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB. |
 | `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |

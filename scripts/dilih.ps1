@@ -42,6 +42,13 @@ param(
     # -RayTracing or -Dxr, and the Streamline folder (DILIH_STREAMLINE_DIR) holding sl.dlss_d.dll and
     # nvngx_dlssd.dll. Without any of that the layer says so in its log and DLSS Super Resolution upscales.
     [switch]$RayReconstruction,
+    # NVIDIA DLSS Frame Generation (DILIH_FRAMEGEN=1), with DLSS on (DILIH_DLSS=1, Balanced) and the Streamline
+    # folder named by DILIH_STREAMLINE_DIR. -FrameGenFrames: frames shown for each rendered one, 2 (the default),
+    # 3 or 4 (3 and 4: DLSS Multi Frame Generation, RTX 50 cards). Needs Windows' hardware-accelerated GPU
+    # scheduling, and the game's window in front: frame generation shows no generated frame for a window without
+    # focus. Every 5 s the log says "frame generation: base fps X, presented fps Y, generated per present Z, status ...".
+    [switch]$FrameGen,
+    [ValidateRange(2, 4)][int]$FrameGenFrames = 2,
     # (#127) Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each
     # frame: the title's structure builder, the DXR mirror (logs the tier, a ten-second `dxr:` line), and the
     # splice set the launcher's Legacy DXR choice uses. No lighting stand-in. With or without -RayTracing.
@@ -141,7 +148,7 @@ if (-not $PrintEnv) {
 
 # Clear inherited DILIH_* except path overrides (keeps default save & cache)
 $keep = 'DILIH_CONFIG', 'DILIH_GAME_DIR', 'DILIH_CACHE_DIR', 'DILIH_DATA_DIR'
-# (The Streamline folder, for -RayReconstruction, if the caller named one.)
+# (The Streamline folder, for -RayReconstruction and -FrameGen, if the caller named one.)
 $streamlineDir = $env:DILIH_STREAMLINE_DIR
 Get-ChildItem Env:DILIH_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keep } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
@@ -436,6 +443,18 @@ if ($VramGovernor) {
     $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$governorLog" } else { $governorLog }
 }
 
+if ($FrameGen) {
+    $set.DILIH_DLSS = '1'
+    if (-not $set.Contains('DILIH_DLSS_MODE')) { $set.DILIH_DLSS_MODE = 'balanced' }
+    $set.DILIH_FRAMEGEN = '1'
+    if ($FrameGenFrames -gt 2) { $set.DILIH_FRAMEGEN_FRAMES = "$FrameGenFrames" }
+    if ($streamlineDir) { $set.DILIH_STREAMLINE_DIR = $streamlineDir }
+    else { Write-Host "-FrameGen: DILIH_STREAMLINE_DIR (the Streamline SDK's bind folder) is not set; the layer looks in its default folder." -ForegroundColor Yellow }
+    # The per-second DLSS line and the five-second frame generation line.
+    $fgLog = 'dilih_gpu::streamline=info'
+    $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$fgLog" } else { "error,$fgLog" }
+}
+
 if ($PrintEnv) {
     foreach ($k in $set.Keys) { Write-Output "$k=$($set[$k])" }
     Write-Output "CONSOLE=$Console"
@@ -447,7 +466,7 @@ foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 if (-not $NoPrewarm) {
     # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
     $notOfShaders = 'DILIH_GAME_DIR', 'DILIH_LOG', 'DILIH_FRAME_INTERVAL_MS', 'DILIH_AUTO_A', 'DILIH_DLSS',
-        'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
+        'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FRAMEGEN_SLEEP', 'DILIH_FRAMEGEN_TEARING', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
         'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM'
