@@ -6921,6 +6921,7 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let twin_needed = crate::heap_twin::needed(runs);
             let handoff = Handoff {
                 number: this_submission,
                 fence: *submitted,
@@ -6931,7 +6932,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
-                twin_needed: crate::heap_twin::needed(runs),
+                twin_needed,
             };
             let sent = Sent {
                 number: this_submission,

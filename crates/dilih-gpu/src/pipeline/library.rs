@@ -765,6 +765,17 @@ fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, m
     keep_watch();
 }
 
+/// A pipeline's name in the library: the hash of what its host
+/// description holds.
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().to_hex()[..32].to_owned()
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
