@@ -1316,6 +1316,62 @@ fn a_wave_value_used_past_a_lane_branch_takes_the_paired_form_not_an_approximate
     eprintln!("ran on the hardware device: the wave's OR past the branch in every lane, not each half's");
 }
 
+/// (`DILIH_EXACT_NOT_APPROX`) The program above with the paired form off: where only an
+/// approximate form was left, the exact fold is taken first; with the switch off, the
+/// approximate form as before.
+#[test]
+fn an_approximate_form_gives_way_to_the_exact_fold() {
+    let mut w = vec![
+        sop1(0x03, 7, LIT), // s_mov_b32 s7, 0x77
+        0x77,
+        vop1(0x01, 5, k(1)),    // v_mov_b32 v5, 1
+        vop2(0x16, 6, k(1), 0), // v_lshrrev_b32 v6, 1, v0
+        vop2(0x1A, 7, v(6), 5), // v_lshlrev_b32 v7, v6, v5
+        vopc(0xC4, 0, 0),       // v_cmp_gt_u32 vcc, s0, v0
+        sop1(0x24, 12, VCC),    // s_and_saveexec_b64 s[12:13], vcc
+        sopp(0x08, 20),         // s_cbranch_execz past the OR
+    ];
+    w.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    w.extend([
+        sop1(0x04, EXEC, 12), // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 8, 7),     // v_mov_b32 v8, s7
+    ]);
+    w.extend(stores([8, 7, 6, 0]));
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let pairs = super::TEST_PAIRS.replace(Some(false));
+    let approximate = super::emit(&c, &native, &p, &st, &io, &res);
+    let switch = super::levers::TEST_NOT_APPROX.replace(Some(true));
+    let chosen = super::emit(&c, &native, &p, &st, &io, &res);
+    let folded = super::folded(&c, &native, false);
+    super::levers::TEST_NOT_APPROX.set(switch);
+    super::TEST_PAIRS.set(pairs);
+    lower::TEST_HOST_WAVE.set(was);
+    let (approximate, chosen) = (approximate.expect("an approximate form"), chosen.expect("emit"));
+    let (folded, wave) = folded.expect("the fold takes it");
+    assert_ne!(wave, Some(64));
+    assert!(chosen.dxil == folded.dxil, "emit's choice is not the fold");
+    assert!(approximate.dxil != folded.dxil, "the switch off gives the fold anyway");
+    // the console: every thread stores the OR of the threads below s0, or 0x77 with none
+    let want = |s0: u32| -> Vec<u32> {
+        let or = (0..64u32).filter(|&t| t < s0).fold(0u32, |m, t| m | 1 << (t >> 1));
+        let s7 = if s0 == 0 { 0x77 } else { or };
+        (0..64u32).flat_map(|t| [s7, 1 << (t >> 1), t >> 1, t]).collect()
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [64u32, 40, 10, 0] {
+        let Some(got) = run_paired(&chosen, [s0, 0, 0, 0], 256) else { return };
+        same_as_console(&got, &want(s0));
+    }
+    eprintln!("ran on the hardware device: the folded form gives the wave's OR in every lane");
+}
+
 /// [`half_sum_program`] in the paired form: each half's tree over its 32 lanes, then the two
 /// halves' sums, the console's last addition.
 #[test]

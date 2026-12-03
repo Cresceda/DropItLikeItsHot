@@ -1375,6 +1375,22 @@ fn emit_forms(
                     return again;
                 }
             }
+            // (`DILIH_EXACT_NOT_APPROX`) an exact form, if one takes it: the paired form for a
+            // program `DILIH_UNFOLD` names, else the fold
+            if levers::exact_not_approx() {
+                if levers::unfolded_here() && pairs_on() {
+                    let again = paired(c, native, p, io, res);
+                    report("paired lanes, unfolded, before an approximate form (DILIH_EXACT_NOT_APPROX)", &again);
+                    if done(&again) {
+                        return again;
+                    }
+                }
+                let again = folded(c, native, why);
+                report("folded exactly, before an approximate form (DILIH_EXACT_NOT_APPROX)", &again);
+                if done(&again) {
+                    return again;
+                }
+            }
             approximate
         };
         // exact first: each host wave on its own where that is exact (the idiom, every
