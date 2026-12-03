@@ -1636,6 +1636,8 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
         let address = u64::from(lo) | u64::from(hi) << 32;
         #[cfg(windows)]
         crate::loadmeter::view(address, u64::from(size), crate::loadmeter::ViewKind::Constant);
+        #[cfg(windows)]
+        crate::streamline::title_camera::viewed(address, size);
         record(handle, View::Constant(address, size));
     }
 }

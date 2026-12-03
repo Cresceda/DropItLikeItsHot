@@ -12,6 +12,8 @@
 //!   `DILIH_DLSS_PRESET` (default, j, k, l, m) picks the model.
 //! - `DILIH_DLSS_RR=1`: with DLSS and ray tracing, DLSS Ray Reconstruction
 //!   in place of Super Resolution, guided by the title's G-buffer ([`rr`]).
+//! - `DILIH_DLSS_CAMERA=1`: the title's own camera in Streamline's constants
+//!   in place of placeholders, for all three ([`title_camera`]).
 //! - `DILIH_FRAMEGEN=1`: DLSS Frame Generation (2x) on our present. The
 //!   device's direct queue and the swap chain are made through Streamline's
 //!   proxies; every present tags the depth and motion vectors of the last
@@ -204,6 +206,7 @@ macro_rules! once {
 pub(crate) mod fg_rect;
 mod fg_status;
 pub(crate) mod fsr;
+pub(crate) mod title_camera;
 /// DLSS asked for on a PC without an NVIDIA card: Streamline left out, FSR instead.
 pub mod vendor;
 
@@ -1080,10 +1083,11 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            let seen = title_camera::look(&up.camera, id);
             if framegen {
-                note(host, &up, id);
+                note(host, &up, id, seen);
             }
-            dlss && evaluate(host, &up, id)
+            dlss && evaluate(host, &up, id, seen)
         }),
     );
     if !asked {
@@ -1125,7 +1129,7 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
 
 /// Frame generation: what the present after this list's submission tags,
 /// noted on the host list ([`submitted`] then makes it the latest).
-fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
+fn note(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<title_camera::Seen>) {
     let (Some(depth), Some(motion)) =
         (crate::resource::host_copy(up.resources[DEPTH].0), crate::resource::host_copy(up.resources[MOTION].0))
     else {
@@ -1133,7 +1137,14 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64) {
     };
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth: Source::Host(depth), motion: Source::Host(motion), camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted {
+        id,
+        depth: Source::Host(depth),
+        motion: Source::Host(motion),
+        camera: up.camera,
+        seen,
+        frame_ms: up.frame_ms,
+    });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1144,6 +1155,8 @@ struct Noted {
     depth: Source,
     motion: Source,
     camera: plan::Camera,
+    /// The title's own camera, with `DILIH_DLSS_CAMERA=1`.
+    seen: Option<title_camera::Seen>,
     frame_ms: f32,
 }
 
@@ -1220,7 +1233,7 @@ pub(crate) fn submitted(id: u64) {
 
 /// DLSS in place of the title's upscaling, recorded into `host` (where the
 /// title's list is now). Whether it recorded anything.
-fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
+fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<title_camera::Seen>) -> bool {
     let Some(plan) = PLAN.get() else { return false };
     let camera = up.camera;
     let fail = |why: &str| {
@@ -1268,7 +1281,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     } else {
         None
     };
-    let recorded = match record(host.list.as_raw(), &textures, guides.as_ref(), &camera, up.pre_exposure, id) {
+    let recorded = match record(host.list.as_raw(), &textures, guides.as_ref(), &camera, seen.as_ref(), up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why) || decoded,
     };
@@ -1417,6 +1430,7 @@ fn record(
     textures: &Textures,
     guides: Option<&Guides>,
     camera: &plan::Camera,
+    seen: Option<&title_camera::Seen>,
     pre_exposure: f32,
     id: u64,
 ) -> Result<Recorded, String> {
@@ -1478,7 +1492,10 @@ fn record(
     // (The title names its far plane first; ray reconstruction gets a projection
     // made of the planes in order. Super resolution alone: as before.)
     let named = if guides.is_some() { camera.planes_in_order() } else { *camera };
-    let constants = named.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = named.constants(plan.asked.jitter, plan.asked.mvec);
+    if let Some(seen) = seen {
+        seen.fill(&mut constants);
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1515,6 +1532,9 @@ fn record(
             let mut rr_options =
                 abi::DlssdOptions::new(mode, output, plan.asked.rr.preset, guides.normal_roughness_mode);
             rr_options.pre_exposure = options.pre_exposure;
+            if let Some(seen) = seen {
+                (rr_options.world_to_camera_view, rr_options.camera_view_to_world) = seen.view.world_to_view();
+            }
             // SAFETY: filled options for our viewport.
             let code = unsafe { set_rr_options(&viewport, &rr_options) };
             if code != 0 {
@@ -1877,16 +1897,19 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera, n.seen))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = if let Some((id, depth, motion, camera)) = fresh {
+    let on = if let Some((id, depth, motion, camera, seen)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
-        let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        if let Some(seen) = seen {
+            seen.fill(&mut constants);
+        }
         let token = frame_token(sl, frame)?;
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
@@ -2301,7 +2324,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, None, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, None, &camera, None, 1.0, id);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2351,6 +2374,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
+                seen: None,
                 frame_ms: 16.7,
             });
             if let Some(copy) = &copy {

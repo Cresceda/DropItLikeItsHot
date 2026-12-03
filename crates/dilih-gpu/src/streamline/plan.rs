@@ -256,7 +256,8 @@ impl Camera {
     /// the projection is made of the field of view, the aspect and the depth
     /// range it gives; camera motion is in the motion vectors, so the
     /// clip-to-previous-clip matrices stay the identity and the camera stands
-    /// at the origin looking down +z.
+    /// at the origin looking down +z. (`DILIH_DLSS_CAMERA=1` puts the title's
+    /// own camera in their place: `super::title_camera`.)
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
         let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
