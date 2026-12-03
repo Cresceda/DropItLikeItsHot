@@ -190,10 +190,6 @@ impl Span {
         (self.name, self.began) = (name, if on() { ticks() } else { 0 });
     }
 
-    /// The span ends here.
-    #[inline(always)]
-    pub fn end(self) {}
-
     fn close(&mut self) {
         let began = std::mem::take(&mut self.began);
         if began != 0 {

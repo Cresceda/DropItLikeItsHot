@@ -5,6 +5,13 @@
 //! takes to hand a submission to the card and to report it done is in it, 40
 //! times a frame. Here two lists made once, of nothing but a timestamp, stand
 //! around each submission.
+//!
+//! With `--features tracy` (where this is built without `diagnostics` too)
+//! each submission's stamps are a GPU zone for Tracy as well
+//! (`crate::prof`).
+
+// (A `tracy` build without `diagnostics` uses the stamps alone.)
+#![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::sync::Mutex;
 
@@ -102,6 +109,7 @@ impl Host {
             at.add(1).write_volatile(0);
             read
         };
+        crate::prof::gpu_submission(i, start, end);
         let before = spans.sums.busy;
         spans.sums.add(start, end);
         // The card's time on this submission, for the frame log
@@ -144,6 +152,7 @@ impl Host {
                 list.Close()?;
                 lists.push(list.cast()?);
             }
+            crate::prof::gpu_ring(&self.queue, SPANS);
             Ok(Spans {
                 _allocator: allocator,
                 _heap: heap,

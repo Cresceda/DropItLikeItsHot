@@ -15,6 +15,7 @@ dilih-hle.workspace = true
 dilih-shader = { workspace = true, features = ["host"] }
 dilih-game.workspace = true
 dilih-formats.workspace = true
+dilih-gpu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -30,6 +31,11 @@ diagnostics = [
     "dilih-loader/diagnostics",
     "dilih-shader/diagnostics",
 ]
+
+# The Tracy profiler (README "Profiling"); `tracy-system` adds sampling,
+# context switches and system tracing.
+tracy = ["dilih-gpu/tracy"]
+tracy-system = ["dilih-gpu/tracy-system"]
 
 [lints]
 workspace = true

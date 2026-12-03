@@ -906,7 +906,10 @@ fn spawn_worker(screens_only: bool) -> bool {
                 // driver wrapper) would end this worker and leave the
                 // pipeline "being made" for good: it is made final
                 // without a host pipeline instead, and said once.
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()));
+                let made = {
+                    let _zone = crate::timeline::span("pipeline compile");
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make()))
+                };
                 if let Some(slot) = slot {
                     WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner())[slot] = None;
                 }

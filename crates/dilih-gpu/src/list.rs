@@ -271,11 +271,12 @@ impl Drop for TitleOp {
 }
 
 /// (`DILIH_PSO_PROF`) A title copy, clear, resolve or wait named `name` is
-/// about to be recorded: a run of its own in the pipeline profile.
+/// about to be recorded: a run of its own in the pipeline profile (and
+/// for `DILIH_PIX_MARKERS`).
 #[inline]
 fn prof_title(this: This, name: &'static str) {
     #[cfg(windows)]
-    if crate::host::psoprof::on()
+    if (crate::host::psoprof::on() || crate::prof::pix::on())
         && let Some(list) = host_list(this)
     {
         list.prof_title(name);

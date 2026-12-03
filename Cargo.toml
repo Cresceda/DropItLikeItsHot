@@ -43,6 +43,12 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# The Tracy profiler's client, only with `--features tracy` (MIT/Apache-2.0;
+# it bundles Tracy 0.15's C++ client, BSD-3-Clause). Its crash handler stays
+# off (it would take the access faults our write guards handle), and so do
+# sampling and system tracing (`--features tracy-system` asks for them).
+# On demand: nothing is gathered until a viewer connects; local connections only.
+tracy-client = { version = "=0.19.1", default-features = false, features = ["enable", "ondemand", "broadcast", "only-localhost"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

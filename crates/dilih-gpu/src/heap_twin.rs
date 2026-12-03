@@ -461,6 +461,7 @@ fn start_ahead() {
                 let began = Instant::now();
                 let whole = {
                     let _one = PASS.lock().unwrap_or_else(|e| e.into_inner());
+                    let _zone = crate::timeline::span("heap mirror: a pass ahead");
                     pass(false)
                 };
                 count(at::AHEAD, 1);
