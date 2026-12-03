@@ -4159,7 +4159,9 @@ impl State {
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
                     crate::bakemap::begin();
+                    let pass_began = std::time::Instant::now();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    crate::bakemap::note(|c| c.us = pass_began.elapsed().as_micros() as u64);
                     self.bake_said(p, frame, page_write);
                     PASS_BUDGET.set(None);
                 }
@@ -4201,7 +4203,9 @@ impl State {
             PASS_BUDGET.set(Some((left, 2 << 30, true)));
             crate::texture::BAKING.set(exact);
             crate::bakemap::begin();
+            let pass_began = std::time::Instant::now();
             let _ = self.heap_textures(list, heap, host, None);
+            crate::bakemap::note(|c| c.us = pass_began.elapsed().as_micros() as u64);
             self.bake_said(p, frame, page_write);
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
@@ -4519,6 +4523,7 @@ impl State {
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    crate::bakemap::note(|c| c.unchanged += 1);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks + 1, uploaded)
@@ -4598,6 +4603,7 @@ impl State {
                 && crate::resource::buffer_bytes(object as This).is_none()
                 && !crate::resource::title_fills(object as This)
             {
+                crate::bakemap::note(|c| c.own += 1);
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -4619,6 +4625,7 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    crate::bakemap::note(|c| c.refused += 1);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -4687,6 +4694,7 @@ impl State {
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
+                    crate::bakemap::note(|c| c.no_view += 1);
                     at_once();
                     host.texture_slot_done(index, write, None);
                     continue;
@@ -4699,6 +4707,7 @@ impl State {
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
+                crate::bakemap::note(|c| if texture.is_some() { c.own += 1 } else { c.no_copy += 1 });
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
@@ -4723,7 +4732,7 @@ impl State {
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                crate::bakemap::note(|c| c.ready += 1);
+                crate::bakemap::note(|c| c.same += 1);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
@@ -4761,6 +4770,7 @@ impl State {
                 None
             };
             if let Some(ahead) = &ahead {
+                crate::bakemap::note(|c| c.ahead += 1);
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
@@ -4854,6 +4864,7 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                crate::bakemap::note(|c| c.tabled += 1);
                 host.texture_slot_done(index, write, again);
                 continue;
             }
@@ -4886,7 +4897,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
-            crate::bakemap::note(|c| c.ready += 1);
+            crate::bakemap::note(|c| c.uploaded += 1);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

@@ -9,14 +9,26 @@
 //! what the passes' viewports were, so the black can be set against it (and
 //! against the bake lines of `crate::bakemap`).
 //!
-//! Counted for viewports at least [`WIDE`] pixels wide alone (the frame's own
-//! passes, not shadow maps or small targets); a thread compares with the last
-//! viewport it saw before taking any lock. Off with `DILIH_LETTERBOX_LINE=0`.
+//! Counted for the frame's own passes alone ([`counted`]): viewports at least
+//! [`WIDE`] pixels wide, wider than tall by [`ASPECT`] (not the decoration
+//! bake's square 1024x1024 atlas tiles at y = 1024, 2048, 3072, which run
+//! AO17 named letterboxed), and as wide as the widest such viewport seen (the
+//! frame's target). A thread compares with the last viewport it saw before
+//! taking any lock. Off with `DILIH_LETTERBOX_LINE=0`.
 
 use std::sync::Mutex;
 
 /// The narrowest viewport counted.
 pub(crate) const WIDE: f32 = 1024.0;
+
+/// How much wider than tall a counted viewport is at least.
+pub(crate) const ASPECT: f32 = 1.2;
+
+/// Whether a viewport `width` x `height` is one of the frame's own passes,
+/// with `widest` the widest counted so far (0: none yet).
+pub(crate) fn counted(width: f32, height: f32, widest: f32) -> bool {
+    width >= WIDE && width >= height * ASPECT && width >= widest
+}
 
 /// Distinct viewports said at most.
 const MOST_SHAPES: usize = 64;
@@ -50,13 +62,14 @@ fn on() -> bool {
 /// What has been seen: the tallest height by width, the distinct viewports
 /// said, the shape of the last, and changes said.
 struct Seen {
+    widest: f32,
     tallest: Vec<(u32, f32)>,
     shapes: Vec<[u32; 4]>,
     last: Option<Shape>,
     changes: u64,
 }
 
-static SEEN: Mutex<Seen> = Mutex::new(Seen { tallest: Vec::new(), shapes: Vec::new(), last: None, changes: 0 });
+static SEEN: Mutex<Seen> = Mutex::new(Seen { widest: 0.0, tallest: Vec::new(), shapes: Vec::new(), last: None, changes: 0 });
 
 thread_local! {
     /// The last large viewport this thread passed on, as bits.
@@ -74,6 +87,10 @@ pub(crate) fn viewport(x: f32, y: f32, width: f32, height: f32) {
     }
     LAST.set(bits);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !counted(width, height, seen.widest) {
+        return;
+    }
+    seen.widest = width;
     let w = width as u32;
     let tallest = match seen.tallest.iter_mut().find(|(at, _)| *at == w) {
         Some((_, t)) => {
@@ -119,6 +136,19 @@ mod tests {
         assert_eq!(shape((0.0, 180.0, 2560.0, 1080.0), 1440.0), Shape::Letterboxed);
         assert_eq!(shape((0.0, 0.0, 2560.0, 1080.0), 1440.0), Shape::Letterboxed);
         assert_eq!(shape((0.0, 2.0, 2560.0, 1440.0), 1440.0), Shape::Letterboxed);
+    }
+
+    #[test]
+    fn only_the_frames_own_wide_viewports_are_counted() {
+        // The bake's square atlas tiles, before and after the frame's target was seen.
+        assert!(!counted(1024.0, 1024.0, 0.0));
+        assert!(!counted(1024.0, 1024.0, 2560.0));
+        assert!(counted(2560.0, 1440.0, 0.0));
+        assert!(counted(2560.0, 1080.0, 2560.0));
+        // Narrower than the frame's target: a smaller pass.
+        assert!(!counted(1280.0, 720.0, 2560.0));
+        // Too narrow at all.
+        assert!(!counted(960.0, 540.0, 0.0));
     }
 
     #[test]
