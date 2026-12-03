@@ -2040,7 +2040,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // remembered): streamed geometry then drew from stale buffers, and
     // the garbage ended runs (the card stopped answering 14-90 frames
     // into the opening cutscene; with every frame it ran on). The pass
-    // costs some 30 ms a frame this way.
+    // cost some 30 ms a frame this way then. (#139) No more: in every run
+    // since the "unwatched copies per frame" line came (AO1-AO12 among
+    // them) no copy was refreshed whole: what the line below calls
+    // `unwatched_mb` (174 MB in all of them) is title memory in place or
+    // on the tiled image, whose refresh copies nothing (`copied_whole_mb`
+    // says what is not). Raising this saves nothing there and only risks
+    // stale bytes.
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let every = *EVERY.get_or_init(|| {
         std::env::var("DILIH_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
@@ -2094,6 +2100,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     if now >= last + 1000 && SECOND.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         let asked: u64 = found.iter().map(|r| r.2 - r.1).sum();
         let whole: u64 = found.iter().filter(|r| r.0.unwatched()).map(|r| r.2 - r.1).sum();
+        // (#139) Of those, what a refresh really copies whole: not in place, not on the tiled image.
+        let copied_whole: u64 =
+            found.iter().filter(|r| r.0.unwatched() && !r.0.in_place() && !r.0.tiled()).map(|r| r.2 - r.1).sum();
         let kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
         let mut views: Vec<_> = kept.ranges.ranges().map(|(s, a, e)| (std::sync::Arc::as_ptr(s) as usize, *a, *e)).collect();
         drop(kept);
@@ -2107,6 +2116,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             refreshes = found.len(),
             refreshed_mb = asked >> 20,
             unwatched_mb = whole >> 20,
+            copied_whole_mb = copied_whole >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap this second: what the frame's pass asks to refresh"
         );

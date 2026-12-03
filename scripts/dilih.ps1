@@ -72,6 +72,9 @@ param(
     # (#136) Presents that may still be waiting to be sent when a present returns (DILIH_SUBMIT_FRAMES;
     # 0: keep the default 1). 2: one more frame of latency, the title runs on while the frame before is sent.
     [ValidateRange(0, 4)][int]$SubmitFrames = 0,
+    # (#136) Prepare the next submission while a thread of its own sends this one (DILIH_SUBMIT_SPLIT; needs
+    # this launcher's relay settings, warns and stays off without them). Off by default: not measured here yet.
+    [switch]$SubmitSplit,
     # (#139) Write-watch title memory reserved at an address the title chose (DILIH_WATCH_TITLE_AT), so its
     # copies refresh only the written pages instead of whole each frame.
     [switch]$WatchTitleAt,
@@ -371,6 +374,9 @@ if ($SubmitFrames -gt 0) {
 }
 if ($WatchTitleAt) {
     $set.DILIH_WATCH_TITLE_AT = '1'
+}
+if ($SubmitSplit) {
+    $set.DILIH_SUBMIT_SPLIT = '1'
 }
 if ($LowRam) {
     $low = [ordered]@{

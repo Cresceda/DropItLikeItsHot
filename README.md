@@ -72,6 +72,7 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-ThinThreads N` | Threads translating command lists (`DILIH_THIN_THREADS`; the start command's default is 4). |
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
+| `-SubmitSplit` | Prepares the next submission while a thread of its own sends this one (`DILIH_SUBMIT_SPLIT`). |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
 | `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
