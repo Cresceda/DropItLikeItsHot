@@ -77,6 +77,8 @@ mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memor
 #[cfg(windows)]
 mod memline; // (#163) the -Diag memory line, in every build
 #[cfg(windows)]
+pub mod menu; // the in-game settings menu (F1) and the frame-rate overlay
+#[cfg(windows)]
 mod memplan; // (#170) RAM-aware defaults of the spare pools and the memory plan line
 mod growth; // buffer sizes: doubling up to 16 MiB, then 16 MiB steps
 #[cfg(windows)]

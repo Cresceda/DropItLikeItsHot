@@ -7046,7 +7046,7 @@ impl State {
         // (`crate::sharpen`), before the copy frame generation takes there. Our pass set its
         // own view heap, compute root signature and pipeline: the draw's bind sets the
         // title's again.
-        if crate::sharpen::early() && vertices == 3 && instances == 1 && self.sharpen_before_interface(list) {
+        if vertices == 3 && instances == 1 && crate::sharpen::early() && self.sharpen_before_interface(list) {
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
             self.given = [Vec::new(), Vec::new()];

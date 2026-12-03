@@ -175,6 +175,8 @@ fn live_key(name: &str) -> Option<u8> {
         "RSDOWN" => b'K',
         "RSLEFT" => b'J',
         "RSRIGHT" => b'L',
+        // the settings menu (`dilih_gpu::menu`)
+        "F1" => 0x70,
         _ => return None,
     })
 }
@@ -1109,6 +1111,75 @@ fn auto_buttons() -> u32 {
     a | scripted_now(elapsed.as_millis() as u64)
 }
 
+/// What one poll read: the pads, the keys, the mouse and mouse look.
+type Polled = ([Option<PadState>; PADS], Vec<KeyState>, Option<MouseState>, PadState);
+
+/// The settings menu (`dilih_gpu::menu`, F1 or View and Menu held a second)
+/// reads every poll's keys and pad buttons; what is left for the title
+/// ([`held_back`]).
+#[cfg(windows)]
+fn menu_gate(polled: Polled) -> Polled {
+    static STILL: Mutex<dilih_gpu::menu::Still> = Mutex::new(dilih_gpu::menu::Still::new());
+    let held: Vec<u8> = polled.1.iter().map(|k| k.virtual_key).collect();
+    let buttons = polled.0.iter().flatten().fold(0, |all, p| all | p.buttons);
+    let swallow = dilih_gpu::menu::input(&held, buttons);
+    held_back(polled, swallow, &mut lock(&STILL))
+}
+
+#[cfg(not(windows))]
+fn menu_gate(polled: Polled) -> Polled {
+    polled
+}
+
+/// `polled` as the title gets it. With `swallow` (the settings menu is open,
+/// or closed with its keys still held): no keys, connected pads with nothing
+/// pressed, no mouse buttons and a mouse that stands still. F1 is the
+/// menu's and never reaches the title.
+#[cfg(windows)]
+fn held_back((mut pads, mut keys, mouse, look): Polled, swallow: bool, still: &mut dilih_gpu::menu::Still) -> Polled {
+    keys.retain(|k| k.virtual_key != dilih_gpu::menu::TOGGLE_KEY);
+    let mouse = mouse.map(|mut m| {
+        (m.position_x, m.position_y) = still.position((m.position_x, m.position_y), swallow);
+        if swallow {
+            m.buttons = 0;
+        }
+        m
+    });
+    if !swallow {
+        return (pads, keys, mouse, look);
+    }
+    for pad in pads.iter_mut().flatten() {
+        *pad = PadState::default();
+    }
+    (pads, Vec::new(), mouse, PadState::default())
+}
+
+#[cfg(all(test, windows))]
+mod menu_gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_title_gets_nothing_while_the_menu_is_open_and_never_f1() {
+        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+        let polled = |x| -> Polled {
+            let pad = PadState { buttons: A | UP, left_x: 1.0, ..Default::default() };
+            let mouse = MouseState { buttons: 1, position_x: x, ..Default::default() };
+            ([Some(pad), None, None, None], vec![key(0x70), key(0x26)], Some(mouse), PadState { right_x: 0.5, ..Default::default() })
+        };
+        let mut still = dilih_gpu::menu::Still::new();
+        let (pads, keys, mouse, look) = held_back(polled(5), false, &mut still);
+        assert_eq!(pads[0].unwrap().buttons, A | UP);
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x26], "F1 is the menu's");
+        assert_eq!((mouse.unwrap().position_x, mouse.unwrap().buttons, look.right_x), (5, 1, 0.5));
+        let first = held_back(polled(5), true, &mut still);
+        let (pads, keys, mouse, look) = held_back(polled(50), true, &mut still);
+        assert_eq!(first.2, mouse, "the mouse stands still");
+        assert!(pads[0] == Some(PadState::default()) && pads[1].is_none(), "still connected, nothing pressed");
+        assert!(keys.is_empty() && look == PadState::default() && mouse.unwrap().buttons == 0);
+        assert_eq!(held_back(polled(50), false, &mut still).2.unwrap().position_x, 5, "no jump");
+    }
+}
+
 /// Microseconds, the clock of every timestamp we hand out.
 fn now() -> u64 {
     START.elapsed().as_micros() as u64
@@ -1167,6 +1238,7 @@ impl Hub {
             let (keys, mouse) = (source.keys(), source.mouse());
             (pads, keys, mouse, source.look())
         };
+        let (pads, keys, mouse, look) = menu_gate((pads, keys, mouse, look));
         // (`DILIH_INPUT_RECORD` / `DILIH_INPUT_PLAY`) Recorded, or replaced by a recording.
         let (pads, look) = replay::apply(pads, &keys, look);
         let events = self
@@ -2069,7 +2141,8 @@ mod host {
 
         fn look(&mut self) -> PadState {
             let sensitivity = super::look_sensitivity();
-            let window = focused_window().filter(|_| sensitivity > 0.0);
+            // (the settings menu open: the cursor is free, and its keys are not the title's)
+            let window = focused_window().filter(|_| sensitivity > 0.0 && !dilih_gpu::menu::holds_input());
             // SAFETY: virtual-key state queries.
             let held = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
             let world = dilih_gpu::shell::recent_draws() >= super::look_draws();

@@ -7,9 +7,9 @@
 //  - before the title starts, behind a loading screen: the title's shaders are translated (once
 //    per build of the layer and set of switches) and the pipelines earlier runs asked for are
 //    compiled, with the very switches of the run;
-//  - starts the title, makes its window what "Display" says, and stays in the background:
-//    F1 while playing opens the settings (each marked "at once" or "after restart"), with
-//    "Restart the game" and "Quit the game";
+//  - starts the title, makes its window what "Display" says, and stays in the background
+//    (with a layer that reports F1, F1 opens these settings while playing; DILIH's layer instead
+//    has its own in-game menu on F1, which writes its changes into launcher.ini);
 //  - makes a desktop shortcut on the first start.
 //
 // It only starts dilih.exe (beside it) with environment switches; nothing of the title is in
@@ -205,6 +205,19 @@ namespace Dilih
                 else b.Append(v[i]);
             }
             return b.ToString();
+        }
+
+        // Reads the file again if another program wrote it since (the game's own F1 menu, while it ran); keys set
+        // here and not saved yet stay.
+        public void Reload()
+        {
+            DateTime now = WriteTime();
+            Dictionary<string, string> disk = new Dictionary<string, string>();
+            if (now == written || now == DateTime.MinValue || !Read(disk)) return;
+            foreach (string key in changed.Keys) disk[key] = values[key];
+            values.Clear();
+            foreach (KeyValuePair<string, string> p in disk) values[p.Key] = p.Value;
+            written = now;
         }
 
         public string Get(string key, string otherwise)
@@ -690,7 +703,7 @@ namespace Dilih
                     new string[] { "window", "borderless" },
                     new string[] { "With a caption (as before)", "Borderless, over the whole screen" },
                     "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
-                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4, the taskbar or the F1 menu close the game."),
+                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
                 new Opt("sharpen", "Sharpening", false, "off",
                     new string[] { "off", "0.3", "0.5", "0.8" },
                     new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
@@ -795,6 +808,9 @@ namespace Dilih
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_FRAMEGEN_SLEEP", "DILIH_FRAMEGEN_TEARING", "DILIH_FRAMEGEN_MARKERS", "DILIH_FRAMEGEN_HUDLESS", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM",
+            // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
+            // distance, and the older sharpening name)
+            "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
             // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
             // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
             "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",
@@ -1049,6 +1065,8 @@ namespace Dilih
                 env["DILIH_LOG"] = level;
             }
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
+            // The in-game menu's FPS overlay (F1 > PERFORMANCE), saved by the game into launcher.ini.
+            if (s.Get("overlay", "off") == "on") env["DILIH_OVERLAY"] = "1";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -3057,8 +3075,8 @@ namespace Dilih
                     return;
                 }
                 Stage("Starting the title", known == 0
-                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
-                    : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
+                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 in the game (or View and Menu held a second on a pad): DILIH's settings menu."
+                    : "The window appears in about half a minute. F1 in the game (or View and Menu held a second on a pad): DILIH's settings menu, FPS overlay and report bundle.", -1, 0);
                 Ui(delegate { Start(exe, console, env); });
             }
             catch (Exception e)
@@ -3180,6 +3198,9 @@ namespace Dilih
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;
             status.Text = text;
+            // What the game's F1 menu saved while it ran: shown here, and used by the next start.
+            store.Reload();
+            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             panel.Fill();
             Show();
             Activate();
@@ -3391,7 +3412,7 @@ namespace Dilih
             {
                 if (!first)
                 {
-                    MessageBox.Show("DILIH is running already (press F1 in the game for its settings).", "DILIH", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("DILIH is running already (press F1 in the game for its settings menu).", "DILIH", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm(args));

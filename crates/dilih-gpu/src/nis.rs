@@ -46,6 +46,10 @@ pub(crate) enum Sharpen {
 
 /// The switches' choice ([`choose`]), read once.
 pub(crate) fn choice() -> Sharpen {
+    // the settings menu's choice, once one is made, wins (`crate::menu::live`)
+    if let Some(chosen) = crate::menu::live::sharpen() {
+        return chosen;
+    }
     static CHOICE: OnceLock<Sharpen> = OnceLock::new();
     *CHOICE.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();

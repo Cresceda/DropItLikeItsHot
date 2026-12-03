@@ -48,8 +48,12 @@ use crate::host::{Host, HostList, transition};
 use crate::nis::Sharpen;
 
 /// What the single presented plane is sharpened with: `DILIH_SHARPEN` as written, nothing
-/// without it. Read once.
-fn choice() -> Sharpen {
+/// without it. Read once; the settings menu's choice, once one is made, wins
+/// (`crate::menu::live`), so both places below follow it from the next draw or present on.
+pub(crate) fn choice() -> Sharpen {
+    if let Some(chosen) = crate::menu::live::sharpen() {
+        return chosen;
+    }
     static CHOICE: OnceLock<Sharpen> = OnceLock::new();
     *CHOICE.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
@@ -299,10 +303,11 @@ fn counted(which: usize) {
 }
 
 /// Whether the frame is sharpened in front of the title's interface composite where one is
-/// seen: `DILIH_SHARPEN` set, and `DILIH_SHARPEN_EARLY` not 0. Read once; asked at every draw.
+/// seen: a sharpening chosen ([`choice`]), and `DILIH_SHARPEN_EARLY` (read once) not 0. Asked at
+/// every draw of one triangle.
 pub(crate) fn early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| choice() != Sharpen::Off && crate::switch::default_on("DILIH_SHARPEN_EARLY"))
+    choice() != Sharpen::Off && *ON.get_or_init(|| crate::switch::default_on("DILIH_SHARPEN_EARLY"))
 }
 
 /// A texture of `format`, `width` x `height`, that a shader writes, made in the unordered
@@ -648,6 +653,20 @@ pub(crate) fn before_interface(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settings menu's choice reaches both sharpenings at once: the one plane's (with the
+    /// place in front of the interface) and the two-plane compose's.
+    #[test]
+    fn the_menus_choice_is_live() {
+        crate::menu::live::set_sharpen("cas:0.5");
+        assert_eq!((choice(), crate::nis::choice()), (Sharpen::Cas(0.5), Sharpen::Cas(0.5)));
+        assert_eq!(early(), crate::switch::default_on("DILIH_SHARPEN_EARLY"));
+        crate::menu::live::set_sharpen("nis:0.8");
+        assert_eq!((choice(), crate::nis::choice()), (Sharpen::Nis(0.8), Sharpen::Nis(0.8)));
+        crate::menu::live::set_sharpen("off");
+        assert_eq!((choice(), crate::nis::choice(), early()), (Sharpen::Off, Sharpen::Off, false));
+        crate::menu::live::forget_sharpen();
+    }
 
     #[test]
     fn only_the_sharpen_switch_is_asked() {

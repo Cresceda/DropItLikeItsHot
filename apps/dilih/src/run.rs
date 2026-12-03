@@ -62,6 +62,7 @@ pub fn run(
     println!("dilih        {}", env!("DILIH_COMMIT"));
     // The steps before the title runs, timed for the start line (`Laps`).
     let mut laps = Laps::new();
+    dilih_hle::menu::set_build(env!("DILIH_COMMIT"));
     if execute {
         check_cpu_features()?;
     }

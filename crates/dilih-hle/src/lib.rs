@@ -24,6 +24,8 @@ pub mod lockhook; // (coder H) F23 engine buffer lock hooks (DILIH_LOCK_METER)
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use dilih_gpu::frame_phase;
+#[cfg(windows)]
+pub use dilih_gpu::menu;
 
 pub mod modules;
 mod registry;

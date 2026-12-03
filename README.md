@@ -57,7 +57,7 @@ Add these to the start command.
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 | `-Borderless`, `-Sharpen 0.5`, `-Aniso 16` (`-AnisoTiled`), `-LodBias -0.5`, `-AmbientOcclusion 0.6`, `-ReflectFilter 0.5` | The picture options (below), each off unless given: `DILIH_DISPLAY=borderless`, `DILIH_SHARPEN=cas:0.5`, `DILIH_ANISO=16` (`16,tiled`), `DILIH_LOD_BIAS=-0.5`, `DILIH_AMBIENT_OCCLUSION=0.6` (without ray tracing), `DILIH_RT_REFLECT_FILTER=0.5` (with `-RayTracing`). |
 
-Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
 
 The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
 to build, fat LTO) and `target\release\dilih.exe`.
@@ -144,6 +144,33 @@ commit) and a `package.ini` the launcher applies once (Ray tracing RTX On = nati
 `DILIH_LOW_VRAM` left in Further switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
 DLLs: it refuses to zip anything else. `-Exe <path>` packages an already built `dilih.exe`; `-RayTracing
 legacy|off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
+
+## F1 menu
+
+While the game runs, **F1** (or **View and Menu held for a second** on a pad) opens DILIH's settings menu
+over the picture; F1 again, Esc or B closes it. Up/Down (D-pad) pick a line, Left/Right change it, Enter or
+A applies the changes made (closing without Enter drops them); LB/RB, Q/E or Page Up/Down turn the page.
+While it is open the game gets no keys, no pad buttons and a still mouse (and after it closed, nothing until
+those keys are let go); F1 never reaches the game.
+
+| Page | Lines |
+|---|---|
+| PICTURE | Ray tracing (Off, Native DXR, Legacy DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
+| PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
+| TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
+
+Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
+(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
+Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
+Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, and for sharpening
+`DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
+would override a picture setting chosen in the menu is taken out. So the launcher shows the change and the next start uses it. Lines marked
+**next start** are read once when the game starts; the start script (`scripts\dilih.ps1`) does not read
+`launcher.ini`, so with it the menu's next-start choices apply only through the launcher. The menu costs
+nothing while it and the overlay are hidden; shown, it is one small blended draw onto the swap chain's
+buffer after the game's frame (a built-in 5x7 dot font, scaled 1x at 720p to 4x at 2160p). Saved frames and frame
+captures of the diagnostics build are read before it is drawn, so they never show it.
 
 ## DLSS and frame generation (off by default)
 
