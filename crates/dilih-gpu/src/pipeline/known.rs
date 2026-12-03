@@ -93,6 +93,33 @@ fn book() -> Option<&'static Mutex<Book>> {
     .as_ref()
 }
 
+/// Reads the book now, on a thread of its own (`DILIH_BOOK_AHEAD`, on by
+/// default; `=0`: read by the thread that creates the title's first pipeline,
+/// as before).
+///
+/// Called when the title asks for its device. Making the host's takes 0.6 to
+/// 1.9 s, and the title creates its first pipeline right after: the thread
+/// that does was the one that read the book's two files (255 MB), 1.0 and
+/// 1.4 s where the system no longer held them in memory (runs AO17 and AO3,
+/// 2026-12-02; 0.06 s where it did), all of it before the first frame. Read
+/// beside the device's making, the book is there when that pipeline comes;
+/// whoever wants it sooner waits for this read as it waited for its own.
+pub(crate) fn read_ahead() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // (Without the cache folder there is no book yet, and the first to ask would find none for good.)
+    if !on() || super::library::folder().is_none() || !crate::switch::default_on("DILIH_BOOK_AHEAD") {
+        return;
+    }
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("dilih-known-read".into()).spawn(|| {
+            let _ = book();
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "the known pipelines are read by the title's thread: no thread for it");
+        }
+    });
+}
+
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };

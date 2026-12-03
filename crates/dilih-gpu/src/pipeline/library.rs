@@ -905,6 +905,7 @@ fn begin(device: &ID3D12Device1, dir: &std::path::Path, library: &mut Library, m
          never during play (DILIH_PSO_SAVE_PLAY=1: the whole library every 20 s, as before)"
     );
     *lock(&INDEX) = Some(index);
+    crate::loadphase::mark(crate::loadphase::Phase::Library);
     keep_watch();
 }
 

@@ -137,6 +137,10 @@ pub extern "system" fn create(
     // SAFETY: checked non-null; the title passes its parameters and an id.
     let (version, iid) = unsafe { (parameters.read(), &*iid) };
     tracing::info!(version = format_args!("{version:#x}"), "D3D12.X device");
+    crate::loadphase::mark(crate::loadphase::Phase::TitleDevice);
+    // (`DILIH_BOOK_AHEAD`) The known pipelines' files are read beside the host device's making.
+    #[cfg(windows)]
+    crate::pipeline::known::read_ahead();
     if version != CHECKED_VERSION {
         tracing::warn!(
             version = format_args!("{version:#x}"),

@@ -691,6 +691,74 @@ fn slow_limit() -> usize {
     })
 }
 
+/// How many of `workers` may be in pipelines known to take long at once, with
+/// the cap `cap` ([`slow_limit`]) and `idle` ([`slow_idle_now`]): all but a
+/// quarter of them (one at least), never fewer than the cap. Pure, for
+/// testing.
+///
+/// A worker comes to the slow ones only when no pipeline a draw asked for and
+/// no other early one waits, so while the title loads the cap chose nothing:
+/// it left workers with nothing to do. On the development PC it is 2 (a
+/// quarter of the 10 the processors alone give), beside 16 workers. Half of
+/// the early list is known to take long by now (2,029 of 3,947 keys, each
+/// over a second once, most of them while the world ran and the workers, at
+/// the lowest priority, had no processor), so on a library that is new (a
+/// change of the translator or the driver) the caption stood at
+/// "COMPILING SHADERS (857 left)" from 10 s to 70 s of a run, through the
+/// menus and the loading screen with 14 workers asleep; 440 of those were
+/// then made in the world's first 10 s, when its draws asked for them, and
+/// the rest two at a time, 1.8 a second, for 200 s more (run AO3: warmed up
+/// at 291 s; AO7 the same with 1,269 left and 7 s frames behind them). With
+/// a library that holds them the same two workers loaded them: 11 s for the
+/// early list (run AO17).
+///
+/// The quarter kept free is for what the cap was made for: a pipeline a draw
+/// asks for, or a quick early one the title creates meanwhile, finds a worker
+/// at once, as it did.
+fn slow_most(cap: usize, workers: usize, idle: bool) -> usize {
+    if !idle || cap == usize::MAX {
+        return cap;
+    }
+    cap.max(workers.saturating_sub((workers / 4).max(1))).max(1)
+}
+
+/// When workers with nothing else to make take the slow early pipelines too
+/// ([`slow_most`]): `DILIH_PIPELINE_SLOW_IDLE`, 1 when unset.
+/// - `1`: until the world is first drawn (`crate::loadphase`). Through the
+///   title's own screens and its loading the processors and the PC's memory
+///   are free (9 to 13 GB of it in run AO17); the same pipelines, made sooner.
+/// - `0`: a quarter of the processors' count at most, as before.
+/// - `2`: in the world too. Not the default: there the title's threads want
+///   the processors, and the PC's memory is short (under 1 GB free in the
+///   same run), where compiles beside each other wait for admission
+///   (`crate::compileadmit`) and start all the same past their patience.
+fn slow_idle() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| slow_idle_mode(std::env::var("DILIH_PIPELINE_SLOW_IDLE").ok().as_deref()))
+}
+
+/// [`slow_idle`] of the variable's `value`.
+fn slow_idle_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("2") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether idle workers take the slow ones now: by `mode` ([`slow_idle`]) and
+/// whether the world has been drawn.
+fn slow_idle_now(mode: u8, world_drawn: bool) -> bool {
+    mode == 2 || (mode == 1 && !world_drawn)
+}
+
+/// [`slow_most`] of this moment: of this run's workers but those for passes
+/// over the screen alone ([`MAKERS`]).
+fn slow_limit_now() -> usize {
+    let idle = slow_idle_now(slow_idle(), crate::loadphase::world_drawn());
+    slow_most(slow_limit(), MAKERS.load(Ordering::Relaxed) as usize, idle)
+}
+
 struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
@@ -803,7 +871,7 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        if let Some(p) = queue.pop(screens_only, slow_limit_now()) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -850,8 +918,18 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::host::available_physical_ram(),
         );
-        tracing::info!(workers, free_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20), "pipeline workers");
+        let slow = slow_most(slow_limit(), workers, slow_idle() != 0);
+        tracing::info!(
+            workers,
+            free_ram_mb = crate::host::available_physical_ram().map_or(0, |b| b >> 20),
+            slow_at_once = slow.min(workers),
+            slow_idle = slow_idle(),
+            "pipeline workers (slow_at_once: those that may be in early pipelines known to take long while nothing else waits, \
+             until the world is first drawn; DILIH_PIPELINE_SLOW_IDLE=0: a quarter of the processors' count throughout, as \
+             before; =2: in the world too)"
+        );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        MAKERS.store(workers as u64, Ordering::Relaxed);
         WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
         // Before the first worker: each one takes a slot of the guard as it starts.
         if super::driver_guard::wanted() {
@@ -1020,6 +1098,9 @@ static FAILED: AtomicU64 = AtomicU64::new(0);
 static MADE_RECENT: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
+/// The workers that make any pipeline (those for passes over the screen
+/// alone not counted): for [`slow_limit_now`].
+static MAKERS: AtomicU64 = AtomicU64::new(0);
 
 /// (diagnostics) Pipelines whose draws or dispatches were dropped,
 /// followed by [`report`] until they are made and drop nothing.
@@ -1187,6 +1268,7 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipelines all made"
         );
+        crate::loadphase::pipelines_made();
     }
     super::library::save(false);
 }
@@ -1409,6 +1491,77 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// (`DILIH_PIPELINE_SLOW_IDLE`) All but a quarter of the workers may be in
+    /// the slow ones; off, or with the slow queue off, the cap as it was.
+    #[test]
+    fn idle_workers_take_the_slow_ones_but_a_quarter() {
+        // The development PC: a cap of 2, 16 workers.
+        assert_eq!(slow_most(2, 16, true), 12);
+        assert_eq!(slow_most(2, 16, false), 2);
+        // Few workers: one is always kept free, and one slow one always runs.
+        assert_eq!(slow_most(1, 2, true), 1);
+        assert_eq!(slow_most(1, 3, true), 2);
+        assert_eq!(slow_most(1, 4, true), 3);
+        assert_eq!(slow_most(1, 9, true), 7);
+        assert_eq!(slow_most(1, 1, true), 1);
+        // Before the workers are counted: the cap.
+        assert_eq!(slow_most(2, 0, true), 2);
+        // Never under the cap, and `DILIH_PIPELINE_SLOW=0` stays what it is.
+        assert_eq!(slow_most(8, 4, true), 8);
+        assert_eq!(slow_most(usize::MAX, 16, true), usize::MAX);
+        assert_eq!(slow_most(usize::MAX, 16, false), usize::MAX);
+    }
+
+    /// (`DILIH_PIPELINE_SLOW_IDLE`) Unset: until the world is first drawn.
+    #[test]
+    fn idle_workers_take_the_slow_ones_until_the_world_is_drawn() {
+        assert_eq!(slow_idle_mode(None), 1);
+        assert_eq!(slow_idle_mode(Some("1")), 1);
+        assert_eq!(slow_idle_mode(Some(" 0 ")), 0);
+        assert_eq!(slow_idle_mode(Some("2")), 2);
+        assert_eq!(slow_idle_mode(Some("")), 1);
+        // Loading, then the world.
+        assert!(slow_idle_now(1, false));
+        assert!(!slow_idle_now(1, true));
+        assert!(!slow_idle_now(0, false));
+        assert!(!slow_idle_now(0, true));
+        assert!(slow_idle_now(2, false));
+        assert!(slow_idle_now(2, true));
+        // The limit of a run with 16 workers and a cap of 2, before and after.
+        assert_eq!(slow_most(2, 16, slow_idle_now(1, false)), 12);
+        assert_eq!(slow_most(2, 16, slow_idle_now(1, true)), 2);
+    }
+
+    /// The quick early ones and those a draw asks for still go first; the
+    /// slow ones then take workers up to the limit of the moment.
+    #[test]
+    fn slow_ones_wait_for_the_others_and_then_take_idle_workers() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let slow: Vec<_> = (0..4).map(|_| new()).collect();
+        let (quick, asked) = (new(), new());
+        let mut queue = Queue::new();
+        for p in &slow {
+            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+        }
+        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
+        let limit = slow_most(1, 4, true);
+        assert_eq!(limit, 3);
+        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &quick));
+        for p in &slow[..3] {
+            assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), p));
+        }
+        // The fourth worker stays free for what is asked for next.
+        assert!(queue.pop(false, limit).is_none());
+        assert_eq!(queue.slow_now, 3);
+        let late = new();
+        assert_eq!(queue.push_as(&late, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &late));
+        queue.slow_now -= 1;
+        assert!(Arc::ptr_eq(&queue.pop(false, limit).unwrap(), &slow[3]));
     }
 
     /// (#75) Only a compute pipeline is one for `DILIH_COMPUTE_FIRST`.

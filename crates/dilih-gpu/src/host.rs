@@ -1214,6 +1214,7 @@ fn create() -> windows::core::Result<Host> {
             ),
             None => tracing::info!("host D3D12 device ready"),
         }
+        crate::loadphase::mark(crate::loadphase::Phase::Device);
         Ok(Host {
             device,
             queue,
@@ -12032,6 +12033,7 @@ impl Meter {
         // | D draws" (fields split at '|'; run-auto/input-check/run-compare).
         let _ = ms;
         crate::shell::note_draws(draws);
+        crate::loadphase::second(draws, crate::pipeline::making());
         let mut text = crate::shell::caption_for(caption, fps, draws);
         // Local: while host pipelines are still being made the caption says so, with how many
         // are queued: frame times and the picture are not to be judged until it is gone.
