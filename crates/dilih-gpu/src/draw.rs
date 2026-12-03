@@ -1271,8 +1271,12 @@ pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// they are next used, and no full wait orders those. The first full wait in each host list is
 /// always kept. With `DILIH_BARRIER_MERGE` on too, a wait either leaves out is left out.
 pub(crate) fn quiet_waits() -> bool {
+    // Off by default (=1 turns it on): its "nothing written since the last wait" does not see
+    // native RT's own structure builds, so with native RT a skipped wait let rays read a structure
+    // still being built (run AO4: the race's black splotches and speckles came back, ~32 waits a
+    // frame left out). DILIH_BARRIER_MERGE already narrows waits safely.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_some_and(|v| v == "1"))
 }
 
 /// (`DILIH_QUIET_WAITS`) A key of [`HostList::first_use`]: true when the host list is new to us,
