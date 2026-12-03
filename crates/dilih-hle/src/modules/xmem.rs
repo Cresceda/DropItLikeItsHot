@@ -35,6 +35,7 @@ use crate::{HleModule, hle_export};
 const MIB: usize = 1 << 20;
 
 // (`DILIH_UNMAP_RUNS`) Runs of a scatter call's unmappings as one.
+mod notejoin;
 mod unmapruns;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -1741,6 +1742,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         return address;
     }
     let _timed = soft::Timed::title();
+    let _entry = notejoin::Entry::begin(notejoin::Kind::Pages, n);
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1785,6 +1787,8 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
     }
     let _changing = remapping_in(&[affected(&physical, base, n * PAGE)]);
+    // (`DILIH_MAP_JOIN`) Notes of the views mapped, once per run at the end.
+    let _joined = notejoin::scope();
     map_runs::touch(base, n * PAGE);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
@@ -1834,6 +1838,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 1;
     }
     let _timed = soft::Timed::title();
+    let _entry = notejoin::Entry::begin(notejoin::Kind::Scatter, n);
     lift_thread();
     if super::mapdefer::on() {
         // (F10, `DILIH_MAP_DEFER`) Unmappings deferred, maps as below.
@@ -2018,6 +2023,7 @@ fn scatter_plain(addresses: *const *mut c_void, n: usize, pages: *const usize) -
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _timed = soft::Timed::copies();
+    let _entry = notejoin::Entry::begin(notejoin::Kind::Copies, (len as usize).div_ceil(PAGE));
     map_alias_in(to, from, len, true)
 }
 
@@ -2047,6 +2053,8 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = remapping_in(&[affected(&physical, to, len)]);
+    // (`DILIH_MAP_JOIN`) Notes of the views mapped, once per run at the end.
+    let _joined = notejoin::scope();
     if alone {
         map_runs::touch(to, len);
     }
@@ -2107,6 +2115,8 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _timed = soft::Timed::copies();
+    let _entry = notejoin::Entry::begin(notejoin::Kind::Copies, ranges.iter().map(|r| (r.2 as usize).div_ceil(PAGE)).sum());
+    notejoin::copy_ranges(ranges.len());
     if dilih_gpu::loadmeter::on() || super::pagekinds::on() {
         for &(to, from, len) in ranges {
             if from != 0 {
@@ -2163,6 +2173,10 @@ fn map_aliases_now(ranges: &[(u64, u64, u64)]) -> bool {
     // call is left to share out.
     if side_by_side() <= 1 || map_runs::apply() || soft::mode() == soft::COPIES {
         if !map_runs::on() {
+            // (`DILIH_MAP_JOIN=1`) Ranges whose destinations follow each other as one change.
+            if notejoin::on() && !super::mapdefer::on() {
+                return notejoin::copies(ranges);
+            }
             return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
         }
         // (V, `DILIH_MAP_RUNS=verify`) One page after the other
@@ -3371,6 +3385,9 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // (`DILIH_MAP_JOIN`) The pages' notes once per run: the unmappings before the system calls,
+    // the views mapped at the end.
+    let _joined = notejoin::scope();
     for op in &mut ops {
         let there = physical
             .views
@@ -3385,7 +3402,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     op.old = Some(slice);
                 }
                 op.soft = soft::take(op.at) == Some(false);
-                dilih_gpu::title_memory_unmapping(op.at, PAGE);
+                notejoin::unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -3407,6 +3424,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    notejoin::unmapping_done();
     let done = pool::all(ops);
     let mut ok = true;
     for (op, done) in done {
@@ -3420,8 +3438,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 }
                 if let Some(slice) = op.slice {
                     shown_mut().note(op.at, PAGE, &slice);
-                    dilih_gpu::title_memory_remapped(op.at, PAGE);
-                    dilih_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                    notejoin::remapped(op.at, PAGE);
+                    notejoin::view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                     physical.views.insert(op.at, (PAGE, slice));
                 } else {
                     physical.holes.insert(op.at, PAGE);
@@ -3430,8 +3448,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             Some(slice) if done => {
                 // As in `map`.
                 shown_mut().note(op.at, PAGE, &slice);
-                dilih_gpu::title_memory_remapped(op.at, PAGE);
-                dilih_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                notejoin::remapped(op.at, PAGE);
+                notejoin::view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -3575,9 +3593,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // the time the copies of them go.
     shown_mut().note(base, len, &slice);
     // New contents, read-write: the GPU side's copies no longer guard it.
-    dilih_gpu::title_memory_remapped(base, len);
+    // (`DILIH_MAP_JOIN`: in a change's scope, at its end, joined.)
+    notejoin::remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    dilih_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    notejoin::view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -3740,6 +3759,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // (`DILIH_MAP_JOIN=1`) The views' notes once per run of them.
+    if notejoin::on() {
+        return notejoin::unmap(physical, base, len);
+    }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
@@ -3769,7 +3792,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             // (`DILIH_UNMAP_RUNS`' line) The pages mapped again for it.
             unmapruns::cut((base.saturating_sub(at) + (at + size).saturating_sub(end)) / PAGE);
         }
-        dilih_gpu::title_memory_unmapping(at, size);
+        notejoin::unmapping(at, size);
         let gone = if soft == Some(false) {
             1
         } else {
@@ -3970,8 +3993,8 @@ mod soft {
         books_mut().soft.insert(base, slice.clone());
         NOW.fetch_add(1, Relaxed);
         super::shown_mut().note(base, PAGE, slice);
-        dilih_gpu::title_memory_remapped(base, PAGE);
-        dilih_gpu::title_memory_view(base, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        super::notejoin::remapped(base, PAGE);
+        super::notejoin::view(base, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
         physical.views.insert(base, (PAGE, slice.clone()));
         count(KEPT, 1);
         count(MAPS_SPARED, 1);

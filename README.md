@@ -410,6 +410,26 @@ game run. Each names what turns it off.
   `dilih_hle::modules::xmem::unmapruns`, not in the default filter: add `dilih_hle::modules::xmem=info`), counts the
   scatter calls and their time, their unmappings, the runs the switch joins (or would join), and of every unmapping
   the views it cut and their pages mapped again: with the switch off, many pages mapped again means it has work to do.
+- `DILIH_MAP_JOIN=1` (off, to be measured): the notes a change of title memory's mapping makes to the GPU side
+  (guards, views, descriptor ranges, RT structures; each takes the guards' lock that the submit thread holds while it
+  makes memory read-only) are made once per run of pages the change touches instead of once per page, still before
+  the pages go and before the change is let go; and the GPU view's page-mapping copies (`CopyPageMappingsBatchX`:
+  ranges of one constant page repeated, unmapped runs, runs of pool pages) whose destinations follow each other go as
+  one change of up to 64 pages instead of a change per range and page. Every page ends as before; a group whose
+  source pages are not all mapped, or whose sources lie among its destinations, goes range by range as before. A line
+  every 5 s, with the switch on or off (log target `dilih_hle::modules::xmem::notejoin`; add
+  `dilih_hle::modules::xmem=info`), gives the title's mapping calls by kind (count, pages, ms, the longest), the
+  copies' ranges and the groups they went in, and the notes asked for and made with their ms.
+- `DILIH_LANES_PRESSED=1` (off, to be measured): the lanes of buffers made ahead (`DILIH_ALLOC_AHEAD`) keep serving
+  while memory is short. Without it the PC's lanes are emptied whenever commit left is under 1.5 GiB and the card's
+  lane is filled only under 80 % of the card's budget; in the pan benches both held for the whole pan, and every
+  buffer was made by the thread that asked (0.8 ms each, a fifth of the slow frames' lost time). With it the PC's
+  lanes keep a quarter of their caps (17 MB at most) down to 512 MB of commit left (emptied below that, or after an
+  allocation was refused), the card's lane fills while 512 MB of the budget stay free, and the standby thread runs at
+  normal priority. A buffer handed out is new and made as the asker would have made it. A line every 5 s, with the
+  switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks served ready and made by the asker
+  (ms, the longest), what was made ahead and its cost, the ms the askers were spared, and how often pressure held a
+  fill back.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
