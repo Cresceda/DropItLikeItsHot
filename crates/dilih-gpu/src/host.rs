@@ -4827,9 +4827,12 @@ mod late_tests {
 /// mapped now fails the joined copy as a whole (it then goes page by page,
 /// zeros for what cannot be read, as a single copy does), where before
 /// only the copy that held it did.
+///
+/// Live (`crate::live`): read as each copy is recorded, with the list's
+/// steps held; a list may hold joined and single copies, both whole steps.
 fn join_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_JOIN_COPIES").is_some_and(|v| v == "1"))
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_JOIN_COPIES", crate::live::one);
+    ON.on()
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -11874,6 +11877,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        crate::live::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -11883,6 +11887,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        let began = self.since;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -11917,6 +11922,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         let card_busy = card_clock_line(frames, ms);
+        crate::live::second(began, frames, cpu, copy_ms, draws);
         // (The stats panel's figures, F3: `crate::menu::panel`.)
         crate::menu::panel::note_second(
             crate::menu::panel::Second { fps, ms, prepare_ms: cpu, gpu_wait_ms: gpu, copy_ms, copy_mb, draws, dropped, card_busy },

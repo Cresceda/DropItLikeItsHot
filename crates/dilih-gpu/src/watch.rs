@@ -49,9 +49,15 @@ const WHOLE: u16 = u16::MAX;
 /// around each: 29 MB a frame written so were most of 114 MB copied, and as
 /// much sent up and hashed again on the card (session play-1125-0203, run
 /// cpu-2). What is checked is as before, a page.
+///
+/// Live (`crate::live`): read for each page noted, with the journal held. Off,
+/// a page noted loses its parts and is taken whole; on, a page that had none
+/// gets them all stamped with its last write before this one, so a copy that
+/// took it before then takes all of it. A page's parts are never newer than
+/// what was written, either way.
 fn parts_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_PAGE_PARTS").is_none_or(|v| v != "0"))
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_PAGE_PARTS", crate::live::unless_zero);
+    ON.on()
 }
 
 impl Journal {
@@ -1138,9 +1144,14 @@ pub(crate) fn ported_line(frames: f64) {
 /// other threads write meanwhile is seen by the next submission's asking, as what they write
 /// while the refreshes run is today. After a wait for flights (what they landed is title memory
 /// written) the asking is made again, whole, where it was made before.
+///
+/// Live (`crate::live`): a submission reads it once, as it begins, and goes
+/// one way to its end (the asking begun or not is held in the submission);
+/// the next may go the other. Either way each submission asks once for what
+/// it reads, so neither leaves a write unseen.
 pub(crate) fn first() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    once() && *ON.get_or_init(|| std::env::var("DILIH_ASK_FIRST").is_ok_and(|v| v.trim() == "1"))
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_ASK_FIRST", crate::live::one);
+    once() && ON.on()
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
