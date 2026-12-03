@@ -63,6 +63,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+// (DILIH #36) When a submission's pass can be left out: stamps on every part
+// of a cut list, a pass asked for early (`DILIH_TWIN_STAMP_PARTS`, `DILIH_TWIN_EARLY`).
+mod cover;
+pub(crate) use cover::NO_TICKET;
+
 /// `DILIH_HEAP_TWIN` (on by default; `=0` turns it off), read once: the heap is made once, at
 /// the start.
 pub(crate) fn on() -> bool {
@@ -307,11 +312,42 @@ pub(crate) fn title_submits(lists: &[crate::object::This]) {
     }
     let seq = SEQ.fetch_add(1, SeqCst) + 1;
     for &l in lists {
-        if let Some(host) = crate::list::host_list(l) {
+        if cover::stamp_parts() {
+            // (`DILIH_TWIN_STAMP_PARTS`) The parts it was cut into at its waits too: they may
+            // be sent alone.
+            crate::list::each_host_list(l, |host| host.twin_seq.store(seq, SeqCst));
+        } else if let Some(host) = crate::list::host_list(l) {
             host.twin_seq.store(seq, SeqCst);
         }
     }
     WAKE.notify_one();
+}
+
+/// A host list is reset (`DILIH_TWIN_STAMP_PARTS`): its stamp goes with what
+/// it held, so that, taken from the pool as a part of another list, it
+/// carries no stamp of its last use.
+pub(crate) fn list_reset(stamp: &AtomicU64) {
+    if cover::stamp_parts() {
+        stamp.store(0, SeqCst);
+    }
+}
+
+/// (`DILIH_TWIN_EARLY`) A submission of `runs` needing `needed` ([`needed`])
+/// begins its preparing: unless a pass is known to cover it, the thread ahead
+/// is asked for one now, beside the preparing. The ticket goes to
+/// [`sync_from`]: a whole pass begun after it covers the submission.
+pub(crate) fn early_pass(needed: u64) -> u64 {
+    if !active() || !cover::early() {
+        return NO_TICKET;
+    }
+    let ticket = cover::BEGUN.load(SeqCst);
+    if !covered(OURS.load(SeqCst), needed, DONE_UPTO.load(SeqCst)) {
+        let _g = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        cover::ASKED.store(true, SeqCst);
+        WAKE.notify_one();
+        cover::asked();
+    }
+    ticket
 }
 
 /// A step of ours wrote `len` bytes of title memory at `at` (`usize::MAX`:
@@ -341,20 +377,35 @@ fn covered(ours: bool, needed: u64, done_upto: u64) -> bool {
 /// CPU wrote in mirrored memory since the last pass go into the mirror,
 /// unless a pass begun after the title's submission covered them.
 pub(crate) fn sync(needed: u64) {
+    sync_from(needed, NO_TICKET);
+}
+
+/// [`sync`] for a submission that asked for a pass early ([`early_pass`]):
+/// a whole pass begun after `ticket` covers it too.
+pub(crate) fn sync_from(needed: u64, ticket: u64) {
     if !active() {
         return;
     }
     let ours = OURS.swap(false, SeqCst);
-    if covered(ours, needed, DONE_UPTO.load(SeqCst)) {
+    let is_covered = || {
+        let by_stamp = covered(ours, needed, DONE_UPTO.load(SeqCst));
+        let by_ticket = !by_stamp && cover::covered_by(ours, needed, 0, ticket, cover::WHOLE.load(SeqCst));
+        if by_ticket {
+            cover::by_ticket();
+        }
+        by_stamp || by_ticket
+    };
+    if is_covered() {
         count(at::COVERED, 1);
         return;
     }
     let began = Instant::now();
     let _one = PASS.lock().unwrap_or_else(|e| e.into_inner());
-    if covered(ours, needed, DONE_UPTO.load(SeqCst)) {
+    if is_covered() {
         count(at::COVERED, 1);
         count(at::COVERED_LATE, 1);
     } else {
+        cover::made(cover::why_not(ours, needed));
         pass(true);
         count(at::PASSES, 1);
     }
@@ -368,9 +419,16 @@ fn pass(spread: bool) -> bool {
     // submissions is in its answers.
     let seq = SEQ.load(SeqCst);
     let Some(m) = MIRROR.get() else { return true };
+    // (`DILIH_TWIN_EARLY`) Numbered; a write of ours noted before it began is
+    // in what it asks the kernel about.
+    let number = cover::BEGUN.fetch_add(1, SeqCst) + 1;
+    let ours = cover::early() && OURS.swap(false, SeqCst);
     let whole = pass_mirror(m, spread);
     if whole {
         DONE_UPTO.fetch_max(seq, SeqCst);
+        cover::WHOLE.fetch_max(number, SeqCst);
+    } else if ours {
+        OURS.store(true, SeqCst);
     }
     whole
 }
@@ -385,9 +443,11 @@ fn start_ahead() {
             loop {
                 {
                     let mut g = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    while SEQ.load(SeqCst) <= DONE_UPTO.load(SeqCst) {
+                    while SEQ.load(SeqCst) <= DONE_UPTO.load(SeqCst) && !cover::ASKED.load(SeqCst) {
                         g = WAKE.wait_timeout(g, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
                     }
+                    // (`DILIH_TWIN_EARLY`) The pass below begins after any ask made so far.
+                    cover::ASKED.store(false, SeqCst);
                 }
                 let began = Instant::now();
                 let whole = {
@@ -594,7 +654,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "graphics heap mirror (DILIH_HEAP_TWIN{}), per frame: {:.0} dirty 4 KiB pages streamed ({:.2} MB); {:.1} passes before submissions \
          ({:.2} ms), {:.1} covered ({:.1} after waiting); write-watch asks {:.2} ms, {:.1} refused; ahead: {:.1} passes, {:.2} ms; \
-         tables with constants: {:.0} rebuilt, {:.0} in place ({:.0} % rebuilt)",
+         tables with constants: {:.0} rebuilt, {:.0} in place ({:.0} % rebuilt){}",
         if cbv_direct() { ", DILIH_CBV_ALIGN" } else { "" },
         c[at::PAGES],
         c[at::PAGES] * 4096.0 / f64::from(1 << 20),
@@ -609,6 +669,7 @@ pub(crate) fn log(frames: f64) {
         c[at::TABLES_REBUILT],
         c[at::TABLES_IN_PLACE],
         if tables > 0.0 { 100.0 * c[at::TABLES_REBUILT] / tables } else { 0.0 },
+        cover::line(f),
     );
 }
 
@@ -661,6 +722,11 @@ mod tests {
         wrote_through(0x3500_0000, 0);
         ours(0, usize::MAX);
         note_read(0x3500_0000, 256);
+        assert_eq!(early_pass(7), NO_TICKET);
+        sync_from(7, 3);
+        let stamp = AtomicU64::new(9);
+        list_reset(&stamp);
+        assert_eq!(stamp.load(SeqCst), u64::from(!cover::stamp_parts()) * 9);
     }
 
     #[test]
