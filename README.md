@@ -510,6 +510,24 @@ game run. Each names what turns it off.
   for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
   mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
   requests whose source was decompressed in the last 30 to 60 s already, and those served from the cache.
+- `DILIH_BURY_PACE=<ms>` (off, to be measured; e.g. `2`): what the title let go of while a submission could still use
+  it (texture copies, copies of title memory, resources slots showed, ray-tracing buffers) is dropped by a thread of
+  ours ("dilih-bury") once that submission and the usual lag have finished, in slices of `<ms>` with a 1 ms pause
+  between them, instead of all at once by the thread that saw the submission finish (the submitting thread or the
+  one landing flights). In the pan bench that drop was 7 % of the time lost in frames over 100 ms, and one frame of
+  311 ms in run AO107 spent 302 ms in it. Objects are still dropped whole and only after the card is done with them;
+  they are only dropped later. With the switch the drop also finds due objects behind one pushed out of order (the
+  idea of Darner's PR #81, rewritten), looking no farther than the deepest out-of-order push of the last two seconds
+  (16 submissions at most). A line every 5 s (`dilih_gpu::host::burypace`), on or off: objects dropped and their time,
+  the most in one frame, the longest drop (or slice) and with the switch the longest single drop by type, how many
+  wait and the longest wait, and the pushes out of order.
+- `DILIH_SWEEP_SLICES=<ms>` (off, to be measured; e.g. `2`): the once-a-second sweep runs a step a frame (seven steps,
+  the same calls in the same order) instead of all at once on the submitting thread. Under memory pressure the sweep
+  lets every spare scratch chunk go (about 125, 80 MB, 15 to 27 ms a sweep in run AO107): they are taken out of the
+  pool at once as before and dropped a few a frame, each slice dropping them for at most `<ms>` (between rounds a
+  slice drops one at least). With `DILIH_DROP_ASIDE=1` they go to that thread instead. A line every 10 s
+  (`dilih_gpu::host::sweepslice`): rounds, slices, their mean and longest time and its step, chunks dropped and still
+  carried. Without the switch the sweep's own line (`dilih_gpu::host::sparetrim`) times it by part, as before.
 - `DILIH_TAKE_BLOCKS=1` (off, to be measured; from Darner): a copy of a title buffer in the card's memory sends up only
   the 4 KiB blocks whose bytes the title changed. A refresh reads what the write watch found written, compares it
   4 KiB at a time with the copy's CPU side (what the card holds) and copies and sends only the blocks that differ;

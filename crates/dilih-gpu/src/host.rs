@@ -85,7 +85,8 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
 enum Retired {
-    Any(Box<dyn std::any::Any>),
+    /// With its type's name, for the drops' line (`burypace`).
+    Any(Box<dyn std::any::Any>, &'static str),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
 }
@@ -487,6 +488,11 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("DILIH_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // (`DILIH_SWEEP_SLICES`) A step a frame instead of all at once.
+    if sweepslice::on() {
+        sweepslice::turn();
+        return;
+    }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -500,35 +506,14 @@ fn sweep() {
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Sweep);
     // (Its time by part, a line every 10 s: `sparetrim::Parts`.)
     let mut parts = sparetrim::Parts::begin();
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+    let mut memory = None;
+    for step in 0..sweepslice::STEPS {
+        sweepslice::step(step, &mut memory, None);
+        // The parts: the PC's memory and the spare chunks, the card's scratch, blocks, the rest.
+        if step < 3 {
+            parts.next();
+        }
     }
-    parts.next();
-    recycle::sweep();
-    parts.next();
-    let memory = host().and_then(|h| h.video_memory());
-    crate::pool::room(memory);
-    parts.next();
-    vidbook::tick();
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
-    // (`DILIH_VRAM_GOVERNOR`) Slots no draw has shown for a while released
-    // while the card is over its line, and the governor's line.
-    crate::governor::tick(memory);
-    // (#70) The VRAM census line every 10 s, and while past the card's
-    // budget the likely cause (testers' logs).
-    crate::lowvram::census::tick(memory);
-    // The commit guard, idle ray-tracing spares, the memory-by-owner line.
-    crate::lowvram::tick(memory);
-    // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
-    crate::list::let_go_idle_lists();
-    // The housekeeping line, every five seconds.
-    crate::resource::housekeeping();
     parts.end();
 }
 
@@ -559,10 +544,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    let entry = (started, Retired::Any(Box::new(object), std::any::type_name::<T>()));
+    burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), entry);
 }
 
 /// [`retire`] for a resource.
@@ -575,7 +558,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), (started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -597,6 +580,10 @@ pub(crate) fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    // (`DILIH_BURY_PACE`) Dropped by a thread of ours, a slice at a time.
+    if burypace::on() && burypace::bury(&RETIRED, finished) {
+        return;
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
@@ -606,7 +593,9 @@ fn bury(finished: u64) {
         retired.drain(..n).collect()
     };
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
+    let (count, began) = (done.len(), std::time::Instant::now());
     drop(done);
+    burypace::dropped_here(count, began.elapsed());
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -4731,6 +4720,8 @@ mod partial;
 mod place;
 mod recycle;
 mod sparetrim;
+mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
+mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
 mod send;
 // DILIH_REBAR: list scratch in card memory the CPU maps (Darner's way)
 mod cardscratch;

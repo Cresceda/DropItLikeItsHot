@@ -52,6 +52,12 @@ static COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::A
 
 /// The sweep's turn under memory pressure ([`super::trim_spare_chunks`]).
 pub(super) fn trim() {
+    trim_with(crate::drops::aside);
+}
+
+/// [`trim`], with what goes handed to `dispose` (out of the pool and the
+/// counts already): `DILIH_SWEEP_SLICES` drops it a little each frame.
+pub(super) fn trim_with(dispose: impl FnOnce(Vec<(Chunk, u64)>)) {
     let idle_only = idle_only();
     let (gone, kept, kept_bytes) = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -70,7 +76,7 @@ pub(super) fn trim() {
         ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
         // Out of the pool and the counts: only the drop is left, which with
         // `DILIH_DROP_ASIDE=1` is not the submitting thread's to wait for.
-        crate::drops::aside(gone);
+        dispose(gone);
     }
     let now = now_ms();
     let last = COUNTS[3].load(Ordering::Relaxed);
