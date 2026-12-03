@@ -90,15 +90,18 @@ pub fn run(
     }
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // patched image goes to a folder of its own, beside the stock one. On
+    // Series S its output reservation is grown too, so a Series S image
+    // differs from a Series X one: its folder ends in `-s`.
     let render_1080p = std::env::var("DILIH_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DILIH_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
+        let series_s = matches!(console, Console::SeriesS);
+        let profile = if series_s { "-s" } else { "" };
         if upscaler.is_some() && render_1080p {
             println!("display        DILIH_RENDER_1080P is left out: DILIH_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -114,14 +117,15 @@ pub fn run(
                     native_1440p::HEIGHT,
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr{profile}", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                let scene = if render_1080p { "1080p-to-1440p" } else { "native-1440p" };
+                cfg.cache_subdir(&format!("images/{scene}-sdr{profile}"))?
             }
         }
     } else if let Some(mode) = upscaler {

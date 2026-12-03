@@ -611,9 +611,11 @@ namespace Dilih
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
-                    new string[] { "1080", "1440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                    new string[] { "1080", "1440", "1440s", "4k" },
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "1440p: Series S profile", "4K: Series X profile" },
+                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. " +
+                    "1440p on the Series S profile: a native 2560x1440 output with the Series S profile's lighter settings; the title's buffer for its output and interface (82 MB on Series S, enough for 1080p only) is grown to 94 MB for it. Measured on another PC (RTX 2080 Ti, DLSS Performance): 21.5 fps against 19.7 for the Series X profile at 1440p; not tested on the development PC. " +
+                    "4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
                 new Opt("dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
@@ -743,7 +745,8 @@ namespace Dilih
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
         };
 
-        public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
+        // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
+        public static bool SeriesS(Store s) { string res = s.Get("resolution", "1440"); return res == "1080" || res == "1440s"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
 
@@ -812,7 +815,7 @@ namespace Dilih
             // legacy DXR, the script's -Dxr (the structure builder and the DXR mirror), with the layer's splices,
             // each element's switch 0 where it keeps the title's walks; the title's own ray casting, -Raycast.
             string rt = RayTracing(s);
-            Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), res == "1080" ? "series-s" : "series-x", mip, rt);
+            Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), SeriesS(s) ? "series-s" : "series-x", mip, rt);
             if (rt == "native")
             {
                 env["DILIH_RT_NATIVE"] = "1";
@@ -859,7 +862,7 @@ namespace Dilih
                 // time 45.7 -> 41.9 ms; picture checked).
                 env["DILIH_BARRIER_MERGE"] = "1";
             }
-            if (res == "1440") env["DILIH_NATIVE_1440P"] = "1";
+            if (res == "1440" || res == "1440s") env["DILIH_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
