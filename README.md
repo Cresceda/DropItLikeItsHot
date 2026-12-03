@@ -137,6 +137,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
+| `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -615,6 +616,17 @@ game run. Each names what turns it off.
   disagreement, which must be 0 before `=1`. A line every five seconds, `range memo`, gives the looks it found clean,
   the bytes it spared, the ranges it holds and an estimate of the milliseconds saved (or, with `=verify`, what it
   compared, its disagreements and what it would save). 2 KiB of memory per copy while on.
+- `DILIH_ASK_AHEAD=1` (off, live, to be measured): the next submission's write-watch asking is made on a thread of
+  its own (`dilih-ask-ahead`) while this submission's lists' steps run, and that submission takes it up instead of
+  asking on the submitting thread. The ranges are those of the next submissions in the line that are free to go
+  (no unmet wait before them, lists translated). It is taken up only by a submission whose title lists were all among
+  them and that waited for or settled no flights first; our writes into title memory meanwhile (landings, copies) are
+  noted as written when it is taken up, and a step of ours that wrote title memory where is not known lets it go. What
+  of the submission's ranges it does not hold is asked then, as before. In the pan (AO114) the asking was 7.5 ms of a
+  usual frame and 11-16 of a long one on the submitting thread; `DILIH_ASK_FIRST` (which this replaces while on) moved
+  it but waited for it at once. A title write made after the title gave the lists is seen by the next submission's
+  asking, as a write during a submission's preparing is now. A line every 5 s, `asking ahead`, counts askings begun,
+  taken up, let go and why, waits for one not done, and the time on its thread.
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the

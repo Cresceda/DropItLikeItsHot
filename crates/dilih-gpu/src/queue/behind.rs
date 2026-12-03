@@ -868,6 +868,7 @@ fn started() -> bool {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("dilih-submit");
             OURS.set(true);
+            LINE_THREAD.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread
@@ -890,6 +891,95 @@ fn started() -> bool {
             }
         }
     })
+}
+
+thread_local! {
+    /// The line's own thread (the one that takes entries out of it).
+    static LINE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// (`DILIH_ASK_AHEAD`, `crate::host::askahead`) The host lists of the first `most` submissions in
+/// the line that are free to go now, in order: up to the first wait (for a fence or a memory
+/// value) that is not met, a submission whose lists are still being translated, or a list that
+/// waits for a memory value. Empty off the line's own thread.
+///
+/// The lists stay where they are until the line's thread takes their entries out, which is this
+/// thread: they may be read until it does (title threads only add to the end of the line). Waits
+/// for nothing (a memory value not known met stops the look).
+pub(super) fn free_lists(most: usize) -> Vec<*const crate::host::HostList> {
+    enum Peek {
+        Lists(Vec<*const crate::host::HostList>, bool),
+        Wait(usize, u64),
+        Value(crate::list::ValueWait),
+    }
+    if !LINE_THREAD.get() {
+        return Vec::new();
+    }
+    let mut seen = Vec::new();
+    {
+        let state = LANE.lock();
+        let mut runs = 0;
+        for e in &state.items {
+            match &e.what {
+                Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                    seen.push(Peek::Lists(order.iter().map(|&i| std::ptr::from_ref(lists[i].host())).collect(), false));
+                    runs += 1;
+                }
+                Job::Lists(_, recordings) => {
+                    if !recordings.iter().all(|r| r.done()) {
+                        break;
+                    }
+                    // As `jobs_of` cuts them: the lists up to the first that waits for a value.
+                    let mut cut = false;
+                    let mut hosts = Vec::new();
+                    for r in recordings.iter() {
+                        let back = r.back();
+                        if crate::list::cut_list(back) {
+                            cut = true;
+                            break;
+                        }
+                        hosts.extend(crate::list::host_list(back).map(std::ptr::from_ref));
+                    }
+                    seen.push(Peek::Lists(hosts, cut));
+                    runs += 1;
+                    if cut {
+                        break;
+                    }
+                }
+                &Job::Wait(fence, value) => seen.push(Peek::Wait(fence, value)),
+                Job::Value(wait) => seen.push(Peek::Value(*wait)),
+                Job::Signal(..) | Job::Present(..) => {}
+            }
+            if runs >= most {
+                break;
+            }
+        }
+    }
+    // The waits looked at outside the line's lock, as the line does.
+    let mut out = Vec::new();
+    for peek in seen {
+        match peek {
+            Peek::Lists(hosts, cut) => {
+                out.extend(hosts);
+                if cut {
+                    break;
+                }
+            }
+            Peek::Wait(fence, value) => {
+                if !fence_met(fence, value) {
+                    break;
+                }
+            }
+            Peek::Value(wait) => {
+                // Met, or known to be by flights in the air, never waited for: the caller holds the
+                // submission lock, which a settle takes.
+                if !(wait.met() || crate::host::late() && crate::host::late_met_known(&wait) == Some(true)) {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Submissions in the line that the host has not begun

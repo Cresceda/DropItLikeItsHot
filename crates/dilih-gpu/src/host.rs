@@ -4745,6 +4745,8 @@ pub(crate) mod upcheck;
 pub(crate) mod bench; // the submit bench (DILIH_SUBMIT_RECORD, `dilih replay-bench`)
 /// (`DILIH_PREP_SPLIT`) The submitting thread's turn split per frame, wall and processor.
 pub(crate) mod prepsplit;
+/// (`DILIH_ASK_AHEAD`) The next submission's asking made beside this one's steps.
+mod askahead;
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -6905,7 +6907,7 @@ impl Host {
         // (`DILIH_ASK_FIRST=1`) The submission's one asking begun now, on a thread of its
         // own, beside the steps done on the card and the wait for flights; waited for before
         // the sweep, and made again whole if flights were waited for meanwhile.
-        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| crate::watch::ask_first(ask_spans(runs)));
+        let asked_first = (late && crate::watch::first() && !upcheck::on() && !askahead::on()).then(|| crate::watch::ask_first(ask_spans(runs)));
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -7045,13 +7047,18 @@ impl Host {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                None => crate::watch::ask_once(&ranges),
+                // (`DILIH_ASK_AHEAD`) The asking made beside the submission before, if it serves.
+                None => askahead::ask(this_submission, late && !upcheck::on(), runs, own.as_ref().map(|o| o.list()), waited_for_flights || settled_for_sweep, &ranges),
             }
             // (Coder W, `DILIH_ASK_ONCE_GUARDS`) The guarded copies' spans, which that asking leaves out.
             if crate::watch::ask_once_guards() != 0 {
                 crate::watch::ask_once_guarded(&digest::spans(runs, crate::shadow::Shadow::is_guarded));
             }
             split.part(0);
+            // (`DILIH_ASK_AHEAD`) The next submissions' asking, beside this one's steps.
+            if late && !upcheck::on() {
+                askahead::launch(this_submission);
+            }
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -9456,6 +9463,7 @@ impl HostList {
                     // and the graphics heap mirror's next pass is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::watch::askahead::forget();
                         crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
@@ -11921,6 +11929,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::shadow::unwatched_line(frames);
         crate::shadow::range_memo_line(frames);
+        askahead::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

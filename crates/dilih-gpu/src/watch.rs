@@ -200,6 +200,9 @@ mod aheadsnap;
 /// (`DILIH_ASK_HOLD_RUNS`) A submission's asking holds only the runs it asks about.
 mod holdruns;
 
+/// (`DILIH_ASK_AHEAD`) A submission's asking made while the one before it is prepared.
+pub(crate) mod askahead;
+
 fn ahead_search() -> bool {
     aheadsnap::search()
 }
@@ -1484,6 +1487,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    askahead::ours(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::ListCopy, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::ListCopy, at, len);
     let mut j = journal_mut();
@@ -4266,6 +4270,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    askahead::ours(at, len);
     // (`DILIH_COMMIT_ON_TOUCH`) Ours go through the kernel too.
     crate::lazy::commit(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::OurCopy, at, len);
