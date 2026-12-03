@@ -932,7 +932,7 @@ const SANITIZE_MOST: u32 = 65_535 * 64;
 /// The smallest piece of scratch or instance memory handed out.
 const LEASE_MIN: u64 = 64 << 10;
 /// The most bytes of pieces given back kept for the next builds; past it a
-/// piece given back is let go. (Less on a small card: [`spare::most`].)
+/// piece given back is let go. (Another bound when asked: [`spare::most`].)
 const LEASE_SPARE: u64 = 256 << 20;
 
 /// Pieces of card memory for the structure builds' scratch, instances and
@@ -2985,7 +2985,7 @@ impl HwRtManager {
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        // (`DILIH_BLAS_REAL_BYTES`) Counted by what the buffer takes of the card: whole 64 KiB.
+        // (`DILIH_BLAS_REAL_BYTES=1`) Counted by what the buffer takes of the card: whole 64 KiB.
         STATS[14].fetch_add(real::card_bytes(alloc_size), Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,

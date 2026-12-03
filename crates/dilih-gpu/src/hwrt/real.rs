@@ -1,5 +1,6 @@
 //! The BLAS budget counts what a structure takes of the card, not what was asked for it
-//! (`DILIH_BLAS_REAL_BYTES`, on by default; `=0`: the bytes asked, as before).
+//! (`DILIH_BLAS_REAL_BYTES=1`; off by default, until a game run has tested it: the bytes
+//! asked, as before).
 //!
 //! Every structure is a buffer of its own, and the host gives a buffer whole 64 KiB
 //! (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`), whatever its width: a BLAS of 5 KiB takes
@@ -20,10 +21,10 @@
 /// What the host gives a buffer in.
 const GRANULE: u64 = 64 << 10;
 
-/// `DILIH_BLAS_REAL_BYTES`: on unless `0`.
+/// `DILIH_BLAS_REAL_BYTES=1` (off by default).
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::default_on("DILIH_BLAS_REAL_BYTES"))
+    *ON.get_or_init(|| crate::switch::on("DILIH_BLAS_REAL_BYTES"))
 }
 
 /// The bytes of the card a structure buffer of `size` bytes takes, when counted so (`real`).

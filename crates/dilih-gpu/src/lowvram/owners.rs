@@ -74,8 +74,9 @@ pub(crate) struct Figures {
     /// and its spare part, texture staging buffers.
     pub(crate) upload: [u64; 6],
     /// Ours meant for the card: texture blocks and heaps, textures of their own, targets,
-    /// buffers the CPU maps, card buffers, the heap's mirror, other.
-    pub(crate) card: [u64; 7],
+    /// buffers the CPU maps, card buffers, the heap's mirror, other, and the heaps under the
+    /// card's images of title memory.
+    pub(crate) card: [u64; 8],
     /// The texture blocks, the page heaps, what both hold free, and the copies of textures
     /// the title fills.
     pub(crate) textures: [u64; 4],
@@ -151,8 +152,8 @@ pub(crate) fn text(f: &Figures) -> String {
          staging {}, other {}), parked textures {}, read-back {}, title memory in place {}; VRAM: the card {} of {} ({} %), \
          shared {} of {}; the card by owner: textures {} (blocks {}, page heaps {}, {} free inside, the title's copies {}, \
          textures of their own {}), targets {} ({} textures the host writes, {} MB, {} of it past the largest where several lie \
-         at one title address), buffers the CPU maps {}, card buffers {}, {rt}, heap mirror {}, other {}, not ours {}; commit \
-         guard (DILIH_COMMIT_ROOM_MB={}): {guard}",
+         at one title address), buffers the CPU maps {}, card buffers {}, {rt}, heap mirror {}, title-memory mirrors {}, other \
+         {}, not ours {}; commit guard (DILIH_COMMIT_ROOM_MB={}): {guard}",
         mb(commit),
         mb(left),
         mb(f.pagefile.0[1]),
@@ -205,6 +206,7 @@ pub(crate) fn text(f: &Figures) -> String {
         mb(c[3]),
         mb(c[4]),
         mb(c[5]),
+        mb(c[7]),
         mb(c[6]),
         mb(f.video[1].saturating_sub(ours_card)),
         floor / MB,
@@ -248,6 +250,7 @@ fn figures(video: [u64; 4]) -> Figures {
             pool(Pool::CardBuffers),
             pool(Pool::HeapMirror),
             pool(Pool::OtherLocal),
+            pool(Pool::Mirror),
         ],
         textures: [blocks, heaps, crate::pool::texture_room(), crate::resource::KINDS[1].load(Relaxed)],
         written: crate::resource::written_copies(),
@@ -303,7 +306,7 @@ mod tests {
             pc: [2_268 * MB, 894 * MB, 0, 0, 0],
             windows: [3_901 * MB, 2_534],
             upload: [128 * MB, 120 * MB, 120 * MB, 180 * MB, 58 * MB, 70 * MB],
-            card: [5_376 * MB, 0, 2_756 * MB, 2_567 * MB, 1_497 * MB, 174 * MB, 0],
+            card: [5_376 * MB, 0, 2_756 * MB, 2_567 * MB, 1_497 * MB, 174 * MB, 0, 0],
             textures: [1_792 * MB, 3_584 * MB, 320 * MB, 5_030 * MB],
             written: [722, 2_439 * MB, 310 * MB],
             rt: [508 * MB, 85 * MB, 179 * MB, 640 * MB, 256 * MB, 0],
@@ -327,7 +330,7 @@ mod tests {
         assert!(line.contains("textures 5376 (blocks 1792, page heaps 3584, 320 free inside, the title's copies 5030, textures of their own 0)"), "{line}");
         assert!(line.contains("targets 2756 (722 textures the host writes, 2439 MB, 310 of it past the largest where several lie at one title address)"), "{line}");
         assert!(line.contains("ray tracing 772 (structures 508 asked and 640 as the card gives them, scratch 85, spare 179 of 256 kept, 0 let go idle)"), "{line}");
-        assert!(line.contains("heap mirror 174, other 0, not ours 812"), "{line}");
+        assert!(line.contains("heap mirror 174, title-memory mirrors 0, other 0, not ours 812"), "{line}");
         assert!(line.ends_with("commit guard (DILIH_COMMIT_ROOM_MB=2048): on, on 3 times, 1234 copies 1800 MB let go, 56 kept as their title memory was not all mapped"), "{line}");
     }
 
@@ -340,6 +343,11 @@ mod tests {
         // 30,023 MB less the 15,532 of video memory left without ray tracing.
         assert!(line.contains("the title's heaps, the driver's memory and the process heap 14491 between them (each with the frame log's memory map, DILIH_FRAME_LOG)"), "{line}");
         assert!(line.contains("card buffers 1497, ray tracing 0, heap mirror 174"), "{line}");
+        // The images of title memory are ours on the card: counted there, not as "not ours".
+        let mirrored = Figures { card: [5_376 * MB, 0, 2_756 * MB, 2_567 * MB, 1_497 * MB, 174 * MB, 0, 300 * MB], ..run() };
+        let with_mirrors = text(&mirrored);
+        assert!(with_mirrors.contains("(ours on the card 13442 and shared with it 3162: each is commit too)"), "{with_mirrors}");
+        assert!(with_mirrors.contains("heap mirror 174, title-memory mirrors 300, other 0, not ours 512"), "{with_mirrors}");
         assert!(line.ends_with("commit guard (DILIH_COMMIT_ROOM_MB=0): off"), "{line}");
         // Nothing known of the card: no division by nothing.
         assert!(text(&Figures::default()).contains("VRAM: the card 0 of 0 (0 %)"));

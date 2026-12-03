@@ -1,6 +1,7 @@
-//! The commit guard (`DILIH_COMMIT_ROOM_MB`, 2048 unless given; `0`: off): while the PC has
-//! less commit left than that, host copies of textures that are only kept in case they are
-//! drawn again go, the longest idle first.
+//! The commit guard (`DILIH_COMMIT_ROOM_MB=<MB>`; off unless given, until a game run has
+//! tested it; 2048 is the floor it was written for): while the PC has less commit left than
+//! that, host copies of textures that are only kept in case they are drawn again go, the
+//! longest idle first.
 //!
 //! Why: every allocation of ours on the card, and every one shared with it, is commit of
 //! this process as well. The memory map of run AO15a (RTX 5080 16 GB, 31.6 GB of RAM) had
@@ -74,13 +75,10 @@ const IDLE_FRAMES: u64 = 30;
 /// Milliseconds a copy whose title memory was not all mapped is left out of the passes.
 const SKIP_MS: u64 = 60_000;
 
-/// The floor for a `DILIH_COMMIT_ROOM_MB` of `given_mb`: 2,048 MB unset (the commit under
-/// which no texture is parked any more), 0 (off) for 0, at most 64 GB.
+/// The floor for a `DILIH_COMMIT_ROOM_MB` of `given_mb`: none (off) unset or for 0, at most
+/// 64 GB. (2,048 is the commit under which no texture is parked any more.)
 pub(crate) fn floor_of(given_mb: Option<u64>) -> u64 {
-    match given_mb {
-        Some(mb) => mb.min(65_536) * MB,
-        None => 2048 * MB,
-    }
+    given_mb.unwrap_or(0).min(65_536) * MB
 }
 
 /// The commit left under which the guard works (bytes; 0: off).
@@ -275,7 +273,7 @@ fn say(on: bool, left: u64, growable: u64, floor: u64) {
              host copies of textures that no slot shows and no list holds, not asked for in {} s (DILIH_COMMIT_IDLE_S) and \
              with all of their title memory mapped (the next draw makes them again whole) go, the longest idle first, at \
              most {} MB every {} s, until {} MB are left; spare ray-tracing build memory goes after 2 s \
-             (DILIH_COMMIT_ROOM_MB=0: none of it)",
+             (DILIH_COMMIT_ROOM_MB unset or 0: none of it)",
             left / MB,
             floor / MB,
             idle_ms() / 1000,
@@ -306,9 +304,10 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     #[test]
-    fn the_floor_is_two_gigabytes_unless_given_and_zero_turns_it_off() {
-        assert_eq!(floor_of(None), 2 * GB);
+    fn the_guard_is_off_unless_a_floor_is_given() {
+        assert_eq!(floor_of(None), 0);
         assert_eq!(floor_of(Some(0)), 0);
+        assert_eq!(floor_of(Some(2048)), 2 * GB);
         assert_eq!(floor_of(Some(3072)), 3 * GB);
         assert_eq!(floor_of(Some(u64::MAX)), 64 * GB);
         assert_eq!(idle_ms_of(None), 120_000);
