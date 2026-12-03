@@ -1116,15 +1116,23 @@ pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (unset,
-/// empty or `1`: the default), else the hash prefixes it names (`,` or `+` between them).
+/// The programs `DILIH_EXACT64` folds by default: the two temporal resolves. Folding every
+/// eligible program (`1`) also folds the screen-space reflection pre-pass (34992f2b65a789a5),
+/// which washed out phone screens and glass in per-program runs.
+const EXACT64_DEFAULT: [&str; 2] = ["71883e40620a567a", "7168dd781ca7efb9"];
+
+/// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (`1`), the
+/// two temporal resolves when unset or empty (the default), else the hash prefixes it names
+/// (`,` or `+` between them).
 fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
+    let default = || Some(EXACT64_DEFAULT.iter().map(|h| (*h).to_owned()).collect());
     let Some(value) = value.map(str::trim) else {
-        return Some(Vec::new());
+        return default();
     };
     match value {
         "0" => None,
-        "" | "1" => Some(Vec::new()),
+        "" => default(),
+        "1" => Some(Vec::new()),
         _ => Some(
             value
                 .split([',', '+'])
@@ -1146,7 +1154,7 @@ pub fn exact64_by_hash() -> bool {
     exact64_switch().as_ref().is_some_and(|list| !list.is_empty())
 }
 
-/// `DILIH_EXACT64` (on by default for every eligible program; `=0` turns it off): whether
+/// `DILIH_EXACT64` (by default the two temporal resolves; `=1` every eligible program, `=0` off): whether
 /// the console wave64 compute program being translated is folded ([`folded`]: two console lanes in each host lane, one host wave the
 /// whole console wave) where a 32-lane host would otherwise give it a form that costs group
 /// barriers, an approximate one, or refuse it. `1`: every such program; a list of hash
@@ -1175,8 +1183,9 @@ thread_local! {
 
 #[test]
 fn exact64_values() {
-    assert_eq!(exact64_list(None), Some(Vec::new()), "every program by default");
-    assert_eq!(exact64_list(Some("")), Some(Vec::new()));
+    let two = Some(vec!["71883e40620a567a".to_owned(), "7168dd781ca7efb9".to_owned()]);
+    assert_eq!(exact64_list(None), two, "the two temporal resolves by default");
+    assert_eq!(exact64_list(Some("")), two);
     assert_eq!(exact64_list(Some(" 0 ")), None);
     assert_eq!(exact64_list(Some("1")), Some(Vec::new()));
     assert_eq!(
