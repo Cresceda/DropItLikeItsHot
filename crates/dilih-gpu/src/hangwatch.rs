@@ -1,14 +1,26 @@
-//! Hang watch (`DILIH_HANG_WATCH_S`, default 8 in diagnostics builds; 0
-//! off): when no frame has begun and nothing was presented for that many
-//! seconds while the title runs, says once (per stall) where the layer's
-//! threads are waiting, which of its locks are held, and then every
-//! thread's stack (the dumper the loader registers, `set_stacks`).
+//! Hang watch (`DILIH_HANG_WATCH_S`: 8 in diagnostics builds and 15 in the
+//! others unless given; 0 off): when no frame has begun and nothing was drawn
+//! for that many seconds while the title runs, says once (per stall) where the
+//! layer's threads are waiting and what the submitting thread was doing, and
+//! then, in diagnostics builds, every thread's stack (the dumper the loader
+//! registers there, `set_stacks`). The line goes to the log and to stderr;
+//! with `DILIH_HANG_CRASH_LOG=1` (off unless given) to the runtime's crash
+//! log as well ([`set_report`]), where a tester's freeze is read after the
+//! window is gone. Off by default because the test harness takes anything in
+//! that file for a crash, and a stall that ends is not one.
 //!
 //! Runs 63-70 hung 10 s into the scene and were then killed by the title's
 //! own watchdog with nothing in the log saying why: the submit thread had
 //! taken a list's step lock twice. From now on the next hang is one log
 //! read: "hang watch: no frame for 8 s ...; <thread> waiting in <site> for
 //! T s; ...; locks held now: ...; stacks follow".
+//!
+//! It runs in every build, from the title's first frame (it was written for
+//! diagnostics builds and never started: with the title's own watchdog off,
+//! as the launcher runs it, a freeze said nothing anywhere). It changes
+//! nothing the title sees: it costs a thread that reads two counters twice a
+//! second, and says something only when both have stood still for the whole
+//! time.
 //!
 //! Sites: [`at`] marks the calling thread's current wait site until the
 //! guard drops (two relaxed stores; the slot is made once per thread).
@@ -150,17 +162,41 @@ pub fn set_state(f: fn() -> String) {
     let _ = STATE.set(f);
 }
 
+/// Where a stall's report goes besides the log with `DILIH_HANG_CRASH_LOG=1`,
+/// once set (the runtime's crash log, which also prints it).
+static REPORT: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Registers [`REPORT`] (once).
+pub fn set_report(to: fn(&str)) {
+    let _ = REPORT.set(to);
+}
+
+/// Whether a stall's report goes to the crash log too
+/// (`DILIH_HANG_CRASH_LOG=1`; off unless given).
+#[cfg(all(windows, not(test)))]
+fn to_crash_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HANG_CRASH_LOG").is_some_and(|v| v != "0"))
+}
+
 /// Seconds without a frame before the watch speaks (0: off).
 pub fn seconds() -> u64 {
     static S: OnceLock<u64> = OnceLock::new();
-    *S.get_or_init(|| std::env::var("DILIH_HANG_WATCH_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+    *S.get_or_init(|| seconds_of(std::env::var("DILIH_HANG_WATCH_S").ok().as_deref(), cfg!(feature = "diagnostics")))
 }
 
-/// Starts the watch (diagnostics builds, once; from the first frame:
-/// `crate::frame` calls it when the title begins a frame).
-#[allow(dead_code)] // `crate::frame` does not call it yet
+/// [`seconds`] of what `DILIH_HANG_WATCH_S` holds (`None`: unset): the number
+/// given; unset or not a number, 8 in diagnostics builds and 15 in the others
+/// (a tester's load that shows nothing for ten seconds is no hang).
+fn seconds_of(set: Option<&str>, diagnostics: bool) -> u64 {
+    set.and_then(|v| v.trim().parse().ok()).unwrap_or(if diagnostics { 8 } else { 15 })
+}
+
+/// Starts the watch (once; from the first frame: `crate::frame` calls it
+/// when the title begins a frame). Not in unit tests, which begin frames
+/// and then stand still.
 pub(crate) fn start() {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(all(windows, not(test)))]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -180,12 +216,37 @@ pub(crate) fn start() {
 
 /// Progress: frames begun, draws run on the host (the base counts no
 /// presents of its own outside the host).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, not(test)))]
 fn progress() -> (u64, u64) {
     (crate::frame::current(), crate::draw::drawn())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+/// What the watch does after a look: the counters `moved` since the look
+/// before or not, it has `said` this stall already or not, and nothing has
+/// moved for `stalled_s` seconds against the `limit`.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Look {
+    /// Frames go on; `true` if a stall was reported and is over now.
+    Moving(bool),
+    /// Standing still: under the limit, or reported already.
+    Waiting,
+    /// Standing still past the limit: to be reported now.
+    Report,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn look(moved: bool, said: bool, stalled_s: u64, limit: u64) -> Look {
+    if moved {
+        Look::Moving(said)
+    } else if said || stalled_s < limit {
+        Look::Waiting
+    } else {
+        Look::Report
+    }
+}
+
+#[cfg(all(windows, not(test)))]
 fn watch(n: u64) {
     let mut last = progress();
     let mut since = std::time::Instant::now();
@@ -193,36 +254,42 @@ fn watch(n: u64) {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let now = progress();
-        if now != last {
-            if said {
-                tracing::warn!(
-                    "hang watch: frames go on again after {:.1} s (frame {})",
-                    since.elapsed().as_secs_f64(),
-                    now.0
-                );
+        match look(now != last, said, since.elapsed().as_secs(), n) {
+            Look::Moving(after_a_stall) => {
+                if after_a_stall {
+                    tracing::warn!(
+                        "hang watch: frames go on again after {:.1} s (frame {})",
+                        since.elapsed().as_secs_f64(),
+                        now.0
+                    );
+                }
+                last = now;
+                since = std::time::Instant::now();
+                said = false;
             }
-            last = now;
-            since = std::time::Instant::now();
-            said = false;
-            continue;
-        }
-        if said || since.elapsed().as_secs() < n {
-            continue;
-        }
-        said = true;
-        let line = report(since.elapsed().as_secs_f64(), now);
-        tracing::warn!("{line}");
-        // Also straight to stderr: a hang may be inside the log's own lock.
-        eprintln!("DILIH: {line}");
-        if let Some(dump) = STACKS.get() {
-            eprintln!("DILIH: hang watch: stacks follow");
-            dump();
+            Look::Waiting => {}
+            Look::Report => {
+                said = true;
+                let line = report(since.elapsed().as_secs_f64(), now);
+                tracing::warn!("{line}");
+                // Also straight to stderr (a hang may be inside the log's own
+                // lock); through the crash log instead, which prints it too,
+                // when asked (`DILIH_HANG_CRASH_LOG=1`).
+                match REPORT.get().filter(|_| to_crash_log()) {
+                    Some(to) => to(&format!("DILIH: {line}")),
+                    None => eprintln!("DILIH: {line}"),
+                }
+                if let Some(dump) = STACKS.get() {
+                    eprintln!("DILIH: hang watch: stacks follow");
+                    dump();
+                }
+            }
         }
     }
 }
 
 /// The text of a stall's report.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn report(stalled_s: f64, (frame, presents): (u64, u64)) -> String {
     format!(
         "hang watch: no frame for {stalled_s:.0} s (frame {frame}, draws {presents}); {}; layer state: {} (DILIH_HANG_WATCH_S={})",
@@ -248,5 +315,36 @@ mod tests {
         }
         let here = this_thread_id();
         assert!(sites().contains(&format!("({here}) not at a marked site")), "{}", sites());
+    }
+
+    #[test]
+    fn the_limit_is_the_number_given_or_the_builds_own() {
+        assert_eq!(seconds_of(None, true), 8);
+        assert_eq!(seconds_of(None, false), 15);
+        assert_eq!(seconds_of(Some(" 30 "), false), 30);
+        assert_eq!(seconds_of(Some("0"), true), 0, "off");
+        assert_eq!(seconds_of(Some("soon"), false), 15);
+    }
+
+    #[test]
+    fn a_stall_is_reported_once_and_its_end_is_told() {
+        // Frames go on: nothing to say.
+        assert_eq!(look(true, false, 0, 15), Look::Moving(false));
+        // Standing still, under the limit.
+        assert_eq!(look(false, false, 14, 15), Look::Waiting);
+        // At the limit: reported, once.
+        assert_eq!(look(false, false, 15, 15), Look::Report);
+        assert_eq!(look(false, true, 60, 15), Look::Waiting);
+        // Frames go on again after a reported stall.
+        assert_eq!(look(true, true, 61, 15), Look::Moving(true));
+    }
+
+    #[test]
+    fn a_report_names_the_stall_the_sites_and_the_switch() {
+        let _here = at(&"a test's wait");
+        let text = report(15.4, (120, 3456));
+        assert!(text.starts_with("hang watch: no frame for 15 s (frame 120, draws 3456); "), "{text}");
+        assert!(text.contains("waiting in a test's wait for "), "{text}");
+        assert!(text.contains("(DILIH_HANG_WATCH_S="), "{text}");
     }
 }

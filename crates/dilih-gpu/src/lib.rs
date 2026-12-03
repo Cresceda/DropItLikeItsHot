@@ -50,6 +50,10 @@ pub mod frame;
 pub mod chunks; // F21 arena chunk meter (DILIH_CHUNK_METER)
 #[cfg(windows)] pub mod framelog; // frame log, DILIH_FRAME_LOG
 #[cfg(windows)] pub mod streamlog; // DILIH_STREAM_LINE: one line a second of everything that streams
+#[cfg(windows)]
+mod smooth; // the smoothness line every 5 s (DILIH_SMOOTH_LINE): lows, bands, what held slow frames up
+#[cfg(windows)]
+mod drops; // big things dropped by a thread of ours (DILIH_DROP_ASIDE=1)
 pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)

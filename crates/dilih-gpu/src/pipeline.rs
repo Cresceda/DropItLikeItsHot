@@ -977,6 +977,10 @@ pub(crate) mod library;
 mod samplers;
 #[cfg(windows)]
 mod make;
+/// In play a frame need not stand still for a pipeline being made
+/// (`DILIH_PLAY_WAIT_MS=<ms>`, `DILIH_WAIT_ONCE=1`; off unless given).
+#[cfg(windows)]
+mod playwait;
 /// A pipeline worker the driver's compiler faults under is replaced
 /// (`DILIH_COMPILE_GUARD`; on by default on AMD cards).
 #[cfg(windows)]
@@ -989,6 +993,9 @@ pub(crate) fn trim_library() {
     library::trim();
     // (`DILIH_LIBRARY_SAVE_S`) Pipelines waiting to be written.
     library::save_due();
+    // (`DILIH_PLAY_WAIT_MS`, `DILIH_WAIT_ONCE`) What the waits in play did, when they did something.
+    // (Nothing to say with both off.)
+    playwait::say();
 }
 
 /// The pipeline library's part of the report when the host device is
