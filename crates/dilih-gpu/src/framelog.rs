@@ -232,6 +232,35 @@ pub enum T {
     /// reached, on every thread: the title waiting for our submissions.
     FenceWaits,
     FenceWaitUs,
+    /// (`DILIH_PREP_SPLIT`, `crate::host::prepsplit`) The submitting thread's turn by piece:
+    /// wall nanoseconds, and the thread's cycles over each (`...Cpu`); its kernel write-watch
+    /// askings in its turn: calls, nanoseconds, 64 KiB pages walked, 4 KiB pages found.
+    PrepLock,
+    PrepPlan,
+    PrepFlights,
+    PrepSweep,
+    PrepAsk,
+    PrepPut,
+    PrepSteps,
+    PrepSnap,
+    PrepCard,
+    PrepHeaps,
+    PrepSend,
+    PrepLockCpu,
+    PrepPlanCpu,
+    PrepFlightsCpu,
+    PrepSweepCpu,
+    PrepAskCpu,
+    PrepPutCpu,
+    PrepStepsCpu,
+    PrepSnapCpu,
+    PrepCardCpu,
+    PrepHeapsCpu,
+    PrepSendCpu,
+    PrepAsks,
+    PrepAskNs,
+    PrepAskPages,
+    PrepAskFound,
     Count,
 }
 
@@ -623,7 +652,7 @@ fn text(f: &Frame, fia_max: f64) -> String {
             t(T::ReadWaitFlights),
             t(T::ReadWaitLists),
             inside_text(&|x| f.t[x as usize], fia_max)
-        ),
+        ) + &crate::host::prepsplit::text(&|x| f.t[x as usize]),
     )
 }
 

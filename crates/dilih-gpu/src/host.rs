@@ -4751,6 +4751,8 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+/// (`DILIH_PREP_SPLIT`) The submitting thread's turn split per frame, wall and processor.
+pub(crate) mod prepsplit;
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -6861,6 +6863,7 @@ impl Host {
             }
         }
         let called = std::time::Instant::now();
+        let turn = prepsplit::Turn::begin();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
@@ -6906,6 +6909,7 @@ impl Host {
         let twin_ticket = crate::heap_twin::early_pass(crate::heap_twin::needed(runs));
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        turn.locked();
         // (`DILIH_ASK_FIRST=1`) The submission's one asking begun now, on a thread of its
         // own, beside the steps done on the card and the wait for flights; waited for before
         // the sweep, and made again whole if flights were waited for meanwhile.
@@ -9583,12 +9587,12 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// Counts into [`SPLIT`].
-struct Split(std::cell::Cell<std::time::Instant>);
+/// Counts into [`SPLIT`] (and, with `DILIH_PREP_SPLIT`, the frame log: the cycles at the last part).
+struct Split(std::cell::Cell<std::time::Instant>, std::cell::Cell<u64>);
 
 impl Split {
     fn begin() -> Split {
-        Split(std::cell::Cell::new(std::time::Instant::now()))
+        Split(std::cell::Cell::new(std::time::Instant::now()), std::cell::Cell::new(prepsplit::cycles()))
     }
 
     /// Nanoseconds since the last part.
@@ -9599,7 +9603,9 @@ impl Split {
     /// What came since the last part was part `i`.
     fn part(&self, i: usize) {
         let now = std::time::Instant::now();
-        SPLIT[i].fetch_add((now - self.0.replace(now)).as_nanos() as u64, Ordering::Relaxed);
+        let ns = (now - self.0.replace(now)).as_nanos() as u64;
+        SPLIT[i].fetch_add(ns, Ordering::Relaxed);
+        prepsplit::part(i, ns, &self.1);
     }
 }
 
