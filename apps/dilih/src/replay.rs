@@ -482,7 +482,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match dilih_shader::emit::translate(&bytes) {
+                    // (named by its hash, as a run names it: `DILIH_SHADER_LOOP_LIMIT_OF`)
+                    match dilih_shader::emit::with_program(hash.as_str(), || dilih_shader::emit::translate(&bytes)) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);

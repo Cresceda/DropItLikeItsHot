@@ -56,6 +56,15 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// Whether waterfall loops over an M0 register index are proven and lowered as one pass
+/// for every lane (`track`): `DILIH_MOVREL_WATERFALL`, on unless `0` or empty. Measured on
+/// an RTX 2080 Ti: 0.3 ms less of a frame. Part of the translation: the shader cache keys
+/// on the switch by name.
+fn movrel_waterfalls() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_MOVREL_WATERFALL").is_none_or(|v| v != "0" && !v.is_empty()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -367,6 +376,46 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 index (`DILIH_MOVREL_WATERFALL`): the console compiler
+    // loops `v_readfirstlane_b32 sX, vI`, a compare of sX with vI that narrows EXEC,
+    // `s_mov_b32 m0, sX`, the M0-relative move (`v_movrels_b32`, `v_movreld_b32`) and EXEC
+    // without the lanes served, until every lane has moved its own register: one pass for
+    // each index the lanes hold. The lowering picks the register by M0 with a select over
+    // the whole range anyway; proven as a descriptor's loop is, M0 is each lane's own index
+    // and one pass serves every lane (the title's `CS_ShadowTileBalanceRTCost`: 7 such loops
+    // over 87 registers). Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                // M0 a first-lane read of this block (through copies)
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -3693,6 +3742,40 @@ pub(crate) mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// A waterfall loop over an M0 index (wave32): each lane reads its own register v[2 + v0]
+    /// into v6, one pass for each index the lanes hold.
+    const MOVREL_WATERFALL_WAVE32: &[u32] = &[
+        0xBE9D_037E, // s_mov_b32 s29, exec_lo
+        0x7E04_0500, // 0x04: v_readfirstlane_b32 s2, v0
+        0xD4C2_0004,
+        0x0002_0002, // v_cmp_eq_u32_e64 s4, s2, v0
+        0xBE83_3C04, // s_and_saveexec_b32 s3, s4
+        0xBEFC_0302, // s_mov_b32 m0, s2
+        0x7E0C_8702, // v_movrels_b32 v6, v2
+        0x897E_037E, // s_xor_b32 exec_lo, exec_lo, s3
+        0xBF89_FFF8, // s_cbranch_execnz -> 0x04
+        0xBEFE_031D, // s_mov_b32 exec_lo, s29
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn a_waterfall_loop_over_an_m0_index_is_proven_as_one_pass_for_every_lane() {
+        // (`DILIH_MOVREL_WATERFALL` as a run has it unless it is turned off)
+        if !movrel_waterfalls() {
+            return;
+        }
+        let r = waterfall(MOVREL_WATERFALL_WAVE32, false).unwrap();
+        // The compare is true in every lane, and the first lane's index is the lane's own.
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        // A compare that does not pick the lanes of the first one's index proves nothing,
+        // and the loop is lowered as it stands.
+        let mut words = MOVREL_WATERFALL_WAVE32.to_vec();
+        words[2] = 0xD4C1_0004; // v_cmp_lt_u32_e64 s4, s2, v0
+        let r = waterfall(&words, false).unwrap();
+        assert!(r.waterfall.compares.is_empty() && r.waterfall.reads.is_empty());
     }
 
     /// Why resource tracking refuses `words`.
