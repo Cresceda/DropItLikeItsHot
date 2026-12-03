@@ -54,6 +54,11 @@ fn build() -> [u8; 32] {
                 "DILIH_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        // (Programs with loop limits of their own are keyed apart, `host_shader`.)
+        let named = dilih_shader::emit::program_loop_limits();
+        if !named.is_empty() {
+            tracing::info!(programs = ?named, "DILIH_SHADER_LOOP_LIMIT_OF: these programs' loops stop sooner");
+        }
         // (portB) One bump for the whole port (paired form, halves, NaN guard, d16 bits,
         // early depth...): the entry gained `half_views`, so no old entry may be read.
         let mut bytes = b"dilih shader cache key B 1\0".to_vec();
@@ -135,8 +140,9 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let run = || dilih_shader::emit::translate(c).map_err(|e| e.to_string());
-        // (`DILIH_EXACT64=<hash>,...`) the program named as the log names it
-        if dilih_shader::emit::exact64_by_hash() {
+        // (`DILIH_EXACT64=<hash>,...`, `DILIH_SHADER_LOOP_LIMIT_OF`) the program named as the
+        // log names it
+        if dilih_shader::emit::programs_named_by_hash() {
             let hash = blake3::hash(c).to_hex();
             dilih_shader::emit::with_program(&hash[..16], run)
         } else {
@@ -144,9 +150,30 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        // A program with a loop limit of its own (`DILIH_SHADER_LOOP_LIMIT_OF`) has a key of its
+        // own, the build's with the limit; every other program keeps the build's, whatever the
+        // switch names.
+        Some(cache) => match own_loop_limit(container) {
+            Some(limit) => {
+                let mut named = blake3::Hasher::new();
+                named.update(&build());
+                named.update(b"DILIH_SHADER_LOOP_LIMIT_OF=");
+                named.update(&limit.to_le_bytes());
+                cached(cache, named.finalize().as_bytes(), container, translate)
+            }
+            None => cached(cache, &build(), container, translate),
+        },
         None => translate(container),
     }
+}
+
+/// The loop limit `DILIH_SHADER_LOOP_LIMIT_OF` gives the program in `container`, if any
+/// (hashed only when the switch names programs).
+fn own_loop_limit(container: &[u8]) -> Option<u32> {
+    if dilih_shader::emit::program_loop_limits().is_empty() {
+        return None;
+    }
+    dilih_shader::emit::program_loop_limit(&blake3::hash(container).to_hex()[..16])
 }
 
 /// The cache entry's converter: the build and the container in, the

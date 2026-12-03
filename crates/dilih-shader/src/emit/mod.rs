@@ -96,6 +96,7 @@ mod rayquery_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod idiom;
+mod levers;
 mod link;
 mod lower;
 mod own_bits;
@@ -188,6 +189,7 @@ pub use bitcode::census;
 pub use link::{link_mesh, link_stages, mesh_fits};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
+pub use levers::{program_loop_limit, program_loop_limits, programs_named_by_hash, with_container};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
 pub use rect::rect_list_gs;
@@ -671,7 +673,7 @@ pub fn switch_fingerprint() -> Vec<u8> {
     out.extend_from_slice(env!("DILIH_SHADER_SOURCE_HASH").as_bytes());
     for name in env!("DILIH_SHADER_SWITCHES")
         .split(',')
-        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n))
+        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n) && *n != levers::LOOP_LIMITS_SWITCH)
     {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
@@ -701,7 +703,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.push(u8::from(cfg!(debug_assertions)));
     for name in env!("DILIH_SHADER_SWITCHES")
         .split(',')
-        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n))
+        .filter(|n| !n.is_empty() && !RT_NATIVE_SWITCHES.contains(n) && *n != levers::LOOP_LIMITS_SWITCH)
     {
         out.extend_from_slice(name.as_bytes());
         out.push(b'=');
@@ -879,12 +881,13 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    // (with the choices made for the program by what its container carries, `DILIH_UNFOLD`)
+    with_container(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
         other => other,
-    }
+    })
 }
 
 mod water_light_writers;
@@ -1103,7 +1106,8 @@ thread_local! {
 
 /// Runs `f` with the program being translated named by `hash`: the hex digits the log names
 /// shaders by (the start of the BLAKE3 of the container), for switches that pick programs by
-/// hash (`DILIH_EXACT64`). The caller hashes only when [`exact64_by_hash`] says so.
+/// hash (`DILIH_EXACT64`, `DILIH_SHADER_LOOP_LIMIT_OF`). The caller hashes only when
+/// [`programs_named_by_hash`] says so.
 pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
     let outer = PROGRAM.with_borrow_mut(|p| std::mem::replace(p, hash.to_ascii_lowercase()));
     let r = f();
@@ -1367,6 +1371,15 @@ fn emit_forms(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact && exact64() {
+                // `DILIH_UNFOLD`: the programs it names in the paired form instead, where that
+                // takes them (exact too, without a host lane holding two console lanes)
+                if levers::unfolded_here() && pairs_on() {
+                    let again = paired(c, native, p, io, res);
+                    report("paired lanes, unfolded (DILIH_UNFOLD)", &again);
+                    if done(&again) {
+                        return again;
+                    }
+                }
                 // `DILIH_EXACT64`: folded ([`folded`]) before the forms that cost group
                 // barriers and the approximate ones; a program the fold does not take goes on
                 let again = folded(c, native, why);

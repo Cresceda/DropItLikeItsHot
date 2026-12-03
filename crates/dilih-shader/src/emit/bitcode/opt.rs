@@ -280,6 +280,13 @@ impl Module {
             if passes & REUSE != 0 {
                 self.merge(passes);
             }
+        } else if passes & LOADS != 0
+            && self.hoist_constant_rows(super::rows::licm_cbuf())
+            && passes & REUSE != 0
+        {
+            // (`DILIH_LICM_CBUF`) Rows read at constant indices before their loop: the same
+            // row hoisted from two blocks is then one read.
+            self.merge(passes);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -364,6 +371,13 @@ impl Module {
     /// way in from outside, a block that only goes to the header). Returns
     /// whether one moved.
     fn hoist(&mut self, quiet: bool) -> bool {
+        self.hoist_by(|m, i| m.hoistable(i, quiet))
+    }
+
+    /// [`Self::hoist`] of the instructions `pick` names (it is asked of each instruction of
+    /// a loop; an instruction moves when it says yes and its operands all come from outside
+    /// the loop). Also `DILIH_LICM_CBUF`'s ([`Module::hoist_constant_rows`]).
+    pub(super) fn hoist_by(&mut self, pick: impl Fn(&Self, u32) -> bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -428,7 +442,7 @@ impl Module {
                 let body = std::mem::take(&mut self.blocks[b].body);
                 let mut kept = Vec::with_capacity(body.len());
                 for i in body {
-                    let mut invariant = self.hoistable(i, quiet);
+                    let mut invariant = pick(self, i);
                     if invariant {
                         for_each_operand(&self.insts[i as usize].op, |v| {
                             if let V::Inst(j) = v
