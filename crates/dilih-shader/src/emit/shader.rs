@@ -189,9 +189,14 @@ pub(crate) mod rq_op {
     pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
+    // The DXIL order is candidate object-to-world (186), candidate world-to-object (187),
+    // committed object-to-world (188), committed world-to-object (189). 187 and 188 were swapped
+    // here: a committed hit's object-to-world matrix read the candidate's world-to-object one,
+    // undefined once the query has ended and the inverse besides (runs dark at random, shaded
+    // walls black).
     pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
-    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
-    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
     pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
     pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
@@ -340,6 +345,56 @@ pub fn view_heap_limit() -> u32 {
 /// read as raw bytes.
 /// A power of two above every slot index.
 static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+mod rq_op_tests {
+    use super::rq_op::*;
+
+    /// The ray query opcodes as the DXIL specification numbers them (DXR 1.1).
+    #[test]
+    fn ray_query_opcodes_match_dxil() {
+        let table = [
+            (ALLOCATE, 178),
+            (TRACE_INLINE, 179),
+            (PROCEED, 180),
+            (ABORT, 181),
+            (COMMIT_NON_OPAQUE_TRIANGLE, 182),
+            (COMMITTED_STATUS, 184),
+            (CANDIDATE_TYPE, 185),
+            (CANDIDATE_OBJ_TO_WORLD_3X4, 186),
+            (CANDIDATE_WORLD_TO_OBJ_3X4, 187),
+            (COMMITTED_OBJ_TO_WORLD_3X4, 188),
+            (COMMITTED_WORLD_TO_OBJ_3X4, 189),
+            (CANDIDATE_TRIANGLE_FRONT_FACE, 191),
+            (COMMITTED_TRIANGLE_FRONT_FACE, 192),
+            (CANDIDATE_TRIANGLE_BARYCENTRICS, 193),
+            (COMMITTED_TRIANGLE_BARYCENTRICS, 194),
+            (RAY_FLAGS, 195),
+            (WORLD_RAY_ORIGIN, 196),
+            (WORLD_RAY_DIR, 197),
+            (RAY_T_MIN, 198),
+            (CANDIDATE_TRIANGLE_RAY_T, 199),
+            (COMMITTED_RAY_T, 200),
+            (CANDIDATE_INSTANCE_INDEX, 201),
+            (CANDIDATE_INSTANCE_ID, 202),
+            (CANDIDATE_GEOMETRY_INDEX, 203),
+            (CANDIDATE_PRIMITIVE_INDEX, 204),
+            (CANDIDATE_OBJECT_RAY_ORIGIN, 205),
+            (CANDIDATE_OBJECT_RAY_DIR, 206),
+            (COMMITTED_INSTANCE_INDEX, 207),
+            (COMMITTED_INSTANCE_ID, 208),
+            (COMMITTED_GEOMETRY_INDEX, 209),
+            (COMMITTED_PRIMITIVE_INDEX, 210),
+            (COMMITTED_OBJECT_RAY_ORIGIN, 211),
+            (COMMITTED_OBJECT_RAY_DIR, 212),
+            (CANDIDATE_INSTANCE_CONTRIBUTION, 214),
+            (COMMITTED_INSTANCE_CONTRIBUTION, 215),
+        ];
+        for (i, (ours, dxil)) in table.into_iter().enumerate() {
+            assert_eq!(ours, dxil, "entry {i}");
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
