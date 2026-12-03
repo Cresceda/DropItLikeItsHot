@@ -1322,7 +1322,9 @@ fn record_upload(
     // holds of that one is done with before the first upload into this one.
     // (Not before one that leaves parts out: this host copy was uploaded
     // before, and the parts left out are its contents.)
-    let aliased = crate::pool::on() && !staging.uploaded.load(Relaxed) && skip.is_empty();
+    // (Nor before one into a texture with memory of its own: the host
+    // refuses the barrier there, and the list does not close.)
+    let aliased = !staging.uploaded.load(Relaxed) && skip.is_empty() && crate::pool::first_upload_aliases(texture);
     if aliased {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,

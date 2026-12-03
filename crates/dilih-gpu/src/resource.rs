@@ -3962,6 +3962,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // Memory of its own: its first upload has no aliasing barrier
+        // (`crate::pool::first_upload_aliases`).
+        if !reserved {
+            crate::pool::own_memory(t);
+        }
     }
     texture
 }
