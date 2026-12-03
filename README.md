@@ -159,7 +159,6 @@ or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is nat
 | `DILIH_HW_RT_MIN_T=1` | Off, not tried in a run. With native ray tracing: a running minimum of hit distances counts only in front of the final hit. |
 | `DILIH_HW_RT_TMIN_BIAS=<relative>[,<metres>]` | Off, not tried in a run. With native ray tracing: rays start at least `relative` x the origin's largest coordinate + `metres` away (e.g. `1e-6,0.002`). |
 | `DILIH_NAN_METER_HUGE=<threshold>` | Off. With `DILIH_NAN_METER=1` in a diagnostics build: the log names the programs that write finite values past the threshold. Stores whose values no float operation made directly are not counted. |
-| `DILIH_NAN_GUARD_STORES=1` | Off. Typed image and buffer stores are guarded too, not only colour exports: a value a float operation made loses every NaN (any bits: NVIDIA's is `0x7FFFFFFF`), other values only `0x7FC00000`, as they may be integers; an infinity becomes the largest colour. Part of the translation. |
 | `DILIH_HDR_MAX_OF=<name or hash>[:<max>],...` | Off, not tried in a run. Holds the named programs' colour exports and float-made image stores to `max` (4096). |
 
 ### Picture options (off unless set)

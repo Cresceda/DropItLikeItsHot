@@ -1,6 +1,5 @@
 //! The guard on float colours a pixel program exports (`DILIH_NAN_GUARD`) and, with
-//! `DILIH_NAN_GUARD_STORES=1`, on typed stores (every NaN of a value a float operation
-//! made, only `0x7FC00000` of other values): a child module of the emitter so it shares
+//! `DILIH_NAN_GUARD_STORES=1`, on typed stores: a child module of the emitter so it shares
 //! its state (and keeps `lower.rs` under the size cap).
 //!
 //! Why the bound is 64512 (`DILIH_HDR_CLAMP`, on unless `0`): the console packs a pixel
@@ -31,32 +30,18 @@ fn hdr_clamp_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_HDR_CLAMP").is_none_or(|v| v != "0"))
 }
 
-/// What the guard is given: a float colour export, or a value a typed store writes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(in crate::emit) enum Guarded {
-    /// A float a pixel program exports to a colour target.
-    Colour,
-    /// A typed store's value a float operation made: every NaN is the host's, whatever its
-    /// bits (NVIDIA's is `0x7FFFFFFF`, not `0x7FC00000`).
-    FloatStore,
-    /// A typed store's value of integer or unknown origin: it may carry an integer's bits.
-    Store,
-}
-
 /// What the guard makes of a float's bits `bits`: the reference the emitted code follows,
-/// for the tests. [`Guarded::Colour`]: every NaN 0; with `clamp`, every magnitude past
-/// [`HDR_MAX`] held to it. [`Guarded::FloatStore`]: every NaN 0 (any exponent of all ones
-/// with a mantissa not 0), and only an infinity bounded. [`Guarded::Store`]: only the
-/// quiet NaN of IEEE (`0x7FC00000`, either sign) is 0, and only an infinity is bounded, as
-/// such a store may carry an integer's bits.
-pub(in crate::emit) fn guarded_bits(bits: u32, kind: Guarded, clamp: bool) -> u32 {
+/// for the tests. `strict`: a colour export (every NaN 0; with `clamp`, every magnitude past
+/// [`HDR_MAX`] held to it). Otherwise a typed store: only the GPU's own NaN (`0x7FC00000`,
+/// either sign) is 0, and only an infinity is bounded, as such a store may carry an
+/// integer's bits.
+fn guarded_bits(bits: u32, strict: bool, clamp: bool) -> u32 {
     let abs = bits & 0x7FFF_FFFF;
     let sign = bits & 0x8000_0000;
-    let strict = kind == Guarded::Colour;
-    let nan = if kind == Guarded::Store {
-        abs == 0x7FC0_0000
-    } else {
+    let nan = if strict {
         abs > 0x7F80_0000
+    } else {
+        abs == 0x7FC0_0000
     };
     if nan {
         return 0;
@@ -74,11 +59,10 @@ impl Lower<'_> {
     /// `DILIH_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour target
     /// with NaN made 0 and a magnitude past what the target keeps bounded ([`guarded_bits`]),
     /// so one bad pixel does not stay in a history the title blends into each frame (glowing
-    /// eyes, white shots, black that spreads). A typed store ([`Guarded::FloatStore`],
-    /// [`Guarded::Store`]) is guarded only with `DILIH_NAN_GUARD_STORES=1`. Done on the
-    /// bits, so a host compiler that takes floats as never NaN cannot fold the tests away.
-    pub(super) fn nan_guard(&mut self, f: V, kind: Guarded) -> V {
-        let strict = kind == Guarded::Colour;
+    /// eyes, white shots, black that spreads). `strict`: a colour export. Otherwise a typed
+    /// store, guarded only with `DILIH_NAN_GUARD_STORES=1`. Done on the bits, so a host
+    /// compiler that takes floats as never NaN cannot fold the tests away.
+    pub(super) fn nan_guard(&mut self, f: V, strict: bool) -> V {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("DILIH_NAN_GUARD").is_none_or(|v| v != "0")) {
             return f;
@@ -91,18 +75,18 @@ impl Lower<'_> {
         let clamp = hdr_clamp_on();
         // A constant is guarded here (a colour the program writes as a literal).
         if let Some(k) = self.s.m.float_k(f) {
-            return self.s.m.f32(guarded_bits(k.to_bits(), kind, clamp));
+            return self.s.m.f32(guarded_bits(k.to_bits(), strict, clamp));
         }
         let c = self.cur;
         let bits = self.as_int(f);
         let mag = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mag);
         let inf_bits = self.s.m.i32(0x7F80_0000);
-        let nan = if kind == Guarded::Store {
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
             let quiet = self.s.m.i32(0x7FC0_0000);
             self.s.m.cmp(c, pred::EQ, abs, quiet)
-        } else {
-            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
         };
         let bound = if clamp { HDR_MAX } else { HALF_MAX }.to_bits();
         let over = if strict && clamp {
@@ -126,10 +110,10 @@ impl Lower<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Guarded, HDR_MAX, guarded_bits};
+    use super::{HDR_MAX, guarded_bits};
 
     fn colour(x: f32) -> f32 {
-        f32::from_bits(guarded_bits(x.to_bits(), Guarded::Colour, true))
+        f32::from_bits(guarded_bits(x.to_bits(), true, true))
     }
 
     #[test]
@@ -144,12 +128,12 @@ mod tests {
         assert_eq!(colour(f32::NEG_INFINITY), -HDR_MAX);
         assert_eq!(colour(f32::NAN).to_bits(), 0);
         assert_eq!(
-            f32::from_bits(guarded_bits(0xFFC0_0001, Guarded::Colour, true)).to_bits(),
+            f32::from_bits(guarded_bits(0xFFC0_0001, true, true)).to_bits(),
             0
         );
         // -0 and denormals stay as they are.
-        assert_eq!(guarded_bits(0x8000_0000, Guarded::Colour, true), 0x8000_0000);
-        assert_eq!(guarded_bits(1, Guarded::Colour, true), 1);
+        assert_eq!(guarded_bits(0x8000_0000, true, true), 0x8000_0000);
+        assert_eq!(guarded_bits(1, true, true), 1);
     }
 
     #[test]
@@ -164,45 +148,26 @@ mod tests {
     #[test]
     fn without_the_clamp_an_infinity_is_the_largest_half_as_before() {
         assert_eq!(
-            f32::from_bits(guarded_bits(f32::INFINITY.to_bits(), Guarded::Colour, false)),
+            f32::from_bits(guarded_bits(f32::INFINITY.to_bits(), true, false)),
             65504.0
         );
         assert_eq!(
-            f32::from_bits(guarded_bits(1e30f32.to_bits(), Guarded::Colour, false)),
+            f32::from_bits(guarded_bits(1e30f32.to_bits(), true, false)),
             1e30
         );
-        assert_eq!(guarded_bits(f32::NAN.to_bits(), Guarded::Colour, false), 0);
+        assert_eq!(guarded_bits(f32::NAN.to_bits(), true, false), 0);
     }
 
     #[test]
     fn a_typed_store_keeps_integer_bits() {
         // A packed colour whose bits read as a big float or a signalling NaN stays.
         for bits in [0xFF80_0001u32, 0x7F80_0001, 0x4780_0000, 0xC77F_E000] {
-            assert_eq!(guarded_bits(bits, Guarded::Store, true), bits, "{bits:#x}");
+            assert_eq!(guarded_bits(bits, false, true), bits, "{bits:#x}");
         }
-        assert_eq!(guarded_bits(0x7FC0_0000, Guarded::Store, true), 0);
+        assert_eq!(guarded_bits(0x7FC0_0000, false, true), 0);
         assert_eq!(
-            f32::from_bits(guarded_bits(f32::INFINITY.to_bits(), Guarded::Store, true)),
+            f32::from_bits(guarded_bits(f32::INFINITY.to_bits(), false, true)),
             HDR_MAX
         );
-    }
-
-    #[test]
-    fn a_float_made_store_loses_every_nan() {
-        // The host's NaNs, whatever their bits: NVIDIA's (0x7FFFFFFF), IEEE's quiet one, a
-        // signalling one, either sign.
-        for bits in [0x7FFF_FFFFu32, 0xFFFF_FFFF, 0x7F80_0001, 0x7FC0_0000, 0xFFC0_0000, 0x7FC0_0001] {
-            assert_eq!(guarded_bits(bits, Guarded::FloatStore, true), 0, "{bits:#x}");
-        }
-        // An infinity is bounded; numbers, -0 and denormals stay as they are (no colour bound).
-        assert_eq!(
-            f32::from_bits(guarded_bits(f32::NEG_INFINITY.to_bits(), Guarded::FloatStore, true)),
-            -HDR_MAX
-        );
-        for bits in [0x4780_0000u32, 0x7F7F_FFFF, 0x8000_0000, 1, 0x3F80_0000] {
-            assert_eq!(guarded_bits(bits, Guarded::FloatStore, true), bits, "{bits:#x}");
-        }
-        // A store of unknown origin keeps all but the quiet NaN, as before.
-        assert_eq!(guarded_bits(0x7FFF_FFFF, Guarded::Store, true), 0x7FFF_FFFF);
     }
 }
