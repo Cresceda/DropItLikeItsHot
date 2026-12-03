@@ -43,17 +43,28 @@ fn number(name: &str) -> Option<u64> {
 
 /// `DILIH_DSTORAGE_PRIORITY`: the priority a worker decompresses at; `None`
 /// (unset, `normal`, anything else) leaves it as it is.
+///
+/// Live (`dilih_gpu::live`): a request reads it as its decompressing begins
+/// ([`lowered`]) and gives its thread back normal priority by what it set, so
+/// a change between the two is no harm; a request staged or not by
+/// [`staged`] decompresses whole either way.
 fn priority() -> Option<i32> {
-    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
-    *PRIORITY.get_or_init(|| {
-        let p = match std::env::var("DILIH_DSTORAGE_PRIORITY").ok()?.trim() {
-            "below" | "-1" => -1,
-            "lowest" | "-2" => -2,
-            _ => return None,
-        };
+    static PRIORITY: dilih_gpu::live::Switch =
+        dilih_gpu::live::Switch::new("DILIH_DSTORAGE_PRIORITY", |v| match v.map(str::trim) {
+            Some("below" | "-1") => 1,
+            Some("lowest" | "-2") => 2,
+            _ => 0,
+        });
+    static TOLD: OnceLock<()> = OnceLock::new();
+    let p = match PRIORITY.get() {
+        1 => -1,
+        2 => -2,
+        _ => return None,
+    };
+    TOLD.get_or_init(|| {
         tracing::info!(priority = p, "dstorage: workers inflate and unpack below normal priority (DILIH_DSTORAGE_PRIORITY)");
-        Some(p)
-    })
+    });
+    Some(p)
 }
 
 /// `DILIH_DSTORAGE_LATE_DECODERS` and its times.
@@ -63,24 +74,33 @@ struct Late {
     hold: Duration,
 }
 
-fn late() -> Option<&'static Late> {
-    static LATE: OnceLock<Option<Late>> = OnceLock::new();
-    LATE.get_or_init(|| {
-        let decoders = number("DILIH_DSTORAGE_LATE_DECODERS").filter(|&n| n >= 1)? as usize;
-        let late = Late {
-            decoders,
-            late_ms: number("DILIH_DSTORAGE_LATE_MS").unwrap_or(34),
-            hold: Duration::from_millis(number("DILIH_DSTORAGE_LATE_HOLD_MS").unwrap_or(50)),
-        };
+/// Live (`dilih_gpu::live`), the number of decoders (the times as the run
+/// started): a request reads it once, as it asks for its place ([`permit`]),
+/// and gives its place back by what it took, so the count of those
+/// decompressing stays right across a change; at worst a request waits by
+/// the old number.
+fn late() -> Option<Late> {
+    static DECODERS: dilih_gpu::live::Switch =
+        dilih_gpu::live::Switch::new("DILIH_DSTORAGE_LATE_DECODERS", dilih_gpu::live::number);
+    static TIMES: OnceLock<(u64, Duration)> = OnceLock::new();
+    let decoders = DECODERS.get() as usize;
+    if decoders == 0 {
+        return None;
+    }
+    let &(late_ms, hold) = TIMES.get_or_init(|| {
+        let times = (
+            number("DILIH_DSTORAGE_LATE_MS").unwrap_or(34),
+            Duration::from_millis(number("DILIH_DSTORAGE_LATE_HOLD_MS").unwrap_or(50)),
+        );
         tracing::info!(
             decoders,
-            late_ms = late.late_ms,
-            hold_ms = late.hold.as_millis() as u64,
+            late_ms = times.0,
+            hold_ms = times.1.as_millis() as u64,
             "dstorage: while a frame runs late, few requests decompress at once (DILIH_DSTORAGE_LATE_DECODERS)"
         );
-        Some(late)
-    })
-    .as_ref()
+        times
+    });
+    Some(Late { decoders, late_ms, hold })
 }
 
 /// `DILIH_DSTORAGE_CACHE_MB` in bytes; 0: no cache.

@@ -33,6 +33,7 @@ mod ripsample; // where the presenting thread runs (DILIH_RIP_SAMPLE, diagnostic
 pub mod console;
 mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
 pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touched
+pub mod live; // DILIH_LIVE_FILE: switches changed while the title runs, a line per segment
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) DILIH_REFRESH_ACCOUNT=1 (per-copy refresh account)

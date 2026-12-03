@@ -2652,8 +2652,17 @@ const KERNEL_PAGE: usize = 4096;
 /// all sent, 28 of 72 MB over the bus in all (run submit-2). Only pages a
 /// landing was noted in are compared, 4 KiB at a time: a page that is not the
 /// same goes up whole, as before, and so does every other.
+///
+/// Live (`crate::live`; with `DILIH_AB` naming it, that goes first): each
+/// take reads it once; a take by blocks and a whole one both leave the CPU's
+/// side as the card's (`blocks`), so takes of one frame may go either way.
 fn land_echo() -> bool {
-    crate::toggled!("DILIH_LAND_ECHO")
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("DILIH_LAND_ECHO") {
+        return on;
+    }
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_LAND_ECHO", crate::live::unless_zero);
+    ON.on()
 }
 
 /// Since the last frame-rate line: bytes found to be a landing's alone, and
@@ -2830,15 +2839,19 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// What it cannot know: that the title wrote a value over the same value.
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
+///
+/// Live (`crate::live`): each take reads it once. Dwords or whole pages, what
+/// goes into the CPU's side goes up, so the CPU's side stays the card's, what
+/// the dword way rests on (above): takes of one frame may go either way, and
+/// a copy taken whole before is compared from then on. (What the switch
+/// itself was turned off for stays, on.)
 fn send_changed() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        #[cfg(feature = "diagnostics")]
-        if crate::copystat::mode() != 0 {
-            return false;
-        }
-        std::env::var_os("DILIH_SEND_CHANGED").is_some_and(|v| v != "0")
-    })
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        return false;
+    }
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_SEND_CHANGED", crate::live::set_not_zero);
+    ON.on()
 }
 
 /// Since the last frame-rate line, of pages taken into copies in the

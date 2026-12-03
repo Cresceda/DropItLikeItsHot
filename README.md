@@ -83,6 +83,43 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
+### Live switches (A/B inside one run)
+
+`DILIH_LIVE_FILE=<file>` (release builds too; a bare name such as `live.txt` lies beside `DILIH_PRESS_FILE`,
+in the harness's run folder) lets a harness change some switches while the title runs, so one run compares
+several settings in the same scene with no load between them. Lines appended to the file are read every half
+second; each holds `NAME=value` words (`DILIH_` may be left out; `NAME=` is as if unset), `LABEL=<word>` (the
+name of the stretch that starts now) or `MARK` / `MARK=<word>` (a new stretch, switches unchanged); `#` starts
+a comment. What one reading finds is applied together at the next shown frame. A switch's variable still sets
+its value at the start.
+
+Every change ends a stretch with one line (log target `dilih_gpu::host`):
+
+```
+live segment 5 r2.B [DILIH_TAKE_BLOCKS=1]: secs 25.0, measured 22.9, frames 631, mean 36.3, median 35.1, p90 41.0, p99 70.2, worst 120.3, over100 1, over200 0, busy 30.1, stood 4.2, preparing 28.0, copies 9.1, cpu 180.2, draws 9400, windows 21 (...)
+```
+
+Frame times in ms (shown frames, as the frame-rate line counts them), then per frame: the async submit thread's
+work and stands (`busy`, `stood`, as on its once-a-second lines; `-` without `DILIH_ASYNC_SUBMIT`), preparing
+and copies (the frame-rate line's), processor time of all the process's threads, draws. The first
+`DILIH_LIVE_SETTLE` seconds after a change (2 unless set) are left out, and a second of the frame-rate line
+counts only if it lies wholly after them. Switches that can change this way (each says in its reader why a
+frame half under the old value and half under the new is no harm):
+
+| Switch | Read |
+|---|---|
+| `DILIH_TAKE_BLOCKS` (`0`/`1`; `verify` only as the run starts) | once per take of a copy in the card's memory |
+| `DILIH_LAND_ECHO`, `DILIH_SEND_CHANGED` | once per take |
+| `DILIH_PAGE_PARTS` | per page the write watch notes, under the journal's lock |
+| `DILIH_ASK_FIRST` | once per submission, as it begins |
+| `DILIH_JOIN_COPIES` | per title buffer copy recorded |
+| `DILIH_SUBMIT_FRAMES` | per present, for its own wait (with `DILIH_ASYNC_SUBMIT`) |
+| `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
+| `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
+
+Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
+25 s for some rounds while the character walks and pans, and pairs each round's stretches.
+
 ### Ray tracing names
 
 What was called "RT v2" (or "hardware RT") is now **native ray tracing**, DILIH's main ray tracing:

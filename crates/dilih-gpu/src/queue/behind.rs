@@ -812,9 +812,14 @@ fn runs_most() -> usize {
 /// How many presents may be in the line when a present call returns
 /// (`DILIH_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
 /// 0: both are).
+///
+/// Live (`crate::live`): each present reads it once, for its own wait; it
+/// only bounds that wait, nothing is sized by it. Lowered, the next present
+/// waits until the line is down to the new number.
 fn frames_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("DILIH_SUBMIT_FRAMES").unwrap_or(1))
+    static MOST: crate::live::Switch =
+        crate::live::Switch::new("DILIH_SUBMIT_FRAMES", |v| v.and_then(|v| v.trim().parse().ok()).unwrap_or(1));
+    MOST.get() as usize
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -1057,6 +1062,7 @@ pub(super) fn line(frames: f64) {
         s[JOINED] / frames
     );
     let stood = LANE.take_stands().map(|us| us as f64 / 1000.0 / frames);
+    crate::live::submit_second(frames, ms(BUSY), stood.iter().sum::<f64>());
     tracing::info!(
         "our thread stood, per frame (the line had nothing free to go): {:.1} ms with nothing in it (the title's next call), \
          {:.1} at lists still being translated, {:.1} at a fence wait whose signal stands behind flights sent \

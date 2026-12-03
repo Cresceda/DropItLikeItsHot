@@ -73,20 +73,27 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// 0 off, 1 on, 2 on and verified (`DILIH_TAKE_BLOCKS`).
+/// 0 off, 1 on, 2 on and verified (`DILIH_TAKE_BLOCKS`; live, `crate::live`).
+///
+/// Changed while the title runs: each take reads it once ([`on`]) and goes
+/// by blocks or whole; either way what goes into the CPU's side is sent, so
+/// the CPU's side stays what the card holds, the ground the other way stands
+/// on (above): takes of one frame may go either way. `verify` stays as the
+/// run started ([`verify`]).
 fn mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let m = parse(std::env::var("DILIH_TAKE_BLOCKS").ok().as_deref());
-        if m != 0 {
+    static MODE: crate::live::Switch = crate::live::Switch::new("DILIH_TAKE_BLOCKS", |v| u64::from(parse(v)));
+    static TOLD: OnceLock<()> = OnceLock::new();
+    let m = MODE.get() as u8;
+    if m != 0 {
+        TOLD.get_or_init(|| {
             tracing::info!(
                 target: "dilih_gpu::host",
                 "copies in the card's memory send up only the 4 KiB blocks the title changed (DILIH_TAKE_BLOCKS={})",
                 if m == 2 { "verify" } else { "1" }
             );
-        }
-        m
-    })
+        });
+    }
+    m
 }
 
 fn parse(value: Option<&str>) -> u8 {
@@ -104,8 +111,12 @@ pub(super) fn on() -> bool {
 
 /// Whether a sample of the blocks left out is looked at on the card
 /// (`DILIH_TAKE_BLOCKS=verify`): the up-copy check's looks are recorded.
+/// As the run started: a look is recorded for every note made (a live change
+/// to `verify` counts as `1`, one away from it leaves the looks on, with
+/// nothing left out to note while off).
 pub(crate) fn verify() -> bool {
-    mode() == 2
+    static START: OnceLock<bool> = OnceLock::new();
+    *START.get_or_init(|| parse(std::env::var("DILIH_TAKE_BLOCKS").ok().as_deref()) == 2)
 }
 
 /// Since the last line: takes, bytes compared, bytes sent, nanoseconds; with
