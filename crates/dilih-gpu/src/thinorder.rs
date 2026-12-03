@@ -46,10 +46,6 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// An env switch that is on unless set to `0`.
-fn on_unless_zero(name: &str) -> bool {
-    std::env::var_os(name).is_none_or(|v| v != "0")
-}
 
 /// Whether the texture pass's uploads are claimed by the next submission
 /// (`DILIH_THIN_UPLOAD_ORDER=1`, with thin lists). Off by default: with it on,
@@ -71,10 +67,13 @@ pub(crate) fn uploads_on() -> bool {
 }
 
 /// Whether the heap buffer pass's refreshes are claimed by the next
-/// submission (`DILIH_THIN_HEAP_ORDER`, with thin lists).
+/// submission (`DILIH_THIN_HEAP_ORDER=1`, with thin lists). Off by default:
+/// with it on, submissions waited about 3.3 ms a frame for the heap pass
+/// ("waiting for the submission lock"); with it off that was 0 and the
+/// picture stayed clean in two 480 s runs (AO36, AO44).
 pub(crate) fn heap_on() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| on_unless_zero("DILIH_THIN_HEAP_ORDER")) && crate::list::thin::on() && {
+    *WANTED.get_or_init(|| crate::switch::on("DILIH_THIN_HEAP_ORDER")) && crate::list::thin::on() && {
         static TOLD: std::sync::Once = std::sync::Once::new();
         TOLD.call_once(|| {
             tracing::info!(
