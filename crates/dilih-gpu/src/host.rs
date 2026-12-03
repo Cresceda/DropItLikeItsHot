@@ -2925,6 +2925,11 @@ struct Deferred {
     /// list copies from: the first prelude of a submission among those that
     /// name one records its detiling ([`HostList::prelude`]).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// (`DILIH_THIN_HEAP_ORDER`) The refreshes at the front of `copies` that
+    /// a submission put there for heap buffer passes of other lists
+    /// (`crate::thinorder`): the next such claim into this list replaces
+    /// them, so a list submitted again and again does not gather them.
+    claimed_front: usize,
 }
 
 impl Deferred {
@@ -6742,6 +6747,21 @@ impl Host {
         if !publish {
             wait_sent();
         }
+        // (`DILIH_THIN_HEAP_ORDER`) The refreshes heap buffer passes found, once
+        // the passes this submission's lists may have left out are done, go in
+        // front of its first list's steps, before anything plans or asks
+        // about them (`crate::thinorder`).
+        if let Some(first) = runs.first()
+            && crate::thinorder::heap_on()
+        {
+            let found = crate::thinorder::drain_refreshes();
+            if !found.is_empty() {
+                let mut deferred = first.deferred();
+                let before = std::mem::replace(&mut deferred.claimed_front, found.len()).min(deferred.copies.len());
+                let steps = found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize));
+                deferred.copies.splice(0..before, steps);
+            }
+        }
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation, `crate::streamline`).
         for run in runs {
@@ -6957,10 +6977,22 @@ impl Host {
         if shape::on() {
             shape::measure(runs);
         }
-        for list in runs {
+        // (`DILIH_THIN_UPLOAD_ORDER`) The uploads texture passes recorded, once
+        // the passes whose slots this submission's lists may read are done, are
+        // copied in the prelude of its first title list, ahead of its steps
+        // (`crate::thinorder`; the list of steps done on the card samples no
+        // title texture).
+        let mut hoisted = if crate::thinorder::uploads_on() { crate::thinorder::drain_uploads() } else { Vec::new() };
+        let first_title = usize::from(own.is_some());
+        for (run, list) in runs.iter().enumerate() {
+            let claimed = if run == first_title && !hoisted.is_empty() {
+                list.claim_uploads(&mut batch, std::mem::take(&mut hoisted))
+            } else {
+                Vec::new()
+            };
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(this_submission) {
+            if let Some(prelude) = list.prelude(this_submission, &claimed) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -8107,18 +8139,57 @@ impl HostList {
         }
     }
 
+    /// (`DILIH_THIN_UPLOAD_ORDER`) At submission, before the list's steps:
+    /// of the uploads texture passes recorded (`crate::thinorder`), those to
+    /// copy in this list's prelude, their staging buffers brought up to date
+    /// first. One into a texture the host wrote since is left out (its own
+    /// list leaves it out then too); those claimed are held until the list
+    /// is reset.
+    fn claim_uploads(&self, batch: &mut Batch, uploads: Vec<crate::thinorder::Upload>) -> Vec<crate::thinorder::Upload> {
+        let total = uploads.len();
+        let mut seen = std::collections::HashSet::new();
+        // (The last of each staging buffer: a pass may have recorded it twice.)
+        let mut claimed: Vec<_> = uploads
+            .into_iter()
+            .rev()
+            .filter(|u| seen.insert(std::sync::Arc::as_ptr(&u.staging) as usize) && !crate::texture::host_wrote(u.resource))
+            .collect();
+        claimed.reverse();
+        batch.fill();
+        for upload in &claimed {
+            if batch.texture_due(&upload.staging, upload.staging.memory()) {
+                batch.due.push(upload.staging.clone());
+            }
+        }
+        batch.refresh_textures();
+        crate::thinorder::uploads_claimed(claimed.len(), total - claimed.len());
+        for upload in &claimed {
+            self.hold(Box::new((upload.staging.clone(), upload.copy.clone())));
+        }
+        claimed
+    }
+
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self, submission: u64) -> Option<ID3D12CommandList> {
+    /// from the other, if a list submitted earlier left it behind. And it
+    /// copies `uploads` (`DILIH_THIN_UPLOAD_ORDER`, [`HostList::claim_uploads`])
+    /// into their host copies first.
+    fn prelude(&self, submission: u64, uploads: &[crate::thinorder::Upload]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         // (`DILIH_GPU_DETILE`) The detilings on the card this list's copies
-        // read, those no earlier prelude of the submission recorded.
-        let detiles: Vec<_> = self.deferred().detiles.iter().filter(|s| s.detile_due(submission)).cloned().collect();
+        // read, those no earlier prelude of the submission recorded; those of
+        // the uploads copied here first.
+        let detiles: Vec<_> = uploads
+            .iter()
+            .map(|u| &u.staging)
+            .chain(self.deferred().detiles.iter())
+            .filter(|s| s.detile_due(submission))
+            .cloned()
+            .collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
@@ -8170,13 +8241,51 @@ impl HostList {
                 }
             }
         }
+        // (`DILIH_THIN_UPLOAD_ORDER`) The uploads copied ahead: each host copy
+        // moves to the copy destination once, and on as above. A first upload
+        // begins with an aliasing barrier, as the list's own does
+        // (`crate::texture::record_upload`).
+        let mut aliasing = Vec::new();
+        let mut ahead = Vec::new();
+        for upload in uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            match copying.get(&key).copied() {
+                Some(COPY_DEST) => {}
+                Some(_) => continue,
+                None => {
+                    copying.insert(key, COPY_DEST);
+                    let real = copy.state.load(Ordering::Relaxed);
+                    if real != COPY_DEST {
+                        to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                        }
+                    }
+                }
+            }
+            if crate::pool::on() && upload.staging.never_uploaded() {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+            ahead.push(upload);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && detiles.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && detiles.is_empty() && ahead.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -8193,11 +8302,17 @@ impl HostList {
                 for staging in &detiles {
                     staging.record_detile(list);
                 }
+                if !aliasing.is_empty() {
+                    list.ResourceBarrier(&aliasing);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for upload in &ahead {
+                    upload.staging.record_copy_into(list, &upload.copy.texture);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -11616,6 +11731,7 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
+            crate::thinorder::line();
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));

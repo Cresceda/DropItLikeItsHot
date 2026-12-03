@@ -1089,6 +1089,23 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     let (source, base) = staging.copy_source();
     record_upload(list, resource, texture, &staging, source, base);
+    // (`DILIH_THIN_UPLOAD_ORDER`) An upload of the texture pass is copied by
+    // the next submission too, ahead of its lists: one of them may read the
+    // slot this pass took out of the queue (`crate::thinorder`). Not one into
+    // a host copy whose levels get the card's memory at this list's
+    // submission (levels on demand).
+    if crate::thinorder::in_upload_pass()
+        && picking.is_some()
+        && !baking
+        && !staging.on_demand
+        && copy.tiled.is_none()
+    {
+        crate::thinorder::hand_upload(crate::thinorder::Upload {
+            staging: staging.clone(),
+            copy: copy.clone(),
+            resource: resource as usize,
+        });
+    }
     // (`DILIH_GPU_DETILE`) The rows it copies are detiled in its prelude.
     if staging.on_card() {
         list.defer_detile(staging.clone());
@@ -1555,6 +1572,57 @@ impl Staging {
     /// Whether this staging buffer is detiled on the card (`DILIH_GPU_DETILE`).
     pub(crate) fn on_card(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Whether no submitted list has uploaded it yet (its first upload
+    /// begins with an aliasing barrier, as in [`record_upload`]).
+    pub(crate) fn never_uploaded(&self) -> bool {
+        !self.uploaded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// (`DILIH_THIN_UPLOAD_ORDER`) Records in `list` the copy of all of the
+    /// staging buffer into `texture`, which is in the copy destination state
+    /// there: an upload of the texture pass, copied ahead by an earlier
+    /// submission's prelude (`crate::thinorder`). On the card's way the rows
+    /// are moved out of the common state for it and back.
+    ///
+    /// # Safety
+    /// `list` is an open prelude; the staging buffer and `texture` live
+    /// until it has run.
+    pub(crate) unsafe fn record_copy_into(&self, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) {
+        let (source, base) = self.copy_source();
+        let rows = self.card.as_ref().map(|card| &card.rows);
+        if let Some(rows) = rows {
+            let barrier =
+                crate::host::transition(rows, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            // SAFETY: the caller's; the rows are in the common state between
+            // uses.
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
+        for (i, footprint) in self.footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: self.first - self.level0 + i as u32 },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(source) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + footprint.Offset, ..*footprint },
+                },
+            };
+            // SAFETY: the caller's; both locations name live resources.
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if let Some(rows) = rows {
+            let barrier =
+                crate::host::transition(rows, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            // SAFETY: as above.
+            unsafe { list.ResourceBarrier(&[barrier]) };
+        }
     }
 
     /// On the card's way: whether a prelude of submission `submission` is to

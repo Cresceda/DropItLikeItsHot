@@ -185,6 +185,9 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+// DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order
+#[cfg(windows)]
+mod thinorder;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
