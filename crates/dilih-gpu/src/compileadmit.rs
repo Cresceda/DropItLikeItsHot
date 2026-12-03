@@ -1,5 +1,7 @@
-//! Driver shader compiles admitted by the PC's memory (`DILIH_COMPILE_ADMIT`,
-//! on unless `=0`).
+//! Driver shader compiles admitted by the PC's memory (`DILIH_COMPILE_ADMIT=1`, off by default:
+//! with ray tracing on, a 32 GB PC runs within ~1 GB of its commit limit and admission then held
+//! compiles to one at a time for minutes; meant for 16 GB PCs, where too many compiles at once can
+//! run the driver out of memory).
 //!
 //! A pipeline the pipeline library does not hold is compiled by the driver
 //! inside our process, on the thread that asks: the pipeline workers, a dozen
@@ -39,7 +41,7 @@ const GB: u64 = 1 << 30;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DILIH_COMPILE_ADMIT").is_none_or(|v| v != "0");
+        let on = std::env::var_os("DILIH_COMPILE_ADMIT").is_some_and(|v| v == "1");
         let (commit, physical) = floors();
         tracing::info!(
             on,
@@ -47,7 +49,7 @@ pub(crate) fn on() -> bool {
             ram_floor_mb = physical / MB,
             "compile admission: a driver compile starts beside others only while the commit left and the free memory, \
              less what the running compiles are expected to take, stay above their floors; one always runs \
-             (DILIH_COMPILE_ADMIT=0 turns it off)"
+             (DILIH_COMPILE_ADMIT=1 turns it on)"
         );
         on
     })
