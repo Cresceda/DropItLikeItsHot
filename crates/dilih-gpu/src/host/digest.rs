@@ -256,14 +256,15 @@ pub(super) fn spans(runs: &[&HostList], wanted: impl Fn(&crate::shadow::Shadow) 
 /// of it, in the order the copies come: a flush brings that much up to date
 /// at most ([`stale_under_flights`]).
 pub(super) fn pending_spans(runs: &[&HostList]) -> Vec<(CopyRef, usize, usize)> {
-    let of = |digest: bool| {
+    // `pending`: whether shaders may be writing the copy, asked once per copy.
+    let of = |digest: bool, pending: &mut dyn FnMut(usize, &CopyRef) -> bool| {
         let mut spans: Vec<(CopyRef, usize, usize)> = Vec::new();
         // Where each copy is in it: a frame has 20,000 refreshes of some 4,500 copies.
         let mut places: ByCopy<Option<usize>> = ByCopy::default();
         for list in runs {
             each_refresh(&list.deferred(), digest, |shadow, key, from, to| {
                 let place = places.entry(key).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
+                    pending(key, shadow).then(|| {
                         spans.push((shadow.clone(), from, to));
                         spans.len() - 1
                     })
@@ -276,11 +277,21 @@ pub(super) fn pending_spans(runs: &[&HostList]) -> Vec<(CopyRef, usize, usize)> 
         }
         spans
     };
+    let mut live = |_: usize, shadow: &CopyRef| shadow.writes_pending();
     match mode() {
-        0 => of(false),
-        1 => of(true),
+        0 => of(false, &mut live),
+        1 => of(true, &mut live),
         _ => {
-            let (steps, digest) = (of(false), of(true));
+            // Both looks get the one answer per copy that the steps' look got. Asked twice, a
+            // flight landing between the two looks (the relay lands beside this thread) gave
+            // them different answers for a copy, which was counted as the digest differing
+            // (run AO53: 495 of 67 million compares, every one of them here and nowhere else).
+            // With one answer the two differ only if the digest holds other copies, another
+            // order or other ranges than the steps: what the compare is for. (A copy only the
+            // digest names is asked for it, and then differs by being there.)
+            let mut answers: ByCopy<bool> = ByCopy::default();
+            let steps = of(false, &mut |key, shadow| *answers.entry(key).or_insert_with(|| shadow.writes_pending()));
+            let digest = of(true, &mut |key, shadow| *answers.entry(key).or_insert_with(|| shadow.writes_pending()));
             let plain = |spans: &[(CopyRef, usize, usize)]| spans.iter().map(|s| (Arc::as_ptr(&s.0) as usize, s.1, s.2)).collect::<Vec<_>>();
             verified("the spans flights may be writing", plain(&steps) == plain(&digest));
             steps

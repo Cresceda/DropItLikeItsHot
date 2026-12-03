@@ -1728,6 +1728,33 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
+/// Why [`nothing_new`] did not say "nothing" ([`new_why`]): shaders may be writing a range of
+/// the copy (said by the copy, not here); no asking and no bits cover the range; the copy has
+/// no note that it holds every page of it; a page was noted written after the copy took it.
+pub(crate) const NEW_PENDING: usize = 0;
+pub(crate) const NEW_NOT_ASKED: usize = 1;
+pub(crate) const NEW_NO_NOTE: usize = 2;
+pub(crate) const NEW_WRITTEN: usize = 3;
+
+/// (`DILIH_CLEAN_STAMP=verify`) For a range [`nothing_new`] did not call clean: what it lacked,
+/// by the same looks in the same order. (Looked again, so a moment later: an asking may have
+/// ended or a write been noted in between.)
+pub(crate) fn new_why(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> usize {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    let j = journal();
+    if !known && !j.ahead.holds(first, last) {
+        return NEW_NOT_ASKED;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return NEW_NO_NOTE;
+    };
+    if j.written.range(first..last).any(|(&page, &write)| write > taken[page - first].max(ranged) && taken[page - first].max(ranged) != 0) {
+        return NEW_WRITTEN;
+    }
+    NEW_NO_NOTE
+}
+
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
     /// partial page stays changed so a later take can read its other bytes.
