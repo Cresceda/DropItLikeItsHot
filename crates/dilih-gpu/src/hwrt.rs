@@ -19,7 +19,7 @@
 //!   whatever the CPU could read of the title's buffer, and a geometry that
 //!   cannot be given keeps its place as an inactive one, so `GeometryIndex`
 //!   stays the title's;
-//! - positions that are not finite or farther than 1e10 become NaN, which DXR
+//! - positions that are not finite or farther than 1e5 (100 km) become NaN, which DXR
 //!   takes for an inactive triangle (`copy_vb`, and [`sane_position`] for the
 //!   vertices decoded here);
 //! - every build has scratch and instance memory of its own, used again only
@@ -791,15 +791,15 @@ fn decode_title_quant24_vb(
 // every geometry (#3706)
 // ---------------------------------------------------------------------------
 
-/// The bits of 1e10 as an `f32`: a position component whose magnitude's bits
-/// are above these is farther than 1e10, infinite or NaN (`copy_vb` compares
+/// The bits of 1e5 (100 km) as an `f32`: a position component whose magnitude's bits
+/// are above these is farther than 1e5, infinite or NaN (`copy_vb` compares
 /// the same bits).
-const FAR_BITS: u32 = 0x5015_02F9;
+const FAR_BITS: u32 = 0x47C3_5000;
 /// A quiet NaN: a vertex DXR is given with it makes its triangle inactive.
 const NAN_BITS: u32 = 0x7FC0_0000;
 
 /// A vertex position as the builds are given it: with a component not finite
-/// or farther than 1e10, NaN (an inactive triangle, which a build must take;
+/// or farther than 1e5, NaN (an inactive triangle, which a build must take;
 /// infinities and huge values it need not). The rule of `copy_vb`, for the
 /// vertices decoded on the CPU.
 fn sane_position(p: [f32; 3]) -> [f32; 3] {
@@ -868,7 +868,7 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
     uint at = src_bias + v * limit;
     uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
     uint3 m = p & 0x7FFFFFFFu;
-    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+    if (m.x > 0x47C35000u || m.y > 0x47C35000u || m.z > 0x47C35000u) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     g_dst.Store3(v * 12, p);
@@ -3947,7 +3947,7 @@ impl HwRtManager {
         };
 
         // Float positions from the title's buffer: copied on the card with
-        // those not finite or farther than 1e10 made NaN (an inactive
+        // those not finite or farther than 1e5 made NaN (an inactive
         // triangle). Packed formats cannot hold such values.
         if !vb_staged && matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
             if vcount_eff > SANITIZE_MOST {
@@ -5088,9 +5088,9 @@ mod tests {
     }
 
     #[test]
-    fn positions_not_finite_or_past_1e10_become_nan_and_others_stay() {
-        assert_eq!(FAR_BITS, 1e10f32.to_bits(), "the bound is 1e10");
-        let kept = [[0.0, -0.0, 1.0], [1e10, -1e10, 5e9], [f32::MIN_POSITIVE, -3.5, 123_456.78]];
+    fn positions_not_finite_or_past_1e5_become_nan_and_others_stay() {
+        assert_eq!(FAR_BITS, 1e5f32.to_bits(), "the bound is 1e5");
+        let kept = [[0.0, -0.0, 1.0], [1e5, -1e5, 5e4], [f32::MIN_POSITIVE, -3.5, 12_345.68]];
         for p in kept {
             assert_eq!(sane_position(p).map(f32::to_bits), p.map(f32::to_bits), "{p:?} kept as is");
         }
@@ -5116,7 +5116,7 @@ mod tests {
 
     #[test]
     fn the_card_copies_follow_the_cpu_rules_and_compile() {
-        assert!(SANITIZE_HLSL.contains("0x501502F9u"), "copy_vb compares FAR_BITS");
+        assert!(SANITIZE_HLSL.contains("0x47C35000u"), "copy_vb compares FAR_BITS");
         assert!(SANITIZE_HLSL.contains("0x7FC00000u"), "copy_vb writes NAN_BITS");
         assert!(SANITIZE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
         for entry in [windows::core::s!("clamp_ib"), windows::core::s!("copy_vb")] {
