@@ -1,5 +1,6 @@
-//! The once-a-second sweep a step a frame (`DILIH_SWEEP_SLICES=<ms>`; off
-//! unless given: the whole sweep at once, as before). Not run in the title yet.
+//! The once-a-second sweep a step a frame (`DILIH_SWEEP_SLICES=<ms>`; on by
+//! default since 2026-12-03, 2 ms, tested in the pan bench AO113 and the live
+//! A/B AO114; `=0` off: the whole sweep at once, as before).
 //!
 //! The sweep ([`super::sweep`]) runs on the submitting thread between two
 //! submissions, all of it at once. In the pan bench (run AO107, 2026-12-03,
@@ -51,11 +52,18 @@ const EVERY_MS: u64 = 1000;
 /// While the title presents nothing, a slice runs at most this often.
 const QUIET_MS: u64 = 100;
 
+/// A slice's time with `DILIH_SWEEP_SLICES` unset.
+const ON_BY_DEFAULT: Duration = Duration::from_millis(2);
+
 /// The time a slice drops carried chunks for; `None`: off
-/// (`DILIH_SWEEP_SLICES=<ms>`, 0.1 to 100).
+/// (`DILIH_SWEEP_SLICES=<ms>`, 0.1 to 100; `=0` off). Unset, [`ON_BY_DEFAULT`];
+/// in unit tests off, as before.
 fn budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    *BUDGET.get_or_init(|| super::burypace::parse_ms(std::env::var("DILIH_SWEEP_SLICES").ok().as_deref()))
+    *BUDGET.get_or_init(|| {
+        let default = (!cfg!(test)).then_some(ON_BY_DEFAULT);
+        super::burypace::read_ms(std::env::var("DILIH_SWEEP_SLICES").ok().as_deref(), default)
+    })
 }
 
 /// Whether the sweep runs a step a frame.
@@ -243,6 +251,15 @@ fn line(budget: Duration, taken: [u64; 7], left: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unset, 2 ms; `0` turns it off; a value is read in milliseconds.
+    #[test]
+    fn the_slices_are_on_unless_turned_off() {
+        let read = |value| super::super::burypace::read_ms(value, Some(ON_BY_DEFAULT));
+        assert_eq!(read(None), Some(Duration::from_millis(2)));
+        assert_eq!(read(Some("0")), None);
+        assert_eq!(read(Some("1.5")), Some(Duration::from_micros(1500)));
+    }
 
     #[test]
     fn a_round_is_a_step_a_frame() {

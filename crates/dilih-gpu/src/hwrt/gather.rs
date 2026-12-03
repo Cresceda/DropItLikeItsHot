@@ -1,4 +1,5 @@
-//! (`DILIH_HW_RT_FREED_GATHERED=1`, off unless given; a live switch) The title memory a
+//! (`DILIH_HW_RT_FREED_GATHERED`, on by default since 2026-12-03, tested in the pan bench AO113
+//! and the live A/B AO114; `=0` off; a live switch) The title memory a
 //! page-mapping copy unmaps leaves the native RT tables once, at the copy's end, instead of
 //! once per range it is told.
 //!
@@ -36,12 +37,15 @@ use std::time::Instant;
 
 use super::{BlasLru, HwRtManager, STATS, manager, requested};
 
-/// Whether a copy's ranges are gathered (`DILIH_HW_RT_FREED_GATHERED=1`; live: a copy reads
-/// it once, at its start).
+/// Whether a copy's ranges are gathered (`DILIH_HW_RT_FREED_GATHERED`; on unless `0`; live: a
+/// copy reads it once, at its start).
 fn on() -> bool {
-    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_HW_RT_FREED_GATHERED", crate::live::one);
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_HW_RT_FREED_GATHERED", READ);
     ON.on()
 }
+
+/// The switch's value from its text: on unless `0` (unset, or `NAME=` in the live file: on).
+const READ: fn(Option<&str>) -> u64 = crate::live::unless_zero;
 
 /// Whether a copy beginning now gathers: native RT on, and the switch.
 fn gathering() -> bool {
@@ -317,6 +321,13 @@ mod tests {
             assert_eq!(depth(), (0, 0));
         });
         FORCED.with(|f| f.set(None));
+    }
+
+    /// The switch: on unless turned off (`0`), also when the live file sets it back (`NAME=`).
+    #[test]
+    fn gathering_is_on_unless_turned_off() {
+        assert_eq!([None, Some(""), Some("1"), Some(" 1 ")].map(READ), [1; 4]);
+        assert_eq!([Some("0"), Some(" 0 ")].map(READ), [0; 2]);
     }
 
     #[test]
