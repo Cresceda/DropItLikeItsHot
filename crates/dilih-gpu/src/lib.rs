@@ -236,6 +236,10 @@ mod bakesrc;
 // DILIH_BAKE_SYNC: the heaps' records brought up to date before a bake's pass
 #[cfg(windows)]
 mod bakesync;
+/// (`DILIH_THIN_UPLOAD_EXACT`, off) A pass upload's own copy after the upload
+/// gate's: counted, read again, left out when the gate's copy holds its bytes.
+#[cfg(windows)]
+mod thinstale;
 /// (`DILIH_BAKE_TRACE=1`, off) A bake's sources, and one frame's draws', against
 /// what the host holds and when their memory was mapped and unmapped.
 #[cfg(windows)]

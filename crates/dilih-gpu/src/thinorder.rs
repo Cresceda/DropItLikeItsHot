@@ -251,6 +251,17 @@ static UPLOADS: Gate<Upload> = Gate::new();
 /// (the host wrote the texture since), then the waits: drains that waited,
 /// us, longest us, late rounds.
 static UPLOAD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Since the last line: uploads a drain gave that were a staging buffer it
+/// had already (a pass recorded it twice): copied once.
+static UPLOADS_TWICE: AtomicU64 = AtomicU64::new(0);
+/// Since the last line, of the uploads a submission claimed, what could
+/// leave the texture wrong from this first copy on: those of a texture
+/// mapped in part when the claim read it; those whose buffer the claim could
+/// not fill (all it read was zeros, or nothing could be read); those into a
+/// host copy that was no longer the texture's; those the prelude left out
+/// because a twin's copy used the texture; those drained by a submission
+/// with no title list to claim them.
+static UPLOADS_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 thread_local! {
     /// Inside the texture pass ([`UploadPass`]): uploads recorded now are
@@ -295,10 +306,49 @@ pub(crate) fn drain_uploads() -> Vec<Upload> {
     drained.work
 }
 
-/// Of the uploads a drain gave, `claimed` were copied ahead and `left` not.
-pub(crate) fn uploads_claimed(claimed: usize, left: usize) {
+/// Of the uploads a drain gave, `claimed` were copied ahead, `written` left
+/// out because the host wrote their texture, and `twice` were buffers the
+/// drain had already.
+pub(crate) fn uploads_claimed(claimed: usize, written: usize, twice: usize) {
     UPLOAD_STATS[1].fetch_add(claimed as u64, Relaxed);
-    UPLOAD_STATS[2].fetch_add(left as u64, Relaxed);
+    UPLOAD_STATS[2].fetch_add(written as u64, Relaxed);
+    UPLOADS_TWICE.fetch_add(twice as u64, Relaxed);
+}
+
+/// Of the uploads a submission claimed: `part` were of a texture mapped in
+/// part when the claim read it, `unfilled` had a buffer the claim could not
+/// fill, `replaced` went into a host copy no longer their texture's.
+pub(crate) fn uploads_found(part: usize, unfilled: usize, replaced: usize) {
+    for (stat, n) in UPLOADS_FOUND.iter().zip([part, unfilled, replaced]) {
+        if n != 0 {
+            stat.fetch_add(n as u64, Relaxed);
+        }
+    }
+}
+
+/// A prelude left a claimed upload out: a twin's copy used its texture.
+pub(crate) fn upload_skipped() {
+    UPLOADS_FOUND[3].fetch_add(1, Relaxed);
+}
+
+/// A submission drained `n` uploads and had no title list to claim them.
+pub(crate) fn uploads_unclaimed(n: usize) {
+    UPLOADS_FOUND[4].fetch_add(n as u64, Relaxed);
+}
+
+/// The uploads' line: the gate's counts, what the claims found
+/// ([`UPLOADS_FOUND`]), then what became of the own copies
+/// (`crate::thinstale::part`).
+fn uploads_text(stats: [u64; 7], twice: u64, found: [u64; 5], own: &str) -> String {
+    let [handed, claimed, left, waits, wait_us, longest, late] = stats;
+    let [part, unfilled, replaced, skipped, unclaimed] = found;
+    format!(
+        "thin upload order: {handed} uploads of the texture pass handed over, {claimed} copied ahead by a submission \
+         ({left} left out: the host wrote the texture; {twice} handed over twice); submissions waited for passes {waits} times, \
+         {wait_us} us in all, longest {longest} us, {late} late rounds; of the claims {part} read a texture mapped in part, \
+         {unfilled} could not fill their buffer (zeros or nothing read), {replaced} went into a host copy no longer the texture's, \
+         {skipped} were left out for a twin's copy, {unclaimed} had no title list{own}"
+    )
 }
 
 // --- The heap buffer pass's refreshes ---
@@ -399,12 +449,9 @@ pub(crate) fn drain_refreshes(runs: &[&crate::host::HostList]) -> Refreshes {
 pub(crate) fn line() {
     crate::thinonce::line();
     if uploads_on() {
-        let [handed, claimed, left, waits, wait_us, longest, late] = UPLOAD_STATS.each_ref().map(|s| s.swap(0, Relaxed));
-        tracing::info!(
-            "thin upload order: {handed} uploads of the texture pass handed over, {claimed} copied ahead by a submission \
-             ({left} left out: the host wrote the texture); submissions waited for passes {waits} times, {wait_us} us in \
-             all, longest {longest} us, {late} late rounds"
-        );
+        let stats = UPLOAD_STATS.each_ref().map(|s| s.swap(0, Relaxed));
+        let found = UPLOADS_FOUND.each_ref().map(|s| s.swap(0, Relaxed));
+        tracing::info!("{}", uploads_text(stats, UPLOADS_TWICE.swap(0, Relaxed), found, &crate::thinstale::line_part()));
     }
     if heap_on() {
         let [passes, ranges, claimed, bytes, waits, wait_us, longest, late] = HEAP_STATS.each_ref().map(|s| s.swap(0, Relaxed));
@@ -562,5 +609,30 @@ mod tests {
         pass.join().unwrap();
         assert!(!gate.drain(Duration::from_millis(10)).late);
         assert!(!gate.drain(Duration::from_millis(10)).late);
+    }
+
+    #[test]
+    fn the_uploads_line_tells_host_writes_from_buffers_handed_over_twice() {
+        // (Run AO30's "327 left out: the host wrote the texture" counted both.)
+        assert_eq!(
+            uploads_text([2114, 1787, 20, 59, 77580, 3794, 1], 307, [14, 3, 1, 0, 0], "; own copies: none"),
+            "thin upload order: 2114 uploads of the texture pass handed over, 1787 copied ahead by a submission \
+             (20 left out: the host wrote the texture; 307 handed over twice); submissions waited for passes 59 times, \
+             77580 us in all, longest 3794 us, 1 late rounds; of the claims 14 read a texture mapped in part, \
+             3 could not fill their buffer (zeros or nothing read), 1 went into a host copy no longer the texture's, \
+             0 were left out for a twin's copy, 0 had no title list; own copies: none"
+        );
+        let before = [UPLOAD_STATS[1].load(Relaxed), UPLOAD_STATS[2].load(Relaxed), UPLOADS_TWICE.load(Relaxed)];
+        uploads_claimed(5, 2, 3);
+        let now = [UPLOAD_STATS[1].load(Relaxed), UPLOAD_STATS[2].load(Relaxed), UPLOADS_TWICE.load(Relaxed)];
+        assert_eq!([now[0] - before[0], now[1] - before[1], now[2] - before[2]], [5, 2, 3]);
+        // What the claims found, each under its own count.
+        let before = UPLOADS_FOUND.each_ref().map(|s| s.load(Relaxed));
+        uploads_found(4, 0, 1);
+        upload_skipped();
+        uploads_unclaimed(6);
+        let now = UPLOADS_FOUND.each_ref().map(|s| s.load(Relaxed));
+        let added: Vec<u64> = now.iter().zip(before).map(|(now, before)| now - before).collect();
+        assert_eq!(added, vec![4, 0, 1, 1, 6]);
     }
 }

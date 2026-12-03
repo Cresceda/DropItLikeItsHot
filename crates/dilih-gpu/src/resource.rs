@@ -1256,6 +1256,14 @@ pub(crate) struct HostTexture {
     /// texture was let go (room rule or idle); uploads recorded into it.
     pub(crate) remade: std::sync::atomic::AtomicBool,
     pub(crate) uploads: std::sync::atomic::AtomicU32,
+    /// (`crate::thinstale`) The newest reading of title memory that a
+    /// submitted copy has put in it (`crate::thinstale::next_read`; 0: none):
+    /// an upload that lands with an older reading puts older bytes over it.
+    pub(crate) newest: std::sync::atomic::AtomicU64,
+    /// (`crate::thinstale`) How many copies submitted lists have put in it,
+    /// of those that module sees: the same count at two moments says nothing
+    /// landed in it between them.
+    pub(crate) landed: std::sync::atomic::AtomicU64,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -3671,6 +3679,8 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             remade: Default::default(),
             uploads: Default::default(),
+            newest: Default::default(),
+            landed: Default::default(),
             flags,
         }
     }
@@ -3698,6 +3708,8 @@ impl HostTexture {
             ahead: crate::texture::ahead::fresh(),
             remade: Default::default(),
             uploads: Default::default(),
+            newest: Default::default(),
+            landed: Default::default(),
             flags,
         }
     }
@@ -3793,6 +3805,18 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// (`crate::thinstale`) Whether the host copy of title texture `this` is the
+/// one numbered `serial`, asked without waiting: `None` while its host side
+/// is busy (a copy of it is being made or let go at this moment).
+#[cfg(windows)]
+pub(crate) fn copy_is(this: This, serial: u64) -> Option<bool> {
+    if this.is_null() {
+        return None;
+    }
+    let made = resource(this).host.made.try_lock().ok()?;
+    Some(made.as_ref().is_some_and(|made| made.0.serial == serial))
 }
 
 /// A host texture like the title's: same description, in GPU memory,

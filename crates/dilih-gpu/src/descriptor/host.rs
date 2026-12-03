@@ -442,8 +442,24 @@ fn take_pending_list_flip(id: u64) -> Option<Flip> {
     Some(entry.flip)
 }
 
+/// Since the start: slot flips that went with a list reset before its steps
+/// had run (the title never submitted it). The slot keeps what it shows (the
+/// neutral texture, or an earlier view) until it is written again.
+static FLIPS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The flip's guard goes: one still pending then had a list whose step never
+/// ran, which is counted and told now and then.
 fn remove_pending_list_flip(id: u64) {
-    let _ = take_pending_list_flip(id);
+    if let Some(flip) = take_pending_list_flip(id) {
+        let n = FLIPS_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if crate::texture::nothing_read_told(n) {
+            tracing::info!(
+                so_far = n,
+                slot = flip.index,
+                "a slot that was to show its texture once a list's upload had run keeps what it shows: the list was reset without having been submitted"
+            );
+        }
+    }
 }
 
 /// Makes the slots whose new texture's upload has run
