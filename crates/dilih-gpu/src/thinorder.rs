@@ -52,10 +52,12 @@ fn on_unless_zero(name: &str) -> bool {
 }
 
 /// Whether the texture pass's uploads are claimed by the next submission
-/// (`DILIH_THIN_UPLOAD_ORDER`, with thin lists).
+/// (`DILIH_THIN_UPLOAD_ORDER=1`, with thin lists). Off by default: with it on,
+/// arms, railings, trunks and wall panels stayed black in every run compared
+/// (AO26 to AO33); with only this off, two runs of 480 s were clean (AO36, AO37).
 pub(crate) fn uploads_on() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| on_unless_zero("DILIH_THIN_UPLOAD_ORDER")) && crate::list::thin::on() && {
+    *WANTED.get_or_init(|| crate::switch::on("DILIH_THIN_UPLOAD_ORDER")) && crate::list::thin::on() && {
         static TOLD: std::sync::Once = std::sync::Once::new();
         TOLD.call_once(|| {
             tracing::info!(
