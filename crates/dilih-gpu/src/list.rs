@@ -1134,6 +1134,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write.
+        crate::hostwhole::whole_first(dst);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1241,6 +1243,9 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write
+        // (a buffer destination is no placed texture: nothing happens).
+        crate::hostwhole::whole_first(dst.resource);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1521,6 +1526,11 @@ extern "system" fn resolve(
     wrote_here(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
+        && {
+            // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write.
+            crate::hostwhole::whole_first(dst);
+            true
+        }
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),

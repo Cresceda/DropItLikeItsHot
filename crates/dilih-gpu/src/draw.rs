@@ -2369,6 +2369,9 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        if let Some(v) = viewports.first() {
+            crate::letterbox::viewport(v.TopLeftX, v.TopLeftY, v.Width, v.Height);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
@@ -4006,6 +4009,23 @@ impl State {
         }
     }
 
+    /// The line of the bake pass just run (`crate::bakemap::end`): the
+    /// draw's programs and its first target's size.
+    fn bake_said(&self, p: &HostPipeline, frame: u64, page_write: bool) {
+        let programs = p
+            .stages
+            .iter()
+            .map(|s| s.shader.hash.get(..16).unwrap_or(s.shader.hash.as_str()))
+            .collect::<Vec<_>>()
+            .join("+");
+        let target = self
+            .targets
+            .first()
+            .and_then(|&t| crate::resource::texture_kind(t as This))
+            .map(|(w, h, _)| (w, h));
+        crate::bakemap::end(frame, &programs, target, page_write);
+    }
+
     /// Whether a graphics draw is a one-shot texture compositor / decoration
     /// bake whose bindless texture inputs must be flushed and up to date
     /// before recording the draw. Matches known bake pixel/geometry shaders
@@ -4138,7 +4158,9 @@ impl State {
                     }
                     BAKE_SERVED.store(0, Ordering::Relaxed);
                     PASS_BUDGET.set(Some((left, 2 << 30, true)));
+                    crate::bakemap::begin();
                     served = self.heap_textures(bake_list, heap, host, Some(&mut sync));
+                    self.bake_said(p, frame, page_write);
                     PASS_BUDGET.set(None);
                 }
                 crate::texture::BAKING.set(false);
@@ -4178,7 +4200,9 @@ impl State {
             EARLY_TEXTURE_PASSES[1].fetch_add(1, Ordering::Relaxed);
             PASS_BUDGET.set(Some((left, 2 << 30, true)));
             crate::texture::BAKING.set(exact);
+            crate::bakemap::begin();
             let _ = self.heap_textures(list, heap, host, None);
+            self.bake_said(p, frame, page_write);
             crate::texture::BAKING.set(false);
             PASS_BUDGET.set(None);
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -4392,6 +4416,8 @@ impl State {
             let (ahead, _) = host.texture_slots_due(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
             due.extend(ahead.into_iter().filter(|(index, _)| !known.contains(index)));
         }
+        let all_due = due.len() as u64;
+        crate::bakemap::note(|c| c.due += all_due);
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -4536,8 +4562,15 @@ impl State {
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
-                    // Streamed out: what the slot showed is let go.
-                    host.texture_slot_gone(index);
+                    crate::bakemap::note(|c| c.away += 1);
+                    // Streamed out: what the slot showed is let go. Not by a
+                    // bake's pass (`DILIH_BAKE_KEEP_AWAY`): the bake samples
+                    // what the slot shows now, and null stays in what it bakes.
+                    if crate::bakemap::let_go(baking || sync.is_some(), crate::bakemap::keep_away_on()) {
+                        host.texture_slot_gone(index);
+                    } else {
+                        crate::bakemap::kept();
+                    }
                     host.texture_slot_away(index, write, frame, most);
                     continue;
                 }
@@ -4546,6 +4579,7 @@ impl State {
                 if mapped < len {
                     if mapped <= host.texture_slot_mapped(index) {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
+                        crate::bakemap::note(|c| c.later += 1);
                         host.texture_slot_later(index, write, frame, most);
                         continue;
                     }
@@ -4553,6 +4587,7 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                    crate::bakemap::note(|c| c.partly += 1);
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4688,6 +4723,7 @@ impl State {
             let same = !tabled && crate::texture::unchanged(resource, first);
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
+                crate::bakemap::note(|c| c.ready += 1);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
@@ -4850,6 +4886,7 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            crate::bakemap::note(|c| c.ready += 1);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
@@ -4861,6 +4898,9 @@ impl State {
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if !served {
+            crate::bakemap::note(|c| c.cut = true);
         }
         served
     }

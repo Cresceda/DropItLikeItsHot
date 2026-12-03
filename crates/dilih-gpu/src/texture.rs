@@ -2369,12 +2369,16 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         // part" at a time, against 72 and 1 in our tree asking the host for the same game, so the
         // view record may miss memory that is there (each such texture then went up in part and was
         // looked at again with back-off). Only partial answers pay for the question.
-        if there >= len as u64 || !mapped_check() {
+        let baking = BAKING.get();
+        if !crate::bakemap::ask_host(there, len as u64, mapped_check(), baking, crate::bakemap::mapped_check_on()) {
             return there;
         }
         let host = host_mapped_bytes(at, len);
         MAPPED_CHECKED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if host > there {
+            if baking {
+                crate::bakemap::host_found_more();
+            }
             MAPPED_CHECKED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if host >= len as u64 {
                 MAPPED_CHECKED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
