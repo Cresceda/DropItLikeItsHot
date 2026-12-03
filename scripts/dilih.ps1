@@ -59,7 +59,7 @@ param(
     [switch]$UavRetry,
     # (#135) Frame-time diagnostics into the log: the per-frame log (DILIH_FRAME_LOG) and the per-second lines
     # of the submit thread, THIN translation, draw (heap pass) and dstorage; (#163) the memory line every 5 s, the memory map
-    # every 30 s with our buffers named in it (DILIH_HOLDERS).
+    # every 30 s with our buffers named in it (DILIH_HOLDERS); the memory-by-owner line, the commit guard's and the VRAM census (dilih_gpu::lowvram).
     [switch]$Diag,
     # (#137) Guard settings this launcher turns off: skip kernel checks on known guarded views; join protection
     # changes over clean gaps of up to N pages (0: off).
@@ -355,7 +355,7 @@ if ($UavRetry) {
 if ($Diag) {
     $set.DILIH_FRAME_LOG = '1'
     $set.DILIH_HOLDERS = '1'
-    $set.DILIH_LOG = 'error,dilih_gpu::framelog=info,dilih_gpu::queue::behind=info,dilih_gpu::list::thin=info,dilih_gpu::draw=info,dilih_hle::modules::dstorage=info'
+    $set.DILIH_LOG = 'error,dilih_gpu::framelog=info,dilih_gpu::queue::behind=info,dilih_gpu::list::thin=info,dilih_gpu::draw=info,dilih_hle::modules::dstorage=info,dilih_gpu::lowvram=info'
 }
 if ($ViewKnown) {
     $set.DILIH_VIEW_KNOWN = '1'

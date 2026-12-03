@@ -258,6 +258,11 @@ fn sub(pool: Pool, bytes: u64) {
     let _ = BYTES[pool as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
 }
 
+/// For the memory-by-owner line (`crate::lowvram::owners`): the bytes alive in `pool`.
+pub(crate) fn pool_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize].load(Ordering::Relaxed)
+}
+
 fn sub_raised(bytes: u64) {
     let _ = RAISED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
 }

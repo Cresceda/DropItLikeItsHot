@@ -185,6 +185,33 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   (`dilih_gpu::host::vidbook`, "video memory by pool") says the card's own and the PC's shared memory, in use
   against budget, ours by pool meant for the card and for the PC, and how much of ours meant for the card the
   system moved to the PC's memory (at least / at most); a warning, at most once a minute, when it moved 64 MB or more.
+- The commit guard (`DILIH_COMMIT_ROOM_MB`, 2048; `0` off): every allocation of ours on the card or shared with
+  it is commit of the process too, so a card filled to its line has emptied the PC's commit by as much. While
+  the PC has less commit left than the floor, host copies of textures that no descriptor slot shows and no list
+  holds, not asked for in `DILIH_COMMIT_IDLE_S` (120) seconds and whose title memory is all mapped (the next
+  draw makes them again whole) go, the longest idle first, at most 256 MB every 3 s, until 1 GB more than the
+  floor is left; spare ray-tracing build memory goes after 2 s meanwhile. The card's own rule keeps such copies
+  ten minutes while the card has room. Each change is logged once (`dilih_gpu::lowvram::guard`).
+- Growable page files counted as commit left (`DILIH_COMMIT_GROWABLE=1`; off, until a run has tested it): the
+  layer's commit floors (the texture pass's 16 MiB cap under 1.5 GB of commit left and its two floors at 1 GB
+  and 512 MB, none of which `DILIH_TEXTURE_RAM_CAPS=0` lifts; host memory pressure; the commit guard) go by the
+  commit left under the limit of now, and they fire while Windows could still grow a page file it manages. With
+  the switch they go by the commit left and what the page files can still grow by: per disk, what its files
+  have left to their maximum as Windows reports it, and no more than the disk has free less
+  `DILIH_PAGEFILE_MARGIN_MB` (8192, never less). A fixed page file or a disk without that room counts for
+  nothing: the floors are as before. The memory-by-owner line says the page files' size, maximum and room.
+- Spare ray-tracing build memory (`DILIH_RT_LEASE_IDLE_S`, 8; `0`: kept for the run, as before): a spare piece
+  of the builds' scratch, instance or read-back memory that no build took for that long is let go. At most
+  `DILIH_RT_LEASE_SPARE_MB` of them are kept: 256 as before, 128 / 64 on the low / tight low-VRAM tier.
+- The BLAS budget in card bytes (`DILIH_BLAS_REAL_BYTES`, on; `=0`: the bytes asked for, as before): every
+  structure is a buffer of its own and the host gives a buffer whole 64 KiB, so the budget's count, the
+  eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
+- Memory by owner (`DILIH_MEMORY_OWNERS`, on; `=0` off; `dilih_gpu::lowvram::owners`, info): every 5 s one line
+  with the process's commit and what the PC has left, the commit by owner (video memory of ours; the title's
+  heaps, the process heap and the driver's memory from the frame log's last walk), what of the video memory
+  lies in the PC's RAM (buffer copies, upload memory by use, parked textures), the card by owner (textures
+  with what their blocks hold free, targets and how much of them lies several to one title address, buffers,
+  ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did.
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

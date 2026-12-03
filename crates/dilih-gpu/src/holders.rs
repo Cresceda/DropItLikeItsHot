@@ -195,6 +195,20 @@ fn memory_map() -> u64 {
     })
 }
 
+/// The last walk ([`log_memory_map`]): the bytes committed by kind, and when it ended
+/// (`crate::host::now_ms`; 0: none yet).
+static LAST_WALK: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// For the memory-by-owner line (`crate::lowvram::owners`): what the last walk found
+/// committed, by kind (the title's heaps, views of its pages, its page pool, process heap
+/// segments, 4 MiB allocations, write-combined, other private of 1 MB and more, smaller
+/// private, mappings at host addresses, programs), and when it ended (ms). `None`: no walk yet.
+pub(crate) fn last_walk() -> Option<([u64; 10], u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = LAST_WALK[10].load(Relaxed);
+    (at != 0).then(|| (std::array::from_fn(|k| LAST_WALK[k].load(Relaxed)), at))
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -330,6 +344,10 @@ pub(crate) fn log_memory_map() {
     if !asked.is_empty() {
         in_memory(&mut asked, &mut stands, &mut present);
     }
+    for (kept, bytes) in LAST_WALK.iter().zip(committed) {
+        kept.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    LAST_WALK[10].store(crate::host::now_ms().max(1), std::sync::atomic::Ordering::Relaxed);
     let text: Vec<String> = (0..KINDS.len())
         .filter(|&k| committed[k] > 0)
         .map(|k| format!("{} {} MB ({} MB in memory)", KINDS[k], committed[k] >> 20, present[k] >> 20))

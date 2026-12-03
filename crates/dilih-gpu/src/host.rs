@@ -517,6 +517,8 @@ fn sweep() {
     // (#70) The VRAM census line every 10 s, and while past the card's
     // budget the likely cause (testers' logs).
     crate::lowvram::census::tick(memory);
+    // The commit guard, idle ray-tracing spares, the memory-by-owner line.
+    crate::lowvram::tick(memory);
     // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
     crate::list::let_go_idle_lists();
     // The housekeeping line, every five seconds.
