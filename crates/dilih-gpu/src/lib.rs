@@ -276,6 +276,9 @@ mod backpool;
 #[cfg(windows)]
 mod twinwhole;
 pub mod timeline;
+// DILIH_TITLE_WAITS: the title's threads' waits by thread (the line "title threads")
+#[cfg(windows)]
+pub mod titlewait;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

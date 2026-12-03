@@ -57,6 +57,9 @@ struct Waiting(std::time::Instant);
 impl Drop for Waiting {
     fn drop(&mut self) {
         waited(self.0);
+        // (`DILIH_TITLE_WAITS`) By thread, for the line "title threads".
+        #[cfg(windows)]
+        crate::titlewait::add(crate::titlewait::Kind::Fence, self.0.elapsed().as_nanos() as u64);
     }
 }
 
@@ -171,6 +174,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize, std::time::Instant::now()));
+    // (`DILIH_TITLE_WAITS`) The title's wait on this event is a wait on us.
+    #[cfg(windows)]
+    crate::titlewait::note_ours(event as usize);
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -199,6 +205,9 @@ pub(crate) fn set(this: This, value: u64) {
     unsafe {
         windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
     }
+    // (`DILIH_SPIN_PARK=1`) A title thread that spun on the value sleeps until one moves.
+    #[cfg(windows)]
+    crate::titlewait::fence_moved();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -214,7 +223,11 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
-    (&raw const fence(this).value) as u64
+    let at = (&raw const fence(this).value) as u64;
+    // (`DILIH_TITLE_WAITS`) The title's waits on this word are waits on us.
+    #[cfg(windows)]
+    crate::titlewait::note_ours(at as usize);
+    at
 }
 
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console

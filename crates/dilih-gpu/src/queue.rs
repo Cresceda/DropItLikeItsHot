@@ -958,10 +958,17 @@ extern "system" fn present(
     struct Presenting(std::time::Instant);
     impl Drop for Presenting {
         fn drop(&mut self) {
-            crate::framelog::add(crate::framelog::T::PresentUs, self.0.elapsed().as_micros() as u64);
+            let elapsed = self.0.elapsed();
+            crate::framelog::add(crate::framelog::T::PresentUs, elapsed.as_micros() as u64);
+            // (`DILIH_TITLE_WAITS`) By thread, for the line "title threads".
+            #[cfg(windows)]
+            crate::titlewait::add(crate::titlewait::Kind::Present, elapsed.as_nanos() as u64);
         }
     }
     let _presenting = Presenting(std::time::Instant::now());
+    // (`DILIH_THREAD_CPU`) The title's thread that presents.
+    #[cfg(windows)]
+    crate::threadcpu::note_title_presenting();
     let _site = crate::hangwatch::at(&"title call: Present (queue::present)");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();

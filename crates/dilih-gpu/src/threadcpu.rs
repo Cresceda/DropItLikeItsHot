@@ -9,7 +9,7 @@
 //! busiest threads by name, each with its share of the wall clock (a thread
 //! near 100 % sets the pace). The title's threads have no names; the ones that
 //! wait for frames and present are known from those calls ([`note_frame_thread`],
-//! [`note_presenting_thread`]).
+//! [`note_title_presenting`]).
 //!
 //! The groups also feed the frame log's "CPU per frame by thread group"
 //! (`crate::framelog`, which read 0 without them): title recording takes our
@@ -17,6 +17,12 @@
 //! thread of the title, submit the thread that prepares submissions,
 //! relay/copy-back the relay and landing helpers, storage the storage and
 //! mapping threads, other the rest of ours.
+//!
+//! With `DILIH_TITLE_WAITS` (`crate::titlewait`, on unless `0`) a second line,
+//! "title threads", splits each title thread's wall clock: its work (processor
+//! time), its waits on us (present, fences, the frame clock), its own waits
+//! (locks, waits, sleeps, yields) and the rest; and gives the floor: the
+//! busiest title thread's work a frame.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -51,8 +57,15 @@ pub(crate) fn note_frame_thread() {
     start();
 }
 
-/// On the thread that presents (about once a second).
+/// From the frame-rate line (about once a second). That line is made by whichever thread hands the
+/// present to the swap chain, with the submissions sent by a thread of ours (`queue::behind`) that
+/// thread: not the title's, which [`note_title_presenting`] knows.
 pub(crate) fn note_presenting_thread() {
+    start();
+}
+
+/// On the title's thread in its Present call (once a frame).
+pub(crate) fn note_title_presenting() {
     PRESENTING_THREAD.store(this_thread(), Relaxed);
     start();
 }
@@ -147,15 +160,19 @@ fn text(used: &mut [Used], seconds: f64, frames: u64) -> (String, [u64; 9]) {
             format!("{who} {:.1} ({:.0} %)", per_frame(u.us), share(u.us))
         })
         .collect();
+    // (The rest of ours has no name in the groups: its busiest.)
+    let ours: Vec<String> =
+        used.iter().filter(|u| u.group == Group::Ours).take(8).map(|u| format!("'{}' {:.1}", u.name, per_frame(u.us))).collect();
     let total: u64 = sums.iter().sum();
     let ms = seconds * 1e3 / frames.max(1) as f64;
     (
         format!(
             "CPU per frame by thread (DILIH_THREAD_CPU; {frames} frames in {seconds:.1} s, {ms:.1} ms a frame; ms of user+kernel \
-             time a frame, and of the wall clock): all {:.1}; {}; busiest: {}",
+             time a frame, and of the wall clock): all {:.1}; {}; busiest: {}; other of ours: {}",
             per_frame(total),
             groups.join(", "),
-            busiest.join(", ")
+            busiest.join(", "),
+            ours.join(", ")
         ),
         sums,
     )
@@ -169,6 +186,8 @@ fn sample() {
     let pid = unsafe { GetCurrentProcessId() };
     // Per thread: the name (read once) and the processor time at the last look (100 ns).
     let mut known: HashMap<u32, (String, u64)> = HashMap::new();
+    // (`DILIH_TITLE_WAITS`) Every counted thread's waits at the last look.
+    let mut waits_before: HashMap<u32, crate::titlewait::Totals> = HashMap::new();
     let mut last_frame = crate::frame::current();
     let mut last_at = std::time::Instant::now();
     let mut first = true;
@@ -233,6 +252,27 @@ fn sample() {
             ] {
                 crate::framelog::add(t, us);
             }
+        }
+        if crate::titlewait::on() {
+            let waits_now = crate::titlewait::totals();
+            if !first && frames > 0 {
+                let mut title: Vec<crate::titlewait::Thread> = used
+                    .iter()
+                    .filter_map(|u| {
+                        let role = match u.group {
+                            Group::TitlePresenting => crate::titlewait::Role::Presents,
+                            Group::TitleFrame => crate::titlewait::Role::FrameWaits,
+                            Group::Title => crate::titlewait::Role::Other,
+                            _ => return None,
+                        };
+                        let now = waits_now.get(&u.id).copied().unwrap_or_default();
+                        let waits = now.since(&waits_before.get(&u.id).copied().unwrap_or_default());
+                        Some(crate::titlewait::Thread { id: u.id, role, cpu_us: u.us, waits })
+                    })
+                    .collect();
+                tracing::info!("{}", crate::titlewait::line(&mut title, seconds, frames));
+            }
+            waits_before = waits_now;
         }
         first = false;
         (last_frame, last_at) = (now_frame, std::time::Instant::now());

@@ -89,10 +89,13 @@ impl HostPolicy {
                 return Some(ours);
             }
         }
-        // With a timeline asked for, what threads wait with is wrapped.
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(dilih_gpu::timeline::import(name, address));
+            // With a timeline asked for, what threads wait with is wrapped.
+            #[cfg(feature = "diagnostics")]
+            let address = dilih_gpu::timeline::import(name, address);
+            // (`DILIH_TITLE_WAITS`) The title's waits, locks, sleeps and yields timed by thread.
+            return Some(dilih_gpu::titlewait::import(name, address));
         }
         Some(address)
     }
