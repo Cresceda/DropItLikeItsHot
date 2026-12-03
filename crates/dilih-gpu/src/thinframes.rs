@@ -1,4 +1,5 @@
-//! (`DILIH_THIN_HEAP_FRAMES`, on unless `0`; with `DILIH_THIN_HEAP_ORDER`
+//! (`DILIH_THIN_HEAP_FRAMES=1`, off unless given; `=verify` keeps the gate's
+//! way and logs what this one would have left out; with `DILIH_THIN_HEAP_ORDER`
 //! and thin lists) The heap buffer pass's refreshes handed to submissions by
 //! the frame of the pass, not by rounds of the gate (`crate::thinorder`).
 //!
@@ -21,6 +22,18 @@
 //! refreshes are let go, not put in front. A list submitted again (the title
 //! submits it once more without recording it again) waits for every pass
 //! and takes every refresh, as with the gate.
+//!
+//! Off by default: not shown to draw the same picture. AO19b (on) ended with
+//! the house front black in a wide shot and AO20 (off) did not, but the
+//! scenes differ, so that is weak evidence either way. A difference that
+//! could matter (not shown to): with the gate a submission of frame N-1 also
+//! took frame N's refreshes, so its lists could read newer bytes than their
+//! own frame's pass found. The submission-lock stage read 0.2 ms in AO19b
+//! and 4.9 in AO20; no gain in frame rate was shown. No pass was let go to
+//! its own list in the AO19b lines looked at (0 of about 100 each 5 s), and
+//! why is not known. `=verify` counts, per submission, the ranges the gate
+//! put in front that this way would not have at that submission (it may
+//! have taken some of them at a later one).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -30,19 +43,42 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the refreshes go by frame (`DILIH_THIN_HEAP_FRAMES`, on unless
-/// `0`; only where `crate::thinorder::heap_on`).
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::default_on("DILIH_THIN_HEAP_FRAMES");
-        tracing::info!(
-            on,
-            "thin lists: a submission waits only for heap buffer passes of the frames its lists left out, and \
-             takes only their refreshes (DILIH_THIN_HEAP_FRAMES=0: every pass, every refresh, as before)"
-        );
-        on
+/// `DILIH_THIN_HEAP_FRAMES`: off (unset or `0`), on (`1`), or `verify`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mode {
+    Off,
+    On,
+    Verify,
+}
+
+fn mode_of(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        Some("1" | "on") => Mode::On,
+        Some("verify") => Mode::Verify,
+        _ => Mode::Off,
+    }
+}
+
+/// The mode, read once (only where `crate::thinorder::heap_on`).
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mode_of(std::env::var("DILIH_THIN_HEAP_FRAMES").ok().as_deref());
+        if mode != Mode::Off {
+            tracing::info!(
+                ?mode,
+                "thin lists: a submission waits only for heap buffer passes of the frames its lists left out, and \
+                 takes only their refreshes (DILIH_THIN_HEAP_FRAMES=verify: the gate's way stays, what this way would \
+                 have left out is logged)"
+            );
+        }
+        mode
     })
+}
+
+/// Whether passes are kept by frame (on or verify).
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
 }
 
 /// What a submission's list says of the heap buffer passes.
@@ -102,6 +138,8 @@ pub(crate) struct Drained<T> {
     pub(crate) passed_by: u64,
     /// Passes' refreshes let go: done by their own list in the submission.
     pub(crate) own: u64,
+    /// Their refreshes (for `verify`).
+    pub(crate) own_work: Vec<T>,
 }
 
 impl<T> Passes<T> {
@@ -153,13 +191,17 @@ impl<T> Passes<T> {
         let passed_by = state.running.iter().filter(|&&f| f > needs).count() as u64;
         let mut work = Vec::new();
         let mut own = 0;
+        let mut own_work = Vec::new();
         let found = std::mem::take(&mut state.found);
         for f in found {
             let at = marks.iter().position(|m| m.list == f.list && m.ran == f.frame);
             match at {
                 // Its own list is here: the pass is done in its steps. Needed
                 // in front only for a list ahead of it that may read it.
-                Some(at) if first_reader >= at || f.frame > needs => own += 1,
+                Some(at) if first_reader >= at || f.frame > needs => {
+                    own += 1;
+                    own_work.extend(f.work);
+                }
                 Some(_) => work.extend(f.work),
                 None if f.frame <= needs => work.extend(f.work),
                 None if f.frame.saturating_add(8) < now => {}
@@ -167,7 +209,7 @@ impl<T> Passes<T> {
             }
         }
         drop(state);
-        Drained { work, waited: if needs != 0 { began.elapsed() } else { Duration::ZERO }, late, passed_by, own }
+        Drained { work, waited: if needs != 0 { began.elapsed() } else { Duration::ZERO }, late, passed_by, own, own_work }
     }
 }
 
@@ -189,8 +231,61 @@ impl<T> Drop for Pass<'_, T> {
 pub(crate) static HEAP: Passes<crate::host::aside::Refresh> = Passes::new();
 
 /// Since the last line: submissions that found passes of later frames at
-/// work and went on, passes let go as their own list did them.
-pub(crate) static STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// work and went on, passes let go as their own list did them; (`verify`)
+/// ranges the gate put in front, of them also by this way, left to their
+/// pass's own list, and left out (later or never), submissions with some left out.
+pub(crate) static STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// Of `gate`: how many are in `taken`, how many (else) in `own`, and the rest.
+fn classify<K: Eq + std::hash::Hash + Copy>(gate: &[K], taken: &[K], own: &[K]) -> (u64, u64, Vec<K>) {
+    let taken: std::collections::HashSet<K> = taken.iter().copied().collect();
+    let own: std::collections::HashSet<K> = own.iter().copied().collect();
+    let (mut same, mut by_own, mut left) = (0, 0, Vec::new());
+    for k in gate {
+        if taken.contains(k) {
+            same += 1;
+        } else if own.contains(k) {
+            by_own += 1;
+        } else {
+            left.push(*k);
+        }
+    }
+    (same, by_own, left)
+}
+
+/// (`verify`) Of the ranges `gate` (the gate's way, which is used) put in
+/// front of a submission of lists with `marks`: what `new` (this way) would
+/// have done with each. Logs a few left out.
+pub(crate) fn verify(gate: &[crate::host::aside::Refresh], new: &Drained<crate::host::aside::Refresh>, marks: &[Marks], now: u64) {
+    let key = |r: &crate::host::aside::Refresh| (std::sync::Arc::as_ptr(&r.0) as usize, r.1, r.2);
+    let keys = |v: &[crate::host::aside::Refresh]| v.iter().filter(|r| r.2 > r.1).map(key).collect::<Vec<_>>();
+    let (same, by_own, left) = classify(&keys(gate), &keys(&new.work), &keys(&new.own_work));
+    let gate = keys(gate);
+    for (s, n) in STATS[2..6].iter().zip([gate.len() as u64, same, by_own, left.len() as u64]) {
+        s.fetch_add(n, Relaxed);
+    }
+    if left.is_empty() {
+        return;
+    }
+    // A few a run, with what the submission's lists said.
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    STATS[6].fetch_add(1, Relaxed);
+    if TOLD.fetch_add(1, Relaxed) < 40 {
+        let needs = marks.iter().map(Marks::needs).max().unwrap_or(0);
+        let lists: Vec<String> = marks.iter().map(|m| format!("ran {} left {}{}", m.ran, m.left, if m.again { " again" } else { "" })).collect();
+        tracing::warn!(
+            "DILIH_THIN_HEAP_FRAMES=verify: {} of {} ranges the gate put in front would have been left out (frame now {now}, \
+             the lists need passes up to {}; first: copy {:#x} bytes {:#x}..{:#x}); the lists: {}",
+            left.len(),
+            gate.len(),
+            if needs == u64::MAX { "every one".to_string() } else { needs.to_string() },
+            left[0].0,
+            left[0].1,
+            left[0].2,
+            lists.join(", ")
+        );
+    }
+}
 
 /// A drain's counts for the line.
 pub(crate) fn count<T>(drained: &Drained<T>) {
@@ -200,10 +295,18 @@ pub(crate) fn count<T>(drained: &Drained<T>) {
 
 /// The part of the five-second line (when on).
 pub(crate) fn line_part() -> String {
-    let [passed_by, own] = STATS.each_ref().map(|s| s.swap(0, Relaxed));
+    let [passed_by, own, gate, same, by_own, left, missed] = STATS.each_ref().map(|s| s.swap(0, Relaxed));
+    let verify = if mode() == Mode::Verify {
+        format!(
+            "; verify: of {gate} ranges the gate put in front, {same} by frame too, {by_own} left to their pass's own list, \
+             {left} left out (in {missed} submissions)"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "; by frame (DILIH_THIN_HEAP_FRAMES): passes of later frames not waited for {passed_by}, passes done by their own \
-         list in the submission and not again in front {own}"
+         list in the submission and not again in front {own}{verify}"
     )
 }
 
@@ -298,6 +401,30 @@ mod tests {
         let d = passes.drain(&[Marks { list: 0xA0, ran: 0, left: 0, again: true }], Duration::from_millis(15), 9);
         assert!(!d.late);
         assert!(d.work.is_empty());
+    }
+
+    #[test]
+    fn the_switch_is_off_unless_given() {
+        assert_eq!(mode_of(None), Mode::Off);
+        assert_eq!(mode_of(Some("0")), Mode::Off);
+        assert_eq!(mode_of(Some("1")), Mode::On);
+        assert_eq!(mode_of(Some(" verify")), Mode::Verify);
+    }
+
+    #[test]
+    fn verify_sorts_the_gates_ranges_by_what_the_new_way_did() {
+        let gate = [(1, 0, 16), (1, 32, 48), (2, 0, 8)];
+        let (same, by_own, left) = classify(&gate, &[(1, 0, 16)], &[(2, 0, 8)]);
+        assert_eq!((same, by_own), (1, 1));
+        assert_eq!(left, vec![(1, 32, 48)]);
+    }
+
+    #[test]
+    fn a_pass_let_go_to_its_own_list_comes_back_for_verify() {
+        let passes = Passes::<u8>::new();
+        passes.enter(3, 0xB0).hand(vec![9]);
+        let d = passes.drain(&[marks(0xB0, 3, 0)], Duration::from_secs(5), 3);
+        assert_eq!(d.own_work, vec![9]);
     }
 
     #[test]

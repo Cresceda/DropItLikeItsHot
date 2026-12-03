@@ -319,10 +319,12 @@ static HEAP_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// (with `DILIH_THIN_HEAP_FRAMES`, `crate::thinframes`).
 pub(crate) fn heap_entry(frame: u64, list: usize) -> Option<HeapEntry> {
     heap_on().then(|| {
-        if crate::thinframes::on() {
-            HeapEntry::Frame(crate::thinframes::HEAP.enter(frame, list))
-        } else {
-            HeapEntry::Round(REFRESHES.enter(false))
+        match crate::thinframes::mode() {
+            crate::thinframes::Mode::On => HeapEntry::Frame(crate::thinframes::HEAP.enter(frame, list)),
+            crate::thinframes::Mode::Verify => {
+                HeapEntry::Both(REFRESHES.enter(false), crate::thinframes::HEAP.enter(frame, list))
+            }
+            crate::thinframes::Mode::Off => HeapEntry::Round(REFRESHES.enter(false)),
         }
     })
 }
@@ -332,6 +334,8 @@ pub(crate) fn heap_entry(frame: u64, list: usize) -> Option<HeapEntry> {
 pub(crate) enum HeapEntry {
     Round(Entry<'static, Refreshes>),
     Frame(crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
+    /// (`DILIH_THIN_HEAP_FRAMES=verify`) In both: the gate's way is used.
+    Both(Entry<'static, Refreshes>, crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
 }
 
 /// What a heap buffer pass found, for the next submission too; its entry
@@ -349,6 +353,13 @@ pub(crate) fn hand_refreshes(entry: HeapEntry, found: &[crate::host::aside::Refr
             drop(entry);
         }
         HeapEntry::Frame(pass) => pass.hand(found.to_vec()),
+        HeapEntry::Both(entry, pass) => {
+            if !found.is_empty() {
+                REFRESHES.hand(found.to_vec());
+            }
+            drop(entry);
+            pass.hand(found.to_vec());
+        }
     }
 }
 
@@ -356,13 +367,26 @@ pub(crate) fn hand_refreshes(entry: HeapEntry, found: &[crate::host::aside::Refr
 /// refreshes the passes found (waiting for those its lists may have left
 /// out), in the order found, empty ranges left out.
 pub(crate) fn drain_refreshes(runs: &[&crate::host::HostList]) -> Refreshes {
-    let drained = if crate::thinframes::on() {
-        let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
-        let d = crate::thinframes::HEAP.drain(&marks, wait_limit(), crate::frame::current());
-        crate::thinframes::count(&d);
-        Drained { work: vec![d.work], waited: d.waited, late: d.late }
-    } else {
-        REFRESHES.drain(wait_limit())
+    let drained = match crate::thinframes::mode() {
+        crate::thinframes::Mode::On => {
+            let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
+            let d = crate::thinframes::HEAP.drain(&marks, wait_limit(), crate::frame::current());
+            crate::thinframes::count(&d);
+            Drained { work: vec![d.work], waited: d.waited, late: d.late }
+        }
+        crate::thinframes::Mode::Verify => {
+            // The gate's way first (it waits for the round), then what the
+            // frame's way would have taken, without a wait of its own.
+            let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
+            let gate = REFRESHES.drain(wait_limit());
+            let now = crate::frame::current();
+            let d = crate::thinframes::HEAP.drain(&marks, Duration::ZERO, now);
+            crate::thinframes::count(&d);
+            let flat: Refreshes = gate.work.iter().flatten().cloned().collect();
+            crate::thinframes::verify(&flat, &d, &marks, now);
+            gate
+        }
+        crate::thinframes::Mode::Off => REFRESHES.drain(wait_limit()),
     };
     count_wait(&drained, &HEAP_STATS[4..]);
     let found: Refreshes = drained.work.into_iter().flatten().filter(|(_, from, to)| to > from).collect();
