@@ -6776,6 +6776,8 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
+        // (`DILIH_TWIN_EARLY`) The graphics heap mirror's pass asked for now, beside the preparing.
+        let twin_ticket = crate::heap_twin::early_pass(crate::heap_twin::needed(runs));
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // (`DILIH_ASK_FIRST=1`) The submission's one asking begun now, on a thread of its
@@ -7108,7 +7110,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // (`DILIH_HEAP_TWIN`) What the CPU wrote in the graphics heap goes
         // into its mirror before the lists run (nothing without the mirror).
-        crate::heap_twin::sync(crate::heap_twin::needed(runs));
+        crate::heap_twin::sync_from(crate::heap_twin::needed(runs), twin_ticket);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -7793,6 +7795,7 @@ impl HostList {
             coming.wait();
         }
         *self.deferred() = Deferred::default();
+        crate::heap_twin::list_reset(&self.twin_seq);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -292,6 +292,24 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
 
+/// Every host list of a title list: the parts it was cut into at its waits
+/// ([`cut`]), in order, then the one it records into now.
+#[cfg(windows)]
+pub(crate) fn each_host_list(this: This, mut each: impl FnMut(&crate::host::HostList)) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists, which it does not record
+    // into while it submits it; read only.
+    let list = unsafe { &*this.cast::<List>() };
+    for part in &list.earlier {
+        each(&part.host);
+    }
+    if let Some(host) = list.host.as_ref() {
+        each(host);
+    }
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
