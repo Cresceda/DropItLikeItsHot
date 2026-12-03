@@ -39,13 +39,13 @@ use std::sync::atomic::AtomicU64;
 /// A host copy, as the steps hold it.
 type CopyRef = Arc<crate::shadow::Shadow>;
 
-/// `DILIH_STEP_DIGEST`: 0 off (unset, or anything else), 1 on (`1`), 2 verify
+/// `DILIH_STEP_DIGEST`: 1 on (unset, or anything else; AO72 compared 67 million looks, 0 differed), 0 off (`0`), 2 verify
 /// (`verify`).
 fn mode_of(value: Option<&str>) -> u8 {
     match value.map(str::trim) {
-        Some("1") => 1,
+        Some("0") => 0,
         Some("verify") => 2,
-        _ => 0,
+        _ => 1,
     }
 }
 
@@ -642,11 +642,12 @@ mod tests {
         assert_eq!((deferred.digest.title_writes, deferred.digest.placed, deferred.digest.writes), (0, 0, 0));
     }
 
-    /// The switch: on only when asked for.
+    /// The switch: on unless turned off (`0`); verify when asked for.
     #[test]
-    fn the_digest_is_off_unless_asked_for() {
-        assert_eq!([None, Some(""), Some("0"), Some("on"), Some("2")].map(mode_of), [0; 5]);
-        assert_eq!([Some("1"), Some(" 1 "), Some("verify"), Some("verify\n")].map(mode_of), [1, 1, 2, 2]);
+    fn the_digest_is_on_unless_turned_off() {
+        assert_eq!([Some("0"), Some(" 0 ")].map(mode_of), [0; 2]);
+        assert_eq!([None, Some(""), Some("1"), Some("on"), Some("2")].map(mode_of), [1; 5]);
+        assert_eq!([Some("verify"), Some("verify\n")].map(mode_of), [2, 2]);
     }
 
     /// A list whose every copy's range lies in what was refreshed in front
