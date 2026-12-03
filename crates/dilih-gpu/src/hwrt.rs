@@ -41,6 +41,9 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod given;
+mod late;
+
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
 pub(crate) fn rt_native_switch() -> bool {
@@ -1300,6 +1303,8 @@ struct Work {
     /// (`NON_PIXEL_SHADER_RESOURCE`) before them, unordered access again
     /// after.
     touched: Vec<ID3D12Resource>,
+    /// The title's inputs read into the stage at submission ([`late`]).
+    late: late::Late,
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,6 +1534,8 @@ fn input_bytes(b: &OwnedBuild) -> u64 {
 struct BlasQueue {
     budget: Budget,
     waiting: Backlog<OwnedBuild>,
+    /// Taken from `waiting` into a list not submitted yet: masked as those waiting ([`given`]).
+    given: given::Given,
 }
 
 /// The budget, since the start: 0 builds deferred, 1 rehydrates deferred,
@@ -2170,6 +2177,24 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
+    let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
+    let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
+    let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
+    tracing::info!(
+        "native RT input timing: DILIH_HW_RT_INPUTS_AT_SUBMIT {}: decoded at submission {}, of them changed since \
+         recorded {}, not decodable when recorded but whole at submission {}, not decodable at submission {}; \
+         DILIH_HW_RT_GIVEN_MASKED {}: taken from the backlog and masked until submitted {}, released {}, let go \
+         unsubmitted {}, {given_now} now",
+        if late::on() { "on" } else { "off" },
+        t(0),
+        t(1),
+        t(2),
+        t(3),
+        if given::on() { "on" } else { "off" },
+        g(0),
+        g(1),
+        g(2),
+    );
     let row = |k: usize| TITLE_FLAGS[k].each_ref().map(|c| c.load(Ordering::Relaxed));
     let [bb, bu, tb] = [row(0), row(1), row(2)];
     tracing::info!(
@@ -2449,7 +2474,7 @@ impl HwRtManager {
                 stats,
                 stats_rb,
             }),
-            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
+            queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new(), given: given::Given::default() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
             blas_budget: Mutex::new([blas_budget_least(), u64::MAX, 0, u64::MAX]),
@@ -2874,6 +2899,8 @@ impl HwRtManager {
             // built again.
             let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
+            // Those given from the backlog in lists not submitted yet ([`given`]).
+            waiting.extend(queue.given.keys());
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
             let map = self.shown.read().unwrap_or_else(|e| e.into_inner());
@@ -3146,6 +3173,7 @@ impl HwRtManager {
     ) {
         if prepared.is_empty() {
             stage.clear();
+            work.late.clear();
             return;
         }
         // The sanitised copies, written by `SANITIZE_HLSL` in unordered
@@ -3166,7 +3194,8 @@ impl HwRtManager {
             // SAFETY: open list, pieces the list holds.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared);
+        let late = std::mem::take(&mut work.late);
+        self.flush_blas_waves(list, list4, stage, late, prepared);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -3188,6 +3217,7 @@ impl HwRtManager {
         list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         stage: &mut Vec<u8>,
+        late: late::Late,
         prepared: &mut Vec<PreparedBlas<'_>>,
     ) {
         let stage_base = if !stage.is_empty() {
@@ -3197,6 +3227,11 @@ impl HwRtManager {
                 // SAFETY: `plane_upload` allocated `len` writable bytes.
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+                }
+                // The title's inputs as they are now, at submission, into their places.
+                if !late.is_empty() {
+                    // SAFETY: as above; the card reads them only once the list is submitted.
+                    unsafe { late::fill(dst as *mut u8, bytes.len(), &late) };
                 }
             }) else {
                 prepared.clear();
@@ -3446,10 +3481,12 @@ impl HwRtManager {
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
-        let moved = {
+        let (moved, from_backlog) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let BlasQueue { budget, waiting } = &mut *q;
+            let BlasQueue { budget, waiting, given: given_keys } = &mut *q;
             let mut moved = false;
+            // Keys taken from the backlog, given in this list ([`given`]).
+            let mut from_backlog: Vec<u64> = Vec::new();
             if let Some((given, deferred)) = budget.roll(frame) {
                 BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
                 BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
@@ -3467,10 +3504,13 @@ impl HwRtManager {
                 }
                 let held: std::collections::HashSet<u64> = waiting.keys().collect();
                 self.evict_over_budget(frame, &held);
+                // Lists the title never submitted: their keys are let go.
+                moved |= given_keys.expire(frame);
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
             for (key, b, job) in waiting.take(budget) {
                 moved = true;
+                from_backlog.push(key);
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
                 go.push((b, job, bytes));
@@ -3499,6 +3539,7 @@ impl HwRtManager {
                         continue;
                     }
                     waiting.remove(key);
+                    from_backlog.push(key);
                     moved = true;
                 }
                 if !b.postbuild.is_empty() {
@@ -3519,6 +3560,12 @@ impl HwRtManager {
                 }
             }
             BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            // Out of `waiting` now and not shown before this list is submitted: masked
+            // meanwhile, under the same lock (no top level filled between sees neither).
+            if !given::on() {
+                from_backlog.clear();
+            }
+            given_keys.give(from_backlog.iter().copied(), frame);
             {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
                 if !lru.rebuilding.is_empty() {
@@ -3529,7 +3576,7 @@ impl HwRtManager {
                     }
                 }
             }
-            moved
+            (moved, from_backlog)
         };
         if moved {
             // The remap table masks those waiting, names those built.
@@ -3566,20 +3613,49 @@ impl HwRtManager {
             let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
             self.execute_blas_batch(list, bound, &builds);
         }
+        // After the structures' showing (recorded with the builds above).
+        self.release_given(list, from_backlog);
+    }
+
+    /// When `list` is submitted, behind the showing of what it built: `keys`, given from the
+    /// backlog in it ([`given`]), are no longer masked for that.
+    fn release_given(&self, list: &HostList, keys: Vec<u64>) {
+        if keys.is_empty() {
+            return;
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let went = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.release(&keys);
+            if went {
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            }
+        });
     }
 
     /// A copy (or compaction) from `src` to `dest`: a build of `src` that
     /// waits is given now, before it; one of `dest` is dropped (the copy
-    /// replaces it).
-    fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) {
+    /// replaces it). The keys that left the backlog, masked until the
+    /// copy's list is submitted ([`given`], released by the caller behind the copy).
+    fn copy_waiting(&self, list: &HostList, bound: &mut bool, dest: u64, src: u64) -> Vec<u64> {
+        let mut out = Vec::new();
         let (from, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let from = q.waiting.remove(src);
             if let Some((_, job, bytes)) = &from {
                 q.budget.force(*job, *bytes);
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
+                out.push(src);
             }
-            (from, q.waiting.remove(dest).is_some())
+            let dropped = q.waiting.remove(dest).is_some();
+            if dropped {
+                out.push(dest);
+            }
+            if given::on() {
+                q.given.give(out.iter().copied(), crate::frame::current());
+            } else {
+                out.clear();
+            }
+            (from, dropped)
         };
         if from.is_some() || dropped {
             self.as_map_version.fetch_add(1, Ordering::Release);
@@ -3590,6 +3666,7 @@ impl HwRtManager {
             list.note_op(|| format!("native RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
             self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
         }
+        out
     }
 
     /// `bound`: set when it bound a pipeline of its own (the sanitising
@@ -3761,7 +3838,29 @@ impl HwRtManager {
 
         // Where the vertices come from: decoded into `stage` (sane already),
         // or the title's buffer on the card.
-        let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
+        let late_on = late::on();
+        let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT && late_on {
+            // Read and decoded as the list is submitted ([`late`]).
+            let Some(vb_off) = late::stage_quant24(stage, &mut work.late, vertex_buffer, vertex_count, actual_stride)
+            else {
+                static UNMAPPED_Q24: AtomicU64 = AtomicU64::new(0);
+                if UNMAPPED_Q24.fetch_add(1, Ordering::Relaxed) < 16 {
+                    tracing::warn!(
+                        rehydrate = b.is_rehydrate,
+                        dest = format_args!("{:#x}", b.dest_va),
+                        vb = format_args!("{vertex_buffer:#x}"),
+                        vertex_count,
+                        actual_stride,
+                        "hwrt: the title's quant24 VB is not mapped; geometry given inactive"
+                    );
+                }
+                return None;
+            };
+            STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+            STATS[8].fetch_add(1, Ordering::Relaxed);
+            staged |= 1;
+            (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+        } else if vertex_format == TITLE_QUANT24_VFMT {
             let Some((vb_off, bias, scale, swizzle, first_pos)) =
                 decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
             else {
@@ -3831,7 +3930,18 @@ impl HwRtManager {
             }
             // Decoded on the CPU: triangles out of range are `0,0,0`
             // ([`sane_triangle`]).
-            let decoded = if !b.is_rehydrate {
+            let decoded = if late_on {
+                // Static or dynamic: read and decoded as the list is submitted, every time
+                // ([`late`]); a decode kept by address could outlive the bytes it came from.
+                late::stage_meshlet(stage, &mut work.late, index_buffer, index_count, vertex_count, flip_winding).map(
+                    |(off, n)| {
+                        STATS[9].fetch_add(1, Ordering::Relaxed);
+                        STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
+                        staged |= 2;
+                        (off, n)
+                    },
+                )
+            } else if !b.is_rehydrate {
                 // Dynamic/skinned BLASes rebuild every frame with the same
                 // immutable meshlet IB: cache the decoded buffer once.
                 self.cached_meshlet_ib(list, index_buffer, index_count, vertex_count, flip_winding)
@@ -3998,6 +4108,10 @@ impl HwRtManager {
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
+                } else if late_on && title_readable(transform3x4, 48) {
+                    // Its bytes as they are at submission ([`late`]).
+                    staged |= 4;
+                    late::stage_copy(stage, &mut work.late, transform3x4, 48)
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
                     // SAFETY: `title_readable(transform3x4, 48)` verified.
@@ -4841,8 +4955,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
             }
         }
         HwRtOp::Copy { dest, src, mode } => {
-            mgr.copy_waiting(list, &mut bound, dest, src);
+            let given = mgr.copy_waiting(list, &mut bound, dest, src);
             mgr.execute_copy(list, dest, src, mode);
+            // Behind the copy's showing.
+            mgr.release_given(list, given);
         }
     }
     bound
@@ -4913,7 +5029,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     drop(map);
     mgr.hide(|va| lo <= va && va < hi);
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    {
+        let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
+        removed += q.waiting.retain(|va| !(lo <= va && va < hi));
+        q.given.retain(|va| !(lo <= va && va < hi));
+    }
     // Nor are those evicted built again.
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
     let stale = {
