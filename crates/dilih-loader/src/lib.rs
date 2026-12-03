@@ -29,6 +29,8 @@ mod crash;
 /// The title's engine settings (LOD scale, small-object cull, vehicle LOD bias, shadows,
 /// volumetrics), each off unless asked.
 pub mod engine;
+/// `DILIH_ENGINE_PRESET`: a set of the title's engine settings at once (off by default).
+pub mod engine_preset;
 #[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]

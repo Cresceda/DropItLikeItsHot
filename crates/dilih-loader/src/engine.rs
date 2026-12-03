@@ -27,6 +27,7 @@
 //!
 //! Each setting is off by default and compared byte for byte before
 //! writing: another build of the title is left alone, said so in the log.
+//! `DILIH_ENGINE_PRESET` (`engine_preset`) names a set of them at once.
 //!
 //! Measured on an RTX 3060 Laptop 6 GB with a 5400 rpm HDD: LOD 0.35, small cull
 //! 2.0, shadows 1,280 px and low volumetrics took the world's draws a frame from
@@ -74,9 +75,10 @@ impl ShadowPreset {
     }
 }
 
-/// Reads `DILIH_LOW_SHADOWS`. `None` if unset, `0`, or unrecognized (logged).
+/// Reads `DILIH_LOW_SHADOWS` (or what `DILIH_ENGINE_PRESET` gives it). `None` if unset, `0`, or
+/// unrecognized (logged).
 pub fn asked_low_shadows() -> Option<ShadowPreset> {
-    let spec = std::env::var("DILIH_LOW_SHADOWS").ok()?;
+    let spec = crate::engine_preset::var("DILIH_LOW_SHADOWS")?;
     let trimmed = spec.trim();
     if trimmed.is_empty()
         || trimmed == "0"
@@ -124,9 +126,10 @@ pub fn parse_lod_scale(spec: &str) -> Option<f32> {
     }
 }
 
-/// Reads `DILIH_LOD_SCALE` (`0.05..=1.0`, `low`/`med`/`high`, or `0`/`off`/`stock`).
+/// Reads `DILIH_LOD_SCALE` (`0.05..=1.0`, `low`/`med`/`high`, or `0`/`off`/`stock`), or what
+/// `DILIH_ENGINE_PRESET` gives it.
 pub fn asked_lod_scale() -> Option<f32> {
-    let spec = std::env::var("DILIH_LOD_SCALE").ok()?;
+    let spec = crate::engine_preset::var("DILIH_LOD_SCALE")?;
     let trimmed = spec.trim();
     if trimmed.is_empty()
         || trimmed == "0"
@@ -162,9 +165,10 @@ pub fn parse_small_cull(spec: &str) -> Option<f32> {
     }
 }
 
-/// Reads `DILIH_SMALL_CULL` (`0.25..=16.0`, `med`/`high`/`max`, or `0`/`off`/`stock`).
+/// Reads `DILIH_SMALL_CULL` (`0.25..=16.0`, `med`/`high`/`max`, or `0`/`off`/`stock`), or what
+/// `DILIH_ENGINE_PRESET` gives it.
 pub fn asked_small_cull() -> Option<f32> {
-    let spec = std::env::var("DILIH_SMALL_CULL").ok()?;
+    let spec = crate::engine_preset::var("DILIH_SMALL_CULL")?;
     let trimmed = spec.trim();
     if trimmed.is_empty()
         || trimmed == "0"
@@ -194,9 +198,10 @@ pub fn parse_vehicle_lod_bias(spec: &str) -> Option<f32> {
         .filter(|v| v.is_finite() && (-2.0..=4.0).contains(v))
 }
 
-/// Reads `DILIH_VEHICLE_LOD_BIAS` (`-2.0..=4.0` or `0`/`off`/`stock`).
+/// Reads `DILIH_VEHICLE_LOD_BIAS` (`-2.0..=4.0` or `0`/`off`/`stock`), or what
+/// `DILIH_ENGINE_PRESET` gives it.
 pub fn asked_vehicle_lod_bias() -> Option<f32> {
-    let spec = std::env::var("DILIH_VEHICLE_LOD_BIAS").ok()?;
+    let spec = crate::engine_preset::var("DILIH_VEHICLE_LOD_BIAS")?;
     let trimmed = spec.trim();
     if trimmed.is_empty()
         || trimmed == "0"
@@ -394,6 +399,10 @@ pub fn vehicle_lod_bias_code(bias: f32) -> Vec<u8> {
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
+    // `DILIH_ENGINE_PRESET`: the set it names, each setting then patched and said below.
+    if let Some(preset) = crate::engine_preset::asked() {
+        println!("engine         {}", crate::engine_preset::line(preset, |name| std::env::var(name).ok()));
+    }
     if let Some(preset) = asked_low_shadows() {
         let changes = [Change {
             site: &SHADOW_RES,
