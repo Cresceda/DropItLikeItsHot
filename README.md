@@ -149,6 +149,15 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   only two empty blocks, the BLAS budget is cut to four fifths of what is alive (least recently named go),
   again every 5 s still over (three steps at most), until the use is under 95 % of the budget; each change is
   logged once (`dilih_gpu::lowvram::evict`).
+- Hot memory held on the card (#175, `DILIH_HOT_RESIDENCY`, on: high; `=2` highest; `=0` off, as before), every
+  profile: what shaders read every frame and is meant for the card (the heap's mirror, card buffers, CPU-mapped
+  card buffers, RT structures and scratch, targets) gets a high residency priority, so past the budget the system
+  moves textures and texture blocks to the PC's memory first. Not set when `DILIH_RESIDENCY_PRIORITY` is given.
+  The system's budget-change event (`DILIH_BUDGET_EVENT`, on; `=0` off) hands a new budget to the reaction past
+  it at once instead of within a second. Every 5 s (`DILIH_VIDMEM_LINE`, on; `=0` off) a line
+  (`dilih_gpu::host::vidbook`, "video memory by pool") says the card's own and the PC's shared memory, in use
+  against budget, ours by pool meant for the card and for the PC, and how much of ours meant for the card the
+  system moved to the PC's memory (at least / at most); a warning, at most once a minute, when it moved 64 MB or more.
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

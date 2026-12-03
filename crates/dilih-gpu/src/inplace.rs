@@ -235,13 +235,18 @@ pub(crate) enum From {
 pub(crate) fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> {
     // SAFETY: the calls take an address or a handle and check both
     // themselves; a refusal is an error code.
-    unsafe {
+    let opened = unsafe {
         match from {
             From::Region(at) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at as *const c_void),
             From::Part(at, bytes) => device.cast::<ID3D12Device13>()?.OpenExistingHeapFromAddress1(at as *const c_void, bytes),
             From::Section(handle) => device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut c_void)),
         }
+    };
+    // (#175) Counted as title memory in place, the PC's, on the video memory line.
+    if let Ok(heap) = &opened {
+        crate::host::vidbook::made_as(device, heap, crate::host::vidbook::Pool::InPlace);
     }
+    opened
 }
 
 fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
