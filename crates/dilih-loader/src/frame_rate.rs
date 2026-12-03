@@ -45,12 +45,21 @@
 /// (`dilih-gpu`'s `frame`), 0 for no wait at all. `None` if unset or
 /// malformed (said why).
 pub fn asked_interval_ms() -> Option<f64> {
+    // `DILIH_UNCAP=1`: no cap, whatever the interval says (the launcher sets 16.667: 60).
+    if uncapped(std::env::var("DILIH_UNCAP").ok().as_deref()) {
+        return Some(0.0);
+    }
     let spec = std::env::var("DILIH_FRAME_INTERVAL_MS").ok()?;
     let ms = parse_interval_ms(&spec);
     if ms.is_none() {
         eprintln!("DILIH: DILIH_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
     }
     ms
+}
+
+/// `DILIH_UNCAP`'s value: `1` lifts the cap (an interval of 0: the title's rate 0, its "no limit").
+pub fn uncapped(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// `16.667` â†’ 16.667; 0 is allowed (no wait), more than a second is not.
@@ -227,6 +236,16 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncap_gives_no_limit() {
+        assert!(uncapped(Some("1")));
+        assert!(!uncapped(Some("0")));
+        assert!(!uncapped(None));
+        // Uncapped is an interval of 0: the title's rate 0, its own "no limit" (a 1 ms frame time).
+        assert_eq!(title_rate(0.0, None), Some(0));
+        assert_eq!(title_frame_us(0), 1000);
+    }
 
     #[test]
     fn intervals_and_rates() {

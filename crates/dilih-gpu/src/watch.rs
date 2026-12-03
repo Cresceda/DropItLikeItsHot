@@ -5266,6 +5266,7 @@ pub(crate) fn install() {
         if r == EXCEPTION_CONTINUE_EXECUTION {
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
+            crate::titlewait::add(crate::titlewait::Kind::Faults, ns);
             LOOSE_N[LN_FAULTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         r

@@ -12,6 +12,9 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+// DILIH_IMPORT_COUNT=1: the title's calls of each import, a frame
+#[cfg(windows)]
+mod callcount;
 #[cfg(windows)]
 pub mod readback;
 #[cfg(windows)]
@@ -72,6 +75,18 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        let found = self.resolve_uncounted(dll, symbol);
+        // (`DILIH_IMPORT_COUNT=1`) Bound to a thunk that counts its calls.
+        #[cfg(windows)]
+        if let Resolution::Found { address, provenance } = found {
+            return Resolution::Found { address: callcount::import(&symbol.to_string(), address), provenance };
+        }
+        found
+    }
+}
+
+impl HleResolver {
+    fn resolve_uncounted(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
             return Resolution::Found {

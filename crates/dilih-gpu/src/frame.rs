@@ -14,6 +14,8 @@
 //! once); unset, the title's interval as before. The loader gives the title
 //! the matching frame rate too (`dilih_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
+//! `DILIH_UNCAP=1` is the same as `0` whatever `DILIH_FRAME_INTERVAL_MS`
+//! says (the launcher sets 16.667, the 60 cap).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -36,6 +38,10 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
+        if uncapped(std::env::var("DILIH_UNCAP").ok().as_deref()) {
+            tracing::info!("no frame interval: every frame wait ends at once, and the title's own limit is lifted (DILIH_UNCAP)");
+            return Some(Duration::ZERO);
+        }
         let spec = std::env::var("DILIH_FRAME_INTERVAL_MS").ok()?;
         let ms = parse_ms(&spec);
         match ms {
@@ -44,6 +50,13 @@ fn asked() -> Option<Duration> {
         }
         ms
     })
+}
+
+/// `DILIH_UNCAP=1`: no frame cap at all, as `DILIH_FRAME_INTERVAL_MS=0`, whatever that says (the
+/// launcher sets 16.667). The title's own limit follows (`dilih_loader::frame_rate`: its rate 0,
+/// its "no limit").
+pub(crate) fn uncapped(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
@@ -241,6 +254,8 @@ pub(crate) extern "system" fn wait(
     if origin {
         hold_at_first_world_frame();
     }
+    #[cfg(windows)]
+    let began = Instant::now();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -315,6 +330,9 @@ pub(crate) extern "system" fn wait(
         frame = current(),
         "frame wait"
     );
+    // (`DILIH_TITLE_WAITS`) By thread, for the line "title threads": the title's pacing.
+    #[cfg(windows)]
+    crate::titlewait::add(crate::titlewait::Kind::Frame, began.elapsed().as_nanos() as u64);
     hr
 }
 
@@ -411,6 +429,15 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncap_is_one_only() {
+        assert!(uncapped(Some("1")));
+        assert!(uncapped(Some(" 1 ")));
+        assert!(!uncapped(Some("0")));
+        assert!(!uncapped(Some("")));
+        assert!(!uncapped(None));
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {
