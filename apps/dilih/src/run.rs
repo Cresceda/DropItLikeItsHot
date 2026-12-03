@@ -12,6 +12,13 @@ mod native_1440p;
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "DILIH_SKIP_CPU_CHECK";
 
+/// Whether `DILIH_ALLOC` asks for another allocator than the system's heap, in a build that has
+/// none (no `mimalloc` feature): any value but none, an empty one, `0` and `system`.
+#[cfg(all(any(windows, test), not(feature = "mimalloc")))]
+fn allocator_asked_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "system"))
+}
+
 #[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
@@ -198,6 +205,17 @@ pub fn run(
         Console::SeriesS => dilih_hle::console::Console::SeriesS,
     });
     println!("console        {}", dilih_hle::console::current().name());
+    // A build with the `mimalloc` feature says which allocator serves (`DILIH_ALLOC=mimalloc` chooses
+    // mimalloc). A build without it has the system's heap and no such switch: said if the switch is set, so
+    // that a run which asks for mimalloc is not taken for one that has it.
+    #[cfg(feature = "mimalloc")]
+    println!("allocator      {}", dilih_hle::heap_switch::name());
+    #[cfg(not(feature = "mimalloc"))]
+    if allocator_asked_for(std::env::var("DILIH_ALLOC").ok().as_deref()) {
+        println!(
+            "allocator      the system's heap: DILIH_ALLOC is set, but this build has no mimalloc in it (cargo feature `mimalloc`)"
+        );
+    }
     let dlls = dilih_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     laps.lap("title DLLs mapped");
     for (name, dll) in &dlls {
@@ -799,6 +817,23 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(all(test, not(feature = "mimalloc")))]
+mod allocator_switch_tests {
+    use super::allocator_asked_for;
+
+    /// A build without mimalloc says so when the switch asks for another
+    /// allocator; unset, empty, `0` and `system` ask for none.
+    #[test]
+    fn a_switch_this_build_cannot_serve_is_said() {
+        for asks in ["mimalloc", "mi", "1", " MiMalloc ", "anything else"] {
+            assert!(allocator_asked_for(Some(asks)), "{asks:?}");
+        }
+        for none in [None, Some(""), Some(" "), Some("0"), Some("system"), Some(" System ")] {
+            assert!(!allocator_asked_for(none), "{none:?}");
+        }
     }
 }
 

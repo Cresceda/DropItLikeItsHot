@@ -83,6 +83,10 @@ mod growth; // buffer sizes: doubling up to 16 MiB, then 16 MiB steps
 mod heap_marks;
 #[cfg(windows)]
 pub mod heap_hooks;
+// DILIH_ALLOC=mimalloc, in a build with the `mimalloc` feature (off by default): our own allocations from
+// mimalloc, not the process heap.
+#[cfg(all(windows, feature = "mimalloc"))]
+pub mod heap_switch;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

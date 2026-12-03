@@ -36,6 +36,10 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+# mimalloc (MIT), only in builds with `--features mimalloc` (off by default): there our own
+# allocations come from it with `DILIH_ALLOC=mimalloc` (`dilih-gpu`'s `heap_switch`). Its C sources
+# are built by the C++ compiler the MSVC toolchain brings.
+mimalloc = { version = "0.1.52", default-features = false }
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
@@ -76,6 +80,14 @@ debug = "line-tables-only"
 [profile.diag]
 inherits = "release"
 
+# The fast build: the program optimised as one unit (the hot paths cross crates: the list calls
+# into the translator, the formats and the host side). `scripts\build-fast.ps1` builds it, for
+# processors with AVX2 (RUSTFLAGS -Ctarget-cpu=x86-64-v3: the title needs AVX2 itself, so no PC
+# that runs it is left out) and, with -Pgo, laid out by the counts of a run; `cargo build
+# --profile fast -p dilih` alone builds it for any x86-64. Slower to build (some minutes against
+# 1 to 2); the code does the same. Its gain a frame is not measured yet (#150): one bench of
+# target\fast\dilih.exe against target\release\dilih.exe of the same commit says.
+# Not `panic = "abort"`: threads of ours catch their panics (`catch_unwind`) to say what failed.
 [profile.fast]
 inherits = "release"
 lto = "fat"

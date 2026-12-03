@@ -42,6 +42,9 @@ pub use dilih_gpu::replay;
 pub use dilih_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use dilih_gpu::heap_hooks;
+/// `DILIH_ALLOC=mimalloc` (builds with the `mimalloc` feature): which allocator our own blocks come from.
+#[cfg(all(windows, feature = "mimalloc"))]
+pub use dilih_gpu::heap_switch;
 /// The graphics heap's mirror (`DILIH_HEAP_TWIN`) and the 256-byte constant
 /// buffers on top of it (`DILIH_CBV_ALIGN`), both on by default (`=0` turns each off).
 #[cfg(windows)]

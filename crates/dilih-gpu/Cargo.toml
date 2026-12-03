@@ -25,11 +25,16 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# mimalloc linked in, and chosen at the start with `DILIH_ALLOC=mimalloc` (`heap_switch`). Off: the
+# program's allocations are the system's heap's as they always were, nothing of mimalloc is in it, and
+# the switch does nothing.
+mimalloc = ["dep:mimalloc"]
 
 [lints]
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
+mimalloc = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = ["Wdk_System_SystemInformation", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_WinTrust", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",

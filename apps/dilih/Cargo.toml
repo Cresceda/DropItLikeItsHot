@@ -30,6 +30,10 @@ diagnostics = [
     "dilih-loader/diagnostics",
     "dilih-shader/diagnostics",
 ]
+# mimalloc linked in, and chosen at the start with `DILIH_ALLOC=mimalloc` (`dilih-gpu`'s `heap_switch`):
+# `cargo build --release -p dilih --features mimalloc`, or `scripts\build-fast.ps1 -Mimalloc`. Off by
+# default: a build without it has the system's heap and nothing of mimalloc in it.
+mimalloc = ["dilih-hle/mimalloc"]
 
 [lints]
 workspace = true
