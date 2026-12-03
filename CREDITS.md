@@ -52,6 +52,7 @@ this list and the licence to stay with every copy of DILIH and its source.
 | jaxe (eikkapine/jaxe): the LDS accumulator starts stored by every thread before the program (the water's tiled light programs), and a wave64 `ds_bpermute_b32` reading its own 32-lane half only (rewritten) | GPL-3.0 | `crates/dilih-shader/src/emit/lds_seed.rs`, `crates/dilih-shader/src/emit/half_permute.rs`, `crates/dilih-shader/src/emit/wave64_tests.rs` |
 | FFmpeg: the XMA (WMA Pro) frame decoder follows `wmaprodec.c`; its tables are converted from `wmaprodata.h` | LGPL-2.1-or-later | `crates/dilih-formats/src/xma.rs`, `crates/dilih-formats/src/xma/tables.rs` |
 | Mesa (AMD's address library, addrlib): the GFX10 texture tiling algorithm | MIT | `crates/dilih-formats/src/texture.rs` |
+| AMD FidelityFX Contrast Adaptive Sharpening (CAS): the method of the sharpen pass (`DILIH_SHARPEN=cas`; written here from its description, no code copied) | MIT | `crates/dilih-gpu/src/sharpen.rs` |
 
 Earlier versions of these files carried the notices in place; this file collects them. The full
 history of each change, with its source, is in the git log.

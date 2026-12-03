@@ -1485,6 +1485,12 @@ pub fn upscaler_destroyed(context: usize) {
 /// with DLSS; `draw::State::native_frontend_viewport` names the same draw.
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
+/// Whether `pipeline` is the title's interface composite ([`INTERFACE_COMPOSITE`]): the draw
+/// that puts the interface over the finished frame (`crate::sharpen` sharpens in front of it).
+pub(crate) fn interface_composite(pipeline: &crate::pipeline::host::HostPipeline) -> bool {
+    INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+}
+
 /// Whether draws are looked at for the colour without the interface: frame
 /// generation runs on our swap chain and `DILIH_FRAMEGEN_HUDLESS` is not 0.
 #[inline]

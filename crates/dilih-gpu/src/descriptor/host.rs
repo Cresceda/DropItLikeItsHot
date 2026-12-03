@@ -5300,17 +5300,18 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::sampler::bounded(unsafe {
+            // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.)
+            let desc = crate::texfilter::heap(crate::sampler::bounded(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            });
+            }));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console_for(words, device);
+            let desc = crate::texfilter::heap(crate::sampler::console_for(words, device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
