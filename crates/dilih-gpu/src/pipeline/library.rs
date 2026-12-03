@@ -77,6 +77,11 @@
 //! `DILIH_PSO_LIBRARY_MB` (default 2048; `0`: no cap) the least recently
 //! used files go too, the most recent one always kept ([`to_drop`]). No
 //! file is written again for it. `DILIH_PSO_PRUNE=0`: nothing removed.
+//!
+//! The warm-up (`dilih warm`) makes its pipelines for the driver's own cache
+//! and keeps none here; asked to (`--library`), its processes write what
+//! they make as pieces of this library too, which a run's start loads like
+//! its own ([`warm`]).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -85,6 +90,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
+
+pub(crate) mod warm;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -610,11 +617,15 @@ struct Part {
     /// each file ([`to_drop`]).
     file: String,
     hits: AtomicU64,
+    /// (`dilih warm --library`, the process that merges) One of the
+    /// warm-up's own pieces: a pipeline loaded from it is stored again, for
+    /// the piece that takes their place ([`warm`]). Never in a run.
+    carry: bool,
 }
 
 impl Part {
     fn new(library: ID3D12PipelineLibrary1, blob: Blob, file: &str) -> Part {
-        Part { library, _blob: blob, file: file.to_owned(), hits: AtomicU64::new(0) }
+        Part { library, _blob: blob, file: file.to_owned(), hits: AtomicU64::new(0), carry: false }
     }
 }
 
@@ -680,6 +691,9 @@ impl Library {
         for piece in &self.pieces {
             if let Ok(pso) = load(&piece.library, name) {
                 piece.hits.fetch_add(1, Ordering::Relaxed);
+                if piece.carry {
+                    warm::carry(self, name, &pso);
+                }
                 return Ok(pso);
             }
         }
@@ -795,6 +809,11 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            // (`dilih warm --library`) A process of the warm-up has a library
+            // of its own kind, and is no run to this one.
+            if let Some(library) = warm::open_for(&device) {
+                return library;
+            }
             let dir = library_dir();
             // Stale files are removed before the main file is mapped.
             let index = dir.filter(|_| !save_in_play()).map(prepare);
@@ -1105,7 +1124,9 @@ static KEPT: Mutex<Option<std::collections::HashMap<String, ID3D12PipelineState>
 
 /// A pipeline named `name` is in the library and this run used it.
 fn note_kept(name: &str, pso: &ID3D12PipelineState) {
-    if save_in_play() || DIR.get().is_none() {
+    // (A process of the warm-up tidies nothing and writes no index: it lets
+    // each pipeline go when it is made, as it always did.)
+    if save_in_play() || DIR.get().is_none() || warm::role().is_some() {
         return;
     }
     {
