@@ -85,6 +85,11 @@ pub static D16_BITS_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// module so it shares the emitter's state.
 #[path = "float64.rs"]
 mod float64;
+/// Child modules: wave64 backward permutes by halves; LDS accumulators started by all threads.
+#[path = "half_permute.rs"]
+pub(super) mod half_permute;
+#[path = "lds_seed.rs"]
+pub(super) mod lds_seed;
 
 type Why = &'static str;
 
@@ -1681,19 +1686,19 @@ impl<'a> Lower<'a> {
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, `ds_bpermute` (`half_permute`), which
+            // the ISA confines there – runs exactly in waves of 32: the thread relabelling makes
+            // each host wave one half of a console wave (lanes 32k..32k+31). Not when it crosses
+            // halves (`v_mbcnt`, `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or
+            // lane-constant masks), nor when LDS may be shared within the console wave without
+            // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
+                        || n.starts_with("ds_bpermute") && !half_permute::on()
                         || reads_mask_as_data(x.st, i)
                 }) || lane_masks
                     || !x.st.wide.is_empty();
@@ -1757,7 +1762,7 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
+                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") && !half_permute::on() {
                             "ds_(b)permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
@@ -2794,6 +2799,7 @@ impl<'a> Lower<'a> {
         }
         self.hwrt_setup();
         self.cur = self.s.entry;
+        self.seed_lds();
         self.find_sections();
         self.inputs()?;
         if self.twin.is_some() {
@@ -5900,40 +5906,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if name == "ds_bpermute_b32" {
-            // Backward permute: no LDS is touched. Each lane takes the data
-            // register of the lane its address names, (address + offset) / 4
-            // within the wave; a source lane outside EXEC gives 0. (
-            // the title's checkerboard shadow-mask generators read their
-            // neighbours' samples with it; without them every shadowed light
-            // was multiplied by an empty mask.)
-            // shortcut: a source lane that is not at this instruction on the
-            // host (it left through a branch, not a guard) is read as the
-            // host gives it; the console reads 0.
-            self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
-                // a console wave of 64 run as two host waves: the lane named
-                // may be in the other one
-                return Err("a lane permute across two host waves");
-            }
-            let at = self.vgprs(inst, addr.as_ref().ok_or("a permute address")?, 1)?[0];
-            let x = self.vgprs(inst, data.first().ok_or("a permute source")?, 1)?[0];
-            let o = self.s.m.i32(offset);
-            let at = self.s.m.bin(c, Bin::Add, at, o);
-            let two = self.s.m.i32(2);
-            let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
-            let x = match guard {
-                Some(g) => {
-                    let z = self.s.m.i32(0);
-                    self.s.m.select(c, g, x, z)
-                }
-                None => x,
-            };
-            let r = self.read_lane(x, src);
-            let reg = dst_reg.ok_or("a permute result")?;
-            self.write(inst, Reg::V(reg), r, guard);
-            return Ok(());
+            return self.backward_permute(inst, addr.as_ref(), data, offset, dst_reg, guard);
         }
         if self.s.lds_dwords == 0 {
             return Err("LDS the program does not allocate");
@@ -6545,45 +6518,7 @@ impl<'a> Lower<'a> {
                 };
                 self.write_i(inst, r, None)?;
             }
-            _ => {
-                // `ds_bpermute_b32`: each lane reads the lane its address names, which gives
-                // its data, or 0 outside EXEC
-                let Fields::Ds {
-                    dst: Some(Operand::Vector { reg, .. }),
-                    addr: Some(addr),
-                    data,
-                    offset0,
-                    offset1,
-                    ..
-                } = &inst.fields
-                else {
-                    return Err("a permute's operands");
-                };
-                let data = data.first().ok_or("a permute source")?;
-                let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
-                let [(from_lo, x_lo, g_lo), (from_hi, x_hi, g_hi)] = self.both(|l| {
-                    let at = l.vgprs(inst, addr, 1)?[0];
-                    let x = l.vgprs(inst, data, 1)?[0];
-                    let guard = l.guard(b, i)?;
-                    let (o, two) = (l.s.m.i32(offset), l.s.m.i32(2));
-                    let at = l.s.m.bin(c, Bin::Add, at, o);
-                    let from = l.s.m.bin(c, Bin::LShr, at, two);
-                    let x = match guard {
-                        Some(g) => l.s.m.select(c, g, x, z),
-                        None => x,
-                    };
-                    Ok((from, x, guard))
-                })?;
-                let read = [pick(self, x_lo, x_hi, from_lo), pick(self, x_lo, x_hi, from_hi)];
-                let guards = [g_lo, g_hi];
-                let reg = *reg;
-                self.both(|l| {
-                    let n = usize::from(l.upper);
-                    l.write(inst, Reg::V(reg), read[n], guards[n]);
-                    Ok(())
-                })?;
-                return Ok(());
-            }
+            _ => return self.paired_backward_permute(inst, b, i),
         }
         self.mirror(inst);
         Ok(())

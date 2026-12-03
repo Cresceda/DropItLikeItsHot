@@ -639,7 +639,9 @@ fn memory_copy(inst: &Instruction, name: &str, half: Half, x: &Spares) -> Result
             {
                 return Err("an LDS operation on the wave's lanes, or the GDS");
             }
-            if name.contains("permute") {
+            // (a backward permute reads its own half's lanes: each copy permutes its half,
+            // `emit::half_permute`)
+            if name.contains("permute") && !(name == "ds_bpermute_b32" && crate::emit::half_permute()) {
                 return Err("ds_(b)permute");
             }
             if addr.is_some() {
