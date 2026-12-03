@@ -271,6 +271,20 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     SyncedHeaps(Some(mine))
 }
 
+/// (`DILIH_BAKE_SYNC`, `crate::bakesync`) A round of the heaps' records, made
+/// and waited for now: what the title wrote into its heaps up to this call is
+/// mirrored, and its texture slots are queued, when this returns true. False,
+/// and nothing done, where the rounds are not made by the thread of their own
+/// ([`sync_aside`]): one made here could run beside a submission's.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_now() -> bool {
+    if !sync_aside() {
+        return false;
+    }
+    drop(begin_sync_heaps());
+    true
+}
+
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
 /// it has not been. 0: as [`begin_sync_heaps`].

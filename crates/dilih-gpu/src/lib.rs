@@ -46,6 +46,7 @@ pub mod fence;
 pub mod frame;
 pub mod chunks; // F21 arena chunk meter (DILIH_CHUNK_METER)
 #[cfg(windows)] pub mod framelog; // frame log, DILIH_FRAME_LOG
+#[cfg(windows)] pub mod streamlog; // DILIH_STREAM_LINE: one line a second of everything that streams
 pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
@@ -204,6 +205,21 @@ mod bakemap;
 // DILIH_VT_BAKE: the terrain virtual texture's page writes baked like the decoration bake (#59)
 #[cfg(windows)]
 mod vtbake;
+// DILIH_FILLED_LEVELS / DILIH_FILLED_WATCH: a texture shown from the first level that holds bytes, looked at again when the rest come
+#[cfg(windows)]
+mod filled;
+// DILIH_NO_COPY_RETRY / DILIH_TABLED_REMAP: slots the texture pass let go of with their texture not up to date stay in its queue
+#[cfg(windows)]
+mod requeue;
+// DILIH_SLOT_AUDIT: texture slots that do not show the title's view, with nothing on its way, made due again
+#[cfg(windows)]
+mod slotaudit;
+// DILIH_BAKE_SOURCES: which slots a bake's pass found not all there
+#[cfg(windows)]
+mod bakesrc;
+// DILIH_BAKE_SYNC: the heaps' records brought up to date before a bake's pass
+#[cfg(windows)]
+mod bakesync;
 #[cfg(windows)]
 mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order

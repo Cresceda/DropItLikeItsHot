@@ -343,6 +343,9 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // (`DILIH_STREAM_LINE`) Bytes mapped for the title.
+    crate::streamlog::add(crate::streamlog::S::MapViews, 1);
+    crate::streamlog::add(crate::streamlog::S::MappedBytes, len as u64);
     let _notes = crate::watch::NotesTimed::new();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
     {

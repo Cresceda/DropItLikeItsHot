@@ -4799,6 +4799,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // (`DILIH_STREAM_LINE`) Bytes the title unmapped.
+    crate::streamlog::add(crate::streamlog::S::Unmaps, 1);
+    crate::streamlog::add(crate::streamlog::S::UnmappedBytes, len as u64);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::loadmeter::unmapping(at, len);

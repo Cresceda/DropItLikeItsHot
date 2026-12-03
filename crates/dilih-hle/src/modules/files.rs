@@ -537,6 +537,8 @@ pub extern "system" fn ReadFile(
 ) -> i32 {
     // (`DILIH_PREFETCH`) The title's own reads, for the boot list.
     super::prefetch::title_read(file, overlapped.cast(), len);
+    // (`DILIH_STREAM_LINE`) And for the streaming line.
+    dilih_gpu::streamlog::file_read(u64::from(len));
     let writing = dilih_gpu::kernel_writing(buffer as usize, len as usize);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
