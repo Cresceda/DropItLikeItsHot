@@ -353,6 +353,15 @@ game run. Each names what turns it off.
   the last 240 frames makes the slot due eight frames on, as a write of it does, and the pass uploads a texture itself
   whose staging buffer no list has used for four frames. Without it such a slot is left to its draw, which may have
   stopped.
+- `DILIH_UNMAP_RUNS=1` (off, to be measured): when one `XMemMapPhysicalPagesScatter` call of the title clears pages
+  that follow each other, they are unmapped as one range instead of one call per page. A view here can hold many
+  pages, and taking one page out of it unmaps the whole view and maps the rest again, with all the notes of both; page
+  by page that is done once per page, on the title's frame thread. Each page ends as before (cleared, or showing what
+  it showed); a page asked for, or one in the private graphics heap, never joins a run. Applies to the deferred
+  unmappings of `DILIH_MAP_DEFER` too. A line every 5 s, with the switch on or off (log target
+  `dilih_hle::modules::xmem::unmapruns`, not in the default filter: add `dilih_hle::modules::xmem=info`), counts the
+  scatter calls and their time, their unmappings, the runs the switch joins (or would join), and of every unmapping
+  the views it cut and their pages mapped again: with the switch off, many pages mapped again means it has work to do.
 - One line a second, `dilih_gpu::streamlog` (`DILIH_STREAM_LINE`, on; `=0` off): megabytes read from disk and written
   by the storage workers, the title's own file reads, mapping calls with their time and the megabytes mapped and
   unmapped, textures uploaded, left as the same and let go, stand-ins shown, the queue (slots, new and due with the
