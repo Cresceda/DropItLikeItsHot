@@ -40,7 +40,7 @@ fn parse_licm_cbuf(value: Option<&str>) -> u32 {
 }
 
 /// The name of the `dx.op` function `i` calls, if it is a call.
-fn called<'m>(m: &'m Module, i: u32) -> Option<(&'m str, &'m [V])> {
+fn called(m: &Module, i: u32) -> Option<(&str, &[V])> {
     let Op::Call(f, args) = &m.insts[i as usize].op else {
         return None;
     };
