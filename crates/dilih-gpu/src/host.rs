@@ -12507,10 +12507,13 @@ impl Host {
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
             // With DLSS Frame Generation, through Streamline's factory proxy
-            // and on its queue proxy: the swap chain is its proxy.
+            // and on its queue proxy: the swap chain is its proxy (allowing
+            // tearing unless `DILIH_FRAMEGEN_TEARING=0`).
+            let fg_tears = may_tear && crate::streamline::framegen_tearing();
+            let fg_desc = if fg_tears { own } else { desc };
             let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
                 proxy
-                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                    .CreateSwapChainForHwnd(&queue, hwnd, &fg_desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let (swap_chain, chain_tearing) = if let Some(swap_chain) = fsr {
@@ -12518,17 +12521,17 @@ impl Host {
             } else {
                 match proxied {
                     Some(Ok(swap_chain)) => {
-                        crate::streamline::swap_chain_made(true, None);
+                        crate::streamline::swap_chain_made(true, None, hwnd.0 as usize, fg_tears);
                         // Frame generation must be off across a change between
                         // windowed and full screen (Streamline's guide, 12.0):
                         // the system's own Alt+Enter is not taken for this window.
                         if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
                             let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
                         }
-                        (swap_chain, false)
+                        (swap_chain, fg_tears)
                     }
                     Some(Err(e)) => {
-                        crate::streamline::swap_chain_made(false, Some(&e));
+                        crate::streamline::swap_chain_made(false, Some(&e), hwnd.0 as usize, false);
                         (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?, may_tear)
                     }
                     // (`DILIH_STREAMLINE_PRESENT=1`, DLSS without frame
@@ -12559,7 +12562,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 chain_tearing,
-                tearing: chain_tearing && !crate::streamline::swap_chain_is_proxy(),
+                tearing: chain_tearing
+                    && (!crate::streamline::swap_chain_is_proxy() || crate::streamline::framegen_presents_tear()),
                 even: evenness::Evenness::new(qpc_hz()),
                 pace: pace::Pacer::default(),
             })
