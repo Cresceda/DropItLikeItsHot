@@ -186,6 +186,9 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
+// DILIH_VT_BAKE: the terrain virtual texture's page writes baked like the decoration bake (#59)
+#[cfg(windows)]
+mod vtbake;
 #[cfg(windows)]
 mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order

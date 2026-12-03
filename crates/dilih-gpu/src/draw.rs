@@ -242,6 +242,21 @@ struct BakeList(HostList);
 // SAFETY: accessed exclusively under `BAKE_UPLOAD`'s mutex.
 unsafe impl Send for BakeList {}
 
+/// (#59, `crate::vtbake`) Held through the texture passes ahead of a bind:
+/// for a terrain virtual-texture page write (`.0`), the textures uploaded
+/// since `.1` (all threads': a count for the line, not exact) are counted
+/// and the line said when it is dropped.
+struct PageWriteSaid(bool, u64);
+
+impl Drop for PageWriteSaid {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::vtbake::served(HEAP_TEXTURES.load(Ordering::Relaxed).saturating_sub(self.1));
+            crate::vtbake::say();
+        }
+    }
+}
+
 /// Serializes synchronous one-shot ped/decoration bake uploads across
 /// concurrent `DILIH_THIN=1` recording threads and owns the reusable
 /// upload-only host command list.
@@ -3988,6 +4003,13 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
+        // (#59) The terrain virtual texture's page write bakes a page once.
+        if crate::vtbake::bakes(
+            p.stages.iter().map(|s| s.shader.page_write),
+            crate::vtbake::on(),
+        ) {
+            return true;
+        }
         if p.stages.iter().any(|s| {
             let h = s.shader.hash.as_str();
             BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
@@ -4013,6 +4035,29 @@ impl State {
     /// after the GPU copy finishes so concurrent `DILIH_THIN=1` lists can
     /// never submit a bake draw ahead of its texture uploads.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        // (#59) Terrain virtual-texture page writes, counted whatever the switches.
+        let page_write = !compute && p.stages.iter().any(|s| s.shader.page_write);
+        if page_write {
+            let due = HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+            if crate::vtbake::drawn(due) == 1 {
+                // What it draws into: whether the decoration bake's shape
+                // (four or more square targets, no depth) caught it already.
+                let target = self
+                    .targets
+                    .first()
+                    .and_then(|&t| crate::resource::texture_kind(t as This));
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    targets = self.targets.len(),
+                    depth = self.depth != 0,
+                    ?target,
+                    due,
+                    vt_bake = crate::vtbake::on(),
+                    "the first terrain virtual-texture page write (PS_VirtualTextureWrite): textures picked by index due now"
+                );
+            }
+        }
+        let _said = PageWriteSaid(page_write, HEAP_TEXTURES.load(Ordering::Relaxed));
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
