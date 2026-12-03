@@ -109,12 +109,19 @@ fn family(shaders: &[Arc<Shader>]) -> Option<usize> {
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     HASHES.get_or_init(|| {
-        std::env::var("DILIH_LEAVE_OUT")
+        let mut hashes: Vec<String> = std::env::var("DILIH_LEAVE_OUT")
             .unwrap_or_default()
             .split(',')
             .map(|h| h.trim().to_ascii_lowercase())
             .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+            .collect();
+        // `DILIH_MOTION_BLUR=0`: the title's motion-blur programs too (`crate::passsize`).
+        let blur = crate::passsize::motion_blur_left_out(std::env::var("DILIH_MOTION_BLUR").ok().as_deref());
+        if !blur.is_empty() {
+            tracing::info!(programs = blur.len(), "the title's motion blur left out (DILIH_MOTION_BLUR=0)");
+            hashes.extend(blur.iter().map(|h| (*h).to_owned()));
+        }
+        hashes
     })
 }
 

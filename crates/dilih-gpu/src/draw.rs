@@ -5023,6 +5023,8 @@ impl State {
             }
             return;
         }
+        // (`DILIH_PASS_SIZES`) The temporal and blur passes' sizes for the frame lines.
+        crate::passsize::note(self.pipeline, &p.name, x, y);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]

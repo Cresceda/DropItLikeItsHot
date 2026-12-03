@@ -11709,6 +11709,7 @@ impl Meter {
                 );
             }
         }
+        crate::passsize::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nanmeter::line(frames);
         #[cfg(feature = "diagnostics")]
