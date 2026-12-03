@@ -38,9 +38,9 @@
 //! spared pages are not asked about; the rest go the usual way and are
 //! counted as in verify. (Plan step 1) The kernel's dirty bits win: a page
 //! the write watch reported written since its take is never spared, and is
-//! demoted (`DILIH_KNOWN_WRITES_WATCH_WINS`, default on); with
-//! `crate::askcut` the submission's asking leaves out what the filter would
-//! spare, and asks each block left out once every few frames.
+//! demoted, and one no standing asking holds is not spared either
+//! (`DILIH_KNOWN_WRITES_WATCH_WINS`, default on). `DILIH_ASK_CUT=1` (default
+//! off, `crate::askcut`) gives that up for fewer askings.
 //! Every refresh the filter does not filter is counted
 //! by its reason (line "known writes FILTER ON"); the mode and the gates are
 //! said once at the first line.
@@ -1144,13 +1144,26 @@ pub(crate) fn filter_acting() -> bool {
     mode() == 2 && !OVER.load(Relaxed) && !WIN_FULL.load(Relaxed)
 }
 
-/// `DILIH_KNOWN_WRITES_WATCH_WINS` (default on): under `=1` a page the
-/// write watch reported written since the copy took it (the submission's
-/// asking noted it in the journal) is never spared, whatever the ledger
-/// says: the kernel's dirty bits stay authoritative, the ledger only
-/// spares what no asking has called written. `=0`: as before (the ledger
-/// alone decides for spared pages).
+/// Whether a page the ledger would spare may be, given what the write watch
+/// said of it: only one asked about and found clean; with `cut`
+/// (`DILIH_ASK_CUT=1`) also one nobody asked about.
+pub(crate) fn may_spare(said: crate::watch::Reported, cut: bool) -> bool {
+    use crate::watch::Reported;
+    match said {
+        Reported::Clean => true,
+        Reported::Written => false,
+        Reported::NotAsked => cut,
+    }
+}
+
+/// `DILIH_KNOWN_WRITES_WATCH_WINS` (default on; matters under `=1` only):
+/// the ledger spares a page only if [`may_spare`]. `=0`: as before, the
+/// ledger alone decides.
 pub(crate) fn watch_wins() -> bool {
+    #[cfg(test)]
+    if test_hooks::LEDGER_ALONE.load(Relaxed) {
+        return false;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::default_on("DILIH_KNOWN_WRITES_WATCH_WINS"))
 }
@@ -1427,6 +1440,8 @@ pub(crate) mod test_hooks {
     use super::*;
 
     pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// As `DILIH_KNOWN_WRITES_WATCH_WINS=0`.
+    pub(crate) static LEDGER_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub(crate) fn set_mode(m: u8) {
         MODE.store(m, Relaxed);
@@ -1469,6 +1484,18 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The write watch has the last word; unasked pages are spared only
+    /// with the ask cut.
+    #[test]
+    fn the_write_watch_wins() {
+        use crate::watch::Reported;
+        for cut in [false, true] {
+            assert!(may_spare(Reported::Clean, cut));
+            assert!(!may_spare(Reported::Written, cut));
+            assert_eq!(may_spare(Reported::NotAsked, cut), cut);
+        }
+    }
 
     /// The switch's values: only `verify` and `1` turn it on.
     #[test]

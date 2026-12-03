@@ -22,14 +22,18 @@
 //! (the first 16, then every power of two) and counted on the region table
 //! (`DILIH_REFRESH_ACCOUNT=1`): the first one may have read old bytes.
 //!
-//! What stays coherent whatever the switch: ranges under the floor (the
-//! exposure / luminance results the title reads back are a few KiB; with no
+//! What stays coherent whatever the switch: declared ranges under the floor
+//! (the exposure / luminance results the title reads back are small; one
+//! declared through a view over the floor is NOT protected by it; with no
 //! floor `DILIH_WC_NO_BACK` turned cutscenes near black), texture-to-buffer
 //! read-backs (`HostList::defer_read_back` and the read-back pool: not shader
 //! writes, untouched here), the title's buffer copies done on the card (their
 //! destination may be a buffer it reads back: only shaders' unordered-access
 //! writes are looked at), in-place copies (nothing to copy back) and mapped
 //! windows.
+//!
+//! Joining the set does not bring back what was left on the card before: the
+//! diff of the next declaration finds only what that one changes.
 //!
 //! Not safe by construction, so off by default: a CPU read with no lock and
 //! no guard (a plain load from a buffer the GPU wrote) is not seen, and reads
@@ -176,7 +180,7 @@ fn sighted(at: usize, len: usize, kind: usize) {
             sighting = n,
             region = crate::lockmeter::region_of(at as u64).1,
             what = ["", "", "", "", "", "", "a write (write watch / guard)", "an engine buffer lock", "a title read (load-read meter)"][kind],
-            "DILIH_COHERENT_SET: the CPU touched a range whose shader writes were left on the card: two-sided from now on (it may have seen old bytes once)"
+            "DILIH_COHERENT_SET: the CPU touched a range whose shader writes were left on the card: two-sided from its next declaration on; what shaders wrote before that never reached title memory"
         );
     }
 }

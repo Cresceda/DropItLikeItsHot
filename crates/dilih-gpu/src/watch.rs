@@ -1633,12 +1633,33 @@ pub(crate) fn note_known(pages: &[usize]) {
     }
 }
 
-/// (`DILIH_KNOWN_WRITES_WATCH_WINS`) Of `pages` (page, the asking it was
-/// taken at), whether the journal holds a write of each after its take:
-/// the write watch (or a writer of ours) called it written since.
-pub(crate) fn written_since(pages: &[(usize, u64)]) -> Vec<bool> {
+/// What the write watch says of a page a copy took
+/// (`DILIH_KNOWN_WRITES_WATCH_WINS`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reported {
+    /// The standing asking holds the page and nothing was found since the take.
+    Clean,
+    /// Noted written since the take.
+    Written,
+    /// No standing asking holds it: nobody asked, so nothing is known.
+    NotAsked,
+}
+
+/// [`Reported`] for each of `pages` (page, the asking it was taken at).
+pub(crate) fn reported(pages: &[(usize, u64)]) -> Vec<Reported> {
     let j = journal();
-    pages.iter().map(|&(page, taken)| taken != 0 && j.written.get(&page).is_some_and(|&w| w > taken)).collect()
+    pages
+        .iter()
+        .map(|&(page, taken)| {
+            if j.written.get(&page).is_some_and(|&w| w > taken) {
+                Reported::Written
+            } else if j.ahead.holds(page, page + 1) {
+                Reported::Clean
+            } else {
+                Reported::NotAsked
+            }
+        })
+        .collect()
 }
 
 /// (coder K) The newest journal note on the 64 KiB pages `[first, last)` (0: none).
