@@ -66,11 +66,13 @@
 //!
 //! Open: the normals are in the title's world space while ray reconstruction
 //! is given identity view matrices, which is wrong as soon as the camera
-//! turns. The title does have the matrices: one reader binds a 64 KB constant
-//! buffer, subtracts register 13 from a position (32-unit cells beside it)
-//! and multiplies by registers 22 to 25 (row vectors) before dividing by w.
-//! Whether that is this frame's camera or the last one's, and where the
-//! buffer is bound at run time, is not known yet.
+//! turns. One reader subtracts register 13 of a constant buffer from a
+//! position (32-unit cells beside it) and multiplies by registers 22 to 25
+//! (row vectors) before dividing by w. Whether that is this frame's camera or
+//! the last one's, and where the buffer is bound, is not known yet:
+//! `DILIH_RR_CAMERA_LOG=1` (`crate::draw::camera_log`) logs it. (The 64 KB
+//! once given here as its size is what the translator declares for every
+//! constant buffer.)
 //!
 //! What ray reconstruction is given as its noisy colour is what the title
 //! hands its own upscaler: the lit scene after the title's own denoisers

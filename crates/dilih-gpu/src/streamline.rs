@@ -1273,6 +1273,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         Err(why) => return fail(&why) || decoded,
     };
     crate::external::output_written(up.resources[OUTPUT].0);
+    if recorded.reconstructed {
+        crate::draw::camera_log::evaluated(camera.jitter);
+    }
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
     if all == 1 || recorded.changed {

@@ -10,6 +10,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod camera_log;
+
 use dilih_shader::resource::RootIndexedView;
 use dilih_shader::{ResourceType, RootType, UsedResource};
 
@@ -2934,6 +2936,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let step = LayerStep::begin(list, "early textures (picked by index)");
         self.early_textures(list, p, compute);
+        camera_log::bound(self, compute);
         #[cfg(feature = "diagnostics")]
         split.part(0);
         #[cfg(feature = "diagnostics")]
