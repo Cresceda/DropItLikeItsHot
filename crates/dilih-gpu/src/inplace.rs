@@ -346,6 +346,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // (`DILIH_STREAM_LINE`) Bytes mapped for the title.
     crate::streamlog::add(crate::streamlog::S::MapViews, 1);
     crate::streamlog::add(crate::streamlog::S::MappedBytes, len as u64);
+    // (`DILIH_BAKE_TRACE`) And when, page by page.
+    crate::baketrace::mapped(at, len);
     let _notes = crate::watch::NotesTimed::new();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
     {

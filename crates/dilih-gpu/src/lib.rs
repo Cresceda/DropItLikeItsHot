@@ -236,6 +236,10 @@ mod bakesrc;
 // DILIH_BAKE_SYNC: the heaps' records brought up to date before a bake's pass
 #[cfg(windows)]
 mod bakesync;
+/// (`DILIH_BAKE_TRACE=1`, off) A bake's sources, and one frame's draws', against
+/// what the host holds and when their memory was mapped and unmapped.
+#[cfg(windows)]
+mod baketrace;
 #[cfg(windows)]
 mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order

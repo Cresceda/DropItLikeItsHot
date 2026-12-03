@@ -259,10 +259,26 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+thread_local! {
+    /// The recording this thread is translating ([`Recording::serial`]; 0:
+    /// none).
+    static TRANSLATING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of the recording this thread is translating a call of, if it
+/// is ([`Recording::serial`]): for `crate::baketrace`, which finds the
+/// title's submission of a draw's list by it.
+pub(crate) fn translating() -> Option<u64> {
+    Some(TRANSLATING.get()).filter(|&serial| serial != 0)
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    /// Its number among the recordings made (`DILIH_BAKE_TRACE`: what tells
+    /// a draw being translated which submission is its list's).
+    serial: u64,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -287,8 +303,10 @@ struct Inner {
 
 impl Recording {
     fn new(kind: u32) -> Self {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         Recording {
             kind,
+            serial: SERIAL.fetch_add(1, Relaxed) + 1,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -314,6 +332,11 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// Its number among the recordings made; never 0.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// Translates what there is.
     fn run(&self) {
         loop {
@@ -329,7 +352,9 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            TRANSLATING.set(self.serial);
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            TRANSLATING.set(0);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);

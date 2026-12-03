@@ -827,6 +827,13 @@ pub(super) fn submit(this: This, lists: &[This]) {
         if recordings.is_empty() {
             return;
         }
+        // (`DILIH_BAKE_TRACE`) When the title submitted each recording: a bake
+        // draw of one is read when a thread of ours translates it.
+        if crate::baketrace::on() {
+            for recording in recordings.iter() {
+                crate::baketrace::title_submitted(queue, recording.serial());
+            }
+        }
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);

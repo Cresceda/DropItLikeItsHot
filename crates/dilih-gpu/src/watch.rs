@@ -2771,6 +2771,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // (`DILIH_BAKE_TRACE`) Memory given to the title is there from now on.
+    crate::baketrace::mapped(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     view_forgotten(at, len);
@@ -4865,6 +4867,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // (`DILIH_STREAM_LINE`) Bytes the title unmapped.
     crate::streamlog::add(crate::streamlog::S::Unmaps, 1);
     crate::streamlog::add(crate::streamlog::S::UnmappedBytes, len as u64);
+    // (`DILIH_BAKE_TRACE`) And when, page by page.
+    crate::baketrace::unmapped(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::loadmeter::unmapping(at, len);
@@ -4897,6 +4901,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`DILIH_BAKE_TRACE`) Memory the title frees is away from now on (with
+    // no length: the whole allocation).
+    if crate::baketrace::on() {
+        crate::baketrace::unmapped(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
+    }
     crate::shadow::write_combined_freed(at, len);
     // (Coder J, `DILIH_KNOWN_WRITES`) What it showed goes: a mapping change
     // (run-152's seven changed-or-uncompared misses: pages of streaming GPU-view

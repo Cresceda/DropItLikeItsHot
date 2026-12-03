@@ -596,6 +596,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // (`DILIH_HEAP_TWIN`) Counted and stamped for the graphics heap's mirror
         // (nothing without it).
         crate::heap_twin::title_submits(lists);
+        // (`DILIH_BAKE_TRACE`) When the title submitted each list it records
+        // into itself (lists written down: `behind::submit`).
+        if crate::baketrace::on() && !crate::list::thin::on() {
+            for list in lists.iter().filter_map(|&l| crate::list::host_list(l)) {
+                crate::baketrace::title_submitted(this as usize, crate::baketrace::list_key(std::ptr::from_ref(list) as usize));
+            }
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -731,6 +738,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Signal");
+    // (`DILIH_BAKE_TRACE`) When the title asked for the fence.
+    #[cfg(windows)]
+    if crate::baketrace::on() {
+        crate::baketrace::title_signalled(this as usize, fence as usize, value);
+    }
     #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);

@@ -195,7 +195,10 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 ## Streaming
 
 What the title streams in while playing (textures, the memory they lie in, pipelines, audio) and what the layer does
-about the moments in between. None of the switches below has been through a game run yet; each names what turns it off.
+about the moments in between. The switches that are on were in runs AO26 and AO27 (480 and 250 s, no crash; a house
+wall, railings and a ladder that were black in earlier runs were right in both; the main character's forearms and a wall
+panel still black in both); `DILIH_FILLED_ARRAYS`, `DILIH_PART_RECHECK` and `DILIH_BAKE_TRACE` have not been through a
+game run. Each names what turns it off.
 
 - A texture is shown from the first level that holds its bytes (`DILIH_FILLED_LEVELS`, on; `=0` as before). The title
   writes a streamed texture's view before the pages of its new, larger level are mapped, and maps pages before their
@@ -205,6 +208,14 @@ about the moments in between. None of the switches below has been through a game
   once an upload has found it. With `DILIH_FILLED_WATCH` (on; `=0`: left to the queue) a few bytes of the level each
   such texture lacks are read every eight frames and ahead of every bake; when they change, the texture's slots are
   uploaded at once, whether a draw read them through a table lately or not.
+- `DILIH_FILLED_ARRAYS=1` (off, to be tried): the same for two-dimensional textures of several slices (arrays), which
+  the lines above leave out. Their slices follow each other in memory, each with its whole chain of levels; a level
+  counts as there when the pages of every slice's part of it are mapped and no slice has zeros there that has bytes in
+  its smallest levels. Runs AO26 and AO27 each had a few 512 x 512 arrays of three slices with only the levels from 2
+  or from 1 on mapped for the whole run. Without the switch such a texture is uploaded with zeros in the levels that
+  are away and is not uploaded again while no more of it is mapped, whatever was written into the pages that were.
+  Lines of `dilih_gpu::filled` say each array held back, each one given back, and each view that named a level
+  without bytes and was moved to the first that has them.
 - The texture slots are walked, about a thousand a pass; one that has not shown the title's view of a texture that is
   there for 30 frames and a second, with nothing on its way, is made due again (`DILIH_SLOT_AUDIT`, on; `=0` off; not
   with `DILIH_VRAM_GOVERNOR`, which lets slots go on purpose). A line says the first one and every power of two of
@@ -220,6 +231,10 @@ about the moments in between. None of the switches below has been through a game
 - A slot whose texture got no host copy at the pass's look because there was no memory for one at that moment
   (`DILIH_TEXTURE_RETRY`) is looked at again (`DILIH_NO_COPY_RETRY`, on; `=0` as before: it stayed null where shaders
   pick it by index).
+- `DILIH_PART_RECHECK=1` (off, to be tried): a texture mapped in part is looked at again every few seconds and left as
+  it is while no more of it is mapped than at its last upload; with the switch that look also asks whether its host
+  copy was filled from the bytes its memory holds now, and uploads it again where it was not (the title maps pages
+  before it writes them). A line of `dilih_gpu::requeue` says the first sixteen and every power of two.
 - `DILIH_TABLED_REMAP=1` (off, to be measured): memory mapped or written under a slot a draw read through a table in
   the last 240 frames makes the slot due eight frames on, as a write of it does, and the pass uploads a texture itself
   whose staging buffer no list has used for four frames. Without it such a slot is left to its draw, which may have
@@ -230,8 +245,19 @@ about the moments in between. None of the switches below has been through a game
   oldest one's age in frames and seconds, due again, waiting for memory, in part), passes stopped for want of memory to
   commit or cut to a smaller budget and what is left, what the switches above repaired, pipelines made and loaded
   while playing, and the audio rings.
-- Ahead of every bake a line names up to twelve of the slots that were not all there, with the texture's size, format
-  and levels and how much of its memory was mapped (`DILIH_BAKE_SOURCES`, on; `=0` off).
+- Ahead of every bake a line names up to twelve of the slots that were not all there, with the texture's size, format,
+  levels and layers, the view's kind and levels where it is not a plain one, and how much of its memory was mapped
+  (`DILIH_BAKE_SOURCES`, on; `=0` off). These are the heap's due slots, not only the bake's sources.
+- `DILIH_BAKE_TRACE=1` (off; `=2` with the terrain's page writes): which textures a bake draw may pick, and what is
+  held of each. For every bake, once the fence behind its list is set: one line with when its pass read, when the
+  title submitted its list, asked for the fence and when the fence was set; one line for each source that is not whole
+  (the slot, the texture and its view, bytes mapped, a letter a level for bytes, zeros or pages away, what the host
+  slot shows, whether the host copy holds what the memory holds now, when its memory was last mapped and unmapped
+  against the read, and whether the draw names it); one naming the whole ones. Every five seconds the draws of one
+  frame are looked at the same way and the sources not whole are said with the programs of the draws that name them.
+  The slots a draw picks by a number are a guess: every word of its small buffers, constants and material record that
+  is the number of a slot with a texture view. Costs a lock at every mapping call and, at the frame looked at, a read
+  of up to 128 MB of texture memory: not for a run that measures frame rate.
 
 ## What is different from earlier builds
 
