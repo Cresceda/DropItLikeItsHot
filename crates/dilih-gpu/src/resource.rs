@@ -16,6 +16,13 @@ use crate::object::{
     guid,
 };
 
+/// (`DILIH_COMMIT_ROOM_MB`, `DILIH_MEMORY_OWNERS`) What the commit guard may ask to be let
+/// go, and figures of the memory-by-owner line.
+#[cfg(windows)]
+mod commit;
+#[cfg(windows)]
+pub(crate) use commit::{idle_copies, placed_overlaps, written_copies};
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(

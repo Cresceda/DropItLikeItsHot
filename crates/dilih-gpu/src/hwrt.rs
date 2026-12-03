@@ -44,6 +44,8 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 mod given;
 mod late;
 mod keep;
+mod real;
+mod spare;
 
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
@@ -930,7 +932,7 @@ const SANITIZE_MOST: u32 = 65_535 * 64;
 /// The smallest piece of scratch or instance memory handed out.
 const LEASE_MIN: u64 = 64 << 10;
 /// The most bytes of pieces given back kept for the next builds; past it a
-/// piece given back is let go.
+/// piece given back is let go. (Less on a small card: [`spare::most`].)
 const LEASE_SPARE: u64 = 256 << 20;
 
 /// Pieces of card memory for the structure builds' scratch, instances and
@@ -941,7 +943,8 @@ const LEASE_SPARE: u64 = 256 << 20;
 /// two lists, or two executions in flight, never share one. Before, one
 /// scratch buffer and one instance buffer served every list.
 struct LeasePool<T> {
-    free: Vec<(u64, T)>,
+    /// Size, piece, and when it was given back ([`crate::host::now_ms`]).
+    free: Vec<(u64, T, u64)>,
     free_bytes: u64,
 }
 
@@ -960,22 +963,82 @@ impl<T> LeasePool<T> {
 
     /// A free piece of size `bucket`, if one was given back.
     fn take(&mut self, bucket: u64) -> Option<T> {
-        let i = self.free.iter().rposition(|(b, _)| *b == bucket)?;
-        let (b, piece) = self.free.swap_remove(i);
+        let i = self.free.iter().rposition(|(b, ..)| *b == bucket)?;
+        let (b, piece, _) = self.free.swap_remove(i);
         self.free_bytes -= b;
         Some(piece)
     }
 
     /// `piece` (of size `bucket`) given back; returned when the spare
-    /// pieces are at their most, to be let go.
+    /// pieces are at their most ([`spare::most`]), to be let go.
     fn give(&mut self, bucket: u64, piece: T) -> Option<T> {
-        if self.free_bytes + bucket > LEASE_SPARE {
+        self.give_at(bucket, piece, crate::host::now_ms(), spare::most())
+    }
+
+    /// [`LeasePool::give`] at `now` (ms) with at most `most` bytes kept.
+    fn give_at(&mut self, bucket: u64, piece: T, now: u64, most: u64) -> Option<T> {
+        spare::GIVEN.store(true, Ordering::Relaxed);
+        if self.free_bytes + bucket > most {
             return Some(piece);
         }
         self.free_bytes += bucket;
-        self.free.push((bucket, piece));
+        self.free.push((bucket, piece, now));
         None
     }
+
+    /// (`DILIH_RT_LEASE_IDLE_S`) The spare pieces given back `idle_ms` or longer before `now`
+    /// (ms), taken out to be let go: no build asked for their size since. The newest of a
+    /// size is handed out first ([`LeasePool::take`]), so the ones that wait are those past
+    /// what the builds of a frame hold between them.
+    fn trim(&mut self, now: u64, idle_ms: u64) -> Vec<(u64, T)> {
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while i < self.free.len() {
+            if now.saturating_sub(self.free[i].2) >= idle_ms {
+                let (b, piece, _) = self.free.swap_remove(i);
+                self.free_bytes -= b;
+                gone.push((b, piece));
+            } else {
+                i += 1;
+            }
+        }
+        gone
+    }
+}
+
+/// (`DILIH_RT_LEASE_IDLE_S`, [`spare`]) Once a second, from the host's sweep: the spare pieces
+/// of build memory and the spare read-back buffers no build took for the idle time are let go
+/// (after 2 s while the PC's commit is `short`, `crate::lowvram::guard`). The bytes let go.
+pub(crate) fn trim_spares(short: bool) -> u64 {
+    // (No piece given back yet: no manager is made here for nothing.)
+    if !spare::GIVEN.load(Ordering::Relaxed) || !requested() {
+        return 0;
+    }
+    let Some(idle_ms) = spare::idle_for(spare::idle_ms(), short) else { return 0 };
+    let Some(mgr) = manager() else { return 0 };
+    let now = crate::host::now_ms();
+    let mut gone = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).trim(now, idle_ms);
+    gone.extend(mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).trim(now, idle_ms));
+    let bytes: u64 = gone.iter().map(|(b, _)| *b).sum();
+    spare::LET_GO[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    spare::LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    // (As a piece past the bound: once the submissions running now have finished.)
+    for (_, piece) in gone {
+        retire_resource(piece);
+    }
+    bytes
+}
+
+/// For the memory-by-owner line (`crate::lowvram::owners`): the spare pieces of build memory
+/// kept now and the most kept, then the spare pieces let go as idle since the start and
+/// their bytes. `None` without native ray tracing or before its first build.
+pub(crate) fn spare_figures() -> Option<[u64; 4]> {
+    if !spare::GIVEN.load(Ordering::Relaxed) || !requested() {
+        return None;
+    }
+    let mgr = manager()?;
+    let kept = mgr.leases.lock().unwrap_or_else(|e| e.into_inner()).free_bytes;
+    Some([kept, spare::most(), spare::LET_GO[0].load(Ordering::Relaxed), spare::LET_GO[1].load(Ordering::Relaxed)])
 }
 
 /// A piece of [`LeasePool`] that a list holds until it is reset.
@@ -1915,7 +1978,7 @@ unsafe impl Sync for HostAs {}
 
 impl Drop for HostAs {
     fn drop(&mut self) {
-        STATS[14].fetch_sub(self.size, Ordering::Relaxed);
+        STATS[14].fetch_sub(real::card_bytes(self.size), Ordering::Relaxed);
         // Defer GPU resource release past in-flight submissions; a BLAS's
         // bytes are counted freed then too.
         match self.memory.take() {
@@ -2317,7 +2380,7 @@ pub(crate) fn report_line(frames: f64) {
         let mut seen = std::collections::HashSet::new();
         map.values()
             .filter(|e| e.kind == AsKind::Blas && seen.insert(Arc::as_ptr(e) as usize))
-            .fold((0u64, 0u64), |(n, b), e| (n + 1, b + e.size))
+            .fold((0u64, 0u64), |(n, b), e| (n + 1, b + real::card_bytes(e.size)))
     };
     let alive = LEDGER.alive.load(Ordering::Relaxed);
     let (evicted_now, kept) = {
@@ -2611,7 +2674,7 @@ impl HwRtManager {
             }
             gpu_va
         };
-        STATS[14].fetch_add(size, Ordering::Relaxed);
+        STATS[14].fetch_add(real::card_bytes(size), Ordering::Relaxed);
         Ok(Arc::new(HostAs {
             kind: AsKind::Tlas,
             buffer,
@@ -2732,7 +2795,7 @@ impl HwRtManager {
                 }
                 by_buffer
                     .entry(Arc::as_ptr(entry) as usize)
-                    .or_insert_with(|| LiveBlas { keys: Vec::new(), bytes: entry.size })
+                    .or_insert_with(|| LiveBlas { keys: Vec::new(), bytes: real::card_bytes(entry.size) })
                     .keys
                     .push(key);
             }
@@ -2762,7 +2825,7 @@ impl HwRtManager {
                     if let Some(m) = &entry.memory {
                         m.evicted.store(true, Ordering::Relaxed);
                     }
-                    bytes = entry.size;
+                    bytes = real::card_bytes(entry.size);
                     gone.push(map.remove(&key));
                     lru.evict(key);
                     LRU[0].fetch_add(1, Ordering::Relaxed);
@@ -2922,7 +2985,8 @@ impl HwRtManager {
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
-        STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
+        // (`DILIH_BLAS_REAL_BYTES`) Counted by what the buffer takes of the card: whole 64 KiB.
+        STATS[14].fetch_add(real::card_bytes(alloc_size), Ordering::Relaxed);
         let entry = Arc::new(HostAs {
             kind,
             buffer,
@@ -2934,7 +2998,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
-            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(real::card_bytes(alloc_size), &LEDGER))),
             refit_state: std::sync::atomic::AtomicU32::new(0),
         });
         {
