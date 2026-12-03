@@ -37,6 +37,9 @@ pub(super) mod raywave;
 /// shares the emitter's state.
 #[path = "halves.rs"]
 mod halves;
+/// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
+#[path = "colour_guard.rs"]
+mod colour_guard;
 
 /// Whether table places that move 16-bit halves are lowered as unsigned integers and named
 /// to the host ([`super::HostShader::half_views`]; `DILIH_HALF_VIEWS=0`: as before, the
@@ -8361,11 +8364,7 @@ impl<'a> Lower<'a> {
         (rp.root == RootType::Table && a.dynamic.is_none()).then(|| (rp.slot, a.offset / 4 + u32::from(*first)))
     }
 
-    /// `DILIH_NAN_GUARD` (on unless `0`): a float a pixel program exports to a colour target
-    /// with NaN made 0 and an infinity +-65504, so one bad pixel does not stay in a history
-    /// the title blends into each frame (glowing eyes, white shots). `strict` (colour
-    /// targets): every NaN. Otherwise (typed stores, only with `DILIH_NAN_GUARD_STORES=1`)
-    /// only the NaNs the GPU makes and infinities. Counts `f` in the program's place of the
+    /// For the guard ([`colour_guard`]): counts `f` in the program's place of the
     /// [`super::SLOT_NAN`] buffer if it is a NaN or an infinity, for lanes that run
     /// (`guard`), by `class`: 0 a typed store of a value a float operation made (dword 0
     /// NaNs, 1 infinities); 1 a typed store of a value of integer or unknown origin (dword 2:
@@ -8432,38 +8431,6 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(i32t);
         self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, byte, iu, iu, one]);
         self.end_guarded(gate, &[]);
-    }
-
-    fn nan_guard(&mut self, f: V, strict: bool) -> V {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("DILIH_NAN_GUARD").is_none_or(|v| v != "0")) {
-            return f;
-        }
-        // (D1) Typed stores may carry an integer's bits (a packed colour 0xFF800000 became
-        // -65504.0), which the console stores as they are.
-        if !strict && !nan_guard_stores() {
-            return f;
-        }
-        let c = self.cur;
-        let bits = self.as_int(f);
-        let mag = self.s.m.i32(0x7FFF_FFFF);
-        let abs = self.s.m.bin(c, Bin::And, bits, mag);
-        let inf_bits = self.s.m.i32(0x7F80_0000);
-        let nan = if strict {
-            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
-        } else {
-            let quiet = self.s.m.i32(0x7FC0_0000);
-            self.s.m.cmp(c, pred::EQ, abs, quiet)
-        };
-        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
-        let sign_bit = self.s.m.i32(0x8000_0000);
-        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
-        let big = self.s.m.i32(65504f32.to_bits());
-        let big = self.s.m.bin(c, Bin::Or, sign, big);
-        let zero = self.s.m.i32(0);
-        let r = self.s.m.select(c, inf, big, bits);
-        let r = self.s.m.select(c, nan, zero, r);
-        self.as_float(r)
     }
 
     /// (D1, `DILIH_D16_BITS`) A d16 load's 16 bits from `x`, the 32-bit value a
