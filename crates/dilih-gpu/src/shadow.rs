@@ -3942,6 +3942,22 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// [`Shadow::gpu_writes`] for a shader's unordered-access writes (not
+    /// copies: a copy's destination may be a buffer the title reads back).
+    /// (Plan step 3, `DILIH_COHERENT_SET=1`) A big range in no page the
+    /// title's CPU was seen on stays on the card: no snapshot, no copy-back,
+    /// no wait on its flights.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_none() && !self.window {
+            let len = len.min(self.left(address));
+            if crate::coherent::leave_on_card(address as usize, len as usize) {
+                self.written.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.gpu_writes(list, address, len);
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
@@ -4754,9 +4770,12 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
+            crate::regionacct::refreshed(from, to - from, bytes);
             return bytes;
         }
-        self.update_free(from, to)
+        let bytes = self.update_free(from, to);
+        crate::regionacct::refreshed(from, to - from, bytes);
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -4987,6 +5006,16 @@ impl Shadow {
         };
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut spared = crate::knownwrites::spared(&pages, from, to);
+        // (Plan step 1) The kernel's dirty bits win: a page the write watch reported written since
+        // its take (the journal holds it) is taken, never spared, and leaves the ledger's trust.
+        if crate::knownwrites::watch_wins() && spared.iter().any(|&s| s) {
+            for (k, reported) in crate::watch::written_since(&pages).into_iter().enumerate() {
+                if reported && spared[k] {
+                    spared[k] = false;
+                    crate::knownwrites::overruled(self.id, pages[k].0);
+                }
+            }
+        }
         // (Its reason is counted there.)
         if !spared.iter().any(|&s| s) {
             return None;

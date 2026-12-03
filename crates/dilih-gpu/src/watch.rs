@@ -561,6 +561,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if let Some(timed) = timed {
             crate::askfit::sample((last - first) as u64, count as u64, timed.elapsed().as_nanos() as u64);
         }
+        // (Plan step 0, `DILIH_REFRESH_ACCOUNT=1`) Per region.
+        crate::regionacct::asked(first * PAGE, (last - first) * PAGE, count);
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -579,6 +581,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        // (Plan step 3, `DILIH_COHERENT_SET`) Written where shader writes were left on the card.
+        crate::coherent::found_written(&pages);
         Some(pages)
     })
 }
@@ -598,6 +602,12 @@ fn ahead_gap() -> usize {
         (kb.clamp(4, 1 << 20) << 10) / PAGE
     })
 }
+/// (`crate::askcut`) The gap, in 64 KiB pages, over which [`ask_ahead`]
+/// joins ranges into one call.
+pub(crate) fn join_gap() -> usize {
+    crate::askfit::gap(ahead_gap())
+}
+
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -857,6 +867,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    // (Plan step 1, `DILIH_ASK_CUT`) What the rules answer without the kernel is left out.
+    let cut = crate::askcut::apply(ranges);
+    let ranges = cut.as_deref().unwrap_or(ranges);
     // (Coder W, `DILIH_ASK_ONCE_GUARDS=verify`) A new submission's early blocks.
     if ask_once_guards() != 0 {
         early_reset();
@@ -1154,6 +1167,9 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     if !once() {
         return false;
     }
+    // (Plan step 1, `DILIH_ASK_CUT`) As in `ask_once`.
+    let cut = crate::askcut::apply(ranges);
+    let ranges = cut.as_deref().unwrap_or(ranges);
     let not_held: Option<Vec<(usize, usize)>> = {
         let j = journal();
         j.kept.then(|| {
@@ -1613,6 +1629,14 @@ pub(crate) fn note_known(pages: &[usize]) {
     for &page in pages {
         crate::knownwrites::note(crate::knownwrites::SRC_OUR_COPY, page * PAGE, PAGE);
     }
+}
+
+/// (`DILIH_KNOWN_WRITES_WATCH_WINS`) Of `pages` (page, the asking it was
+/// taken at), whether the journal holds a write of each after its take:
+/// the write watch (or a writer of ours) called it written since.
+pub(crate) fn written_since(pages: &[(usize, u64)]) -> Vec<bool> {
+    let j = journal();
+    pages.iter().map(|&(page, taken)| taken != 0 && j.written.get(&page).is_some_and(|&w| w > taken)).collect()
 }
 
 /// (coder K) The newest journal note on the 64 KiB pages `[first, last)` (0: none).
@@ -5246,6 +5270,20 @@ pub(crate) fn install() {
         crate::copystep::thread_ns(crate::copystep::T_FAULTS, ns);
         // (#86) Always on, for the frame-rate line: the faults taken, not the ones passed on.
         if r == EXCEPTION_CONTINUE_EXECUTION {
+            // (Plan step 0, `DILIH_REFRESH_ACCOUNT=1`) Per region.
+            // (Plan step 3, `DILIH_COHERENT_SET`) A write where shader writes were left on the card.
+            if crate::regionacct::on() || crate::coherent::on() {
+                // SAFETY: the exception being dispatched.
+                let rec = unsafe { &*(*info).ExceptionRecord };
+                if rec.NumberParameters >= 2 {
+                    if crate::regionacct::on() {
+                        crate::regionacct::fault(rec.ExceptionInformation[1]);
+                    }
+                    if rec.ExceptionInformation[0] == 1 {
+                        crate::coherent::fault_written(rec.ExceptionInformation[1]);
+                    }
+                }
+            }
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
             LOOSE_N[LN_FAULTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
