@@ -2312,7 +2312,7 @@ pub(crate) fn write_combined_freed(at: usize, len: usize) {
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// (in one region the title asked for so: regions are hundreds of MB to GB).
-fn is_write_combined(start: u64, len: u64) -> bool {
+pub(crate) fn is_write_combined(start: u64, len: u64) -> bool {
     let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
     all.iter()
         .any(|&(from, to)| from <= start && start + len <= to)
@@ -3942,6 +3942,22 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// [`Shadow::gpu_writes`] for a shader's unordered-access writes (not
+    /// copies: a copy's destination may be a buffer the title reads back).
+    /// (Plan step 3, `DILIH_COHERENT_SET=1`) A big range in no page the
+    /// title's CPU was seen on stays on the card: no snapshot, no copy-back,
+    /// no wait on its flights.
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_none() && !self.window {
+            let len = len.min(self.left(address));
+            if crate::coherent::leave_on_card(address as usize, len as usize) {
+                self.written.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.gpu_writes(list, address, len);
+    }
+
     /// Whether all of the copy's title memory was asked for write-combined
     /// ([`title_memory_write_combined`]); found once.
     fn write_combined(&self) -> bool {
@@ -4754,9 +4770,12 @@ impl Shadow {
             if at < to {
                 bytes += self.update_free(at, to);
             }
+            crate::regionacct::refreshed(from, to - from, bytes);
             return bytes;
         }
-        self.update_free(from, to)
+        let bytes = self.update_free(from, to);
+        crate::regionacct::refreshed(from, to - from, bytes);
+        bytes
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -4987,6 +5006,19 @@ impl Shadow {
         };
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
         let mut spared = crate::knownwrites::spared(&pages, from, to);
+        // (Plan step 1) The kernel's dirty bits win: a page reported written since its take is
+        // never spared, nor one the standing asking does not hold (the refresh asks about it),
+        // but with `DILIH_ASK_CUT=1`, which leaves pages out of that asking on purpose.
+        if crate::knownwrites::watch_wins() && spared.iter().any(|&s| s) {
+            for (k, said) in crate::watch::reported(&pages).into_iter().enumerate() {
+                if spared[k] && !crate::knownwrites::may_spare(said, crate::askcut::on()) {
+                    spared[k] = false;
+                    if said == crate::watch::Reported::Written {
+                        crate::knownwrites::overruled(self.id, pages[k].0);
+                    }
+                }
+            }
+        }
         // (Its reason is counted there.)
         if !spared.iter().any(|&s| s) {
             return None;
@@ -6311,6 +6343,9 @@ struct Entry {
     shadow: Option<Arc<Shadow>>,
 }
 
+/// Which title buffer holds a range, found in an index (`DILIH_FIND_INDEX`).
+mod find_index;
+
 /// Title buffers by (start address, resource), with their copy once made.
 ///
 /// Read by every view a draw names, on all recording threads at once, and
@@ -6383,18 +6418,23 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    buffers().insert(
+    let mut map = buffers();
+    map.insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    find_index::keys_changed();
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    let mut map = buffers();
+    if map.remove(&(start, resource)).is_some() {
+        find_index::keys_changed();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -6494,7 +6534,9 @@ pub(crate) fn copy_over(at: u64) -> bool {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let map = buffers_read();
+    let key = find_index::holder(&map, address, end)?;
+    map.get(&key)?.shadow.clone()
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
@@ -6505,9 +6547,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     {
         let map = buffers_read();
-        match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
+        match find_index::holder(&map, address, end).and_then(|key| map.get(&key)) {
             // The copy is made already (nearly always).
-            Some((_, Entry { shadow: Some(shadow), .. })) => {
+            Some(Entry { shadow: Some(shadow), .. }) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
@@ -6522,12 +6564,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
     }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = find_index::holder(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
@@ -6538,7 +6575,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
-        if let Some(placed) = crate::tiled::place_for(key.0, len) {
+        // (mem step 2) The write-combined pool's mirror (`DILIH_POOL_MIRROR`) first.
+        if let Some(placed) = crate::pool_mirror::place_for(key.0, len).or_else(|| crate::tiled::place_for(key.0, len)) {
             entry.shadow = Some(Arc::new(Shadow::tiled_image(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
@@ -6807,8 +6845,8 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len)?;
     let map = buffers_read();
-    let found = map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end);
-    found.map(|(k, e)| (k.0, e.end - k.0))
+    let key = find_index::holder(&map, address, end)?;
+    map.get(&key).map(|e| (key.0, e.end - key.0))
 }
 
 /// Whether a title buffer of at most `most` bytes lies in `[address, address
@@ -6952,7 +6990,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    if let Some(placed) = crate::tiled::place_for(start, len) {
+    if let Some(placed) = crate::pool_mirror::place_for(start, len).or_else(|| crate::tiled::place_for(start, len)) {
         let shadow = Arc::new(Shadow::tiled_image(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
@@ -7463,6 +7501,7 @@ mod known_writes_tests {
     }
     impl Drop for On {
         fn drop(&mut self) {
+            hooks::LEDGER_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
             hooks::stand_aside(false);
             hooks::set_mode(0);
         }
@@ -7497,12 +7536,41 @@ mod known_writes_tests {
         unsafe { data.add(page * PAGE + 8).read_volatile() }
     }
 
-    /// Event-covered pages with no mark get no ask (a write there with no
-    /// event is not taken: the filter's trust); a marked page is asked and
-    /// its write taken.
+    /// A write with no event, on a page the ledger would spare, is taken:
+    /// nobody asked about the page, so the refresh asks.
+    #[test]
+    fn a_write_with_no_notice_is_taken_when_nothing_was_asked() {
+        let _on = On::new();
+        let (copy, region, data) = taken();
+        write(region, 3, 7);
+        assert!(copy.update(region, LEN) > 0);
+        assert_eq!(held(data, 3), 7);
+    }
+
+    /// With the submission's asking standing: what it found written is
+    /// taken, the pages it found clean are spared.
+    #[test]
+    fn the_standing_asking_overrules_the_ledger() {
+        let _on = On::new();
+        let (copy, region, data) = taken();
+        write(region, 3, 7);
+        crate::watch::ask_once(&[(region, region + LEN)]);
+        let pages = hooks::f_count(crate::knownwrites::F_PAGES);
+        let before = crate::knownwrites::overruled_total();
+        assert!(copy.update(region, LEN) > 0);
+        crate::watch::ask_once_end();
+        assert_eq!(held(data, 3), 7);
+        assert_eq!(hooks::f_count(crate::knownwrites::F_PAGES) - pages, (PAGES - 1) as u64);
+        assert_eq!(crate::knownwrites::overruled_total() - before, 1);
+    }
+
+    /// (`DILIH_KNOWN_WRITES_WATCH_WINS=0`) Event-covered pages with no mark
+    /// get no ask (a write there with no event is not taken: the filter's
+    /// trust); a marked page is asked and its write taken.
     #[test]
     fn covered_clean_pages_get_no_ask_and_marked_ones_do() {
         let _on = On::new();
+        hooks::LEDGER_ALONE.store(true, std::sync::atomic::Ordering::Relaxed);
         let (copy, region, data) = taken();
         write(region, 3, 7);
         write(region, 6, 9);

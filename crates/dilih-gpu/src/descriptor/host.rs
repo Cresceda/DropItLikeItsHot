@@ -20,6 +20,10 @@ use crate::host::host;
 pub(crate) mod slot_fast;
 /// The gray stand-ins of slots whose texture is not there yet (`DILIH_NEUTRAL_ALL_KINDS`).
 mod neutral;
+/// A list's dynamic slots given back under one hold of the lock (`DILIH_RELEASE_BATCH`).
+pub(crate) mod dyn_back;
+/// A dynamic slot's constant buffer view made in place (`DILIH_DIRECT_DYNAMIC_CBV=1`).
+mod direct_cbv;
 use neutral::neutral_for;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
@@ -242,6 +246,9 @@ pub(crate) struct HostHeap {
     /// without the lock.
     tlas: Mutex<std::collections::HashMap<u32, u64>>,
     any_tlas: std::sync::atomic::AtomicBool,
+    /// (`DILIH_SLOT_AUDIT`, `crate::slotaudit`) Where the walk over the
+    /// placed texture slots is, and its suspects.
+    audit: Mutex<crate::slotaudit::Walk>,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -1403,6 +1410,31 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
+    /// (`DILIH_BAKE_SYNC`, `crate::bakesync`) The slots never looked at
+    /// (written, and not served yet) that are due by frame `until`, each with
+    /// its write number: among them the ones that wait some frames for a
+    /// table's draw.
+    fn new_by(&self, until: u64) -> Vec<(u32, u64)> {
+        self.slots
+            .iter()
+            .filter(|(_, w)| w.due <= until && w.looks == 0 && w.mapped == 0 && w.checked.2 == 0)
+            .map(|(&index, w)| (index, w.write))
+            .collect()
+    }
+
+    /// (`DILIH_STREAM_LINE`) `crate::streamlog::ages` of what the queue
+    /// holds: the slots never looked at told from those looked at before, as
+    /// [`TextureQueue::due`] serves them.
+    fn ages(&self, frame: u64) -> [u64; 6] {
+        crate::streamlog::ages(
+            self.slots.values().map(|w| {
+                let looked = w.looks > 0 || w.mapped > 0;
+                (w.due, w.written, looked, w.looks > 0 && w.mapped == 0 && w.checked.2 == 0, w.mapped > 0)
+            }),
+            frame,
+        )
+    }
+
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
@@ -1421,6 +1453,14 @@ impl TextureQueue {
         }
         c
     }
+}
+
+/// (`DILIH_STREAM_LINE`) Since the start: slots given a stand-in until their
+/// texture's upload had run; made slots found unmapped and made null; slots
+/// that left the queue with their memory away (`DILIH_PARK_UNMAPPED`).
+pub(crate) fn stream_counts() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [LATE[3].load(Relaxed), STALE[4].load(Relaxed), PARKED.load(Relaxed)]
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -1960,6 +2000,7 @@ impl HostHeap {
             spanned: Slots::new((count + extra) as usize),
             tlas: Mutex::default(),
             any_tlas: std::sync::atomic::AtomicBool::new(false),
+            audit: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2158,6 +2199,17 @@ impl HostHeap {
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
     }
 
+    /// (`DILIH_BAKE_SYNC`) See [`TextureQueue::new_by`].
+    pub(crate) fn texture_slots_new(&self, until: u64) -> Vec<(u32, u64)> {
+        self.queue().new_by(until)
+    }
+
+    /// (`DILIH_STREAM_LINE`) What the texture queue holds, for the streaming
+    /// line ([`TextureQueue::ages`]).
+    pub(crate) fn texture_queue_ages(&self, frame: u64) -> [u64; 6] {
+        self.queue().ages(frame)
+    }
+
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
@@ -2286,13 +2338,129 @@ impl HostHeap {
         };
         slots.sort_unstable();
         slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        // (`DILIH_TABLED_REMAP`, `crate::requeue`) A slot a draw read through
+        // a table lately: left to that draw without the switch; with it, due
+        // after the frames a write of it waits (a table read in between takes
+        // it out again, as it does a write).
+        let grace = crate::requeue::tabled_remap();
+        let mut tabled: Vec<u32> = Vec::new();
+        slots.retain(|&slot| {
+            let lately = self.tabled_lately(slot, frame);
+            if lately && grace {
+                tabled.push(slot);
+            }
+            !lately
+        });
         let mut textures = self.queue();
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        for &slot in &tabled {
+            if let Some(due) = crate::requeue::due_after_change(grace, true, frame, TABLED_GRACE) {
+                textures.changed(slot, frame, due);
+            }
+        }
+        crate::requeue::count(1, tabled.len() as u64);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
+    }
+
+    /// (`DILIH_FILLED_WATCH`, `crate::filled`) The slots that show the
+    /// placed texture at `start` are due at `frame`, as written now, whether
+    /// a draw read them through a table lately or not: bytes it lacked at its
+    /// last upload have come. Returns how many.
+    pub(crate) fn texture_slots_at_due(&self, start: u64, frame: u64) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let slots: Vec<u32> = self.placed.lock().unwrap_or_else(|e| e.into_inner()).slots_at(start);
+        let mut textures = self.queue();
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
+    /// (`DILIH_SLOT_AUDIT`, `crate::slotaudit`) Looks at the slots of the
+    /// next placed textures, in the order of their addresses from where the
+    /// last call stopped (about [`crate::slotaudit::A_CALL`] slots), and
+    /// makes due at `frame` those that have not shown the title's view of a
+    /// texture that is there for a while, with nothing on its way.
+    /// `handle(slot)`: the title's descriptor slot. Returns how many it made
+    /// due.
+    pub(crate) fn audit_slots(&self, frame: u64, handle: impl Fn(u32) -> Option<u64>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return 0;
+        }
+        let mut walk = self.audit.lock().unwrap_or_else(|e| e.into_inner());
+        let slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = Vec::new();
+            let mut next = None;
+            for (&start, span) in placed.by_start.range(walk.next..) {
+                if slots.len() >= crate::slotaudit::A_CALL {
+                    next = Some(start);
+                    break;
+                }
+                slots.extend(span.1.iter().copied());
+            }
+            // (Past the last: from the first again.)
+            walk.next = next.unwrap_or(0);
+            slots
+        };
+        let ms = crate::host::now_ms();
+        let mut due = Vec::new();
+        for &slot in &slots {
+            let (Some(shown), Some(handle)) = (self.made.get(slot), handle(slot)) else {
+                continue;
+            };
+            let record = record_key(handle);
+            // (Made from its record: nearly every slot, and nothing more is
+            // asked of it.)
+            let suspect = record != 0
+                && shown != record
+                && crate::slotaudit::suspect(
+                    record,
+                    shown,
+                    self.queued(slot).unwrap_or_else(|| self.queue().slots.contains_key(&slot)),
+                    self.tabled_lately(slot, frame),
+                );
+            // (Nothing is remembered of a slot that is fine while no suspect is.)
+            if !suspect && walk.suspects() == 0 {
+                continue;
+            }
+            crate::slotaudit::N[1].fetch_add(u64::from(suspect), Relaxed);
+            if !walk.look(slot, record, suspect, frame, ms) {
+                continue;
+            }
+            // Long enough: a texture view, of memory that is there?
+            let Some(View::Placed(false, resource, desc)) = view_at(record as u32, (record >> 32) as u32) else {
+                continue;
+            };
+            if resource[0] == 1 {
+                continue;
+            }
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let first = crate::resource::first_mip(&desc);
+            let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+            let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+            if mapped == 0 {
+                crate::slotaudit::N[4].fetch_add(1, Relaxed);
+                continue;
+            }
+            crate::slotaudit::made_due(slot, shown, &crate::bakesrc::shape(&resource), first, mapped, len, frame);
+            due.push(slot);
+        }
+        crate::slotaudit::N[0].fetch_add(slots.len() as u64, Relaxed);
+        drop(walk);
+        if !due.is_empty() {
+            let mut textures = self.queue();
+            for &slot in &due {
+                textures.changed(slot, frame, frame);
+            }
+        }
+        due.len()
     }
 
     /// Makes the slots of the textures filled with less than was mapped
@@ -3670,14 +3838,20 @@ impl HostHeap {
             BufferLocation: gpu,
             SizeInBytes: constant_bytes(size),
         };
+        // (`DILIH_DIRECT_DYNAMIC_CBV=1`: a dynamic slot's made in place.)
+        let in_place = self.cbv_in_place(index);
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
             host.device
-                .CreateConstantBufferView(Some(&desc), self.at(index))
+                .CreateConstantBufferView(Some(&desc), if in_place { self.cpu(index) } else { self.at(index) })
         };
-        self.put(index);
+        if in_place {
+            self.written_in_place(index);
+        } else {
+            self.put(index);
+        }
         // A program that reads it as raw bytes reads its twin.
-        let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
+        let twin = if in_place { self.twin_in_place(index) } else { self.twin(index) }.filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
             let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
@@ -3697,7 +3871,12 @@ impl HostHeap {
             // SAFETY: as above, and a slot of our heaps.
             unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
         }
-        self.twin_made(index, twin.is_some());
+        if in_place && twin.is_some() {
+            self.written_in_place(self.raw + index);
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.twin_made(index, twin.is_some());
+        }
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
@@ -5213,6 +5392,23 @@ fn make_twinned(
                     let held = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, held);
                 }
+                // (`DILIH_FILLED_LEVELS`, `crate::filled`) A copy whose first
+                // levels hold no bytes yet (their pages away, or mapped and
+                // not written) is shown from the first that does: lower
+                // detail, not zeros. Made again when a fill finds them.
+                let filled_from = crate::filled::shown_from(copy.serial);
+                if filled_from > copy.base
+                    && let Some(desc) = &mut desc
+                {
+                    // SAFETY: a live resource.
+                    let held = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+                    let named = crate::filled::first_level(desc);
+                    crate::tiles::show_from(desc, filled_from - copy.base, held);
+                    crate::filled::made_lower();
+                    // (Counted when the title's view named a level before
+                    // that one; said of an array, `DILIH_FILLED_ARRAYS`.)
+                    crate::filled::view_moved(copy.serial, named, crate::filled::first_level(desc));
+                }
                 // The console's R9G9B9E5 has no alpha: a read gives 1 (component 3
                 // forced to 1: mapping 0, 1, 2, 5).
                 if crate::resource::e5_alpha_one() && crate::resource::e5_stand_in(resource) {
@@ -5305,12 +5501,19 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            // (The bias the title asked for: what `DILIH_LOD_BIAS` adds comes after.)
+            crate::cullwatch::sampler_made(desc.MipLODBias);
+            // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.)
+            let desc = crate::texfilter::heap(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console_for(words, device);
+            // (The title's own bias for the cull watch, then the switches' sampler, as above.)
+            crate::cullwatch::sampler_made(desc.MipLODBias);
+            let desc = crate::texfilter::heap(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -6600,6 +6803,38 @@ mod tests {
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
     #[test]
+    fn the_new_slots_of_the_queue_are_told_from_those_looked_at() {
+        let mut q = TextureQueue::default();
+        // Written in frame 10: due at once, due after a table's grace, due far on.
+        q.written(1, 10, 0, false);
+        q.written(2, 10, 10 + TABLED_GRACE, false);
+        q.written(3, 10, 500, false);
+        // Looked at before: its memory away, uploaded in part, uploaded whole.
+        for slot in 4..7 {
+            q.written(slot, 9, 0, false);
+        }
+        let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
+        let (w4, w5, w6) = (write(&q, 4), write(&q, 5), write(&q, 6));
+        q.later(4, w4, 10, 4);
+        q.partly(5, w5, 11, 4096);
+        q.recheck(6, w6, 14, (0x1000, 64), 7, 0, 10);
+        let new = |q: &TextureQueue, until: u64| {
+            let mut slots: Vec<u32> = q.new_by(until).into_iter().map(|s| s.0).collect();
+            slots.sort_unstable();
+            slots
+        };
+        assert_eq!(new(&q, 10), [1]);
+        assert_eq!(new(&q, 10 + TABLED_GRACE), [1, 2]);
+        assert_eq!(new(&q, u64::MAX), [1, 2, 3]);
+        // With their write numbers, as the pass hands them back.
+        assert!(q.new_by(10).contains(&(1, write(&q, 1))));
+        // (`DILIH_STREAM_LINE`) The same told apart for the line: six slots,
+        // one new and due (written 2 frames ago), two due again (the one
+        // waiting for its memory and the one in part), and those two counted.
+        assert_eq!(q.ages(12), [6, 1, 2, 2, 1, 1]);
+    }
+
+    #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();
         // Slots 10..18 written in frames 1..9, slot 5 last.
@@ -7173,6 +7408,12 @@ pub(crate) struct CopyBatch {
     /// The copies done at once, one by one, as without a batch: only the
     /// holds go to the list.
     pub(crate) now: bool,
+    /// The call's arguments, kept for the next table's ([`flush_copies`]:
+    /// no lists made for each table).
+    dest_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    dest_sizes: Vec<u32>,
+    src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ones: Vec<u32>,
 }
 
 /// `DILIH_LIST_HOLD=1` (default off): the half of [`list_batch`] that holds
@@ -7204,9 +7445,10 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
     static STEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     // SAFETY: a plain query.
     let step = *STEP.get_or_init(|| unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize);
-    let mut dest_starts = Vec::with_capacity(batch.copies.len());
-    let mut dest_sizes: Vec<u32> = Vec::with_capacity(batch.copies.len());
-    for &(dst, _) in &batch.copies {
+    let CopyBatch { copies, dest_starts, dest_sizes, src_starts, ones, .. } = batch;
+    dest_starts.clear();
+    dest_sizes.clear();
+    for &(dst, _) in copies.iter() {
         match (dest_starts.last(), dest_sizes.last_mut()) {
             (Some(&D3D12_CPU_DESCRIPTOR_HANDLE { ptr }), Some(size)) if ptr + *size as usize * step == dst.ptr => *size += 1,
             _ => {
@@ -7215,8 +7457,9 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
             }
         }
     }
-    let src_starts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = batch.copies.iter().map(|c| c.1).collect();
-    let ones = vec![1u32; src_starts.len()];
+    src_starts.clear();
+    src_starts.extend(copies.iter().map(|c| c.1));
+    ones.resize(src_starts.len(), 1);
     // SAFETY: slots of our heap and of this thread's, as `copy_from` takes them.
     unsafe {
         host.device.CopyDescriptors(
@@ -7230,8 +7473,8 @@ pub(crate) fn flush_copies(batch: &mut CopyBatch) {
         )
     };
     LIST_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    LIST_BATCHED.fetch_add(batch.copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    batch.copies.clear();
+    LIST_BATCHED.fetch_add(copies.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    copies.clear();
 }
 
 /// The descriptors a thread made for one recording of a list, by the record

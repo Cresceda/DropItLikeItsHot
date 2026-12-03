@@ -63,6 +63,9 @@ pub(crate) enum Id {
     RayReconstruction,
     FrameGeneration,
     Sharpening,
+    Aniso,
+    LodBias,
+    Window,
     LodScale,
     Overlay,
     LowVram,
@@ -87,8 +90,8 @@ pub(crate) struct Setting {
     pub(crate) when: When,
     pub(crate) kept: Kept,
     pub(crate) choices: &'static [Choice],
-    /// Further switch lines taken out when this one is written (older
-    /// names for the same thing).
+    /// Further switch lines taken out when this one is written: they would
+    /// override it. The first holds the setting's value where it is there.
     pub(crate) clears: &'static [&'static str],
     pub(crate) hint: &'static str,
 }
@@ -154,19 +157,50 @@ pub(crate) const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "SHARPENING",
         when: When::Live,
-        kept: Kept::Switch("DILIH_SHARPEN"),
+        kept: Kept::Key("sharpen"),
         choices: &[
             c("off", "OFF"),
-            c("cas:0.35", "CAS LOW"),
-            c("cas:0.7", "CAS MEDIUM"),
-            c("cas:1", "CAS HIGH"),
-            c("nis:0.35", "NIS LOW"),
-            c("nis:0.7", "NIS MEDIUM"),
-            c("nis:1", "NIS HIGH"),
+            c("0.3", "CAS LIGHT"),
+            c("0.5", "CAS MEDIUM"),
+            c("0.8", "CAS STRONG"),
+            c("nis:0.3", "NIS LIGHT"),
+            c("nis:0.5", "NIS MEDIUM"),
+            c("nis:0.8", "NIS STRONG"),
         ],
-        clears: &["DILIH_CAS", "DILIH_SHARPEN_STRENGTH"],
-        hint: "AMD CAS OR NVIDIA NIS SHARPENING OF THE SCENE BEFORE THE INTERFACE GOES OVER IT \
-               (DILIH_SHARPEN). ACTS WHILE THE TITLE SHOWS AN INTERFACE PLANE (SERIES S PROFILE).",
+        clears: &["DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_CAS"],
+        hint: "SHARPENS THE FINISHED PICTURE (DILIH_SHARPEN): THE SCENE IN FRONT OF THE INTERFACE, ON SERIES X AND SERIES S. \
+               CAS: CONTRAST ADAPTIVE; NIS: NVIDIA'S. THE PASS IS COMPILED WHEN FIRST CHOSEN (A MOMENT).",
+    },
+    Setting {
+        id: Id::Aniso,
+        page: Page::Picture,
+        label: "ANISOTROPIC FILTER",
+        when: When::NextStart,
+        kept: Kept::Key("aniso"),
+        choices: &[c("title", "TITLE'S OWN"), c("8", "8X"), c("16", "16X"), c("16t", "16X, TILING TOO")],
+        clears: &["DILIH_ANISO"],
+        hint: "THE SAMPLES SURFACES SEEN AT A SLANT TAKE AT LEAST (DILIH_ANISO; THE TITLE ASKS FOR 4 TO 8). \
+               TILING TOO: ALSO THE REPEATING TEXTURES IT ONLY BLENDS. THE PIPELINES IT CHANGES ARE COMPILED AT THE NEXT START.",
+    },
+    Setting {
+        id: Id::LodBias,
+        page: Page::Picture,
+        label: "TEXTURE LOD BIAS",
+        when: When::NextStart,
+        kept: Kept::Key("lodbias"),
+        choices: &[c("0", "TITLE'S OWN"), c("-0.5", "FINER (-0.5)"), c("-1", "FINEST (-1.0)")],
+        clears: &["DILIH_LOD_BIAS"],
+        hint: "A FINER LEVEL OF THE SAME TEXTURES (DILIH_LOD_BIAS): SHARPER SURFACES; FINEST CAN SHIMMER WHILE MOVING.",
+    },
+    Setting {
+        id: Id::Window,
+        page: Page::Picture,
+        label: "WINDOW",
+        when: When::NextStart,
+        kept: Kept::Key("screen"),
+        choices: &[c("window", "WITH A CAPTION"), c("borderless", "BORDERLESS")],
+        clears: &["DILIH_DISPLAY"],
+        hint: "BORDERLESS (DILIH_DISPLAY): OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL FOR PIXEL. ALT+F4 CLOSES THE GAME.",
     },
     Setting {
         id: Id::LodScale,
@@ -392,6 +426,11 @@ impl Menu {
     }
 }
 
+/// The strength in a sharpening value (`0.5`, `nis:0.5`).
+fn strength_of(value: &str) -> &str {
+    value.split_once(':').map_or(value, |(_, strength)| strength)
+}
+
 /// The choice of `setting` whose value is `value` (exactly, or by the
 /// setting's own reading of it); `None` when no choice is meant.
 pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
@@ -400,7 +439,7 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
     let number = |v: &str| v.parse::<f32>().ok().filter(|n| n.is_finite());
     let nearest = |range: std::ops::Range<usize>, n: f32| {
         range.min_by(|&a, &b| {
-            let d = |i: usize| (number(&setting.choices[i].value[4..]).unwrap_or(0.0) - n).abs();
+            let d = |i: usize| (number(strength_of(setting.choices[i].value)).unwrap_or(0.0) - n).abs();
             d(a).total_cmp(&d(b))
         })
     };
@@ -408,7 +447,12 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
         // values earlier launchers saved: every one but off and legacy is on
         Id::RayTracing => Some(if v == "off" { 0 } else if v == "legacy" { 2 } else { 1 }),
         Id::Sharpening => {
-            let (kind, amount) = v.split_once(':').map_or((v.as_str(), 0.5), |(k, a)| (k, number(a).unwrap_or(0.5)));
+            let (kind, amount) = match (v.split_once(':'), number(&v)) {
+                (Some((kind, a)), _) => (kind, number(a).unwrap_or(0.5)),
+                // (the launcher's own form: a CAS strength)
+                (None, Some(n)) if n > 0.0 => ("cas", n),
+                (None, _) => (v.as_str(), 0.5),
+            };
             match kind {
                 "off" | "none" | "0" => Some(0),
                 "cas" if amount > 0.0 => nearest(1..4, amount),
@@ -416,6 +460,21 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
                 _ => None,
             }
         }
+        Id::Aniso => {
+            let (n, tiled) = v.split_once(',').map_or((v.as_str(), false), |(n, t)| (n, t.trim() == "tiled"));
+            match n.trim().parse::<u32>() {
+                Ok(0 | 1) | Err(_) => Some(0),
+                Ok(_) if tiled => Some(3),
+                Ok(n) => Some(if n < 12 { 1 } else { 2 }),
+            }
+        }
+        Id::LodBias => number(&v).and_then(|n| {
+            (0..setting.choices.len()).min_by(|&a, &b| {
+                let d = |i: usize| (number(setting.choices[i].value).unwrap_or(0.0) - n).abs();
+                d(a).total_cmp(&d(b))
+            })
+        }),
+        Id::Window => Some(usize::from(v == "borderless" || v == "fullscreen")),
         Id::LodScale => match v.as_str() {
             "" | "0" | "off" | "stock" => Some(0),
             "high" => Some(1),
@@ -555,7 +614,14 @@ mod tests {
         assert_eq!(choice_of(s(Id::Dlss), "Quality"), Some(2));
         assert_eq!(choice_of(s(Id::FrameGeneration), "2"), None);
         assert_eq!(choice_of(s(Id::Sharpening), "cas:0.6"), Some(2));
-        assert_eq!(choice_of(s(Id::Sharpening), "NIS"), Some(4), "no strength: 0.5, nearest the low one");
+        assert_eq!(choice_of(s(Id::Sharpening), "NIS"), Some(5), "no strength: 0.5");
+        assert_eq!(choice_of(s(Id::Sharpening), "cas:0.5"), Some(2));
+        assert_eq!(choice_of(s(Id::Sharpening), "0.35"), Some(1), "the launcher's form");
+        assert_eq!(choice_of(s(Id::Aniso), "16,tiled"), Some(3));
+        assert_eq!(choice_of(s(Id::Aniso), "12"), Some(2));
+        assert_eq!(choice_of(s(Id::Aniso), "0"), Some(0));
+        assert_eq!(choice_of(s(Id::LodBias), "-0.8"), Some(2));
+        assert_eq!(choice_of(s(Id::Window), "fullscreen"), Some(1));
         assert_eq!(choice_of(s(Id::Sharpening), "cas:0"), None);
         assert_eq!(choice_of(s(Id::Sharpening), "none"), Some(0));
         assert_eq!(choice_of(s(Id::LodScale), "med"), Some(2));

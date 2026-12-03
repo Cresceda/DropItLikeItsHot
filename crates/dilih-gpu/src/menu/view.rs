@@ -7,7 +7,7 @@ use super::model::{Menu, PAGES, Row, SETTINGS, TOOLS, When, rows};
 
 /// The menu's characters a line, and its lines.
 pub(crate) const COLUMNS: usize = 62;
-pub(crate) const LINES: usize = 27;
+pub(crate) const LINES: usize = 30;
 /// The overlay's characters a line.
 pub(crate) const OVERLAY_COLUMNS: usize = 30;
 #[cfg(test)]
@@ -17,7 +17,7 @@ const OVERLAY_LINES: usize = 2;
 const VALUE_AT: usize = 22;
 const TAG_AT: usize = 47;
 /// Lines of the page's own part (between the tabs and the help).
-const BODY: usize = 17;
+const BODY: usize = 20;
 /// Lines of what the line picked does.
 const HELP: usize = 5;
 /// The INFO page's values' column.

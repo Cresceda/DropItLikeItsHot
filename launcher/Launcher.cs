@@ -638,7 +638,7 @@ namespace Dilih
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
+                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on (choosing it with DLSS off sets DLSS to Balanced), hardware-accelerated GPU scheduling in Windows, and the game's window in front: DLSS Frame Generation shows no generated frame while another window has the focus. It works in a window as well as full screen. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation. With Log Full the log says every 5 s \"frame generation: base fps, presented fps, generated per present, status\", and why when no generated frame was shown. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside dilih.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
@@ -690,6 +690,48 @@ namespace Dilih
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (about 50 MB an hour when full; the last 8 logs are kept)."),
+            };
+        }
+
+        // The picture options: taste settings past the console's picture, all off until chosen, in a window of
+        // their own (the settings' "Picture options" button). Each is a switch of the layer (README, "Picture
+        // options"); none changes a shader's translation.
+        public static Opt[] PictureOptions()
+        {
+            return new Opt[] {
+                new Opt("screen", "Window", false, "window",
+                    new string[] { "window", "borderless" },
+                    new string[] { "With a caption (as before)", "Borderless, over the whole screen" },
+                    "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
+                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
+                new Opt("sharpen", "Sharpening", false, "off",
+                    new string[] { "off", "0.3", "0.5", "0.8" },
+                    new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
+                    "Sharpens the finished picture, which the title's own anti-aliasing leaves soft: a contrast-adaptive sharpen (after AMD's FidelityFX CAS) run on the card, about 0.1 to 0.2 ms a frame at 1440p. " +
+                    "On the Series X profile it runs in front of the title's interface, so the map and the text keep their own edges; on the Series S profile, where the interface is put over the scene. " +
+                    "Too strong shows as grain in the sky and bright outlines on fine detail. Off: the picture as the title makes it."),
+                new Opt("aniso", "Texture filtering", false, "title",
+                    new string[] { "title", "8", "16", "16t" },
+                    new string[] { "The title's own (4x to 8x)", "8x", "16x", "16x, tiling textures too" },
+                    "How many samples a texture gets where its surface is seen at a slant (roads, floors, walls along the view). The title asks for 4 to 8 on the textures it filters that way; 16 keeps them sharp farther along the surface. " +
+                    "\"Tiling textures too\" also filters that way the repeating textures the title only blends between two levels of (detail and tint maps): a wider effect, less tested. The title's lookups of data (shadows, colour tables, screen buffers) are never touched. " +
+                    "Cost on the card: a few percent in scenes full of slanted surfaces. The pipelines whose samplers change are compiled again once, at the next start."),
+                new Opt("lodbias", "Texture detail", false, "0",
+                    new string[] { "0", "-0.5", "-1" },
+                    new string[] { "The title's own", "Finer (-0.5)", "Finest (-1.0, can shimmer)" },
+                    "Moves the same textures to a finer level than the title picks: sharper surfaces at this resolution. Finer is the usual choice with the title's own anti-aliasing or DLSS; " +
+                    "Finest can shimmer on fine patterns (grates, distant roofs) while moving. A little more work for the card."),
+                new Opt("shade", "Shade", false, "off",
+                    new string[] { "off", "0.6,2", "1,2.5" },
+                    new string[] { "Off (creases only)", "On", "Deep" },
+                    "Only with Ray tracing: RTX Off. The lighting estimate that stands in for traced light has no shape of its own. With this, what stands around a point (walls, furniture, cars; out to 2 m, Deep: 2.5 m and stronger) shades it, " +
+                    "and its light comes from the open side: the ground under things and the corners of rooms look less flat. Cost on the card: about 0.4 to 0.8 ms a frame at 1440p."),
+                new Opt("reflect", "Reflections", false, "title",
+                    new string[] { "title", "0.5", "1" },
+                    new string[] { "As traced", "Smoothed", "Smoothed more" },
+                    "Only with Ray tracing: RTX On (native ray tracing). The reflections the card traces come in at half the picture's size from the title's low-detail world: blocks in windows, sparks and streaks of sky on glossy wood. " +
+                    "With this they are evened out right after they are traced (a lone spark is held to its neighbours; texels on one surface are blended where they are about as bright, so edges in what is reflected stay), before the title's own filtering over time. " +
+                    "\"Smoothed more\" softens what a mirror shows too. Experimental: not yet checked in the game. Cost on the card: about 0.15 ms a frame."),
             };
         }
 
@@ -762,11 +804,15 @@ namespace Dilih
             "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_DLSS_RR", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
-            "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
+            "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_FRAMEGEN_SLEEP", "DILIH_FRAMEGEN_TEARING", "DILIH_FRAMEGEN_MARKERS", "DILIH_FRAMEGEN_HUDLESS", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM",
-            // (the in-game menu's switches: the picture's sharpening, the frame-rate overlay, the title's
-            // motion blur and detail distance change no shader's translation)
-            "DILIH_OVERLAY", "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
+            // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
+            // distance, and the older sharpening name)
+            "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
+            // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
+            // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
+            "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",
+            "DILIH_AMBIENT_OCCLUSION", "DILIH_AMBIENT_STEADY", "DILIH_RT_REFLECT_FILTER",
         };
 
         // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
@@ -960,6 +1006,20 @@ namespace Dilih
                 // the card left to the app when the card's memory is set to automatic.
                 env["DILIH_HELPER_PRIORITY"] = "0";
             }
+            // Picture options (all off until chosen): sharpening, texture filtering and detail; shade from what
+            // stands around a point (the lighting stand-in: RTX Off); the traced reflections smoothed (RTX On).
+            if (s.Get("screen", "window") == "borderless") env["DILIH_DISPLAY"] = "borderless";
+            string sharpen = s.Get("sharpen", "off");
+            if (sharpen != "off") env["DILIH_SHARPEN"] = "cas:" + sharpen;
+            string aniso = s.Get("aniso", "title");
+            if (aniso == "16t") env["DILIH_ANISO"] = "16,tiled";
+            else if (aniso != "title") env["DILIH_ANISO"] = aniso;
+            string lodbias = s.Get("lodbias", "0");
+            if (lodbias != "0") env["DILIH_LOD_BIAS"] = lodbias;
+            string shade = s.Get("shade", "off");
+            if (shade != "off" && rt == "off") env["DILIH_AMBIENT_OCCLUSION"] = shade;
+            string reflect = s.Get("reflect", "title");
+            if (reflect != "title" && rt == "native") env["DILIH_RT_REFLECT_FILTER"] = reflect;
             if (CacheDir(s).Length > 0) env["DILIH_CACHE_DIR"] = CacheDir(s);
             string fps = s.Get("fps", "title");
             // (The repository launcher sets 60 fps; the title's own 30 is without the frame interval.)
@@ -996,6 +1056,10 @@ namespace Dilih
                 // dilih_gpu::streamline: without it a report cannot say whether DLSS ran.
                 if (env.ContainsKey("DILIH_DLSS") || env.ContainsKey("DILIH_FRAMEGEN") || env.ContainsKey("DILIH_FSR_FRAMEGEN"))
                     level += ",dilih_gpu::streamline=info";
+                // The picture options say what they did (where the frame was sharpened, how many samplers changed).
+                if (env.ContainsKey("DILIH_SHARPEN") || env.ContainsKey("DILIH_ANISO") || env.ContainsKey("DILIH_LOD_BIAS")
+                    || env.ContainsKey("DILIH_AMBIENT_OCCLUSION") || env.ContainsKey("DILIH_RT_REFLECT_FILTER") || env.ContainsKey("DILIH_DISPLAY"))
+                    level += ",dilih_gpu::sharpen=info,dilih_gpu::texfilter=info,dilih_gpu::reflect=info,dilih_gpu::ambient=info,dilih_gpu::display=info";
                 env["DILIH_LOG"] = level;
             }
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
@@ -1089,7 +1153,7 @@ namespace Dilih
         }
 
         // Windows' hardware-accelerated GPU scheduling, which DLSS Frame Generation needs: 1 on, 0 off, -1 not known.
-        static int GpuScheduling()
+        public static int GpuScheduling()
         {
             try
             {
@@ -1981,10 +2045,13 @@ namespace Dilih
         public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
-        public OptionsPanel(Store store, Card card, bool menu, int width)
+        public OptionsPanel(Store store, Card card, bool menu, int width) : this(store, card, menu, width, Settings.Options(card)) { }
+
+        // The rows of another list of options (the picture options' window).
+        public OptionsPanel(Store store, Card card, bool menu, int width, Opt[] list)
         {
             this.store = store; this.card = card;
-            options = Settings.Options(card);
+            options = list;
             BackColor = Theme.Surface;
             Width = width;
             int y = 0, tagWidth = menu ? 96 : 0;
@@ -2026,12 +2093,22 @@ namespace Dilih
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
-            bool dlss = Settings.DlssUsable(store, card);
-            boxes["dlss"].Enabled = dlss;
-            boxes["rr"].Enabled = Settings.RrUsable(store, card);
-            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
-            boxes["framegen"].Enabled = true;
-            boxes["build"].Enabled = Settings.DiagThere();
+            if (boxes.ContainsKey("dlss"))
+            {
+                bool dlss = Settings.DlssUsable(store, card);
+                boxes["dlss"].Enabled = dlss;
+                boxes["rr"].Enabled = Settings.RrUsable(store, card);
+                // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
+                boxes["framegen"].Enabled = true;
+                boxes["build"].Enabled = Settings.DiagThere();
+            }
+            // (The picture options: the shade is the lighting stand-in's, the smoothing native ray tracing's.)
+            if (boxes.ContainsKey("shade"))
+            {
+                string rt = Settings.RayTracing(store, card);
+                boxes["shade"].Enabled = rt == "off";
+                boxes["reflect"].Enabled = rt == "native";
+            }
             filling = false;
         }
 
@@ -2067,10 +2144,44 @@ namespace Dilih
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
+            // DLSS Frame Generation runs only with DLSS on (Settings.Environment_ sets it inside DLSS): choosing it turns DLSS on.
+            if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off") store.Set("dlss", "balanced");
             store.Save();
             Fill();
             ShowHint(o);
             if (Changed != null) Changed(o);
+        }
+    }
+
+    // The picture options, in a window of their own: taste settings past the console's picture, all off until
+    // chosen (Settings.PictureOptions). Each takes effect at the next start of the game.
+    class PictureForm : ScaledForm
+    {
+        public PictureForm(Store store, Card card)
+        {
+            Text = "DILIH";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            const int m = 24, pad = 18, leftW = 500, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 76;
+            Theme.Header(this, m, 20, "Picture", "Past the console's picture, where the PC can afford it. All off until chosen.");
+            Section rows = new Section("Picture options");
+            OptionsPanel panel = new OptionsPanel(store, card, false, leftW - 2 * pad, Settings.PictureOptions());
+            panel.Location = new Point(pad, 38);
+            rows.Controls.Add(panel);
+            rows.SetBounds(m, top, leftW, Math.Max(38 + panel.Height + 18, 300));
+            panel.Help.Place(m + leftW + gap, top, helpW, rows.Height);
+            Label note = Theme.Label("Each takes effect at the next start of the game.", Theme.Small, Theme.Dim);
+            note.Location = new Point(m + 1, rows.Bottom + 24);
+            Button close = Theme.Button("Close", true);
+            close.SetBounds(m + full - 120, rows.Bottom + 14, 120, 36);
+            close.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { rows, panel.Help, note, close });
+            ClientSize = new Size(full + 2 * m, rows.Bottom + 14 + 36 + 18);
+            AcceptButton = close;
+            CancelButton = close;
         }
     }
 
@@ -2545,7 +2656,12 @@ namespace Dilih
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (DILIH_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
+            // The picture options (the window, sharpening, texture filtering and detail, shade, reflections) in a
+            // window of their own: the rows above fill a 1080p screen as they are.
+            Button picture = Theme.Button("Picture options", false);
+            picture.SetBounds(leftW - pad - 132, 5, 132, 28);
+            picture.Click += delegate { using (PictureForm f = new PictureForm(store, card)) f.ShowDialog(this); };
+            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, picture });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
             panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
             // Under the settings: what may hurt with them on this PC (never blocks Play), and RTX Off in one click.
@@ -2614,6 +2730,15 @@ namespace Dilih
             // (#48) RTX On on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
             if (rt && Settings.SmallCard(card))
                 lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: once the card's memory runs out, ray tracing falls to 2-3 fps. RTX Off is the default for cards under 10 GB.", card.Gb));
+            // DLSS Frame Generation chosen: what it needs that this PC or these settings lack.
+            string fg = store.Get("framegen", "0");
+            if (fg == "1" || fg == "3" || fg == "4")
+            {
+                if (Recommended.GpuScheduling() == 0)
+                    lines.Add("Frame Generation needs Windows' hardware-accelerated GPU scheduling, which is off: Settings, System, Display, Graphics, Change default graphics settings, turn it on and restart Windows.");
+                if (store.Get("dlss", "balanced") == "off" || !Settings.DlssUsable(store, card))
+                    lines.Add("Frame Generation needs DLSS on and the Streamline folder set; without them it stays off.");
+            }
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());

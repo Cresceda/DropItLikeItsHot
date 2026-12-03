@@ -211,6 +211,9 @@ pub fn fingerprint() -> String {
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    // (`DILIH_ANISO`, `DILIH_LOD_BIAS`) Pipelines whose static samplers the switches change are
+    // other pipelines to the driver. Nothing is added without them (`crate::texfilter::key`).
+    h.update(&crate::texfilter::key());
     h.finalize().to_hex()[..16].to_owned()
 }
 

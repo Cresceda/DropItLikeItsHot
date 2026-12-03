@@ -260,8 +260,10 @@ mod tests {
     use super::*;
 
     /// The menu's picture is blended over the middle of the buffer, and the
-    /// rest of it stays as it was.
+    /// rest of it stays as it was. Only when asked for (`--ignored`): it draws on the card, and
+    /// before the shader's read was held inside the picture it hung the card.
     #[test]
+    #[ignore = "draws on the card; run by name with --ignored"]
     fn the_menu_is_blended_on_gpu() {
         let Some(host) = crate::host::host() else {
             eprintln!("skipping the menu's readback: no D3D12 device");

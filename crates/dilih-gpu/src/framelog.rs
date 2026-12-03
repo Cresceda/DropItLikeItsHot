@@ -419,7 +419,7 @@ fn page_faults() -> u64 {
 
 /// Hard page faults so far: disk reads to resolve page faults, of the
 /// whole PC (Windows counts no hard faults per process).
-fn hard_faults() -> u64 {
+pub(crate) fn hard_faults() -> u64 {
     use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemPerformanceInformation};
     // SYSTEM_PERFORMANCE_INFORMATION is undocumented: four 8-byte counts,
     // then u32s; PageReadIoCount ("Memory\Page Reads/sec") is the 22nd u32.

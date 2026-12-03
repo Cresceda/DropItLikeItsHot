@@ -94,8 +94,15 @@ pub(crate) mod live {
         }
     }
 
-    /// Takes a `DILIH_SHARPEN` value into use.
-    pub(super) fn set_sharpen(value: &str) {
+    /// Back to the switches' own choice.
+    #[cfg(test)]
+    pub(crate) fn forget_sharpen() {
+        SHARPEN.store(0, Relaxed);
+    }
+
+    /// Takes a `DILIH_SHARPEN` value into use: the one-plane pass
+    /// (`crate::sharpen`) and the two-plane compose (`crate::nis`) both ask.
+    pub(crate) fn set_sharpen(value: &str) {
         let (kind, amount) = match crate::nis::choose(Some(value), None, None) {
             Sharpen::Off => (1, 0.0f32),
             Sharpen::Cas(v) => (2, v),
@@ -159,6 +166,12 @@ fn set_status(text: String) {
     CHANGED.store(true, Relaxed);
 }
 
+/// The `DILIH_SHARPEN` value of a sharpening choice's: the launcher keeps a
+/// CAS strength as a number alone.
+fn sharpen_switch(value: &str) -> String {
+    if value.parse::<f32>().is_ok() { format!("cas:{value}") } else { value.to_owned() }
+}
+
 /// A `DILIH_SHARPEN` value for what three switch values ask.
 fn sharpen_value(sharpen: Option<&str>, strength: Option<&str>, cas: Option<&str>) -> String {
     match crate::nis::choose(sharpen, strength, cas) {
@@ -194,9 +207,15 @@ fn running_value(setting: &model::Setting) -> Option<String> {
         Id::FrameGeneration if on("DILIH_FRAMEGEN") => var("DILIH_FRAMEGEN_FRAMES").filter(|f| f == "3" || f == "4").unwrap_or_else(|| "1".to_owned()),
         Id::FrameGeneration if on("DILIH_FSR_FRAMEGEN") => "fsr".to_owned(),
         Id::FrameGeneration => "0".to_owned(),
+        // (`DILIH_CAS` alone, which the start script always sets, acts on the Series S profile's two planes only.)
         Id::Sharpening => {
-            sharpen_value(var("DILIH_SHARPEN").as_deref(), var("DILIH_SHARPEN_STRENGTH").as_deref(), var("DILIH_CAS").as_deref())
+            let two_planes = crate::console::current() == crate::console::Console::SeriesS;
+            let cas = var("DILIH_CAS").filter(|_| two_planes);
+            sharpen_value(var("DILIH_SHARPEN").as_deref(), var("DILIH_SHARPEN_STRENGTH").as_deref(), cas.as_deref())
         }
+        Id::Aniso => var("DILIH_ANISO").unwrap_or_else(|| "title".to_owned()),
+        Id::LodBias => var("DILIH_LOD_BIAS").unwrap_or_else(|| "0".to_owned()),
+        Id::Window => var("DILIH_DISPLAY").unwrap_or_else(|| "window".to_owned()),
         Id::Overlay => (if on("DILIH_OVERLAY") { "on" } else { "off" }).to_owned(),
         Id::LodScale | Id::LowVram | Id::MotionBlur => match setting.kept {
             Kept::Switch(name) => var(name).unwrap_or_default(),
@@ -205,16 +224,14 @@ fn running_value(setting: &model::Setting) -> Option<String> {
     })
 }
 
-/// The value of `setting` the launcher keeps, if it keeps one.
+/// The value of `setting` the launcher keeps, if it keeps one: a further
+/// switch line for it wins over the launcher's own key, as at the start.
 fn saved_value(setting: &model::Setting, ini: &ini::Ini) -> Option<String> {
-    match (setting.id, setting.kept) {
-        (Id::Sharpening, _) => {
-            let [s, strength, cas] = ["DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_CAS"].map(|n| ini.switch(n));
-            (s.is_some() || strength.is_some() || cas.is_some())
-                .then(|| sharpen_value(s.as_deref(), strength.as_deref(), cas.as_deref()))
+    match setting.kept {
+        Kept::Key(key) => {
+            setting.clears.first().and_then(|name| ini.switch(name)).or_else(|| ini.get(key).map(str::to_owned))
         }
-        (_, Kept::Key(key)) => ini.get(key).map(str::to_owned),
-        (_, Kept::Switch(name)) => ini.switch(name),
+        Kept::Switch(name) => ini.switch(name),
     }
 }
 
@@ -246,7 +263,7 @@ fn apply(changes: &[(usize, usize)]) -> (String, bool) {
         let value = s.choices[choice].value;
         match s.id {
             Id::Overlay => overlay().store(value == "on", Relaxed),
-            Id::Sharpening => live::set_sharpen(value),
+            Id::Sharpening => live::set_sharpen(&sharpen_switch(value)),
             _ => {}
         }
         tracing::info!(setting = s.label, value, when = s.when.tag(), "settings menu: changed");
@@ -281,14 +298,23 @@ fn write(ini: &mut ini::Ini, changes: &[(usize, usize)]) -> bool {
     for &(i, choice) in changes {
         let s = &SETTINGS[i];
         let value = s.choices[choice].value;
+        for other in s.clears {
+            ini.set_switch(other, None);
+        }
         match s.kept {
-            Kept::Key(key) => ini.set(key, value),
-            Kept::Switch(name) => {
-                for older in s.clears {
-                    ini.set_switch(older, None);
-                }
-                ini.set_switch(name, (!value.is_empty()).then_some(value));
+            // The launcher's Sharpening list has CAS strengths only: NIS is a further switch. Off must
+            // also turn off `DILIH_CAS`, which the start script sets for the Series S profile.
+            Kept::Key(key) if s.id == Id::Sharpening && value.starts_with("nis") => {
+                ini.set(key, "off");
+                ini.set_switch("DILIH_SHARPEN", Some(value));
             }
+            Kept::Key(key) => {
+                ini.set(key, value);
+                if s.id == Id::Sharpening && value == "off" {
+                    ini.set_switch("DILIH_CAS", Some("0"));
+                }
+            }
+            Kept::Switch(name) => ini.set_switch(name, (!value.is_empty()).then_some(value)),
         }
     }
     let touched = changes.iter().any(|&(i, _)| matches!(SETTINGS[i].id, Id::Dlss | Id::FrameGeneration));
@@ -452,10 +478,13 @@ mod tests {
 
     #[test]
     fn changes_are_kept_where_the_launcher_reads_them() {
-        let mut ini = ini::Ini::parse("dlss=balanced\nextra=AMBIENT=0.6\\nDILIH_CAS=0.5\\nDILIH_LOW_VRAM=1\nresolution=1440\n");
+        let mut ini = ini::Ini::parse("dlss=balanced\nextra=AMBIENT=0.6\\nDILIH_ANISO=8\\nDILIH_CAS=0.5\\nDILIH_LOW_VRAM=1\nresolution=1440\n");
         let changes = [
             change(Id::RayTracing, "legacy"),
-            change(Id::Sharpening, "nis:0.7"),
+            change(Id::Sharpening, "nis:0.8"),
+            change(Id::Aniso, "16t"),
+            change(Id::LodBias, "-0.5"),
+            change(Id::Window, "borderless"),
             change(Id::Overlay, "on"),
             change(Id::LowVram, ""),
             change(Id::MotionBlur, "0"),
@@ -464,12 +493,23 @@ mod tests {
         assert_eq!(ini.get("raytracing"), Some("legacy"));
         assert_eq!(ini.get("overlay"), Some("on"));
         assert_eq!(ini.get("resolution"), Some("1440"), "the rest stays");
-        assert_eq!(ini.get("extra"), Some("AMBIENT=0.6\nDILIH_SHARPEN=nis:0.7\nDILIH_MOTION_BLUR=0"));
+        assert_eq!(ini.get("extra"), Some("AMBIENT=0.6\nDILIH_SHARPEN=nis:0.8\nDILIH_MOTION_BLUR=0"));
+        assert_eq!(["sharpen", "aniso", "lodbias", "screen"].map(|k| ini.get(k).unwrap()), ["off", "16t", "-0.5", "borderless"]);
         // and are read back as the same choices
         for (i, choice) in changes {
             let s = &SETTINGS[i];
             assert_eq!(saved_value(s, &ini).and_then(|v| choice_of(s, &v)).unwrap_or(0), choice, "{}", s.label);
         }
+    }
+
+    #[test]
+    fn sharpening_is_kept_in_the_launchers_list() {
+        let mut ini = ini::Ini::parse("extra=DILIH_SHARPEN=nis:0.8\n");
+        write(&mut ini, &[change(Id::Sharpening, "0.5")]);
+        assert_eq!((ini.get("sharpen"), ini.get("extra")), (Some("0.5"), Some("")), "no line left to override it");
+        write(&mut ini, &[change(Id::Sharpening, "off")]);
+        assert_eq!((ini.get("sharpen"), ini.get("extra")), (Some("off"), Some("DILIH_CAS=0")));
+        assert_eq!(["off", "0.5", "nis:0.8"].map(sharpen_switch), ["off", "cas:0.5", "nis:0.8"]);
     }
 
     #[test]

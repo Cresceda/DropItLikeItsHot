@@ -905,21 +905,30 @@ fn a_wave_sum_of_doubles_is_the_consoles() {
     let io = io::raise(&p, &native).expect("io::raise");
     let bytes = crate::dxbc::build(&[]);
     let c = super::Container::parse(&bytes).expect("container");
-    let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let shader = super::emit(&c, &native, &p, &st, &io, &res);
-    lower::TEST_HOST_WAVE.set(was);
-    let shader = shader.expect("emit");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
+    // (`DILIH_EXCHANGE_PAIRS`) The sum's two dwords to the other half a round each, and both
+    // in one round: the same sum.
+    for pairs in [false, true] {
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let switch = lower::exchange2::TEST_ON.replace(Some(pairs));
+        lower::exchange2::TEST_ROUNDS.set(0);
+        let shader = super::emit(&c, &native, &p, &st, &io, &res);
+        lower::exchange2::TEST_ON.set(switch);
+        lower::TEST_HOST_WAVE.set(was);
+        let rounds = lower::exchange2::TEST_ROUNDS.get();
+        let shader = shader.expect("emit");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for s0 in [64u32, 40, 33, 1, 0] {
+            let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
+            let want = (s0 * s0.saturating_sub(1) / 2) as f32;
+            assert_eq!(f32::from_bits(got), want, "the lanes below {s0} (pairs {pairs})");
+        }
+        eprintln!("ran on the hardware device: the sums of doubles over the console's 64 lanes");
+        eprintln!("(DILIH_EXCHANGE_PAIRS {pairs}: {rounds} rounds of two values while the forms were tried)");
     }
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    for s0 in [64u32, 40, 33, 1, 0] {
-        let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
-        let want = (s0 * s0.saturating_sub(1) / 2) as f32;
-        assert_eq!(f32::from_bits(got), want, "the lanes below {s0}");
-    }
-    eprintln!("ran on the hardware device: the sums of doubles over the console's 64 lanes");
 }
 
 // ---- the paired form: a host wave of 32 for each console wave, two lanes a thread ----
@@ -1826,4 +1835,59 @@ fn a_tile_whose_corner_thread_returned_still_starts_its_least_and_greatest() {
         }
     }
     eprintln!("ran on the hardware device: the tile's least and greatest for every early return");
+}
+
+/// One console wave of 64 threads: the lanes from s0 on (EXEC narrowed, no branch) read their
+/// first lane's value (`v_readfirstlane_b32`: lane s0's, in whichever half it is) and keep
+/// it; the lanes below keep 0. (`v_mbcnt` makes it a program that crosses the halves.) As two
+/// host waves of 32 the halves tell each other whether they have such a lane and what its
+/// value is: in one round with `DILIH_EXCHANGE_PAIRS` (two group barriers), in two without
+/// (four), and the same dwords either way, the console's. With no lane left (s0 = 64) nothing
+/// is kept.
+#[test]
+fn a_first_lane_read_where_lanes_have_left_sends_both_values_in_one_round() {
+    let mut body = vec![
+        0xD765_0001,
+        0x0001_00C1,            // v_mbcnt_lo_u32_b32 v1, -1, 0
+        vop1(0x01, 5, k(0)),    // v_mov_b32 v5, 0
+        vop2(0x1A, 4, k(3), 0), // v_lshlrev_b32 v4, 3, v0
+        vop2(0x1C, 4, k(5), 4), // v_or_b32 v4, 5, v4
+        vopc(0xC3, 0, 0),       // v_cmp_le_u32 vcc, s0, v0
+        0xBE8C_246A,            // s_and_saveexec_b64 s[12:13], vcc
+        vop1(0x02, 6, v(4)),    // v_readfirstlane_b32 s6, v4
+        vop1(0x01, 5, 6),       // v_mov_b32 v5, s6
+        0xBEFE_040C,            // s_mov_b64 exec, s[12:13]
+    ];
+    body.extend(stores([5, 4, 1, 0]));
+    let native = native(&body);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let form = |pairs: bool| {
+        let was = lower::exchange2::TEST_ON.replace(Some(pairs));
+        lower::exchange2::TEST_ROUNDS.set(0);
+        let shader = lowered(&native, &p, &HashSet::new());
+        lower::exchange2::TEST_ON.set(was);
+        let shader = shader.expect("two host waves that exchange");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        (shader, lower::exchange2::TEST_ROUNDS.get())
+    };
+    let ((apart, none), (together, one)) = (form(false), form(true));
+    assert_eq!((none, one), (0, 1), "rounds that took two values");
+    assert_ne!(apart.dxil, together.dxil, "the switch changes the translation");
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let value = |lane: u32| lane << 3 | 5;
+    for first in [0u32, 5, 31, 32, 40, 63, 64] {
+        let want: Vec<u32> = (0..64u32)
+            .flat_map(|t| [if t >= first { value(first) } else { 0 }, value(t), t.min(32), t])
+            .collect();
+        for (shader, name) in [(&apart, "a round each"), (&together, "one round")] {
+            let Some(got) = run_paired(shader, [first, 0, 0, 0], 256) else {
+                return;
+            };
+            eprintln!("first lane {first}, {name}: run");
+            same_as_console(&got, &want);
+        }
+    }
 }

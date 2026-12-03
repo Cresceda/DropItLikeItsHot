@@ -561,6 +561,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         if let Some(timed) = timed {
             crate::askfit::sample((last - first) as u64, count as u64, timed.elapsed().as_nanos() as u64);
         }
+        // (Plan step 0, `DILIH_REFRESH_ACCOUNT=1`) Per region.
+        crate::regionacct::asked(first * PAGE, (last - first) * PAGE, count);
         #[cfg(feature = "diagnostics")]
         {
             tally(12, count as u64);
@@ -579,6 +581,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        // (Plan step 3, `DILIH_COHERENT_SET`) Written where shader writes were left on the card.
+        crate::coherent::found_written(&pages);
         Some(pages)
     })
 }
@@ -598,11 +602,19 @@ fn ahead_gap() -> usize {
         (kb.clamp(4, 1 << 20) << 10) / PAGE
     })
 }
+/// (`crate::askcut`) The gap, in 64 KiB pages, over which [`ask_ahead`]
+/// joins ranges into one call.
+pub(crate) fn join_gap() -> usize {
+    crate::askfit::gap(ahead_gap())
+}
+
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
 /// (`DILIH_COLD_WW`) Blocks no asking found written for many frames.
 mod cold;
+/// What an asking made clean published under the guards' lock shared (`DILIH_FAST_PUBLISH`).
+mod fast_publish;
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -857,6 +869,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    // (Plan step 1, `DILIH_ASK_CUT`) What the rules answer without the kernel is left out.
+    let cut = crate::askcut::apply(ranges);
+    let ranges = cut.as_deref().unwrap_or(ranges);
     // (Coder W, `DILIH_ASK_ONCE_GUARDS=verify`) A new submission's early blocks.
     if ask_once_guards() != 0 {
         early_reset();
@@ -1154,6 +1169,9 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     if !once() {
         return false;
     }
+    // (Plan step 1, `DILIH_ASK_CUT`) As in `ask_once`.
+    let cut = crate::askcut::apply(ranges);
+    let ranges = cut.as_deref().unwrap_or(ranges);
     let not_held: Option<Vec<(usize, usize)>> = {
         let j = journal();
         j.kept.then(|| {
@@ -1613,6 +1631,35 @@ pub(crate) fn note_known(pages: &[usize]) {
     for &page in pages {
         crate::knownwrites::note(crate::knownwrites::SRC_OUR_COPY, page * PAGE, PAGE);
     }
+}
+
+/// What the write watch says of a page a copy took
+/// (`DILIH_KNOWN_WRITES_WATCH_WINS`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Reported {
+    /// The standing asking holds the page and nothing was found since the take.
+    Clean,
+    /// Noted written since the take.
+    Written,
+    /// No standing asking holds it: nobody asked, so nothing is known.
+    NotAsked,
+}
+
+/// [`Reported`] for each of `pages` (page, the asking it was taken at).
+pub(crate) fn reported(pages: &[(usize, u64)]) -> Vec<Reported> {
+    let j = journal();
+    pages
+        .iter()
+        .map(|&(page, taken)| {
+            if j.written.get(&page).is_some_and(|&w| w > taken) {
+                Reported::Written
+            } else if j.ahead.holds(page, page + 1) {
+                Reported::Clean
+            } else {
+                Reported::NotAsked
+            }
+        })
+        .collect()
 }
 
 /// (coder K) The newest journal note on the 64 KiB pages `[first, last)` (0: none).
@@ -2641,11 +2688,14 @@ pub(crate) fn fault_line(frames: f64) -> String {
         n[LN_WAITS],
         n[LN_WAIT_NS] / 1e6,
         n[LN_RESCUED],
-    )
+    ) + &fast_publish::stale_line().map(|line| format!("; {line}")).unwrap_or_default()
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    if fast_publish::mode() != 0 {
+        return fast_publish::publish_shared(pages);
+    }
     let g = guards();
     for &page in pages {
         // (Not a block being opened loose, nor another view of one: `LOOSE`.)
@@ -2721,6 +2771,8 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // (`DILIH_BAKE_TRACE`) Memory given to the title is there from now on.
+    crate::baketrace::mapped(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     view_forgotten(at, len);
@@ -2887,6 +2939,19 @@ impl Blocks {
 
     fn len(&self) -> usize {
         self.0.count()
+    }
+
+    /// Whether every block of `[first, last)` is there: what
+    /// `range(first..last).count() == last - first` says, a word at a time
+    /// (`DILIH_CLEAN_WORDS=0`: that count, as before). The asking looked so
+    /// at whether its whole range is clean, block by block under the guards'
+    /// lock: 2,800 blocks for the title's 174 MB heap.
+    fn all(&self, first: usize, last: usize) -> bool {
+        if !crate::toggled!("DILIH_CLEAN_WORDS") {
+            return self.range(first..last).count() == last.saturating_sub(first);
+        }
+        // (`Bits::all` is not so of none; the count is.)
+        last <= first || self.0.all(first, last)
     }
 }
 
@@ -3462,7 +3527,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -4799,6 +4864,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    // (`DILIH_STREAM_LINE`) Bytes the title unmapped.
+    crate::streamlog::add(crate::streamlog::S::Unmaps, 1);
+    crate::streamlog::add(crate::streamlog::S::UnmappedBytes, len as u64);
+    // (`DILIH_BAKE_TRACE`) And when, page by page.
+    crate::baketrace::unmapped(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::loadmeter::unmapping(at, len);
@@ -4831,6 +4901,11 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`DILIH_BAKE_TRACE`) Memory the title frees is away from now on (with
+    // no length: the whole allocation).
+    if crate::baketrace::on() {
+        crate::baketrace::unmapped(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
+    }
     crate::shadow::write_combined_freed(at, len);
     // (Coder J, `DILIH_KNOWN_WRITES`) What it showed goes: a mapping change
     // (run-152's seven changed-or-uncompared misses: pages of streaming GPU-view
@@ -5246,6 +5321,20 @@ pub(crate) fn install() {
         crate::copystep::thread_ns(crate::copystep::T_FAULTS, ns);
         // (#86) Always on, for the frame-rate line: the faults taken, not the ones passed on.
         if r == EXCEPTION_CONTINUE_EXECUTION {
+            // (Plan step 0, `DILIH_REFRESH_ACCOUNT=1`) Per region.
+            // (Plan step 3, `DILIH_COHERENT_SET`) A write where shader writes were left on the card.
+            if crate::regionacct::on() || crate::coherent::on() {
+                // SAFETY: the exception being dispatched.
+                let rec = unsafe { &*(*info).ExceptionRecord };
+                if rec.NumberParameters >= 2 {
+                    if crate::regionacct::on() {
+                        crate::regionacct::fault(rec.ExceptionInformation[1]);
+                    }
+                    if rec.ExceptionInformation[0] == 1 {
+                        crate::coherent::fault_written(rec.ExceptionInformation[1]);
+                    }
+                }
+            }
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);
             LOOSE_N[LN_FAULTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7637,5 +7726,35 @@ mod loose_tests {
         });
         assert_eq!(MOST.load(SeqCst), 1);
         assert!(OWNED.load(SeqCst) > 0 && !LOOSE.any(B, B + 1));
+    }
+}
+
+#[cfg(test)]
+mod clean_words_tests {
+    use super::Blocks;
+
+    /// `Blocks::all` says what counting the range's blocks says: full and
+    /// part words, ranges across a piece's end and into pieces never made,
+    /// empty ranges.
+    #[test]
+    fn all_says_what_the_count_says() {
+        let blocks = Box::new(Blocks::new());
+        let piece = 1usize << 16;
+        let base = 5 * piece - 300;
+        blocks.insert_all(base..base + 600);
+        blocks.remove(base + 450);
+        let mut seed = 0x0123_4567_89AB_CDEF_u64;
+        for _ in 0..5000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let first = base - 70 + (seed % 800) as usize;
+            let last = first + (seed >> 32) as usize % 300;
+            let count = blocks.range(first..last).count() == last - first;
+            assert_eq!(blocks.all(first, last), count, "{first}..{last}");
+        }
+        assert!(blocks.all(base + 10, base + 10));
+        assert!(blocks.all(base, base + 450) && !blocks.all(base, base + 451));
+        assert!(!blocks.all(7 * piece, 7 * piece + 1));
     }
 }

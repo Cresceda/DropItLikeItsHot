@@ -16,6 +16,13 @@ use crate::object::{
     guid,
 };
 
+/// (`DILIH_COMMIT_ROOM_MB`, `DILIH_MEMORY_OWNERS`) What the commit guard may ask to be let
+/// go, and figures of the memory-by-owner line.
+#[cfg(windows)]
+mod commit;
+#[cfg(windows)]
+pub(crate) use commit::{idle_copies, placed_overlaps, written_copies};
+
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
     guid(
@@ -1703,6 +1710,14 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether `this` is a texture the title placed in memory and views without
+/// a resource object of its own ([`PLACED_TEXTURES`]): its slots are found by
+/// its address.
+#[cfg(windows)]
+pub(crate) fn placed(this: This) -> bool {
+    !this.is_null() && resource(this).host.placed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the idle sweep's part starts again from the first texture when
@@ -3695,6 +3710,8 @@ impl Drop for HostTexture {
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         crate::pagekinds::copy_gone(self.serial);
+        // (`DILIH_FILLED_LEVELS`) What was noted of its levels goes with it.
+        crate::filled::copy_gone(self.serial);
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
