@@ -170,19 +170,7 @@ impl Lower<'_> {
             }
             Operand::Const(128) => (self.s.m.i32(0), self.s.m.i32(0)),
             Operand::Const(c @ 240..=248) => {
-                const INLINE_F64: [f64; 9] = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    // 1 / (2 pi) as the hardware holds it (the nearest double ends in ...883)
-                    f64::from_bits(0x3FC4_5F30_6DC9_C882),
-                ];
-                let bits = INLINE_F64[(c - 240) as usize].to_bits();
+                let bits = super::wide64::double_bits(c);
                 (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
             }
             // GFX10 places a 32-bit literal in the high 32 bits of a 64-bit float operand.
