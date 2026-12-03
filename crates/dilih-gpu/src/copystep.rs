@@ -174,6 +174,14 @@ pub(crate) fn stamp_count(i: usize, n: u64) {
     STAMPS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// (CPU round 2) Whether the looks of `nothing_new` are timed and counted: only for the line
+/// that tells of them ([`flushed`]), which is written with `DILIH_CLEAN_STAMP` or
+/// `DILIH_REFRESH_ACCOUNT` only. Without them every look of the ~11,000 a frame read the clock
+/// and added to counters all the refreshing threads share, for nothing.
+pub(crate) fn looks_counted() -> bool {
+    clean_stamp() != 0 || account_on()
+}
+
 /// A look of `nothing_new` that began at `at`: whether a stamp said clean, what it found.
 pub(crate) fn stamp_looked(stamped: bool, same: bool, at: std::time::Instant) {
     stamp_count(S_LOOKS, 1);

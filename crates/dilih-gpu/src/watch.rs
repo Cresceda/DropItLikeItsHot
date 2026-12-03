@@ -182,21 +182,35 @@ struct Journal {
 struct Ahead {
     ranges: Vec<(usize, usize)>,
     most: Vec<usize>,
+    /// (`DILIH_CLEAN_SNAP`) The same ranges, for threads that read them without the
+    /// journal's lock ([`aheadsnap`]); `None`: none (or the switch is off).
+    snap: Option<std::sync::Arc<aheadsnap::Sorted>>,
 }
 
+/// (CPU round 2) The page ranges the asking stands for, searched by halving and read
+/// without the journal's lock.
+mod aheadsnap;
+
+/// (`DILIH_ASK_HOLD_RUNS`) A submission's asking holds only the runs it asks about.
+mod holdruns;
+
 fn ahead_search() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DILIH_AHEAD_SEARCH").is_ok_and(|v| v.trim() == "1"))
+    aheadsnap::search()
 }
 
 impl Ahead {
     const fn new() -> Ahead {
-        Ahead { ranges: Vec::new(), most: Vec::new() }
+        Ahead { ranges: Vec::new(), most: Vec::new(), snap: None }
     }
 
-    fn set(&mut self, mut ranges: Vec<(usize, usize)>) {
+    fn set(&mut self, ranges: Vec<(usize, usize)>) {
+        self.set_with(ranges, ahead_search());
+    }
+
+    /// [`Ahead::set`], searched by halving or not.
+    fn set_with(&mut self, mut ranges: Vec<(usize, usize)>, search: bool) {
         self.most.clear();
-        if ahead_search() {
+        if search {
             ranges.sort_unstable();
             let mut most = 0;
             self.most.extend(ranges.iter().map(|r| {
@@ -205,15 +219,21 @@ impl Ahead {
             }));
         }
         self.ranges = ranges;
+        self.snap = ((aheadsnap::on() || cfg!(test)) && !self.ranges.is_empty()).then(|| std::sync::Arc::new(aheadsnap::Sorted::new(self.ranges.clone())));
+        aheadsnap::changed();
     }
 
     fn clear(&mut self) {
         self.ranges.clear();
         self.most.clear();
+        self.snap = None;
+        aheadsnap::changed();
     }
 
     fn take(&mut self) -> Vec<(usize, usize)> {
         self.most.clear();
+        self.snap = None;
+        aheadsnap::changed();
         std::mem::take(&mut self.ranges)
     }
 
@@ -429,11 +449,30 @@ pub(crate) fn blocks_unchanged_since(start: usize, end: usize, n: u64) -> bool {
 /// since are not in the journal yet).
 pub(crate) fn journal_still_clean(start: usize, end: usize, n: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    // (`DILIH_CLEAN_SNAP`) The asking's ranges as this thread last read them, if they
+    // have not changed since: no lock. In the same order as below: the bits and the ranges first,
+    // the blocks' numbers after (a block noted after those were read fails the stamp).
+    if aheadsnap::on() {
+        return journal_still_clean_snap(start, end, n);
+    }
     let known = published(start, end);
     let j = journal();
     let quiet = (known || j.ahead.holds(first, last)) && blocks_unchanged_since(start, end, n);
     drop(j);
     quiet
+}
+
+/// (`DILIH_CLEAN_SNAP`) [`journal_still_clean`] with the asking's ranges as this thread last
+/// read them ([`aheadsnap::holds_now`]).
+fn journal_still_clean_snap(start: usize, end: usize, n: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end)
+        || aheadsnap::holds_now(first, last, || {
+            let j = journal();
+            // (Read under the lock: the number goes with these ranges.)
+            (aheadsnap::GEN.load(std::sync::atomic::Ordering::SeqCst), j.ahead.snap.clone())
+        });
+    known && blocks_unchanged_since(start, end, n)
 }
 
 /// Whether every block of `[start, end)` is known clean by its bits ([`published`]).
@@ -639,7 +678,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if journal().kept {
         return;
     }
-    let _all = Asking::hold_all();
+    // (`DILIH_ASK_HOLD_RUNS=1`) Only the runs asked about are held, not all memory:
+    // the other threads' askings of other memory (the graphics heap mirror's, textures') go on
+    // beside this one, and this one does not wait for theirs to end.
+    let hold_runs = holdruns::on();
+    let _all = (!hold_runs).then(Asking::hold_all);
     // (`DILIH_COLD_WW`) Cold blocks are left out of the askings, and held as
     // asked: the journal answers for them.
     let cold_on = cold::frames() > 0;
@@ -648,18 +691,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     // (`DILIH_ASK_COST=1`: the gap the calls' measured cost gives, once fitted.)
     let gap = crate::askfit::gap(ahead_gap());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + gap
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
+    let groups = holdruns::groups(&pieces, gap, AHEAD_MAX);
+    let _runs = hold_runs.then(|| Asking::hold_many(holdruns::asked_extents(&groups, cold_on)));
+    for (i, k, first, last) in groups {
         if cold_on && k == i + 1 {
             // (`DILIH_COLD_WW`) A piece alone is asked about here: what is
             // left of a range beside its cold blocks is held with them only
@@ -671,7 +705,6 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         } else {
             ask_run(&pieces[i..k], &mut asked, &mut written);
         }
-        i = k;
     }
     if cold_on {
         cold::noted(&asked, &written, cold_frame);
@@ -1200,10 +1233,12 @@ pub(crate) static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std:
 
 fn ask_rest(ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
-    let mut ahead = {
+    let ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
+    // (`DILIH_AHEAD_SEARCH=1`: searched by halving.)
+    let mut ahead = aheadsnap::Held::new(ahead, ahead_search());
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -1217,7 +1252,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !ahead.holds(first, last) {
             match kernel_written(first, last) {
                 Some(pages) => {
                     written.extend(pages);
@@ -1227,6 +1262,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             }
         }
     }
+    let mut ahead = ahead.into_vec();
     // (Coder W) The guards of those, once for the submission (merged), as every refresh's
     // `writes` would ask them: blocks written since their last arming are noted and armed again.
     let mut armed: Vec<usize> = Vec::new();
