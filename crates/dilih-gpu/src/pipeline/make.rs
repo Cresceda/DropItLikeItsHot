@@ -487,26 +487,36 @@ fn variants_on() -> bool {
 #[cold]
 pub(crate) fn for_formats<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     match p.graphics.as_deref() {
-        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound))),
+        Some(g) if variants_on() => ready(variant(p, g, &super::host::formats_for(&p.formats, bound), true)),
         _ => ready(p),
     }
 }
 
 /// The pipeline of `p`'s shaders and its state `g` for the formats `bound`: found in the
-/// chain that starts at `p`, or added to it (logged then, once per pipeline and formats).
-fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) -> &'a Arc<Pending> {
+/// chain that starts at `p`, or added to it. One added for a draw (`drawn`) is logged,
+/// once per pipeline and formats, and listed for the next run's early start
+/// (`library::note_variant`); with `DILIH_PSO_VARIANTS` on (the default) every one
+/// added is written in the pipeline book under its own key, for `dilih warm`.
+fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats, drawn: bool) -> &'a Arc<Pending> {
     let mut at = p;
     for _ in 0..64 {
         let next = at.variant.get_or_init(|| {
-            let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::info!(
-                pipeline = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
-                declared = ?p.formats,
-                bound = ?bound,
-                so_far,
-                "a pipeline is made again for the render target formats bound at its draw (eight render targets, then depth; DILIH_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
-            );
-            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))))
+            if drawn {
+                let so_far = VARIANTS.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::info!(
+                    pipeline = ?p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>(),
+                    declared = ?p.formats,
+                    bound = ?bound,
+                    so_far,
+                    "a pipeline is made again for the render target formats bound at its draw (eight render targets, then depth; DILIH_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
+                );
+                super::library::note_variant(&p.key, bound);
+            }
+            let v = Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))));
+            if super::library::variants_on() {
+                super::known::note(&v.key, &v.shaders, v.graphics.as_deref());
+            }
+            v
         });
         if next.formats == *bound {
             return next;
@@ -561,6 +571,21 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
+    }
+    early_variants(p);
+}
+
+/// At the title's creation of `p`: the variants earlier runs drew it into other formats
+/// with ([`for_formats`]) added to its chain and started, as `p` itself is when an
+/// earlier run drew with it (`DILIH_PSO_VARIANTS=0`: made at their first draw, as before).
+fn early_variants(p: &Arc<Pending>) {
+    let Some(g) = p.graphics.as_deref().filter(|_| variants_on()) else { return };
+    for formats in super::library::variants_of(&p.key) {
+        let v = variant(p, g, &formats, false);
+        if !Arc::ptr_eq(v, p) {
+            super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+            start(v, EARLY);
+        }
     }
 }
 
@@ -1188,6 +1213,35 @@ mod tests {
         // Many threads, much RAM: at most 32.
         assert_eq!(worker_count_for(None, 64, Some(128 * GB)), 32);
         assert_eq!(worker_count_for(Some(12), 8, Some(8 * GB)), 12);
+    }
+
+    /// A variant made for a draw is listed; at the next creation of the same title
+    /// pipeline it is added to the chain and started before any draw.
+    #[test]
+    fn drawn_variants_are_listed_and_started_early_next_time() {
+        let state = || {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 1;
+            g.targets.RTFormats[0] = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+            Some(Box::new(g))
+        };
+        let mut p = Pending::new(Vec::new(), state());
+        p.key = "drawn-variant-test".to_owned();
+        let p = Arc::new(p);
+        let bound: TargetFormats = [10, 0, 0, 0, 0, 0, 0, 0, 0];
+        let drawn = VARIANTS.load(Ordering::Relaxed);
+        let v = variant(&p, p.graphics.as_deref().unwrap(), &bound, true);
+        assert_eq!(v.formats, bound);
+        assert!(VARIANTS.load(Ordering::Relaxed) > drawn);
+        assert!(super::super::library::variants_of(&p.key).contains(&bound));
+        let mut q = Pending::new(Vec::new(), state());
+        q.key = p.key.clone();
+        let q = Arc::new(q);
+        early_variants(&q);
+        let early = q.variant.get().expect("added at the creation");
+        assert_eq!(early.formats, bound);
+        assert_ne!(early.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "started");
+        assert!(q.variant.get().is_some_and(|e| e.variant.get().is_none()), "once per formats");
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
