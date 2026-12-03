@@ -28,7 +28,7 @@
 
 use std::sync::atomic::{
     AtomicPtr, AtomicU64,
-    Ordering::{Acquire, Release},
+    Ordering::{Acquire, Release, SeqCst},
 };
 
 /// Whether the memo is used.
@@ -76,8 +76,9 @@ pub(super) fn count(block: usize) -> u64 {
     if counts.is_null() {
         return u64::MAX;
     }
-    // SAFETY: as in `known`.
-    unsafe { (*counts.add(block)).load(Acquire) }
+    // SAFETY: as in `known`. (`SeqCst`: `super::keepnone` reads it again
+    // after its store of a 1.)
+    unsafe { (*counts.add(block)).load(SeqCst) }
 }
 
 /// `block` was found in no view, asked after its count was `count`.
@@ -99,7 +100,7 @@ pub(super) fn changed(first: usize, last: usize) {
     }
     for block in first..last {
         // SAFETY: as in `known`; the caller cuts the range to the heap.
-        unsafe { (*counts.add(block)).fetch_add(1, Release) };
+        unsafe { (*counts.add(block)).fetch_add(1, SeqCst) };
     }
 }
 
