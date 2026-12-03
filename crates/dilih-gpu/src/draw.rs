@@ -2261,6 +2261,8 @@ impl State {
         let mut keys = Vec::with_capacity(handles.len());
         // The formats of the host views, for the draws' pipelines.
         let mut formats = [0u32; 9];
+        // The title's resources by colour slot (DLSS Ray Reconstruction's G-buffer).
+        let mut slots = [0usize; 8];
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -2293,6 +2295,7 @@ impl State {
             crate::capture::note_target(record.resource);
             if views.len() < 8 {
                 formats[views.len()] = bound_format(texture, record.desc().map(|d| d.Format));
+                slots[views.len()] = record.resource as usize;
             }
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
@@ -2315,6 +2318,7 @@ impl State {
             crate::resource::SHADOW_PATHS[0].fetch_add(1, Ordering::Relaxed);
         }
         self.target_formats = formats;
+        crate::streamline::rr::targets_bound(&formats, &slots);
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *CACHE.get_or_init(|| std::env::var("DILIH_BIND_CACHE").map_or(true, |v| v != "0"))

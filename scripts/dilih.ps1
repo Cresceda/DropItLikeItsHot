@@ -38,6 +38,10 @@ param(
     [switch]$ParkUnmapped,
     # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
     [switch]$NarrowWrites,
+    # NVIDIA DLSS Ray Reconstruction in place of Super Resolution (DILIH_DLSS_RR=1, with DILIH_DLSS=1): only with
+    # -RayTracing or -Dxr, and the Streamline folder (DILIH_STREAMLINE_DIR) holding sl.dlss_d.dll and
+    # nvngx_dlssd.dll. Without any of that the layer says so in its log and DLSS Super Resolution upscales.
+    [switch]$RayReconstruction,
     # (#127) Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each
     # frame: the title's structure builder, the DXR mirror (logs the tier, a ten-second `dxr:` line), and the
     # splice set the launcher's Legacy DXR choice uses. No lighting stand-in. With or without -RayTracing.
@@ -126,6 +130,8 @@ if (-not $PrintEnv) {
 
 # Clear inherited DILIH_* except path overrides (keeps default save & cache)
 $keep = 'DILIH_CONFIG', 'DILIH_GAME_DIR', 'DILIH_CACHE_DIR', 'DILIH_DATA_DIR'
+# (The Streamline folder, for -RayReconstruction, if the caller named one.)
+$streamlineDir = $env:DILIH_STREAMLINE_DIR
 Get-ChildItem Env:DILIH_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $keep } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 
 $gameDir = Split-Path -Parent (Resolve-Path -LiteralPath $Game)
@@ -305,6 +311,14 @@ if ($Dxr) {
     $dxrLog = 'dilih_gpu::dxr=info,dilih_gpu::dxr_build=info,dilih_gpu::pipeline=info,dilih_gpu::host=info'
     $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$dxrLog" } else { $dxrLog }
 }
+if ($RayReconstruction) {
+    if (-not ($rtNative -or $Dxr)) {
+        Write-Host "-RayReconstruction needs -RayTracing or -Dxr: the layer will use DLSS Super Resolution instead." -ForegroundColor Yellow
+    }
+    $set.DILIH_DLSS = '1'
+    $set.DILIH_DLSS_RR = '1'
+    if ($streamlineDir) { $set.DILIH_STREAMLINE_DIR = $streamlineDir }
+}
 if ($DxrReplace) {
     $set.DILIH_DXR_REPLACE = $DxrReplace
 }
@@ -405,7 +419,7 @@ foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
 if (-not $NoPrewarm) {
     # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
     $notOfShaders = 'DILIH_GAME_DIR', 'DILIH_LOG', 'DILIH_FRAME_INTERVAL_MS', 'DILIH_AUTO_A', 'DILIH_DLSS',
-        'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
+        'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
         'DILIH_COMPILE_ADMIT'
