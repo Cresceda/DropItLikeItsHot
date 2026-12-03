@@ -2441,10 +2441,15 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
         );
+        crate::menu::panel::note_framegen(crate::menu::panel::Framegen::fsr(on, off));
     }
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
+    if plan.framegen {
+        // (The stats panel's "shown" frame rate, F3.)
+        crate::menu::panel::note_framegen(crate::menu::panel::Framegen::dlss(on, off, shown));
+    }
     if plan.dlss || forwarded > 0 {
         tracing::info!(
             "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \

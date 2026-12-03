@@ -13,16 +13,21 @@ pub(crate) const OK: u16 = 1 << 5;
 pub(crate) const BACK: u16 = 1 << 6;
 pub(crate) const PREV: u16 = 1 << 7;
 pub(crate) const NEXT: u16 = 1 << 8;
-const ALL: [u16; 9] = [TOGGLE, UP, DOWN, LEFT, RIGHT, OK, BACK, PREV, NEXT];
+/// F3: the stats panel shown or hidden (`super::panel`), menu open or not.
+pub(crate) const PANEL: u16 = 1 << 9;
+const ALL: [u16; 10] = [TOGGLE, UP, DOWN, LEFT, RIGHT, OK, BACK, PREV, NEXT, PANEL];
 /// The presses that repeat while held.
 const REPEATS: u16 = UP | DOWN | LEFT | RIGHT;
 
 /// F1: the keyboard's key for the menu. The title never sees it.
 pub const TOGGLE_KEY: u8 = 0x70;
+/// F3: the stats panel's key. The title never sees it either.
+pub const PANEL_KEY: u8 = 0x72;
 
 /// Keyboard keys (virtual key, press).
-const KEYS: [(u8, u16); 13] = [
+const KEYS: [(u8, u16); 14] = [
     (TOGGLE_KEY, TOGGLE),
+    (PANEL_KEY, PANEL),
     (0x26, UP),
     (0x28, DOWN),
     (0x25, LEFT),
@@ -76,8 +81,8 @@ pub(crate) fn any_held(keys: &[u8], pad: u32) -> bool {
 pub(crate) struct Reader {
     held: u16,
     /// Per press: when it went down, and when it last repeated.
-    down_at: [u64; 9],
-    repeated_at: [u64; 9],
+    down_at: [u64; 10],
+    repeated_at: [u64; 10],
     /// Since when View and Menu are held together, and whether that hold
     /// already toggled.
     combo_since: Option<u64>,
@@ -196,6 +201,7 @@ mod tests {
     #[test]
     fn keyboard_and_pad_name_the_same_presses() {
         assert_eq!(held(&[TOGGLE_KEY, 0x1B, b'Q'], 0), TOGGLE | BACK | PREV);
+        assert_eq!(held(&[PANEL_KEY], 0), PANEL);
         assert_eq!(held(&[], 0x4 | 0x40 | 0x800), OK | UP | NEXT);
         assert_eq!(held(&[b'W', 0x41], 0x1000), 0, "keys the menu does not use");
         assert!(any_held(&[], PAD_VIEW));

@@ -1,13 +1,14 @@
-//! The in-game settings menu (F1, or View and Menu held a second on a pad)
-//! and the frame-rate overlay.
+//! The in-game settings menu (F1, or View and Menu held a second on a pad),
+//! the frame-rate overlay and the stats panel (F3, [`panel`]).
 //!
 //! - Input: the input module's poll thread hands every poll's keys and pad
 //!   buttons to [`input`]; while the menu is open (and after it closed, until
 //!   its keys are let go) the title is given no keys, no pad buttons and a
 //!   still mouse. F1 never reaches the title.
 //! - Drawing: at the end of each present, after the title's frame is in the
-//!   swap chain's buffer, [`present`] blends the menu (and the overlay) over
-//!   it ([`draw`]). With both hidden it costs two atomic loads.
+//!   swap chain's buffer, [`present`] blends the menu (and the overlay and
+//!   the panel) over it ([`draw`]). With all hidden it costs three atomic
+//!   loads.
 //! - Settings: every change applied is written to the launcher's
 //!   `launcher.ini` ([`ini`]), so the launcher and the next start agree.
 //!   Sharpening and the overlay change at once ([`live`]); the others are
@@ -19,6 +20,7 @@ mod font;
 mod ini;
 mod keys;
 mod model;
+pub(crate) mod panel;
 mod tools;
 mod view;
 mod zip;
@@ -31,7 +33,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
-pub use keys::{Still, TOGGLE_KEY};
+pub use keys::{PANEL_KEY, Still, TOGGLE_KEY};
 use model::{Effect, Id, Kept, Menu, SETTINGS, When, choice_of};
 
 use crate::host::Host;
@@ -126,12 +128,24 @@ pub fn input(keys: &[u8], pad: u32) -> bool {
     });
     let now = state.start.elapsed().as_millis() as u64;
     let presses = state.reader.step(keys, pad, now);
+    if presses & keys::PANEL != 0 {
+        let on = !panel::shown().fetch_xor(true, Relaxed);
+        tracing::info!("stats panel {} (F3)", if on { "shown" } else { "hidden" });
+        if let Some(menu) = state.menu.as_mut() {
+            sync_panel(menu);
+        }
+        CHANGED.store(true, Relaxed);
+    }
+    let presses = presses & !keys::PANEL;
     let was_open = state.menu.as_ref().is_some_and(|m| m.open);
     if presses & keys::TOGGLE != 0 || (was_open && presses != 0) {
         let menu = state.menu.get_or_insert_with(first_menu);
         for effect in menu.press(presses) {
             match effect {
-                Effect::Opened => tracing::info!("settings menu opened"),
+                Effect::Opened => {
+                    sync_panel(menu);
+                    tracing::info!("settings menu opened");
+                }
                 Effect::Closed => tracing::info!("settings menu closed"),
                 Effect::Apply(changes) => {
                     let (status, lowered) = apply(&changes);
@@ -150,6 +164,12 @@ pub fn input(keys: &[u8], pad: u32) -> bool {
     let swallow = state.gate.swallow(open, keys::any_held(keys, pad), now);
     HELD_BACK.store(swallow, Relaxed);
     swallow
+}
+
+/// The menu's STATS PANEL line follows the panel's state (F3 changes it
+/// without the menu).
+fn sync_panel(menu: &mut Menu) {
+    menu.set_saved(model::index(Id::Panel), if panel::shown().load(Relaxed) { "1" } else { "" });
 }
 
 /// Whether the title's input is held back now: mouse look lets the cursor
@@ -217,6 +237,7 @@ fn running_value(setting: &model::Setting) -> Option<String> {
         Id::LodBias => var("DILIH_LOD_BIAS").unwrap_or_else(|| "0".to_owned()),
         Id::Window => var("DILIH_DISPLAY").unwrap_or_else(|| "window".to_owned()),
         Id::Overlay => (if on("DILIH_OVERLAY") { "on" } else { "off" }).to_owned(),
+        Id::Panel => (if on("DILIH_PANEL") { "1" } else { "" }).to_owned(),
         Id::LodScale | Id::LowVram | Id::MotionBlur => match setting.kept {
             Kept::Switch(name) => var(name).unwrap_or_default(),
             Kept::Key(_) => return None,
@@ -263,6 +284,7 @@ fn apply(changes: &[(usize, usize)]) -> (String, bool) {
         let value = s.choices[choice].value;
         match s.id {
             Id::Overlay => overlay().store(value == "on", Relaxed),
+            Id::Panel => panel::shown().store(value == "1", Relaxed),
             Id::Sharpening => live::set_sharpen(&sharpen_switch(value)),
             _ => {}
         }
@@ -353,7 +375,7 @@ fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
     let running: Vec<String> = SETTINGS
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.id != Id::Overlay)
+        .filter(|(_, s)| !matches!(s.id, Id::Overlay | Id::Panel))
         .map(|(i, s)| {
             let label = match (s.id, menu.running(i)) {
                 (Id::RayTracing, None) => "RAYCAST (EMULATION)",
@@ -421,21 +443,32 @@ struct Shown {
     painter: draw::Painter,
     frames: Option<Frames>,
     menu_painted: Option<Instant>,
+    /// When the panel was painted, and [`panel::notes`] then.
+    panel_painted: Option<(Instant, u64)>,
 }
 
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
-/// Blends the menu and the overlay, when shown, over `back`, a buffer of
-/// the swap chain of that size and format in the state to be copied into,
-/// at the end of `list`; leaves it in that state.
+/// The panel's picture is painted again at most this often.
+const PANEL_EVERY: Duration = Duration::from_millis(500);
+
+/// Blends the menu, the overlay and the panel, when shown, over `back`, a
+/// buffer of the swap chain of that size and format in the state to be
+/// copied into, at the end of `list`; leaves it in that state.
 pub(crate) fn present(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
     let open = OPEN.load(Relaxed);
     let overlay_on = overlay().load(Relaxed);
-    if !open && !overlay_on {
+    let panel_on = panel::shown().load(Relaxed);
+    if !open && !overlay_on && !panel_on {
         return;
     }
     let mut guard = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = guard.get_or_insert_with(|| Shown { painter: draw::Painter::default(), frames: None, menu_painted: None });
+    let shown = guard.get_or_insert_with(|| Shown {
+        painter: draw::Painter::default(),
+        frames: None,
+        menu_painted: None,
+        panel_painted: None,
+    });
     if overlay_on {
         let frames = shown.frames.get_or_insert_with(Frames::new);
         if let Some(lines) = frames.frame() {
@@ -443,6 +476,17 @@ pub(crate) fn present(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D
         }
     } else {
         shown.frames = None;
+    }
+    if panel_on {
+        let notes = panel::notes();
+        let due = shown.panel_painted.is_none_or(|(at, seen)| at.elapsed() >= PANEL_EVERY && seen != notes);
+        if due {
+            let lines = panel::lines_now(&panel::Machine::now(host));
+            shown.painter.panel(host, &font::paint(&lines, panel::COLUMNS as u32, None));
+            shown.panel_painted = Some((Instant::now(), notes));
+        }
+    } else {
+        shown.panel_painted = None;
     }
     if open {
         // The INFO page's numbers change: painted again every second.
@@ -463,7 +507,7 @@ pub(crate) fn present(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D
     } else {
         shown.menu_painted = None;
     }
-    shown.painter.draw(host, list, back, size, format, open, overlay_on);
+    shown.painter.draw(host, list, back, size, format, draw::Layers { menu: open, overlay: overlay_on, panel: panel_on });
 }
 
 #[cfg(test)]
