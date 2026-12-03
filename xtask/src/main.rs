@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod cpu;
 mod perf;
 mod policy;
 
@@ -46,6 +47,19 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Which functions the CPU time goes to, per thread group: the file of a
+    /// run made with DILIH_CPU_SAMPLE (README "Profiling").
+    /// RUN is that file, or a run as in perf-report.
+    CpuReport {
+        run: String,
+        /// The executable sampled, if it is no longer where it was (its .pdb
+        /// beside it).
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        /// Functions listed per group.
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+    },
     /// Compare two runs: every metric side by side, sorted by the size of the
     /// change, plus the switch and commit differences.
     PerfDiff {
@@ -90,6 +104,7 @@ fn main() -> Result<()> {
             json,
             all,
         } => perf::report(&run, from_secs, perf::Format::pick(md, json), all, &root),
+        Cmd::CpuReport { run, exe, top } => cpu::report(&run, exe.as_deref(), top),
         Cmd::PerfDiff {
             a,
             b,

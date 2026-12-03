@@ -23,7 +23,7 @@
 pub mod csv;
 pub(crate) mod pix;
 pub(crate) mod stages;
-mod threads;
+pub(crate) mod threads;
 #[cfg(feature = "tracy")]
 mod tracy;
 

@@ -1004,6 +1004,7 @@ dependencies = [
  "anyhow",
  "clap",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

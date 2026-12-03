@@ -411,7 +411,7 @@ Launcher defaults (`scripts\dilih.ps1`):
 
 ## Analysing runs
 
-Three `cargo xtask` commands read a harness run folder (`xcl-harness\runs\<YYYYMMDD-HHMMSS-TAG>\`: `stderr.txt`,
+Four `cargo xtask` commands read a harness run folder (`xcl-harness\runs\<YYYYMMDD-HHMMSS-TAG>\`: `stderr.txt`,
 `shots.log`, `meta.json`, `status.json`, `stdout.txt`). A run can be named by its folder or by a piece of its
 name (`AO16`, `RO2-house`): the newest match under `DILIH_RUNS_DIR` (default `%USERPROFILE%\xcl-harness\runs`).
 Nothing here runs the game.
@@ -420,6 +420,7 @@ Nothing here runs the game.
 cargo xtask perf-report AO16 [--from-secs 120] [--md|--json] [--all]
 cargo xtask perf-diff RO2-house AO16 [--from-secs 120] [--md|--json] [--all] [--repo <path>]
 cargo xtask perf-trend '*AO1*' '*RO*' [--json]
+cargo xtask cpu-report AO16 [--exe <dilih.exe>] [--top 25]
 ```
 
 - `perf-report`: medians, p10 and p90 over the warm part (from `--from-secs`, 120 s by default, measured from
@@ -440,6 +441,8 @@ cargo xtask perf-trend '*AO1*' '*RO*' [--json]
 - `perf-trend`: one line per run (time, tag, commit, fps, CPU preparing, GPU busy) for a quick history; a run
   that ended before its warm part is marked SHORT RUN (its numbers are the loading screens'). Globs match the
   last path component; a bare `'*AO1*'` looks in the runs folder. Quote globs in shells that expand them.
+- `cpu-report`: which functions the CPU time went to, per thread group. It needs a run made with
+  `DILIH_CPU_SAMPLE` (see "CPU sampling" under Profiling).
 
 Fields are found by shape, not by a fixed list: each periodic log line is cut at `; , ( ) : |` and each number
 is named by its piece with that number as `_` (`copies _ ms # MB`; a bare `_ MB` gets the piece before it), so
@@ -448,7 +451,7 @@ falls back to its second half (the report says so).
 
 ## Profiling
 
-Three tools for finding where a frame's time goes. None of them changes the picture.
+Four tools for finding where a frame's time goes. None of them changes the picture.
 
 **Tracy** (CPU zones, frame marks, plots, GPU zones). Build with the feature, then start the game as usual:
 
@@ -514,6 +517,41 @@ $env:DILIH_FRAME_CSV = "C:\temp\frames.csv"
 Next to it, `<path>.threads.csv` has every thread's processor time once a second (`t_s,thread_id,name,group,cpu_ms`).
 Open both in a spreadsheet, or with pandas: `pd.read_csv("frames.csv")`. Cost: off, a span is one flag read.
 On, a span reads the clock twice, and each present reads some 60 counters and hands one row to the writing thread.
+
+**CPU sampling** (`DILIH_CPU_SAMPLE=<times a second>`, any build, off by default, no administrator rights): which
+functions the CPU time of every thread goes to, over one window of a run. For one run:
+
+| Switch | Meaning |
+|---|---|
+| `DILIH_CPU_SAMPLE=250` | Looks a second, 10 to 2000. |
+| `DILIH_CPU_SAMPLE_FROM=120` | Seconds after the process started when the window begins (120 if unset). |
+| `DILIH_CPU_SAMPLE_SECONDS=60` | Length of the window (60 if unset). |
+| `DILIH_CPU_SAMPLE_OUT=<file>` | Where the file goes (see below if unset). |
+
+With the harness: `--env DILIH_CPU_SAMPLE=250`. In the launcher: `CPU_SAMPLE=250` under Further switches.
+(`scripts\dilih.ps1` clears `DILIH_*` variables set before it.) Let the run last at least 10 s past the window's end,
+as the file is written only then. Then:
+
+```
+cargo xtask cpu-report <run folder, piece of its name, or the file>
+```
+
+- The file is `cpu-sample.txt` in the run's folder when the harness started the game. Otherwise it is
+  `cpu-sample\cpu-sample-<unix time>.txt` in the data folder (`DILIH_DATA_DIR`, else `%LOCALAPPDATA%\dilih\data`).
+  `DILIH_CPU_SAMPLE_OUT=<file>` sets another place. The log (level `warn`) says where it went and has a short summary: ms a frame
+  by thread group and by module.
+- The report gives, per thread group, ms a frame in our code, in what our code called (Windows, D3D12, the driver),
+  in the title's code and in what that called. Below that it lists our functions by their own time, with what is
+  inlined in them and who called them, and our functions by the time spent outside `dilih.exe` in their calls.
+- Functions are named from the `dilih.pdb` beside the `dilih.exe` that was sampled. The report checks that it is the
+  same build. Build again and the names are gone, so make the report before the next build or keep a copy of the
+  two files and pass `--exe`.
+- The title is one block: none of its addresses is recorded and none of its code is read.
+- Only threads that are running at the moment of a look count, so waits cost nothing in the numbers. Each thread is
+  stopped for some tens of microseconds per sample: compare frame rates of other runs, not of this one. Cost and
+  accuracy in the game are not measured yet.
+- It does not start together with `DILIH_RIP_SAMPLE`, `DILIH_PROFILE`, `DILIH_STACKS` or `DILIH_TIMELINE`. Why
+  stopping threads cannot hang the game is written at the top of `crates/dilih-gpu/src/cpusample.rs`.
 
 ## Known limits
 
