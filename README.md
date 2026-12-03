@@ -545,7 +545,7 @@ cargo xtask cpu-report <run folder, piece of its name, or the file>
   inlined in them and who called them, and our functions by the time spent outside `dilih.exe` in their calls.
 - Functions are named from the `dilih.pdb` beside the `dilih.exe` that was sampled. The report checks that it is the
   same build. Build again and the names are gone, so make the report before the next build or keep a copy of the
-  two files and pass `--exe`.
+  two files and pass `--exe`. Functions with identical code may be one to the linker and show under one name.
 - The title is one block: none of its addresses is recorded and none of its code is read.
 - Only threads that are running at the moment of a look count, so waits cost nothing in the numbers. Each thread is
   stopped for some tens of microseconds per sample: compare frame rates of other runs, not of this one. Cost and

@@ -403,8 +403,9 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
             for (f, e) in entries(&g.called).into_iter().take(top) {
                 let _ = writeln!(
                     o,
-                    "{} {f}\n          in: {}",
+                    "{} {}\n          in: {}",
                     ms(e.ms),
+                    cut(f),
                     parts(&e.parts, e.ms, 5)
                 );
             }
@@ -545,6 +546,18 @@ mod tests {
         assert!(parse("dilih-cpu-sample 2\n").is_err());
         assert!(parse("dilih-cpu-sample 1\ns 0 x 0 0 - t\n").is_err());
         assert!(parse("dilih-cpu-sample 1\nlater 1 2 3\n").is_ok());
+    }
+
+    #[test]
+    fn closures_of_ours_are_ours_and_long_names_are_cut() {
+        assert!(library("alloc::vec::Vec<u8>::push"));
+        assert!(library("memcpy"));
+        assert!(!library("dilih_gpu::list::decode"));
+        assert!(!library(
+            "core::ops::function::FnOnce::call_once<dilih_gpu::x::closure_env$0>"
+        ));
+        assert_eq!(cut("short"), "short");
+        assert_eq!(cut(&"x".repeat(300)).len(), 163);
     }
 
     #[test]
