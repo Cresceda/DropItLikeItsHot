@@ -15,6 +15,9 @@ Build and start
 
 -Package on the build script makes target\dilih-windows-x64 (and a .zip) with the launcher,
 dilih.exe, scripts\dilih.ps1, this file and the licence.
+scripts\package-testers.ps1 makes a tester package (target\testers\DILIH-testers-<branch>-<commit>.zip):
+the same plus README.md, CREDITS.md, TESTERS.md, BUILD.txt and a package.ini, which the launcher applies
+once per package at its start (RTX On, Log full, no DILIH_LOW_VRAM left in Further switches).
 
 What it does
 ------------

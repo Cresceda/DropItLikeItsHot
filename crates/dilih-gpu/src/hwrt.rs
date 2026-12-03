@@ -2116,6 +2116,21 @@ pub(crate) fn note_dispatch(q: &dilih_shader::emit::RayQueries) {
     }
 }
 
+/// For the VRAM census (`crate::lowvram::census`), in bytes: every
+/// structure alive (BLAS and TLAS), the BLASes alive (with those still
+/// pinned), the BLAS budget; then the BLASes evicted since the start.
+/// `None` without native ray tracing.
+pub(crate) fn memory_figures() -> Option<[u64; 4]> {
+    requested().then(|| {
+        [
+            STATS[14].load(Ordering::Relaxed),
+            LEDGER.alive.load(Ordering::Relaxed),
+            LRU[4].load(Ordering::Relaxed),
+            LRU[0].load(Ordering::Relaxed),
+        ]
+    })
+}
+
 /// The lines of the log every five seconds, over `frames` frames.
 pub(crate) fn report_line(frames: f64) {
     if !requested() {

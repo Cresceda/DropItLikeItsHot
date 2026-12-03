@@ -101,6 +101,19 @@ choices (resolution and console profile, DLSS, frame generation, texture detail,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
 in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`.
 
+A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package-testers.ps1   # -> target\testers\DILIH-testers-<branch>-<commit>.zip
+```
+
+It builds `dilih.exe` (release, `--locked`, without this PC's paths) and the launcher, and zips them with
+`scripts\dilih.ps1`, `README.txt`, `README.md`, `CREDITS.md`, `LICENSE`, `TESTERS.md`, a `BUILD.txt` (branch,
+commit) and a `package.ini` the launcher applies once (Ray tracing RTX On = native ray tracing, Log full, no
+`DILIH_LOW_VRAM` left in Further switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
+DLLs: it refuses to zip anything else. `-Exe <path>` packages an already built `dilih.exe`; `-RayTracing
+legacy|off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
+
 ## DLSS and frame generation (off by default)
 
 Nothing changes unless one of these is set:
@@ -150,6 +163,13 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   only two empty blocks, the BLAS budget is cut to four fifths of what is alive (least recently named go),
   again every 5 s still over (three steps at most), until the use is under 95 % of the budget; each change is
   logged once (`dilih_gpu::lowvram::evict`).
+- The VRAM census (#70, `dilih_gpu::lowvram::census`, info; the launcher's "Full" log has it): every 10 s
+  both memory groups (the card's own: budget, in use, percent; the PC's shared with the card: budget, in use),
+  the low-VRAM tier and `DILIH_LOW_VRAM`, native-RT structures (all, BLASes alive, BLAS budget, evicted),
+  texture card blocks, page heaps, parked and staging blocks, card copies of title buffers, the rest, and
+  whether the card is past its budget; the first line names the card and driver. While the card is past
+  its budget a warning at once and every 60 s: by how much, how much the driver pages to the PC's memory,
+  the biggest holder and what to try (`DILIH_LOW_VRAM=tight`, RTX Off, texture loading, frame generation).
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

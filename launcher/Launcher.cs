@@ -835,7 +835,7 @@ namespace Dilih
         // Ray reconstruction applies: DLSS usable and on, ray tracing on (native or legacy DXR), its files there.
         public static bool RrUsable(Store s, Card card)
         {
-            string rt = RayTracing(s);
+            string rt = RayTracing(s, card);
             return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && (rt == "native" || rt == "legacy") && RrFiles(s);
         }
 
@@ -970,6 +970,12 @@ namespace Dilih
                 if (!env.TryGetValue("DILIH_LOG", out level)) level = "";
                 if (level.IndexOf("dilih_gpu::host", StringComparison.Ordinal) < 0)
                     level = (level.Length > 0 ? level + "," : "") + "dilih_gpu::host=info";
+                // (#70) The card's memory: the low-VRAM profile's line, the VRAM census every 10 s (both memory groups,
+                // ray-tracing structures, texture pools; past the budget a warning with the likely cause), what the
+                // layer did past the budget, and the card-memory governor's line. Testers' logs had none of it when
+                // ray tracing fell to 2-3 fps.
+                if (level.IndexOf("dilih_gpu::lowvram", StringComparison.Ordinal) < 0) level += ",dilih_gpu::lowvram=info";
+                if (level.IndexOf("dilih_gpu::governor", StringComparison.Ordinal) < 0) level += ",dilih_gpu::governor=info";
                 // DLSS / frame generation write their per-second line (evaluations, sizes, what failed) from
                 // dilih_gpu::streamline: without it a report cannot say whether DLSS ran.
                 if (env.ContainsKey("DILIH_DLSS") || env.ContainsKey("DILIH_FRAMEGEN") || env.ContainsKey("DILIH_FSR_FRAMEGEN"))
@@ -2028,7 +2034,7 @@ namespace Dilih
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             if (o.Key == "rr" && !Settings.RrUsable(store, card))
                 more = !Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off" ? " (Needs DLSS on.)"
-                    : Settings.RayTracing(store) != "native" && Settings.RayTracing(store) != "legacy" ? " (Needs Ray tracing on: RTX On or Legacy DXR, on a card with DirectX Raytracing 1.1.)"
+                    : Settings.RayTracing(store, card) != "native" && Settings.RayTracing(store, card) != "legacy" ? " (Needs Ray tracing on: RTX On or Legacy DXR, on a card with DirectX Raytracing 1.1.)"
                     : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the Streamline folder.)";
             Help.Set(o.Label, o.Hint + more);
         }
@@ -2499,6 +2505,8 @@ namespace Dilih
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 68, w, PickCache);
             saveBox = PathRow(folders, "Game save folder", pad, 38 + 102, w, PickSave);
             folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
+            // (A tester package's package.ini beside the launcher: its settings, once per package.)
+            PackageDefaults.Apply(store, here);
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);
@@ -3007,7 +3015,7 @@ namespace Dilih
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "DILIH_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                log.WriteLine("# launcher " + Application.ProductVersion + PackageDefaults.LogText(here) + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
                 p2.StartInfo = Info(DILIH, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
@@ -3177,6 +3185,69 @@ namespace Dilih
             EndGame();
             BackToLauncher("");
             Play();
+        }
+    }
+
+    // A tester package (scripts\package-testers.ps1) puts package.ini beside the launcher: key=value lines of
+    // launcher.ini settings (raytracing=on, log=full, ...), its package_id, and extra_drop, switch names taken out
+    // of "Further switches" (a DILIH_LOW_VRAM=0 left there would turn the low-VRAM profile off). Applied once per
+    // package_id, at the start, as the player's own choices (auto-apply does not change them; the lists do).
+    static class PackageDefaults
+    {
+        static Dictionary<string, string> Read(string here)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                string file = Path.Combine(here, "package.ini");
+                if (!File.Exists(file)) return d;
+                foreach (string raw in File.ReadAllLines(file, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    int eq = line.IndexOf('=');
+                    if (eq > 0 && !line.StartsWith("#")) d[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return d;
+        }
+
+        // "; package <id>" for the log's first line ("" without a package.ini).
+        public static string LogText(string here)
+        {
+            string id;
+            return Read(here).TryGetValue("package_id", out id) && id.Length > 0 ? "; package " + id : "";
+        }
+
+        public static void Apply(Store store, string here)
+        {
+            Dictionary<string, string> d = Read(here);
+            string id;
+            if (!d.TryGetValue("package_id", out id) || id.Length == 0 || store.Get("package_applied", "") == id) return;
+            foreach (KeyValuePair<string, string> p in d)
+            {
+                if (p.Key == "package_id" || p.Key == "extra_drop") continue;
+                store.Set(p.Key, p.Value);
+            }
+            string drop;
+            if (d.TryGetValue("extra_drop", out drop) && drop.Length > 0)
+            {
+                List<string> names = new List<string>();
+                foreach (string n in drop.Split(',')) if (n.Trim().Length > 0) names.Add(n.Trim().ToUpperInvariant());
+                List<string> kept = new List<string>();
+                foreach (string raw in store.Get("extra", "").Split('\n'))
+                {
+                    string line = raw.Trim();
+                    int eq = line.IndexOf('=');
+                    string name = eq > 0 ? line.Substring(0, eq).Trim().ToUpperInvariant() : "";
+                    if (name.Length > 0 && !name.StartsWith("DILIH_")) name = "DILIH_" + name;
+                    if (line.Length > 0 && !names.Contains(name)) kept.Add(raw);
+                }
+                store.Set("extra", string.Join("\n", kept.ToArray()));
+            }
+            store.Set("package_applied", id);
+            store.Save();
         }
     }
 

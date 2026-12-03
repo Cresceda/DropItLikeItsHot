@@ -374,6 +374,14 @@ pub(crate) fn room() -> u64 {
     (heaps * HEAP_BYTES).saturating_sub(MADE[M_ALIVE_PAGES].load(Ordering::Relaxed) * PAGE)
 }
 
+/// Bytes of the page heaps alive, held or not (the VRAM census).
+pub(super) fn heap_bytes() -> u64 {
+    if mode() != Mode::On {
+        return 0;
+    }
+    lock().count() as u64 * HEAP_BYTES
+}
+
 /// Makes `queue` wait (on the card) for every mapping asked for so far, if
 /// one is not done yet. For the copy queue of uploads made ahead.
 pub(crate) fn ready_on(queue: &ID3D12CommandQueue) {
