@@ -41,6 +41,15 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! With native ray tracing the title's rays find something and its traced
+//! diffuse light is its own; but where the structures its rays walk are
+//! partly wrong, that light flickers, and rooms go black under lit lamps.
+//! `DILIH_AMBIENT_RT=<least>,<most>` (off when unset, [`rt_band`]) keeps the
+//! estimate running with native ray tracing too, and holds the traced light
+//! the resolve left between `least` and `most` times it: its detail inside
+//! the band, its swings and black rooms not. Reflections and the air stay
+//! the title's.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -150,9 +159,10 @@ fn set() -> Set {
 }
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
-/// set, and the title's rays find nothing.
+/// set, and the title's rays find nothing; or, with native RT, the dark lift
+/// or the band.
 pub(crate) fn on() -> bool {
-    ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()) || lifting()
+    ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()) || lifting() || banding().is_some()
 }
 
 /// `DILIH_RT_DARK_LIFT=<share>` (with native RT; off when unset or `0`): the title's traced
@@ -167,9 +177,79 @@ fn lift() -> f32 {
     })
 }
 
-/// Whether the dark lift runs: native RT on and `DILIH_RT_DARK_LIFT` set above 0.
+/// Whether the dark lift runs: native RT on and `DILIH_RT_DARK_LIFT` set above 0, and no
+/// `DILIH_AMBIENT_RT` band (the band wins).
 fn lifting() -> bool {
-    lift() > 0.0 && crate::hwrt::active()
+    lift() > 0.0 && crate::hwrt::active() && rt_band().is_none()
+}
+
+/// `DILIH_AMBIENT_RT=<least>,<most>`: with native RT, the title's traced diffuse light is held
+/// between `least` and `most` times the estimate.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Band {
+    least: f32,
+    most: f32,
+}
+
+/// The band as written. Both are multiples of the estimate, 0 or more; the top is never under the
+/// floor (and at least 0.001), and four times the estimate when left out, as without rays.
+fn parse_band(text: &str) -> Option<Band> {
+    let mut parts = text.split(',').map(|p| p.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0));
+    let least = parts.next().flatten()?;
+    let most = parts.next().flatten().unwrap_or(4.0).max(least).max(1e-3);
+    Some(Band { least, most })
+}
+
+/// The estimate's share the band is a multiple of, from `DILIH_AMBIENT` as written: its share;
+/// 0.8 when it is unset or empty; none when it is turned off or a constant.
+const BAND_SHARE: f32 = 0.8;
+
+fn band_share(ambient: Option<&str>) -> Option<f32> {
+    match ambient.map(str::trim).filter(|t| !t.is_empty()) {
+        None => Some(BAND_SHARE),
+        Some(text) => match parse(text) {
+            Set::Estimate(share) => Some(share),
+            Set::Off | Set::Constant(_) => None,
+        },
+    }
+}
+
+/// The band and the estimate's share it holds the light by, once read (logged once).
+fn rt_band() -> Option<(Band, f32)> {
+    static SET: OnceLock<Option<(Band, f32)>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let text = std::env::var("DILIH_AMBIENT_RT").ok()?;
+        let Some(band) = parse_band(&text) else {
+            tracing::warn!(set = %text, "DILIH_AMBIENT_RT is not <least>,<most>: no band");
+            return None;
+        };
+        let ambient = std::env::var("DILIH_AMBIENT").ok();
+        let Some(share) = band_share(ambient.as_deref()) else {
+            tracing::warn!("DILIH_AMBIENT_RT needs DILIH_AMBIENT=<share> (the estimate), not off or a constant: no band");
+            return None;
+        };
+        if ambient.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            tracing::info!(share, "DILIH_AMBIENT_RT without DILIH_AMBIENT: the estimate's share is {BAND_SHARE}");
+        }
+        if text.split(',').count() > 2 {
+            tracing::warn!(set = %text, "DILIH_AMBIENT_RT: only <least>,<most> are taken");
+        }
+        if lift() > 0.0 {
+            tracing::info!("DILIH_AMBIENT_RT and DILIH_RT_DARK_LIFT both set: the band wins, the dark lift is left out");
+        }
+        tracing::info!(
+            least = band.least,
+            most = band.most,
+            share,
+            "ambient stand-in: with native RT the traced diffuse light is held in a band of the estimate (DILIH_AMBIENT_RT)"
+        );
+        Some((band, share))
+    })
+}
+
+/// The band, when it runs: native RT on and `DILIH_AMBIENT_RT` taken.
+fn banding() -> Option<(Band, f32)> {
+    if crate::hwrt::active() { rt_band() } else { None }
 }
 
 /// `DILIH_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found
@@ -258,8 +338,12 @@ fn shade() -> [f32; 2] {
 ///   be the light's here. Memory the program never wrote is of other hues: magenta and violet patches (what
 /// - `0`: not kept, only the estimate (the 3070 fork's line).
 /// - `1`: kept by its brightness alone.
+const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);\n";
+
 fn source() -> String {
-    const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);\n";
+    if let Some((band, _)) = banding() {
+        return band_source(band);
+    }
     if lifting() {
         // The dark lift: the title's light kept whole (no bound by the estimate, no hue test), raised
         // to the estimate's share where darker.
@@ -272,6 +356,12 @@ fn source() -> String {
         _ => SOURCE.to_owned(),
     };
     format!("#define FLOOR {:?}\n#define HOLD {:?}\n{text}", floor(), hold())
+}
+
+/// The band's text: the traced light is real light, so no hue test; above, it is bounded by `most`
+/// times the estimate (the cbuffer's `most`, brightness only), below raised to `LEAST` times it.
+fn band_source(band: Band) -> String {
+    format!("#define FLOOR {:?}\n#define HOLD {:?}\n#define LEAST {:?}\n{}", floor(), hold(), band.least, SOURCE.replace(HUE, ""))
 }
 
 /// `DILIH_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off): the share of a
@@ -331,6 +421,10 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define HOLD 0.0
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
+// DILIH_AMBIENT_RT: the least the light is, as a multiple of the estimate.
+#ifndef LEAST
+#define LEAST 1.0
+#endif
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -575,7 +669,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 hue_was = was / max(dot(was, LUMA), 1e-6);
     float3 hue_now = found / max(dot(found, LUMA), 1e-6);
     was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);
-    float3 now = max(was, found);
+    // Never under `LEAST` times the estimate (1 but for the band's floor).
+    float3 now = max(was, found * LEAST);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -789,7 +884,15 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     // The share of the estimate, and the constant (for reflections: the
     // share of the title's sky kept); the keep runs for either stand-in.
-    let (level, constant) = if lifting() {
+    let band = banding();
+    let (level, constant) = if let Some((_, share)) = band {
+        // The band: the keep and the resolve's raise only; reflections and the air stay the title's.
+        match role {
+            Role::Radiance => (0.0, 0.0),
+            Role::Resolve => (share, 0.0f32),
+            _ => return false,
+        }
+    } else if lifting() {
         match role {
             Role::Radiance => (0.0, 0.0),
             Role::Resolve => (lift(), 0.0f32),
@@ -837,7 +940,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[9] = band.map_or(4.0f32, |(b, _)| b.most).to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
@@ -972,6 +1075,48 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    #[test]
+    fn band_settings() {
+        assert_eq!(parse_band("0.7,1.5"), Some(Band { least: 0.7, most: 1.5 }));
+        assert_eq!(parse_band(" 1 , 1 "), Some(Band { least: 1.0, most: 1.0 }));
+        // The top is never under the floor; left out, four times.
+        assert_eq!(parse_band("2,1"), Some(Band { least: 2.0, most: 2.0 }));
+        assert_eq!(parse_band("0.7"), Some(Band { least: 0.7, most: 4.0 }));
+        assert_eq!(parse_band("0.7,x"), Some(Band { least: 0.7, most: 4.0 }));
+        assert_eq!(parse_band("0,0"), Some(Band { least: 0.0, most: 1e-3 }));
+        assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("x,1"), None);
+        assert_eq!(parse_band("-1,1"), None);
+        assert_eq!(parse_band("nan,1"), None);
+    }
+
+    #[test]
+    fn band_share_follows_ambient() {
+        assert_eq!(band_share(None), Some(0.8));
+        assert_eq!(band_share(Some("  ")), Some(0.8));
+        assert_eq!(band_share(Some("0.6")), Some(0.6));
+        assert_eq!(band_share(Some("0")), None);
+        assert_eq!(band_share(Some("off")), None);
+        assert_eq!(band_share(Some("constant:0.3")), None);
+    }
+
+    /// The band's text: no hue test, the bound by `most` kept, the floor at `LEAST`; and it
+    /// compiles.
+    #[test]
+    fn the_band_text() {
+        let text = band_source(Band { least: 0.7, most: 1.5 });
+        assert!(text.starts_with("#define FLOOR"));
+        assert!(text.contains("#define LEAST 0.7\n"));
+        assert!(!text.contains("hue_was"));
+        assert!(text.contains("was *= min(1.0, top / max(has, 1e-6));"));
+        assert!(text.contains("float3 now = max(was, found * LEAST);"));
+        // Without the band the floor is the estimate itself.
+        assert!(SOURCE.contains("#define LEAST 1.0"));
+        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("RAISE", s!("raise"))] {
+            crate::host::compile(&format!("#define {part}\n{text}"), entry, s!("cs_5_1")).expect(part);
+        }
     }
 
     /// With `DILIH_AMBIENT_HOLD` set, the passes that read the slow mean

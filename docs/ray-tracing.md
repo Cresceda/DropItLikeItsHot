@@ -168,8 +168,9 @@ fork's constant.
 | `DILIH_AMBIENT=constant:<level>` | the same light everywhere |
 | `DILIH_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `DILIH_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
+| `DILIH_AMBIENT_RT=<least>,<most>` | with native RT: the traced diffuse light held between `least` and `most` times the estimate (`DILIH_AMBIENT`'s share, 0.8 when unset); reflections and the air stay the title's |
 
-It is off while the builder runs.
+It is off while the builder runs, but for `DILIH_AMBIENT_RT` (and `DILIH_RT_DARK_LIFT`) with native RT.
 
 ## Where to look
 
