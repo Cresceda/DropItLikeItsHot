@@ -2984,6 +2984,11 @@ struct Deferred {
     /// (`crate::thinorder`): the next such claim into this list replaces
     /// them, so a list submitted again and again does not gather them.
     claimed_front: usize,
+    /// (`crate::thinframes`) Frames of the heap buffer passes the list ran
+    /// and left out (0: none); submitted since it was recorded.
+    heap_ran: u64,
+    heap_left: u64,
+    heap_seen: bool,
 }
 
 impl Deferred {
@@ -6810,7 +6815,7 @@ impl Host {
         if let Some(first) = runs.first()
             && crate::thinorder::heap_on()
         {
-            let found = crate::thinorder::drain_refreshes();
+            let found = crate::thinorder::drain_refreshes(runs);
             if !found.is_empty() {
                 let mut deferred = first.deferred();
                 let before = std::mem::replace(&mut deferred.claimed_front, found.len()).min(deferred.copies.len());
@@ -9009,6 +9014,20 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// The heap buffer pass of `frame`: run in this list, or left out (`crate::thinframes`).
+    pub(crate) fn note_heap_pass(&self, ran: bool, frame: u64) {
+        let mut d = self.deferred();
+        let at = if ran { &mut d.heap_ran } else { &mut d.heap_left };
+        *at = (*at).max(frame);
+    }
+
+    /// For a submission (`crate::thinframes`): what the list says of the heap buffer passes; noted as submitted.
+    pub(crate) fn heap_marks(&self) -> crate::thinframes::Marks {
+        let mut d = self.deferred();
+        let again = std::mem::replace(&mut d.heap_seen, true);
+        crate::thinframes::Marks { list: std::ptr::from_ref(self) as usize, ran: d.heap_ran, left: d.heap_left, again }
     }
 
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -11616,6 +11635,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         crate::ripsample::note_presenting_thread();
+        crate::threadcpu::note_presenting_thread();
         let [present_cpu, in_present, in_submit, paced, pipeline_wait, fence_ms, fence_n, faults_n, faults_ms] =
             outside_per_frame(&mut self.outside, outside_now(), frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;

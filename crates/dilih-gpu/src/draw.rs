@@ -3803,10 +3803,13 @@ impl State {
         // (`DILIH_THIN_HEAP_ORDER`) In the gate from before the frame's pass
         // is marked done until what it finds is handed over for the next
         // submission, on whichever thread does the pass (`crate::thinorder`).
-        let ordered = crate::thinorder::heap_entry();
-        if host.buffer_frame.swap(frame, Ordering::Relaxed) == frame {
+        let ordered = crate::thinorder::heap_entry(frame, std::ptr::from_ref(list) as usize);
+        // (AcqRel: a list that finds the pass done finds its entry too, `crate::thinframes`.)
+        if host.buffer_frame.swap(frame, Ordering::AcqRel) == frame {
+            list.note_heap_pass(false, frame);
             return Some(gpu);
         }
+        list.note_heap_pass(true, frame);
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
         if crate::host::aside::on() {
