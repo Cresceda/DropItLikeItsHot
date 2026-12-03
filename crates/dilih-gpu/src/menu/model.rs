@@ -68,6 +68,7 @@ pub(crate) enum Id {
     Window,
     LodScale,
     Overlay,
+    Panel,
     LowVram,
     MotionBlur,
 }
@@ -223,6 +224,16 @@ pub(crate) const SETTINGS: &[Setting] = &[
         clears: &[],
         hint: "FRAMES A SECOND, MS A FRAME, THE CPU'S TIME PREPARING SUBMISSIONS AND ITS WAIT FOR THE GPU, \
                IN THE TOP LEFT CORNER (DILIH_OVERLAY=1 AT THE START).",
+    },
+    Setting {
+        id: Id::Panel,
+        page: Page::Performance,
+        label: "STATS PANEL (F3)",
+        when: When::Live,
+        kept: Kept::Switch("DILIH_PANEL"),
+        choices: &[c("", "OFF"), c("1", "ON")],
+        clears: &[],
+        hint: "THE RUN'S NUMBERS IN THE TOP LEFT CORNER: FPS, FRAMES SHOWN WITH FRAME GENERATION, DRAWS, HOW BUSY THE GPU                AND THE SUBMIT THREAD ARE, COPIES, RAM AND VRAM. F3 SHOWS AND HIDES IT TOO (DILIH_PANEL=1 AT THE START).",
     },
     Setting {
         id: Id::LowVram,
@@ -495,7 +506,7 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
             _ => 0,
         }),
         Id::MotionBlur => Some(usize::from(v == "0")),
-        Id::Overlay | Id::RayReconstruction => Some(usize::from(v == "1" || v == "on")),
+        Id::Overlay | Id::Panel | Id::RayReconstruction => Some(usize::from(v == "1" || v == "on")),
         Id::Dlss => (v == "ultraperformance").then_some(4),
         Id::FrameGeneration => None,
     })

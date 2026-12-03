@@ -393,6 +393,10 @@ pub fn run(
     unsafe { dilih_hle::lockhook::install(image.base()) };
     laps.lap("hooks and sites");
     println!("start          {}", laps.line());
+    // `DILIH_KEEP_AWAKE` (on unless 0): the screen stays on and the PC awake
+    // until the title's main thread is done (a pad through GameInput does not
+    // reset Windows' idle timer); let go when this is dropped.
+    let _awake = dilih_gpu::keepawake::hold();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

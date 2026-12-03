@@ -249,6 +249,9 @@ fn sample() {
         if !first && frames > 0 {
             let (line, sums) = text(&mut used, seconds, frames);
             tracing::info!("{line}");
+            // (The stats panel's figures, F3: the title's groups, then ours.)
+            let per_frame = |us: u64| us as f64 / 1e3 / frames as f64;
+            crate::menu::panel::note_cpu(per_frame(sums[..3].iter().sum()), per_frame(sums[3..].iter().sum()));
             use crate::framelog::T;
             for (t, us) in [
                 (T::CpuRecordUs, sums[4]),

@@ -175,8 +175,9 @@ fn live_key(name: &str) -> Option<u8> {
         "RSDOWN" => b'K',
         "RSLEFT" => b'J',
         "RSRIGHT" => b'L',
-        // the settings menu (`dilih_gpu::menu`)
+        // the settings menu and the stats panel (`dilih_gpu::menu`)
         "F1" => 0x70,
+        "F3" => 0x72,
         _ => return None,
     })
 }
@@ -1133,11 +1134,11 @@ fn menu_gate(polled: Polled) -> Polled {
 
 /// `polled` as the title gets it. With `swallow` (the settings menu is open,
 /// or closed with its keys still held): no keys, connected pads with nothing
-/// pressed, no mouse buttons and a mouse that stands still. F1 is the
-/// menu's and never reaches the title.
+/// pressed, no mouse buttons and a mouse that stands still. F1 (the menu)
+/// and F3 (the stats panel) are ours and never reach the title.
 #[cfg(windows)]
 fn held_back((mut pads, mut keys, mouse, look): Polled, swallow: bool, still: &mut dilih_gpu::menu::Still) -> Polled {
-    keys.retain(|k| k.virtual_key != dilih_gpu::menu::TOGGLE_KEY);
+    keys.retain(|k| k.virtual_key != dilih_gpu::menu::TOGGLE_KEY && k.virtual_key != dilih_gpu::menu::PANEL_KEY);
     let mouse = mouse.map(|mut m| {
         (m.position_x, m.position_y) = still.position((m.position_x, m.position_y), swallow);
         if swallow {
@@ -1159,17 +1160,17 @@ mod menu_gate_tests {
     use super::*;
 
     #[test]
-    fn the_title_gets_nothing_while_the_menu_is_open_and_never_f1() {
+    fn the_title_gets_nothing_while_the_menu_is_open_and_never_f1_or_f3() {
         let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
         let polled = |x| -> Polled {
             let pad = PadState { buttons: A | UP, left_x: 1.0, ..Default::default() };
             let mouse = MouseState { buttons: 1, position_x: x, ..Default::default() };
-            ([Some(pad), None, None, None], vec![key(0x70), key(0x26)], Some(mouse), PadState { right_x: 0.5, ..Default::default() })
+            ([Some(pad), None, None, None], vec![key(0x70), key(0x26), key(0x72)], Some(mouse), PadState { right_x: 0.5, ..Default::default() })
         };
         let mut still = dilih_gpu::menu::Still::new();
         let (pads, keys, mouse, look) = held_back(polled(5), false, &mut still);
         assert_eq!(pads[0].unwrap().buttons, A | UP);
-        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x26], "F1 is the menu's");
+        assert_eq!(keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x26], "F1 is the menu's, F3 the panel's");
         assert_eq!((mouse.unwrap().position_x, mouse.unwrap().buttons, look.right_x), (5, 1, 0.5));
         let first = held_back(polled(5), true, &mut still);
         let (pads, keys, mouse, look) = held_back(polled(50), true, &mut still);
@@ -3151,6 +3152,7 @@ mod tests {
             vec![0x0D, 0x28, 0x28, 0x25, 0x1B]
         );
         assert_eq!(keys("Enter,NOPE,B,Tab\n"), vec![0x0D, 0x08, 0x09]);
+        assert_eq!(keys("F1,f3\n"), vec![0x70, 0x72], "the menu's and the stats panel's keys");
         // a file saved with a byte-order mark keeps its first press
         assert_eq!(keys("\u{feff}A,DOWN\n"), vec![0x0D, 0x28]);
         assert_eq!(keys("\u{feff}+LT A\n"), vec![b'Z', 0x0D]);

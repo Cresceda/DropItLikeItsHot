@@ -40,6 +40,11 @@ The window title shows `COMPILING SHADERS (n left)` while shaders are being prep
 are done. The first start is the slowest; the picture can have black or missing parts until it says `WARMED UP`.
 Logs are written to `runs\`.
 
+While the game runs, DILIH asks Windows to keep the screen on and the PC awake (`DILIH_KEEP_AWAKE`, on unless
+`0`): a pad read through GameInput does not reset Windows' idle timer, so without it the screen went dark during
+play with a pad alone. It is a power request (`powercfg /requests`, as administrator, lists it under DISPLAY and
+SYSTEM as DILIH), let go when the game ends; the log says `keep awake: ...` once at the start.
+
 ## Options
 
 Add these to the start command.
@@ -57,7 +62,7 @@ Add these to the start command.
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
 | `-Borderless`, `-Sharpen 0.5`, `-Aniso 16` (`-AnisoTiled`), `-LodBias -0.5`, `-AmbientOcclusion 0.6`, `-ReflectFilter 0.5` | The picture options (below), each off unless given: `DILIH_DISPLAY=borderless`, `DILIH_SHARPEN=cas:0.5`, `DILIH_ANISO=16` (`16,tiled`), `DILIH_LOD_BIAS=-0.5`, `DILIH_AMBIENT_OCCLUSION=0.6` (without ray tracing), `DILIH_RT_REFLECT_FILTER=0.5` (with `-RayTracing`). |
 
-Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `F3` (the stats panel), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
 
 The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
 to build, fat LTO) and `target\release\dilih.exe`.
@@ -156,14 +161,14 @@ those keys are let go); F1 never reaches the game.
 | Page | Lines |
 |---|---|
 | PICTURE | Ray tracing (Off, Native DXR, Legacy DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
-| PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
 (`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
 Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
-Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, and for sharpening
+Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL`, and for sharpening
 `DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
 would override a picture setting chosen in the menu is taken out. So the launcher shows the change and the next start uses it. Lines marked
 **next start** are read once when the game starts; the start script (`scripts\dilih.ps1`) does not read
@@ -171,6 +176,31 @@ would override a picture setting chosen in the menu is taken out. So the launche
 nothing while it and the overlay are hidden; shown, it is one small blended draw onto the swap chain's
 buffer after the game's frame (a built-in 5x7 dot font, scaled 1x at 720p to 4x at 2160p). Saved frames and frame
 captures of the diagnostics build are read before it is drawn, so they never show it.
+
+### F3 stats panel
+
+**F3** shows or hides the stats panel, in every build (also STATS PANEL on the menu's PERFORMANCE page, which
+saves it as `DILIH_PANEL=1` for the next start; `DILIH_PANEL=1` shows it from the start). F3 never reaches the
+game, and works with the menu open or closed. In the top left corner (under the FPS overlay when that is on):
+
+| Line | What it shows (and where the number comes from) |
+|---|---|
+| FPS, FRAME | frames presented a second and ms a frame (the frame-rate line, once a second) |
+| SHOWN, DLSS FG / FSR 3 FG | frames shown a second with frame generation, and frames shown a present (Streamline's line); FRAME GENERATION OFF without it |
+| 1% LOW, P99, WORST | the slowest hundredth of the last minute's frames as fps; 99th percentile and worst frame of the last 5 s, ms (the smoothness line) |
+| DRAWS, DROPPED | draws a frame, and draws dropped without a host pipeline (amber when any) |
+| GPU BUSY, GPU WAIT | the card's share of the frame with work of ours queued; ms a frame the submitting thread waited for it (the card's clock) |
+| SUBMIT BUSY, PREPARING | the submitting thread's share of the wall clock at work (preparing, copying back; not its waits); ms a frame preparing submissions |
+| CPU TITLE, OURS | ms of processor time a frame of the title's threads and of ours (the thread line, `DILIH_THREAD_CPU`, every 5 s) |
+| COPIES | MB of title memory copied for submissions a frame, and the ms they took |
+| RAM FREE, OURS | the PC's free memory (amber under 2 GB) and our commit |
+| VRAM | the card's memory in use against the budget Windows gives (amber at 100 %) |
+| GOVERNOR | the card-memory governor's line and whether it releases (`DILIH_VRAM_GOVERNOR`) |
+
+A dash is a number not given yet (the 5-second lines' first). The panel computes nothing of its own: the log's
+lines note their figures as they make them (a lock a second each, panel shown or not), and its picture is painted
+again from them at most twice a second; hidden, it adds nothing to a frame. Shown, it is one more small blended
+draw, like the overlay. It replaces the diagnostics build's earlier white-on-black panel, which F3 also toggled.
 
 ## DLSS and frame generation (off by default)
 
@@ -192,7 +222,7 @@ Nothing changes unless one of these is set:
 | `DILIH_FRAMEGEN_SLEEP=0` / `DILIH_FRAMEGEN_TEARING=0` | Frame generation without Reflex's sleep at each frame's start / with its swap chain not allowing tearing (both on by default). |
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
 | `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB. |
-| `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>. |
+| `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, or run `powershell -ExecutionPolicy Bypass -File .\scripts\get-nvidia-dlss.ps1`, which downloads that release from NVIDIA's GitHub, checks the archive's SHA-256 against the digest GitHub publishes, keeps only what DILIH loads (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.dlss_d.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) with NVIDIA's licence texts in `%LOCALAPPDATA%\dilih\streamline\v2.14.16`, checks each file's size and NVIDIA signature, writes their SHA-256 to `SHA256SUMS.txt` there and prints how to set this switch. `-DryRun` prints the URL and the folder only; `-Verify` checks a fetched folder again; `-To <folder>` another folder (never inside the repository). |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
 plain present in place, with a warning in the log. Do not combine with outside tools that hook DLSS or the

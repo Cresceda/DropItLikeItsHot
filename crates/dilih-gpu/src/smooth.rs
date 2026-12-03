@@ -436,6 +436,15 @@ pub(crate) fn frame() {
         return;
     }
     let recent: Vec<f32> = state.recent.iter().map(|&(_, ms)| ms).collect();
+    // (The stats panel's figures, F3: `crate::menu::panel`.)
+    let mut sorted: Vec<f32> = frames.iter().map(|f| f.ms).collect();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let (low1, _) = lows(recent.clone());
+    crate::menu::panel::note_smoothness(
+        f64::from(quantile(&sorted, 0.99)),
+        f64::from(sorted.last().copied().unwrap_or_default()),
+        f64::from(fps(low1)),
+    );
     tracing::info!("{}", line(&frames, elapsed.as_secs_f64(), recent));
 }
 

@@ -818,15 +818,16 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time; the card's busy share it says (%).
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -4727,8 +4728,6 @@ mod pace;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 mod partial;
-#[cfg(feature = "diagnostics")]
-mod panel;
 mod place;
 mod recycle;
 mod sparetrim;
@@ -11636,8 +11635,6 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    #[cfg(feature = "diagnostics")]
-    panel: panel::Panel,
     /// The swap chain was made letting presents tear ([`chain_may_tear`]): its
     /// flags, which ResizeBuffers must repeat.
     chain_tearing: bool,
@@ -11691,8 +11688,6 @@ impl Presenter {
             }
         }
         self.pace.shown(std::time::Instant::now());
-        #[cfg(feature = "diagnostics")]
-        self.panel.frame(self.meter.line_due());
         self.meter.frame(self.hwnd);
     }
 }
@@ -11867,12 +11862,6 @@ impl Meter {
         }
     }
 
-    /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
-    fn line_due(&self) -> bool {
-        self.since.elapsed() >= std::time::Duration::from_secs(1)
-    }
-
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         #[cfg(feature = "diagnostics")]
@@ -11925,7 +11914,12 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
-        card_clock_line(frames, ms);
+        let card_busy = card_clock_line(frames, ms);
+        // (The stats panel's figures, F3: `crate::menu::panel`.)
+        crate::menu::panel::note_second(
+            crate::menu::panel::Second { fps, ms, prepare_ms: cpu, gpu_wait_ms: gpu, copy_ms, copy_mb, draws, dropped, card_busy },
+            worked(),
+        );
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -12618,8 +12612,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
-            p.panel.draw(self, copy, &back, (width, height), format);
             crate::menu::present(self, list, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -12830,8 +12822,6 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                #[cfg(feature = "diagnostics")]
-                panel: panel::Panel::new(),
                 chain_tearing,
                 tearing: chain_tearing
                     && (!crate::streamline::swap_chain_is_proxy() || crate::streamline::framegen_presents_tear()),

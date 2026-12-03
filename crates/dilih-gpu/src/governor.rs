@@ -283,6 +283,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     let counted = counted_use(used);
     let (releasing, need) = release_plan(RELEASING.load(Relaxed), counted, line, budget / 100 * MARGIN_PERCENT, PASS_CAP);
     RELEASING.store(releasing, Relaxed);
+    // (The stats panel's figures, F3.)
+    crate::menu::panel::note_governor(line, releasing);
     if need > 0 && now >= NEXT_MS.load(Relaxed) && !BUSY.swap(true, Relaxed) {
         let spawned = std::thread::Builder::new().name("dilih-slot-release".into()).spawn(move || {
             let found = release_pass(need);

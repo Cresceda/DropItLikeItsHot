@@ -1,4 +1,4 @@
-//! The menu's and the overlay's pictures blended over the swap chain's
+//! The menu's, the overlay's and the panel's pictures blended over the swap chain's
 //! buffer: each picture lies in a buffer in upload memory, which a pixel
 //! shader reads a dot at a time, a dot being a whole number of screen pixels
 //! each way; the scissor keeps the draw to the picture's rectangle. No
@@ -138,12 +138,21 @@ impl Sprite {
     }
 }
 
-/// Where the menu and the overlay are drawn from.
+/// Which pictures a present shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Layers {
+    pub(super) menu: bool,
+    pub(super) overlay: bool,
+    pub(super) panel: bool,
+}
+
+/// Where the menu, the overlay and the panel are drawn from.
 #[derive(Default)]
 pub(super) struct Painter {
     gpu: Option<Gpu>,
     menu: Option<Sprite>,
     overlay: Option<Sprite>,
+    panel: Option<Sprite>,
     /// Something could not be made: nothing is drawn for the rest of the run.
     failed: bool,
 }
@@ -181,14 +190,21 @@ impl Painter {
         }
     }
 
+    /// The stats panel's picture from now on.
+    pub(super) fn panel(&mut self, host: &Host, picture: &Picture) {
+        if !self.failed && !take(&mut self.panel, host, picture) {
+            self.fail("no upload memory for the stats panel's picture");
+        }
+    }
+
     fn fail(&mut self, why: &str) {
-        tracing::warn!("settings menu: {why}; the menu and the overlay are not drawn in this run");
+        tracing::warn!("settings menu: {why}; the menu, the overlay and the stats panel are not drawn in this run");
         self.failed = true;
     }
 
-    /// Records the blend of the menu (`menu`) and the overlay (`overlay`)
-    /// over `back`, in the state to be copied into before and after.
-    #[allow(clippy::too_many_arguments)]
+    /// Records the blend of the pictures `shown` asks for over `back`, in
+    /// the state to be copied into before and after: the overlay in the top
+    /// left corner, the panel under it, the menu in the middle over both.
     pub(super) fn draw(
         &mut self,
         host: &Host,
@@ -196,8 +212,7 @@ impl Painter {
         back: &ID3D12Resource,
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
-        menu: bool,
-        overlay: bool,
+        shown: Layers,
     ) {
         if self.failed {
             return;
@@ -215,11 +230,16 @@ impl Painter {
         };
         let Some(gpu) = self.gpu.as_ref() else { return };
         let scale = scale_for(height);
-        let mut draws = Vec::with_capacity(2);
-        if let Some(s) = self.overlay.as_ref().filter(|s| overlay && s.filled) {
-            draws.push((s, 4 * scale, 4 * scale));
+        let mut draws = Vec::with_capacity(3);
+        let mut top = 4 * scale;
+        if let Some(s) = self.overlay.as_ref().filter(|s| shown.overlay && s.filled) {
+            draws.push((s, 4 * scale, top));
+            top += (s.height + 4) * scale;
         }
-        if let Some(s) = self.menu.as_ref().filter(|s| menu && s.filled) {
+        if let Some(s) = self.panel.as_ref().filter(|s| shown.panel && s.filled) {
+            draws.push((s, 4 * scale, top));
+        }
+        if let Some(s) = self.menu.as_ref().filter(|s| shown.menu && s.filled) {
             let left = width.saturating_sub(s.width * scale) / 2;
             let top = height.saturating_sub(s.height * scale) / 2;
             draws.push((s, left, top));
@@ -241,6 +261,10 @@ impl Painter {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() }]);
             for (sprite, left, top) in draws {
+                // (a window too small for it: nothing, not a scissor rectangle turned inside out)
+                if left >= width || top >= height {
+                    continue;
+                }
                 let right = (left + sprite.width * scale).min(width);
                 let bottom = (top + sprite.height * scale).min(height);
                 list.RSSetScissorRects(&[RECT { left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32 }]);
@@ -295,7 +319,7 @@ mod tests {
             let back = back.unwrap();
             list.list.ClearRenderTargetView(host.rtv(Some(&back), None), &[1.0, 0.0, 0.0, 1.0], None);
             list.list.ResourceBarrier(&[transition(&back, target, dest)]);
-            painter.draw(host, &list.list, &back, (width, height), format, true, false);
+            painter.draw(host, &list.list, &back, (width, height), format, Layers { menu: true, ..Layers::default() });
             assert!(!painter.failed);
             list.list.ResourceBarrier(&[transition(&back, dest, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             let (buffer, footprint) = crate::capture::read_back(&host.device, &list.list, &back).unwrap();
