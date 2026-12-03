@@ -34,6 +34,9 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+// (`DILIH_UNMAP_RUNS`) Runs of a scatter call's unmappings as one.
+mod unmapruns;
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -1852,8 +1855,25 @@ fn apply_deferred(op: &super::mapdefer::Op) {
     use super::mapdefer::Op;
     match *op {
         Op::Cpu { at, pages } => {
-            for k in 0..pages {
-                XMemMapPhysicalPages((at + k * PAGE) as *mut c_void, 1, std::ptr::null());
+            // (`DILIH_UNMAP_RUNS=1`) Its runs as one unmapping each.
+            let entries: Vec<(usize, usize)> = (0..pages).map(|k| (at + k * PAGE, 0)).collect();
+            let segments = if unmapruns::on() {
+                unmapruns::segments(&entries, |a| in_private_heap(a, PAGE))
+            } else {
+                vec![unmapruns::Segment::Each { from: 0, to: pages }]
+            };
+            for segment in segments {
+                match segment {
+                    unmapruns::Segment::Run { at, pages: k } => {
+                        unmapruns::joined(k);
+                        XMemMapPhysicalPages(at as *mut c_void, k, std::ptr::null());
+                    }
+                    unmapruns::Segment::Each { from, to } => {
+                        for (a, _) in &entries[from..to] {
+                            XMemMapPhysicalPages(*a as *mut c_void, 1, std::ptr::null());
+                        }
+                    }
+                }
             }
         }
         Op::Gpu { at, len } => {
@@ -1927,8 +1947,41 @@ fn scatter_deferred(addresses: *const *mut c_void, n: usize, pages: *const usize
     ok
 }
 
-/// The base's `XMemMapPhysicalPagesScatter` after its checks, as it was.
+/// `XMemMapPhysicalPagesScatter` after its checks: as it was
+/// ([`scatter_plain`]), or with `DILIH_UNMAP_RUNS=1` its runs of unmappings
+/// of pages that follow each other as one unmapping each, and what lies
+/// between them as it was, in the call's order.
 fn scatter_now(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
+    let _call = unmapruns::Call::begin();
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let entries: Vec<(usize, usize)> =
+        (0..n).map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) }).collect();
+    let segments = unmapruns::segments(&entries, |at| in_private_heap(at, PAGE));
+    unmapruns::looked(&entries, &segments);
+    if !unmapruns::on() || !segments.iter().any(|s| matches!(s, unmapruns::Segment::Run { .. })) {
+        return scatter_plain(addresses, n, pages);
+    }
+    for segment in segments {
+        match segment {
+            unmapruns::Segment::Run { at, pages: k } => {
+                unmapruns::joined(k);
+                // (A null page list unmaps; that never fails.)
+                XMemMapPhysicalPages(at as *mut c_void, k, std::ptr::null());
+            }
+            unmapruns::Segment::Each { from, to } => {
+                // SAFETY: `from < to <= n`, within what the title passed.
+                let (a, p) = unsafe { (addresses.add(from), if pages.is_null() { pages } else { pages.add(from) }) };
+                if scatter_plain(a, to - from, p) == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    1
+}
+
+/// The base's `XMemMapPhysicalPagesScatter` after its checks, as it was.
+fn scatter_plain(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -3713,6 +3766,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             dilih_gpu::title_memory_splitting(at, size);
+            // (`DILIH_UNMAP_RUNS`' line) The pages mapped again for it.
+            unmapruns::cut((base.saturating_sub(at) + (at + size).saturating_sub(end)) / PAGE);
         }
         dilih_gpu::title_memory_unmapping(at, size);
         let gone = if soft == Some(false) {
