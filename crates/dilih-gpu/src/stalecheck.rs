@@ -44,7 +44,8 @@ pub(crate) fn verify(copy: u64, start: u64, len: u64, from: usize, to: usize, tr
     static SAID: AtomicU64 = AtomicU64::new(0);
     // The copy, found by its start, for the byte compare (read only: its
     // CPU side against title memory, before the take).
-    let shadow = crate::shadow::find_any(start, 1).filter(|s| s.span() == (start, len));
+    // (Not a copy in card memory the CPU maps, whose reads cross the bus.)
+    let shadow = crate::shadow::find_any(start, 1).filter(|s| s.span() == (start, len) && !s.bar_copy());
     let differs = |a: usize, b: usize| -> Option<u64> {
         let s = shadow.as_ref()?;
         let mut title = vec![0u8; b - a];

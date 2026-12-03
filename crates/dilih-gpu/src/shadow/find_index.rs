@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     fn entry(end: u64) -> Entry {
-        Entry { end, shadow: None }
+        Entry { end, uav: true, shadow: None }
     }
 
     /// The index answers as the walk does: buffers inside buffers (more than
