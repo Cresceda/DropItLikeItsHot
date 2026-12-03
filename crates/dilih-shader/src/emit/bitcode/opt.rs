@@ -39,6 +39,9 @@
 //!   where they run), wave and quad operations, divisions (by zero in a
 //!   loop that never ran), anything with an effect.
 //!
+//! - [`UNIFORM`] (`DILIH_FIRST_UNIFORM=1`, not in [`DEFAULT`]): a first-lane read of a value
+//!   every lane computes alike gives the lane's own (`uniform.rs`).
+//!
 //! Which passes run is `emit::shader_opt()` (`DILIH_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -79,14 +82,22 @@ pub const HOIST: u32 = 128;
 /// One select for a run of writes under one guard ([`Module::sink_guards`]). Not measured on a
 /// card yet; it changes the translation (its own shader cache).
 pub const GUARDS: u32 = 256;
+/// A first-lane read (`WaveReadLaneFirst`) of a value that is the same in every lane gives
+/// the lane's own ([`Module::own_lanes_of_alike`]). Not in [`DEFAULT`]: `emit::shader_opt()`
+/// adds it with `DILIH_FIRST_UNIFORM=1`.
+pub const UNIFORM: u32 = 512;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`DILIH_SHADER_OPT=127` asks
 /// for it).
-pub const DEFAULT: u32 = ALL & !WIDE & !HOIST & !GUARDS;
+pub const DEFAULT: u32 = ALL & !WIDE & !HOIST & !GUARDS & !UNIFORM;
+
+#[path = "uniform.rs"]
+mod uniform;
+pub(crate) use uniform::on as first_uniform;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -286,6 +297,11 @@ impl Module {
         {
             // (`DILIH_LICM_CBUF`) Rows read at constant indices before their loop: the same
             // row hoisted from two blocks is then one read.
+            self.merge(passes);
+        }
+        // ([`UNIFORM`]) After the rest, which names one value once: what read a lane's
+        // copy reads the value, and two that did are one.
+        if passes & UNIFORM != 0 && self.own_lanes_of_alike() && passes & (FOLD | REUSE) != 0 {
             self.merge(passes);
         }
         if passes & DEAD != 0 {
@@ -2267,7 +2283,9 @@ mod tests {
                                 inputs[a[0] as usize % inputs.len()].rotate_left(a[1] as u32 & 31),
                             ),
                             "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
-                            "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                            // (one lane runs: the first lane's copy of the value is its own;
+                            // the first argument stands for the operation's number)
+                            "dx.op.waveReadLaneFirst.i32" => a[1],
                             _ => {
                                 memory[a[0] as usize % 16] = a[1];
                                 trace.push((name.to_owned(), a));
@@ -2621,6 +2639,7 @@ mod tests {
                 LOADS,
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
+                UNIFORM | DEAD,
                 ALL,
             ] {
                 let mut m = random_program(seed);
