@@ -982,6 +982,11 @@ pub(crate) mod library;
 mod samplers;
 #[cfg(windows)]
 mod make;
+/// A program's name as its container carries it (`..._Wrapped`), if any.
+#[cfg(windows)]
+pub(crate) fn program_name(container: &[u8]) -> Option<String> {
+    make::program_name(container)
+}
 /// In play a frame need not stand still for a pipeline being made
 /// (`DILIH_PLAY_WAIT_MS=<ms>`, `DILIH_WAIT_ONCE=1`; off unless given).
 #[cfg(windows)]

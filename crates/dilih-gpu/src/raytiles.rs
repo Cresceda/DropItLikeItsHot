@@ -18,6 +18,11 @@
 //!
 //! So with DLSS the sort is left out, which leaves the lists as the title classified them.
 //! `DILIH_RAY_TILE_SORT=1` always sorts (as before), `=0` never does.
+//!
+//! The translator now gives such programs a form in which one host wave goes round as the
+//! console wave does (`DILIH_BARRIER_LOOPS`, on unless `0`; #92), and the test below finds no
+//! length that loses a tile with it. The sort's default here stays as it was until a run with
+//! `DILIH_RAY_TILE_SORT=1` shows no patches.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -111,17 +116,25 @@ mod tests {
 
     /// With the book of the title's shaders named by `DILIH_RAY_TILES_BOOK` (not part of the
     /// repository): its sort, translated for this card, run over lists of many lengths, printing
-    /// which lose tiles. The lists must come back whole where no host wave leaves early ([`short`];
-    /// the others lose some until the translation is put right). Without it nothing is checked.
+    /// which lose tiles. With `DILIH_BARRIER_LOOPS` on (the default) no length may lose one;
+    /// with it off, only the lengths where a host wave leaves early ([`short`]) may. Without
+    /// the book nothing is checked.
     #[test]
-    fn the_titles_sort_keeps_every_tile_where_no_wave_leaves_early() {
+    fn the_titles_sort_keeps_every_tile() {
         let Some(book) = std::env::var_os("DILIH_RAY_TILES_BOOK") else { return };
         let container = find_sort(&book).expect("no CS_SortRayTiles in the book");
         crate::host::host().expect("a host device");
         let dxil = crate::shader_cache::host_shader(&container).expect("it translates").dxil;
         let mut card = card::Card::new(&dxil);
         let (mut bad, mut wrong) = (Vec::new(), Vec::new());
-        for count in (1..=64).map(|i| i * 29).chain([256, 257, 300, 448, 449, 450, 512, 674, 675, 899, 900, 1020, 1024, 1124, 1125, 1349, 1350, 1574, 1575, 1799, 1800, 4020, 4080]) {
+        let fixed = dilih_shader::emit::barrier_loops::on();
+        // every window's ends and a spread through it, and lengths past the last window
+        let edges = [256, 257, 300, 448, 449, 450, 512, 513, 674, 675, 768, 769, 899, 900, 1020, 1024, 1025, 1124, 1125];
+        let more = [1280, 1281, 1349, 1350, 1536, 1537, 1574, 1575, 1792, 1793, 1799, 1800, 2048, 3000, 4020, 4080];
+        let mut counts: Vec<u32> = (1..=64).map(|i| i * 29).chain((1..=200).map(|i| i * 9)).chain(edges).chain(more).collect();
+        counts.sort_unstable();
+        counts.dedup();
+        for count in counts {
             // Tile x and y, and the rays' length as a half float, above 0.
             let keys: Vec<u32> = (0..count).map(|i: u32| ((0x3c00 + i.wrapping_mul(2_654_435_761) % 0x3000) << 16) | ((i / 60) << 8) | (i % 60)).collect();
             let lost: Vec<usize> = (0..4)
@@ -140,8 +153,72 @@ mod tests {
                 }
             }
         }
-        println!("lengths that lose tiles (of 4 runs each): {bad:?}");
+        println!("lengths that lose tiles (of 4 runs each; DILIH_BARRIER_LOOPS {}): {bad:?}", if fixed { "on" } else { "off" });
+        if fixed {
+            assert!(bad.is_empty(), "lost with the barrier loops routed: {bad:?}");
+        }
         assert!(wrong.is_empty(), "lost where no host wave leaves early: {wrong:?}");
+    }
+
+    /// With the book (`DILIH_RAY_TILES_BOOK`): the title's console wave64 compute programs
+    /// that `DILIH_BARRIER_LOOPS` sends to an exact form on this card, translated as a run
+    /// translates them, by name (no code), with why and the form. Checks only that the sort is
+    /// among them. `DILIH_BARRIER_SCAN_OUT=<file>`: each program's hash and the hash of its
+    /// translation, to compare a run with the switch off (`0`) against one with it on.
+    #[test]
+    fn the_books_programs_with_barriers_in_loops() {
+        let Some(book) = std::env::var_os("DILIH_RAY_TILES_BOOK") else { return };
+        let on = dilih_shader::emit::barrier_loops::on();
+        let mut out_lines = Vec::new();
+        crate::host::host().expect("a host device");
+        let bytes = std::fs::read(book).expect("the book");
+        let (mut compute, mut wave64, mut failed) = (0, 0, 0);
+        let mut routed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut at = 0;
+        while let Some(head) = bytes.get(at..at + 37) {
+            let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
+            let Some(container) = bytes.get(at + 37..at + 37 + size) else { break };
+            at += 37 + size;
+            let hash = blake3::hash(container).to_hex();
+            if !seen.insert(hash) {
+                continue;
+            }
+            let Ok(c) = dilih_shader::dxbc::Container::parse(container) else { continue };
+            let Some(part) = c.part(dilih_shader::dxbc::FourCC::DXIL).or(c.part(dilih_shader::dxbc::FourCC::ACCC)) else { continue };
+            let Ok(programs) = dilih_shader::native_programs(part.data) else { continue };
+            let Some(native) = programs.into_iter().find(|p| p.stage == dilih_shader::HwStage::Cs) else { continue };
+            compute += 1;
+            if !native.wave64 {
+                continue;
+            }
+            wave64 += 1;
+            let run = || dilih_shader::emit::translate(container);
+            let out = if dilih_shader::emit::programs_named_by_hash() { dilih_shader::emit::with_program(&hash[..16], run) } else { run() };
+            failed += usize::from(out.is_err());
+            let name = crate::pipeline::program_name(container).unwrap_or_default();
+            out_lines.push(format!("{} {} {name}", &hash[..16], out.as_ref().map_or_else(|_| "-".to_owned(), |s| blake3::hash(&s.dxil).to_hex()[..16].to_owned())));
+            if let Some(route) = dilih_shader::emit::barrier_loops::take_route() {
+                let threads = match native.io {
+                    dilih_shader::native::StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+                    _ => 0,
+                };
+                routed.push(format!("{name} {} ({threads} threads): {}; {}{}", &hash[..16], route.why.text(), route.form.text(), if out.is_err() { "; DOES NOT TRANSLATE" } else { "" }));
+            }
+        }
+        if let Some(file) = std::env::var_os("DILIH_BARRIER_SCAN_OUT") {
+            std::fs::write(file, out_lines.join("
+")).expect("the scan's file");
+        }
+        if !on {
+            return;
+        }
+        routed.sort();
+        println!("{compute} compute programs, {wave64} console wave64 ({failed} do not translate), {} routed:", routed.len());
+        for r in &routed {
+            println!("  {r}");
+        }
+        assert!(routed.iter().any(|r| r.contains("CS_SortRayTiles")), "the sort is routed");
     }
 
     /// The sort's container in the book: entries of stage, hash (32), length (4), container.
