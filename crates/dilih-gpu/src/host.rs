@@ -512,6 +512,9 @@ fn sweep() {
     // (`DILIH_VRAM_GOVERNOR`) Slots no draw has shown for a while released
     // while the card is over its line, and the governor's line.
     crate::governor::tick(memory);
+    // (#70) The VRAM census line every 10 s, and while past the card's
+    // budget the likely cause (testers' logs).
+    crate::lowvram::census::tick(memory);
     // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
     crate::list::let_go_idle_lists();
     // The housekeeping line, every five seconds.
@@ -1000,6 +1003,43 @@ fn hang_state() -> String {
     )
 }
 
+/// The card a host runs on, as its adapter describes it ([`card_of`]).
+pub(crate) struct CardInfo {
+    pub(crate) name: String,
+    pub(crate) vendor: u32,
+    /// Bytes of its own memory, and of the PC's it may share.
+    pub(crate) own: u64,
+    pub(crate) shared: u64,
+    /// The driver's version as the system counts it ([`driver_text`]).
+    pub(crate) driver: i64,
+}
+
+/// [`CardInfo`] of `adapter`; `None` if the system does not describe it.
+pub(crate) fn card_of(adapter: &IDXGIAdapter3) -> Option<CardInfo> {
+    // SAFETY: plain queries that fill structures of their own.
+    let (desc, driver) = unsafe {
+        let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
+        (desc, adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0))
+    };
+    Some(CardInfo {
+        name: String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').trim().to_owned(),
+        vendor: desc.VendorId,
+        own: desc.DedicatedVideoMemory as u64,
+        shared: desc.SharedSystemMemory as u64,
+        driver,
+    })
+}
+
+/// A driver version (`CheckInterfaceSupport`'s, four 16-bit parts) as
+/// Windows shows it: "32.0.15.6614" (NVIDIA's 566.14); "unknown" for 0.
+pub(crate) fn driver_text(version: i64) -> String {
+    if version == 0 {
+        return "unknown".to_owned();
+    }
+    let v = version as u64;
+    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
+}
+
 /// A ray tracing tier as the log says it: "1.0", "1.1", or `None` for none (or one this build does not know).
 fn dxr_tier(tier: D3D12_RAYTRACING_TIER) -> Option<&'static str> {
     // Tiers are 10 * major + minor; a newer one than we name (1.2 is 12, which
@@ -1159,7 +1199,19 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        // The card and its driver, for testers' logs (#70: a VRAM census
+        // needs to know which card it is about).
+        match adapter.as_ref().and_then(card_of) {
+            Some(card) => tracing::info!(
+                "host D3D12 device ready: {} (vendor {:#06x}), {} MB of its own memory, {} MB of the PC's it may share, driver {}",
+                card.name,
+                card.vendor,
+                card.own >> 20,
+                card.shared >> 20,
+                driver_text(card.driver)
+            ),
+            None => tracing::info!("host D3D12 device ready"),
+        }
         Ok(Host {
             device,
             queue,
@@ -12564,6 +12616,11 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// The card this host runs on ([`card_of`]).
+    pub(crate) fn card(&self) -> Option<CardInfo> {
+        card_of(self.adapter.as_ref()?)
     }
 
     /// The card's own memory as its adapter reports it, in bytes (the

@@ -872,6 +872,16 @@ pub(crate) fn texture_room() -> u64 {
     (blocks * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed)) + pages::room()
 }
 
+/// For the VRAM census (`crate::lowvram::census`), in bytes: the texture
+/// blocks and page heaps on the card, then the parked blocks and staging
+/// blocks in the PC's memory. One lock at a time.
+pub(crate) fn census() -> [u64; 4] {
+    let textures = lock(&TEXTURES).blocks() as u64;
+    let parked = lock(&PARKED).blocks() as u64;
+    let staging = lock(&STAGING).blocks() as u64;
+    [textures * BLOCK, pages::heap_bytes(), parked * BLOCK, staging * BLOCK]
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]

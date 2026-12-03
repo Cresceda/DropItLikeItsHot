@@ -37,6 +37,7 @@
 
 use std::sync::OnceLock;
 
+pub(crate) mod census;
 pub(crate) mod evict;
 
 const MB: u64 = 1 << 20;
