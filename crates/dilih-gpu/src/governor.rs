@@ -1,5 +1,5 @@
-//! The card-memory governor (`DILIH_VRAM_GOVERNOR=1`; off until it has been
-//! measured against runs without it).
+//! The card-memory governor (`DILIH_VRAM_GOVERNOR`; on by default; `=0`
+//! turns it off).
 //!
 //! Without it the card only ever takes: host copies of textures are made on
 //! the card whenever something draws them (only the queue of textures picked
@@ -41,18 +41,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 
-/// Whether the governor is on (`DILIH_VRAM_GOVERNOR=1`).
+/// Whether the governor is on (`DILIH_VRAM_GOVERNOR`, on by default; `=0` turns it off).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on("DILIH_VRAM_GOVERNOR");
+        let on = crate::switch::default_on("DILIH_VRAM_GOVERNOR");
         if on {
             tracing::info!(
                 keep_free_mb = keep_free() >> 20,
                 ceiling_percent = ceiling_percent().unwrap_or(100),
                 park_max_mb = park_max() >> 20,
                 release_frames = release_frames(),
-                "card-memory governor on (DILIH_VRAM_GOVERNOR=1): the card's line is its live budget less what is kept free; \
+                "card-memory governor on (DILIH_VRAM_GOVERNOR): the card's line is its live budget less what is kept free; \
                  over it new texture blocks are not made on the card, textures that fit no hole there are parked whole in \
                  the PC's memory, and slots no draw has shown for a while are released"
             );

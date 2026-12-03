@@ -541,15 +541,15 @@ pub(crate) struct HostPipeline {
     pub(crate) state: String,
 }
 
-/// `DILIH_LINK_STAGES=1`: every pipeline of a vertex or mesh program and a pixel program gets
+/// `DILIH_LINK_STAGES` (on by default; `=0` turns it off): every pipeline of a vertex or mesh program and a pixel program gets
 /// the two translated for it alone, without the outputs the pixel program never reads
-/// (`dilih_shader::emit::link_stages`, interface liveness). Off by default: each such
-/// pipeline then costs two more translations when it is made, and no run has shown it yet.
+/// (`dilih_shader::emit::link_stages`, interface liveness). Each such pipeline costs two more
+/// translations when it is made.
 /// Not a switch of the shared translations (the shader cache keeps them); the pipeline
 /// library names linked pipelines by their own code.
 fn link_stages_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_LINK_STAGES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_LINK_STAGES").is_none_or(|v| v != "0"))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.

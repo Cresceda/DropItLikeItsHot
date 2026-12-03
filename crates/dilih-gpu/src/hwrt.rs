@@ -181,7 +181,7 @@ fn refit_allowed(rule: RefitRule, state: u32, key: u64) -> Result<(), usize> {
 /// Updates built whole by [`RefitRule`]: 0 refits in a row used up, 1 first update.
 static REFIT_RULED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// (`DILIH_HW_RT_FAST_TRACE=1`; off by default) Structures built for fast rays: every
+/// (`DILIH_HW_RT_FAST_TRACE`, on by default; `=0` turns it off) Structures built for fast rays: every
 /// whole BLAS build and every TLAS build asks `PREFER_FAST_TRACE` in place of the title's
 /// `PREFER_FAST_BUILD`, and drops `ALLOW_UPDATE` where no update will come (the TLAS is
 /// always built whole here; a BLAS when refits are off). The console's builder chose its
@@ -192,9 +192,9 @@ static REFIT_RULED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn fast_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DILIH_HW_RT_FAST_TRACE").is_some_and(|v| v == "1");
+        let on = std::env::var_os("DILIH_HW_RT_FAST_TRACE").is_none_or(|v| v != "0");
         if on && requested() {
-            tracing::info!("hardware RT: structures built for fast rays (DILIH_HW_RT_FAST_TRACE=1)");
+            tracing::info!("hardware RT: structures built for fast rays (DILIH_HW_RT_FAST_TRACE)");
         }
         on
     })

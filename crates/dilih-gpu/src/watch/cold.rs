@@ -1,4 +1,4 @@
-//! (`DILIH_COLD_WW=<frames>`, off unless given) Cold write-watched memory is
+//! (`DILIH_COLD_WW=<frames>`, on by default at 8 frames; `=0` turns it off) Cold write-watched memory is
 //! not asked about at every submission.
 //!
 //! A submission's asking ([`super::ask_ahead`]) makes the kernel walk every
@@ -29,11 +29,12 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub(super) const BLOCK: usize = (1 << 20) / super::PAGE;
 
 /// The frames a block must be found clean for, and between askings of a
-/// cold one; 0: off. `DILIH_COLD_WW=1` (or any value under 2) is 8 frames.
+/// cold one; 0: off (`DILIH_COLD_WW=0`). Unset, `1` (or any value under 2) is 8 frames.
 pub(super) fn frames() -> u64 {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| match std::env::var("DILIH_COLD_WW").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-        None | Some(0) => 0,
+        Some(0) => 0,
+        None => 8,
         Some(n) if n < 2 => 8,
         Some(n) => n,
     })

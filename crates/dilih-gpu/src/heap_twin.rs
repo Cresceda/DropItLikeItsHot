@@ -1,8 +1,9 @@
 //! The title's 32-bit graphics heap as private memory the kernel
-//! write-watches, mirrored in card memory the CPU maps (`DILIH_HEAP_TWIN=1`;
-//! experimental, off by default). `DILIH_CBV_ALIGN=1` builds on it.
+//! write-watches, mirrored in card memory the CPU maps (`DILIH_HEAP_TWIN`;
+//! on by default; `=0` turns it off). `DILIH_CBV_ALIGN` (on by default with
+//! it; `=0` turns it off) builds on it.
 //!
-//! Without the switch: nothing here does anything. Every entry point returns
+//! With `DILIH_HEAP_TWIN=0`: nothing here does anything. Every entry point returns
 //! at its first test ([`active`] is false, [`wanted`] is `None`), and `xmem`
 //! reserves the heap as a placeholder of physical-page views, as before. Those
 //! views cannot be write-watched, so the card copies of the heap's buffers are
@@ -29,7 +30,7 @@
 //! pass whenever the title submits, so most host submissions find their pass
 //! done already ([`covered`]).
 //!
-//! `DILIH_CBV_ALIGN=1` (with the twin): the title's transient-pool constant
+//! `DILIH_CBV_ALIGN` (with the twin; on by default, `=0` turns it off): the title's transient-pool constant
 //! buffers are moved to 256-byte placement by patching its code (sites in
 //! `dilih-game`, applied by the app before the title runs). A constant buffer
 //! view at a 256-byte address in the mirror is then bound where the title
@@ -62,13 +63,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-/// `DILIH_HEAP_TWIN=1`, read once: the heap is made once, at the start.
+/// `DILIH_HEAP_TWIN` (on by default; `=0` turns it off), read once: the heap is made once, at
+/// the start.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DILIH_HEAP_TWIN").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("DILIH_HEAP_TWIN").ok().is_none_or(|v| v.trim() != "0"))
 }
 
-/// `DILIH_CBV_ALIGN=1`, read once; off without `DILIH_HEAP_TWIN=1`.
+/// `DILIH_CBV_ALIGN` (on by default; `=0` turns it off), read once; off without the twin.
 pub(crate) fn cbv_align_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -85,14 +87,15 @@ pub(crate) fn cbv_align_on() -> bool {
 /// anything to say about it.
 fn cbv_choice(raw: Option<&str>, twin: bool) -> (bool, Option<&'static str>) {
     match raw.map(str::trim) {
-        None | Some("" | "0") => (false, None),
+        None | Some("") => (twin, None),
+        Some("0") => (false, None),
         Some("1") if twin => (true, None),
-        Some("1") => (false, Some("DILIH_CBV_ALIGN=1 needs DILIH_HEAP_TWIN=1: left off")),
+        Some("1") => (false, Some("DILIH_CBV_ALIGN=1 needs DILIH_HEAP_TWIN, which is off: left off")),
         // Only the pool's sites are offered: moving the material constant
         // heap to 256-byte units as well made it run out in long play, and
         // the title writes past its end when it does.
         Some(_) if twin => (true, Some("DILIH_CBV_ALIGN takes 1 only (the transient pool's constant buffers): running as 1")),
-        Some(_) => (false, Some("DILIH_CBV_ALIGN needs DILIH_HEAP_TWIN=1: left off")),
+        Some(_) => (false, Some("DILIH_CBV_ALIGN needs DILIH_HEAP_TWIN, which is off: left off")),
     }
 }
 
@@ -589,10 +592,10 @@ pub(crate) fn log(frames: f64) {
     let c: [f64; at::N] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed) as f64 / f);
     let tables = c[at::TABLES_REBUILT] + c[at::TABLES_IN_PLACE];
     tracing::info!(
-        "graphics heap mirror (DILIH_HEAP_TWIN=1{}), per frame: {:.0} dirty 4 KiB pages streamed ({:.2} MB); {:.1} passes before submissions \
+        "graphics heap mirror (DILIH_HEAP_TWIN{}), per frame: {:.0} dirty 4 KiB pages streamed ({:.2} MB); {:.1} passes before submissions \
          ({:.2} ms), {:.1} covered ({:.1} after waiting); write-watch asks {:.2} ms, {:.1} refused; ahead: {:.1} passes, {:.2} ms; \
          tables with constants: {:.0} rebuilt, {:.0} in place ({:.0} % rebuilt)",
-        if cbv_direct() { ", DILIH_CBV_ALIGN=1" } else { "" },
+        if cbv_direct() { ", DILIH_CBV_ALIGN" } else { "" },
         c[at::PAGES],
         c[at::PAGES] * 4096.0 / f64::from(1 << 20),
         c[at::PASSES],
@@ -728,7 +731,8 @@ mod tests {
 
     #[test]
     fn cbv_switch_values() {
-        assert_eq!(cbv_choice(None, true), (false, None));
+        assert_eq!(cbv_choice(None, true), (true, None), "on by default with the twin");
+        assert_eq!(cbv_choice(None, false), (false, None), "quietly off without the twin");
         assert_eq!(cbv_choice(Some("0"), true), (false, None));
         assert_eq!(cbv_choice(Some(" 1 "), true), (true, None));
         assert!(!cbv_choice(Some("1"), false).0, "needs the twin");

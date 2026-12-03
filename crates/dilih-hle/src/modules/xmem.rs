@@ -102,7 +102,7 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
-/// (`DILIH_HEAP_TWIN=1`, with the heap's shape given to `dilih_gpu`) The
+/// (`DILIH_HEAP_TWIN`, on by default, with the heap's shape given to `dilih_gpu`) The
 /// title's graphics heap, `[start, end)` (end 0: none): one block of private
 /// memory below 4 GiB, committed at once and write-watched by the kernel, in
 /// place of a placeholder the title splits into parts and maps physical pages

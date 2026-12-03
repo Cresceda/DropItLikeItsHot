@@ -524,7 +524,8 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (added by `DILIH_WIDE_LOADS`, on by default, whatever this says;
+///   `DILIH_WIDE_LOADS=0` leaves it out).
 ///
 /// Part of the translation: the shader cache keys on it (`dilih-gpu`'s
 /// does).
@@ -535,16 +536,16 @@ pub fn shader_opt() -> u32 {
         // (portB) `DILIH_HOIST_LOADS=1`: reads reused across blocks and loop-invariant
         // work before the loop, in modules that write no memory. `DILIH_GUARD_SINK=1`:
         // one select per run of guarded writes (`bitcode::opt::GUARDS`).
-        // `DILIH_WIDE_LOADS=1`: the dwords of one console load read four at a time
-        // (`bitcode::opt::WIDE`, a lowering choice that no mask of module passes hides).
-        for (name, bit) in [
-            ("DILIH_HOIST_LOADS", bitcode::opt::HOIST),
-            ("DILIH_GUARD_SINK", bitcode::opt::GUARDS),
-            ("DILIH_WIDE_LOADS", bitcode::opt::WIDE),
-        ] {
+        // `DILIH_WIDE_LOADS` (on by default; `=0` turns it off): the dwords of one console
+        // load read four at a time (`bitcode::opt::WIDE`, a lowering choice that no mask of
+        // module passes hides).
+        for (name, bit) in [("DILIH_HOIST_LOADS", bitcode::opt::HOIST), ("DILIH_GUARD_SINK", bitcode::opt::GUARDS)] {
             if std::env::var_os(name).is_some_and(|v| v == "1") {
                 passes |= bit;
             }
+        }
+        if std::env::var_os("DILIH_WIDE_LOADS").is_none_or(|v| v != "0") {
+            passes |= bitcode::opt::WIDE;
         }
         passes
     })
@@ -1090,13 +1091,15 @@ pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `DILIH_EXACT64`'s value: `None` for off (unset, empty or `0`), an empty list for every
-/// program (`1`), else the hash prefixes it names (`,` or `+` between them).
+/// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (unset,
+/// empty or `1`: the default), else the hash prefixes it names (`,` or `+` between them).
 fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
-    let value = value?.trim();
+    let Some(value) = value.map(str::trim) else {
+        return Some(Vec::new());
+    };
     match value {
-        "" | "0" => None,
-        "1" => Some(Vec::new()),
+        "0" => None,
+        "" | "1" => Some(Vec::new()),
         _ => Some(
             value
                 .split([',', '+'])
@@ -1118,15 +1121,20 @@ pub fn exact64_by_hash() -> bool {
     exact64_switch().as_ref().is_some_and(|list| !list.is_empty())
 }
 
-/// `DILIH_EXACT64` (off by default): whether the console wave64 compute program being
-/// translated is folded ([`folded`]: two console lanes in each host lane, one host wave the
+/// `DILIH_EXACT64` (on by default for every eligible program; `=0` turns it off): whether
+/// the console wave64 compute program being translated is folded ([`folded`]: two console lanes in each host lane, one host wave the
 /// whole console wave) where a 32-lane host would otherwise give it a form that costs group
 /// barriers, an approximate one, or refuse it. `1`: every such program; a list of hash
 /// prefixes (`71883e40,7168dd78`): those. What the fold does not take goes on as before.
 fn exact64() -> bool {
+    // (Tests: off unless a test turns it on, so the forms they check stay those they were
+    // written for.)
     #[cfg(test)]
     if let Some(on) = TEST_EXACT64.get() {
         return on;
+    }
+    if cfg!(test) {
+        return false;
     }
     let Some(list) = exact64_switch() else {
         return false;
@@ -1142,8 +1150,8 @@ thread_local! {
 
 #[test]
 fn exact64_values() {
-    assert_eq!(exact64_list(None), None);
-    assert_eq!(exact64_list(Some("")), None);
+    assert_eq!(exact64_list(None), Some(Vec::new()), "every program by default");
+    assert_eq!(exact64_list(Some("")), Some(Vec::new()));
     assert_eq!(exact64_list(Some(" 0 ")), None);
     assert_eq!(exact64_list(Some("1")), Some(Vec::new()));
     assert_eq!(

@@ -1,4 +1,4 @@
-//! Presents at an even beat (`DILIH_PRESENT_PACE=1`; off by default): a
+//! Presents at an even beat (`DILIH_PRESENT_PACE`, on by default; `=0` turns it off): a
 //! present that is ready early is held back, on a thread of its own, until
 //! most of the usual time between presents has passed since the last one.
 //!
@@ -31,7 +31,7 @@
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Whether presents are paced (`DILIH_PRESENT_PACE=1`; with `DILIH_AB`
+/// Whether presents are paced (`DILIH_PRESENT_PACE`, on by default; `=0` turns it off; with `DILIH_AB`
 /// naming it, on and off in turn).
 pub(super) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -39,7 +39,7 @@ pub(super) fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_PRESENT_PACE"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_PRESENT_PACE"))
 }
 
 /// An interval longer than this is a break (a load, a menu), not a frame:

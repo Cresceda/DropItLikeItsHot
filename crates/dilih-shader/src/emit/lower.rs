@@ -1214,19 +1214,22 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_MESH_COUNTS=1`: a mesh program tells the host the counts its own allocation request
+/// `DILIH_MESH_COUNTS` (on by default; `=0` turns it off): a mesh program tells the host the counts its own allocation request
 /// asks for (`s_sendmsg` GS_ALLOC_REQ, [`Lower::mesh_alloc`]) instead of its declared maxima,
 /// where those counts are scalar arithmetic on constants, user data and the group id; its
 /// writes past them are left out. Without it (and for any other program) the maxima, as
 /// before: the host then keeps room for every vertex and primitive slot and runs the culled
-/// ones. Off by default until a run has shown it.
+/// ones.
 fn mesh_counts_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_MESH_COUNTS.get() {
         return on;
     }
+    if cfg!(test) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_MESH_COUNTS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_MESH_COUNTS").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -1237,18 +1240,20 @@ thread_local! {
     pub(super) static TEST_MESH_COUNTS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// `DILIH_LDS_WAVE_SUB=1`: an LDS subtraction of a value that is no constant (`ds_sub_u32`,
+/// `DILIH_LDS_WAVE_SUB` (on by default; `=0` turns it off): an LDS subtraction of a value that is no constant (`ds_sub_u32`,
 /// `ds_add_u32` of a negation), which is a compare-exchange loop on the host, runs one loop a
 /// host wave instead of one a lane where the wave's active lanes all name one dword
 /// ([`Lower::lds_sub_by_wave`]): the same old values and end for the lanes, in lane order.
-/// Off by default until a run has shown it.
 fn lds_wave_sub_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_LDS_WAVE_SUB.get() {
         return on;
     }
+    if cfg!(test) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_LDS_WAVE_SUB").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_LDS_WAVE_SUB").is_none_or(|v| v != "0"))
 }
 
 #[cfg(test)]
@@ -6523,13 +6528,13 @@ impl<'a> Lower<'a> {
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
                 //
-                // `DILIH_FLAT_FIRST_LANE=1` (off by default; a test for one card's compiler):
+                // `DILIH_FLAT_FIRST_LANE` (on by default; `=0` turns it off):
                 // the same answer as one select on a joined condition (the upper value only
                 // where no lower lane is in EXEC and an upper one is) instead of a select
                 // whose operand is another select. Part of the translation: the shader cache
                 // keys on every `DILIH_*` switch the translator reads.
                 static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let r = if *FLAT.get_or_init(|| std::env::var_os("DILIH_FLAT_FIRST_LANE").is_some_and(|v| v == "1")) {
+                let r = if *FLAT.get_or_init(|| std::env::var_os("DILIH_FLAT_FIRST_LANE").is_none_or(|v| v != "0")) {
                     let yes = self.s.m.bool(true);
                     let no_lo = self.s.m.bin(c, Bin::Xor, in_lo, yes);
                     let upper = self.s.m.bin(c, Bin::And, no_lo, in_hi);

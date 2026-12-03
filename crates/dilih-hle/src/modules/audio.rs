@@ -339,13 +339,13 @@ const INPUT_INVALID: u32 = 4;
 //   critical and joins the system's "Pro Audio" multimedia class (MMCSS),
 //   as the host's own audio threads do; `2` also the title's thread that
 //   sends XMA read commands (its mixer); `0` normal priority, as before.
-// * `DILIH_AUDIO_BUFFER_MS=<ms>` (default 0, off; 0-500): each voice
+// * `DILIH_AUDIO_BUFFER_MS=<ms>` (default 60; `0` turns it off; 0-500): each voice
 //   keeps this much PCM decoded ahead of its ring, and a read command
 //   refills the ring from it at once, on the title's thread, so a ring no
 //   longer waits for our thread to be scheduled. Ahead means the context's
 //   input words (valid bits, read position, loop count) move that much
 //   earlier than the ring's output, as on hardware with a deeper ring.
-// * `DILIH_XMA_HOLD_MS=<ms>` (default 0, off; 0-1000): when both inputs
+// * `DILIH_XMA_HOLD_MS=<ms>` (default 50; `0` turns it off; 0-1000): when both inputs
 //   run dry, wait this long for the title to refill one before the
 //   decoder's tail goes out padded with silence and the decoder starts the
 //   next input cold. Refilled in time, the stream carries on seamless; the
@@ -381,8 +381,8 @@ fn tuning() -> &'static Tuning {
         let var = |name: &str| std::env::var(name).ok();
         let tuning = Tuning {
             priority: parse_ms(var("DILIH_AUDIO_PRIORITY").as_deref(), 1, 2) as u8,
-            lead_ms: parse_ms(var("DILIH_AUDIO_BUFFER_MS").as_deref(), 0, 500),
-            hold_ms: parse_ms(var("DILIH_XMA_HOLD_MS").as_deref(), 0, 1000),
+            lead_ms: parse_ms(var("DILIH_AUDIO_BUFFER_MS").as_deref(), 60, 500),
+            hold_ms: parse_ms(var("DILIH_XMA_HOLD_MS").as_deref(), 50, 1000),
         };
         tracing::info!(
             priority = tuning.priority,

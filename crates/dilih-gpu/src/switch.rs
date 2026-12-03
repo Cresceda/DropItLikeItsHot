@@ -15,6 +15,11 @@ pub(crate) fn on(name: &str) -> bool {
     value_is_on(std::env::var_os(name).as_deref())
 }
 
+/// Whether the switch `name`, on by default, is on: unset or any value but `0`.
+pub(crate) fn default_on(name: &str) -> bool {
+    std::env::var_os(name).is_none_or(|v| v != "0")
+}
+
 /// A switch that is on unless its variable is `0`, read once; with
 /// `DILIH_AB` naming it (diagnostics builds, `crate::ab`), on and off while
 /// the title runs.

@@ -9602,8 +9602,8 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("DILIH_REFRESH_FRONT")))
 }
 
-/// The bytes of a slice a long refresh is cut in (`DILIH_FRONT_SPLIT=1`; off
-/// by default, 0), and the length above which it is cut:
+/// The bytes of a slice a long refresh is cut in (`DILIH_FRONT_SPLIT`, on by
+/// default; `=0` turns it off, 0), and the length above which it is cut:
 /// `DILIH_FRONT_SPLIT_MB` (4).
 ///
 /// A refresh of a whole heap's copy (174 MB) was one piece of work: one
@@ -9616,7 +9616,7 @@ fn refresh_front() -> bool {
 fn front_split() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        if !crate::switch::on("DILIH_FRONT_SPLIT") {
+        if !crate::switch::default_on("DILIH_FRONT_SPLIT") {
             return 0;
         }
         let mb = std::env::var("DILIH_FRONT_SPLIT_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4);
@@ -9644,14 +9644,14 @@ fn front_slices(from: usize, to: usize, slice: usize) -> Vec<(usize, usize)> {
 }
 
 /// Whether a flush's refreshes are done shortest first, the long ones last
-/// (`DILIH_FRONT_BIG_LAST=1`; off by default: in the order they came).
+/// (`DILIH_FRONT_BIG_LAST`, on by default; `=0`: in the order they came).
 ///
 /// The threads take the refreshes in order. A long one taken first holds a
 /// thread, and the copy's locks and its asked range, while the short ones
 /// that the submitting thread waits for queue behind what it holds.
 fn front_big_last() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_FRONT_BIG_LAST"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_FRONT_BIG_LAST"))
 }
 
 /// (`DILIH_FRONT_BIG_LAST`) Since the last frame line: flushes put in order.
@@ -11219,7 +11219,7 @@ impl Presenter {
     }
 }
 
-/// Whether presents ask to tear now (`DILIH_ALLOW_TEARING=1`, off by default;
+/// Whether presents ask to tear now (`DILIH_ALLOW_TEARING`, on by default; `=0` turns it off;
 /// with `DILIH_AB` naming it, on and off in turn): a frame is shown as soon
 /// as it is presented, not at the screen's next refresh, where the swap
 /// chain allows it ([`chain_may_tear`]). In a window Windows shows without
@@ -11234,7 +11234,7 @@ fn tearing_now() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_ALLOW_TEARING"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_ALLOW_TEARING"))
 }
 
 /// Whether the swap chain is made letting presents tear: [`tearing_now`]'s
@@ -11245,7 +11245,7 @@ fn chain_may_tear(factory: &IDXGIFactory2) -> bool {
     let named = crate::ab::bit("DILIH_ALLOW_TEARING").is_some();
     #[cfg(not(feature = "diagnostics"))]
     let named = false;
-    if !named && !crate::switch::on("DILIH_ALLOW_TEARING") {
+    if !named && !crate::switch::default_on("DILIH_ALLOW_TEARING") {
         return false;
     }
     let Ok(factory) = factory.cast::<IDXGIFactory5>() else {

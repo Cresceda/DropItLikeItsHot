@@ -2249,7 +2249,7 @@ fn open_shared(at: usize) -> usize {
 // ---------------------------------------------------------------------------------------------
 
 /// Whether a write fault opens its guarded block without the guards' lock
-/// (`DILIH_FAULT_UNLOCKED=1`; off unless given; in diagnostics builds `DILIH_AB` may name it).
+/// (`DILIH_FAULT_UNLOCKED`, on by default; `=0` turns it off; in diagnostics builds `DILIH_AB` may name it).
 ///
 /// The open world takes some 2,200 write faults a frame and the handler's time in them came to
 /// about 25 ms a frame over all threads; a fault itself is a few microseconds, the rest is the wait
@@ -2295,7 +2295,7 @@ fn loose_possible() -> bool {
         let named = crate::ab::bit("DILIH_FAULT_UNLOCKED").is_some();
         #[cfg(not(feature = "diagnostics"))]
         let named = false;
-        let asked = named || crate::switch::on("DILIH_FAULT_UNLOCKED");
+        let asked = named || crate::switch::default_on("DILIH_FAULT_UNLOCKED");
         // (The meter's switch read as it does, not by asking it: it installs the handler, which
         // asks this.)
         let meter = cfg!(feature = "diagnostics") && std::env::var("DILIH_LOAD_READ_METER").is_ok_and(|v| v.trim() == "1");

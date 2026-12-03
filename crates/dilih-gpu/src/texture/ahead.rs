@@ -171,8 +171,8 @@ pub(crate) fn drain() -> usize {
 }
 
 /// Whether a list that records an upload into a texture whose upload is on
-/// its way here goes on recording (`DILIH_PRE_DETILE_NOWAIT=1`; off until
-/// A/B'd). Without it the recording thread, one of the title's, waits there
+/// its way here goes on recording (`DILIH_PRE_DETILE_NOWAIT`, on by default;
+/// `=0` turns it off). Without it the recording thread, one of the title's, waits there
 /// for the read, the detile and the copy queue's run (up to a second); with
 /// it the list records its own upload too (once more than needed: it was
 /// not known to be there yet) and the wait moves to the list's submission,
@@ -185,7 +185,7 @@ fn nowait() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_PRE_DETILE_NOWAIT"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_PRE_DETILE_NOWAIT"))
 }
 
 /// Since the start, with [`nowait`]: waits moved to the submission, of them
@@ -210,7 +210,7 @@ pub(crate) fn listed(copy: &HostTexture, list: &crate::host::HostList) {
             MOVED[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
             if n == 1 || n.is_multiple_of(5000) {
                 tracing::info!(
-                    "uploads ahead waited for at submission, not while recording (DILIH_PRE_DETILE_NOWAIT=1), since the start: {n}, {} already there, {:.2} ms waited in all",
+                    "uploads ahead waited for at submission, not while recording (DILIH_PRE_DETILE_NOWAIT), since the start: {n}, {} already there, {:.2} ms waited in all",
                     MOVED[1].load(Relaxed),
                     MOVED[2].load(Relaxed) as f64 / 1e3
                 );

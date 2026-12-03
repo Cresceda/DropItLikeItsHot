@@ -422,8 +422,8 @@ fn no_wait() -> bool {
 }
 
 /// Whether the CPU detile writes a staging buffer of [`WB_FROM`] bytes or
-/// more through cached memory of the thread's (`DILIH_DETILE_WB=1`; off
-/// until A/B'd): each part is detiled there and then copied into the upload
+/// more through cached memory of the thread's (`DILIH_DETILE_WB`, on by
+/// default; `=0` turns it off): each part is detiled there and then copied into the upload
 /// memory in one sequential pass. Upload memory is write-combined: the
 /// detile's short scattered runs (16 to 256 bytes) each flush partial
 /// combining buffers, and reading it back is uncached. With the switch the
@@ -435,7 +435,7 @@ fn detile_wb() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_DETILE_WB"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_DETILE_WB"))
 }
 
 /// Staging buffers from this many bytes are detiled through cached memory
@@ -447,7 +447,7 @@ const WB_MOST: usize = 32 << 20;
 
 /// Whether a refresh lets go of the lock on title memory's mappings
 /// (`crate::watch::title_memory_reading`) before it detiles
-/// (`DILIH_DETILE_UNLOCKED=1`; off until A/B'd). The lock is held while the
+/// (`DILIH_DETILE_UNLOCKED`, on by default; `=0` turns it off). The lock is held while the
 /// texture's bytes are read in place; with it held across the detile too,
 /// the runtime's next remap waits for the slowest detile running on any
 /// thread, and every reader that comes after waits behind the remap. With
@@ -461,7 +461,7 @@ fn detile_unlocked() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_DETILE_UNLOCKED"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_DETILE_UNLOCKED"))
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page

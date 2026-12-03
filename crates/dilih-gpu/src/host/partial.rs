@@ -1,4 +1,4 @@
-//! (`DILIH_LAZY_COMPARE=1`, off by default) Big copies in the card's memory
+//! (`DILIH_LAZY_COMPARE`, on by default; `=0` turns it off) Big copies in the card's memory
 //! compared in part after each submission.
 //!
 //! The compare after a submission hashes every 64 KiB piece of every range
@@ -35,11 +35,11 @@ use std::sync::{Mutex, OnceLock};
 use crate::shadow::{CardSpan, Shadow};
 
 /// The least size (bytes) of a copy compared in part; `None` when the switch
-/// is off (`DILIH_LAZY_COMPARE=1`, `DILIH_LAZY_COMPARE_MB`).
+/// is off (`DILIH_LAZY_COMPARE=0`; `DILIH_LAZY_COMPARE_MB`).
 pub(super) fn least() -> Option<u64> {
     static LEAST: OnceLock<Option<u64>> = OnceLock::new();
     *LEAST.get_or_init(|| {
-        if std::env::var_os("DILIH_LAZY_COMPARE").is_none_or(|v| v != "1") {
+        if std::env::var_os("DILIH_LAZY_COMPARE").is_some_and(|v| v == "0") {
             return None;
         }
         let mb = number("DILIH_LAZY_COMPARE_MB", 64).max(1);

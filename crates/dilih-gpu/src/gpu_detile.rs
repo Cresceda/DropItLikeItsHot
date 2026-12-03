@@ -11,7 +11,7 @@
 //! not that shape (linear, render-XOR, thick, elements under 4 bytes) stay
 //! on the CPU.
 //!
-//! Step 2 (`DILIH_GPU_DETILE=1`, off by default until A/B'd): a texture
+//! Step 2 (`DILIH_GPU_DETILE`, on by default; `=0` turns it off): a texture
 //! whose every part has that shape gets a staging buffer that holds its
 //! memory as the title laid it out (the refresh is one plain copy), the
 //! tables behind it, and a buffer in the card's memory laid out as the host
@@ -26,7 +26,7 @@ use dilih_formats::texture::{GpuDetile, Layout};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// `DILIH_GPU_DETILE`: whether staging buffers made from now on are
-/// detiled on the card (off unless `1`; with `DILIH_AB` naming it in
+/// detiled on the card (on by default; `=0` turns it off; with `DILIH_AB` naming it in
 /// diagnostics builds, on and off in turn).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -34,7 +34,7 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_GPU_DETILE"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_GPU_DETILE"))
 }
 
 /// Root: the constants of [`constants`], the tiled bytes (the texture's
@@ -143,7 +143,7 @@ pub(crate) fn detiler() -> Option<&'static Detiler> {
         let host = crate::host::host()?;
         match make(&host.device) {
             Ok(d) => {
-                tracing::info!("textures of a fitting layout are detiled on the card (DILIH_GPU_DETILE=1)");
+                tracing::info!("textures of a fitting layout are detiled on the card (DILIH_GPU_DETILE)");
                 Some(d)
             }
             Err(e) => {
@@ -273,7 +273,7 @@ pub(crate) fn count(what: usize, n: u64) {
     // A line at the first made and every 4,096th after.
     if what == 0 && before.is_multiple_of(4096) {
         tracing::info!(
-            "DILIH_GPU_DETILE=1, since the start: {} textures detiled on the card, {} left to the CPU; {} detilings recorded ({} dispatches), {} MB copied as they lie",
+            "DILIH_GPU_DETILE, since the start: {} textures detiled on the card, {} left to the CPU; {} detilings recorded ({} dispatches), {} MB copied as they lie",
             before + 1,
             STATS[1].load(Relaxed),
             STATS[2].load(Relaxed),

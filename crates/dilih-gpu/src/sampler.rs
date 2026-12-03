@@ -141,8 +141,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 }
 
 /// The host's sampler for the console's description `words` (see `console`), made on
-/// `device`. With `DILIH_CONSOLE_SAMPLERS=1` (off by
-/// default): an anisotropic sampler filters its mips as the console's says, by the nearest
+/// `device`. With `DILIH_CONSOLE_SAMPLERS` (on by default; `=0` turns it off): an anisotropic sampler filters its mips as the console's says, by the nearest
 /// level where the console takes point mips, where the device can
 /// (`D3D12_OPTIONS19.AnisoFilterWithPointMipSupported`). Without the switch, or on a device
 /// without it, anisotropic samplers take linear mips as before. (The shaders' immediate
@@ -156,7 +155,7 @@ pub(crate) fn console_for(words: &[u32; 27], device: &ID3D12Device) -> D3D12_SAM
 fn console_point_mips(device: &ID3D12Device) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var_os("DILIH_CONSOLE_SAMPLERS").is_none_or(|v| v != "1") {
+        if std::env::var_os("DILIH_CONSOLE_SAMPLERS").is_some_and(|v| v == "0") {
             return false;
         }
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();

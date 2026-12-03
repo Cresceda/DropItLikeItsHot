@@ -43,7 +43,7 @@ pub use dilih_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use dilih_gpu::heap_hooks;
 /// The graphics heap's mirror (`DILIH_HEAP_TWIN`) and the 256-byte constant
-/// buffers on top of it (`DILIH_CBV_ALIGN`), both off by default.
+/// buffers on top of it (`DILIH_CBV_ALIGN`), both on by default (`=0` turns each off).
 #[cfg(windows)]
 pub use dilih_gpu::{cbv_align_on, heap_twin_layout};
 

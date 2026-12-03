@@ -2468,7 +2468,7 @@ pub(crate) fn send_stats() -> [u64; 5] {
 }
 
 /// The fewest changed words in a 4 KiB page for its runs to go up as one
-/// (`DILIH_SEND_PAGES=<words>`, `1`: 64; off by default, 0).
+/// (`DILIH_SEND_PAGES=<words>`; unset or `1`: 64, on by default; `=0` turns it off).
 ///
 /// A page taken into a copy in the card's memory sends the dwords that
 /// changed ([`send_changed`]), and runs of up to 256 bytes go as pairs of
@@ -2481,8 +2481,8 @@ pub(crate) fn send_stats() -> [u64; 5] {
 fn send_pages() -> usize {
     static WORDS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WORDS.get_or_init(|| match std::env::var("DILIH_SEND_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-        None | Some(0) => 0,
-        Some(1) => 64,
+        Some(0) => 0,
+        None | Some(1) => 64,
         Some(n) => n,
     })
 }
@@ -2718,8 +2718,8 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
 
 /// Whether the title's bytes put in under flights' writes
 /// ([`Shadow::merge_under_writes`]) are looked at only in the 4 KiB parts of
-/// a page written since the copy took it (`DILIH_MERGE_PARTS=1`; off by
-/// default: the whole page, read and compared).
+/// a page written since the copy took it (`DILIH_MERGE_PARTS`, on by default;
+/// `=0`: the whole page, read and compared).
 ///
 /// The journal keeps which parts of a page the kernel found written, and a
 /// refresh takes only those (`by_parts`); the pages under flights were read
@@ -2727,7 +2727,7 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
 /// submitting thread waits. A page the copy never took is looked at whole.
 pub(crate) fn merge_parts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_MERGE_PARTS"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_MERGE_PARTS"))
 }
 
 /// (`DILIH_MERGE_PARTS`) Since the last frame line: pages looked at by

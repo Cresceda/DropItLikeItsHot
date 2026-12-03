@@ -1,7 +1,7 @@
 //! How far apart two ranges of one submission may lie and still be asked
 //! about in one write-watch call, from what the calls are measured to cost
-//! (`DILIH_ASK_COST=1`; off by default until compared in a run: the fixed
-//! gap of `DILIH_AHEAD_GAP_KB` stands).
+//! (`DILIH_ASK_COST`, on by default; with `=0` the fixed gap of
+//! `DILIH_AHEAD_GAP_KB` stands).
 //!
 //! A `GetWriteWatch` call with reset costs three things: a fixed part (the
 //! call, the address space's lock, the flush of translations when anything
@@ -160,7 +160,7 @@ static SUMS: Mutex<Sums> = Mutex::new(Sums::new());
 /// The fitted gap (`usize::MAX`: none yet), refitted every 64 calls.
 static GAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Whether the gap comes from the fit now (`DILIH_ASK_COST=1`; with
+/// Whether the gap comes from the fit now (`DILIH_ASK_COST`, on by default; `=0` turns it off; with
 /// `DILIH_AB` naming it, on and off in turn).
 pub(crate) fn on() -> bool {
     #[cfg(feature = "diagnostics")]
@@ -179,9 +179,9 @@ pub(crate) fn learning() -> bool {
         let named = crate::ab::bit("DILIH_ASK_COST").is_some();
         #[cfg(not(feature = "diagnostics"))]
         let named = false;
-        let on = named || crate::switch::on("DILIH_ASK_COST");
+        let on = named || crate::switch::default_on("DILIH_ASK_COST");
         if on {
-            tracing::info!("write-watch: ranges asked about together over the gap their measured cost gives (DILIH_ASK_COST=1)");
+            tracing::info!("write-watch: ranges asked about together over the gap their measured cost gives (DILIH_ASK_COST)");
         }
         on
     })

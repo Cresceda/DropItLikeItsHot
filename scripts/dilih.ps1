@@ -8,9 +8,9 @@ param(
     [int]$CardWindowsMB = 512,
     [ValidateRange(0.0, 1.0)][double]$Cas = 0.7,
     [switch]$NoThin,
-    # The card-memory governor (DILIH_VRAM_GOVERNOR=1, off until A/B'd): the card's line is its live budget less
+    # The card-memory governor (DILIH_VRAM_GOVERNOR; on by default, =0 turns it off): the card's line is its live budget less
     # 512 MB (80 % with frame generation); over it, textures go whole to the PC's memory and slots no draw has
-    # shown for a while are released. Also lets its ten-second log line through.
+    # shown for a while are released. This switch only lets its ten-second log line through.
     [switch]$VramGovernor,
     # The stutter set, on by default: idle sweep wrap, out-of-memory texture retry, async
     # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,

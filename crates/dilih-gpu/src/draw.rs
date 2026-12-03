@@ -427,10 +427,11 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 /// (`State::host_roots`, zeroed by every pass of ours that binds its own and
 /// by `replay`), and this record is cleared with it. The `BIND_CACHE`
 /// covers targets and pipelines only. Counted in "bind filter: root arguments
-/// given N, left out M" with the copystat lines.
+/// given N, left out M" with the copystat lines. `DILIH_BIND_FILTER`: on by
+/// default; `=0` turns it off.
 pub(crate) fn bind_filter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_BIND_FILTER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_BIND_FILTER").is_none_or(|v| v != "0"))
 }
 
 /// (`DILIH_BIND_FILTER`) Since the start: root arguments given, left out.
@@ -441,7 +442,7 @@ fn filtered(same: bool) {
     let n = FILTERED[usize::from(same)].fetch_add(1, Ordering::Relaxed) + 1;
     if !same && n.is_multiple_of(1 << 20) {
         tracing::info!(
-            "bind filter (DILIH_BIND_FILTER=1), since the start: root arguments given {}, left out as unchanged {}",
+            "bind filter (DILIH_BIND_FILTER), since the start: root arguments given {}, left out as unchanged {}",
             n,
             FILTERED[1].load(Ordering::Relaxed)
         );
@@ -1257,7 +1258,7 @@ fn barrier_merge() -> bool {
 /// Since the start: the title's waits kept, and left out ([`State::wait_needed`]).
 pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// `DILIH_QUIET_WAITS=1` (off by default): a full wait (the one we add for a title barrier on
+/// `DILIH_QUIET_WAITS` (on by default; `=0` turns it off): a full wait (the one we add for a title barrier on
 /// buffers, a pipeline sync, a barrier group) is left out when nothing that may write was
 /// recorded in the same host list since the last full wait there; and the one we add for
 /// buffers is folded into a wait on every resource that the same barrier call already holds.
@@ -1271,7 +1272,7 @@ pub(crate) static WAITS_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std
 /// always kept. With `DILIH_BARRIER_MERGE` on too, a wait either leaves out is left out.
 pub(crate) fn quiet_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_QUIET_WAITS").is_none_or(|v| v != "0"))
 }
 
 /// (`DILIH_QUIET_WAITS`) A key of [`HostList::first_use`]: true when the host list is new to us,
@@ -1539,7 +1540,8 @@ fn changed_limit() -> usize {
     })
 }
 
-/// (RT v2, `DILIH_RT_V2_HEAP_FAIR=1` with `DILIH_RT_V2=1`; off by default) When more slots
+/// (RT v2, `DILIH_RT_V2_HEAP_FAIR` with `DILIH_RT_V2=1`; on by default, `=0` turns it off;
+/// only with `DILIH_HEAP_WRITTEN_FIRST=0`, as oldest first is fair already) When more slots
 /// wait than a pass takes ([`changed_limit`]), a pass takes them from the one after the last the
 /// pass before took, round the heap, not from the lowest number up. The waiting slots are kept in
 /// order of their number, so while more than the cap were written every frame the same low
@@ -1548,7 +1550,7 @@ fn changed_limit() -> usize {
 fn heap_fair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_FAIR").is_some_and(|v| v == "1")
+        dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_FAIR").is_none_or(|v| v != "0")
     })
 }
 
@@ -2561,12 +2563,12 @@ impl State {
     /// levels are keyed: [`State::view_address`], or, when no top level was made for that
     /// address, the location the structure's view holds
     /// ([`crate::descriptor::host::structure_location`]; a view of placed memory reads as a
-    /// buffer there). Off by default (the view's address alone);
-    /// `DILIH_RT_V2_TLAS_LOCATION=1` turns it on.
+    /// buffer there). On by default; `DILIH_RT_V2_TLAS_LOCATION=0` turns it off (the view's
+    /// address alone).
     fn structure_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let address = self.view_address(compute, slot, dword);
-        if !*ON.get_or_init(|| std::env::var_os("DILIH_RT_V2_TLAS_LOCATION").is_some_and(|v| v == "1"))
+        if !*ON.get_or_init(|| std::env::var_os("DILIH_RT_V2_TLAS_LOCATION").is_none_or(|v| v != "0"))
             || crate::hwrt::tlas_known(address)
         {
             return address;
@@ -5659,7 +5661,7 @@ impl State {
     /// rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
     ///
-    /// (`DILIH_RAYMISS_STANDIN=1`, off by default) Not left out where the stand-in for
+    /// (`DILIH_RAYMISS_STANDIN`, on by default; `=0` turns it off) Not left out where the stand-in for
     /// reflections follows it (`DILIH_AMBIENT_SPECULAR` set; opaque surfaces, and the alpha
     /// layer with `DILIH_AMBIENT_SPECULAR_ALPHA=1`): the stand-in runs right after the miss
     /// program's dispatch (`State::ambient`), so leaving that out left it out too, and the rays
@@ -5685,7 +5687,7 @@ impl State {
         if !matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA) {
             return false;
         }
-        let followed = *STANDIN.get_or_init(|| crate::switch::on("DILIH_RAYMISS_STANDIN"))
+        let followed = *STANDIN.get_or_init(|| crate::switch::default_on("DILIH_RAYMISS_STANDIN"))
             && crate::ambient::specular_on()
             && (layer == crate::ambient::MISS_OPAQUE || crate::ambient::specular_alpha());
         !followed
