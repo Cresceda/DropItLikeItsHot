@@ -1191,7 +1191,8 @@ fn paired_lanes_loop_apart_and_meet_the_other_wave_at_the_barrier() {
     eprintln!("ran on the hardware device: two console waves, their loops and LDS as on the console");
 }
 
-/// One console wave: `ds_bpermute_b32` from the mirror lane; a DPP row shift whose row mask
+/// One console wave: `ds_bpermute_b32` from the mirror lane (in its own half: lane n reads
+/// lane `31 - n` of n's half, `super::lower::half_permute`); a DPP row shift whose row mask
 /// leaves rows 0 and 3 alone (rows 2 and 3 are lanes 32-63: rows are counted in console lanes); a
 /// `ds_swizzle_b32` swapping the two 16-lane rows of each 32 lanes; `v_writelane_b32` of s0
 /// into lane 45.
@@ -1221,7 +1222,7 @@ fn paired_lanes_permute_shift_and_write_lanes_of_both_halves() {
         .flat_map(|n| {
             let shifted = if matches!(n >> 4, 1 | 2) && n & 15 != 0 { x(n - 1) } else { 1000 };
             let swizzled = x(n & 32 | (n & 31) ^ 16);
-            [x(63 - n), shifted, swizzled, if n == 45 { s0 } else { n }]
+            [x(n & 32 | (63 - n) & 31), shifted, swizzled, if n == 45 { s0 } else { n }]
         })
         .collect();
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1508,4 +1509,265 @@ fn partial_dispatch_with_a_cross_half_wave_op_runs_in_32_lane_waves() {
         }
     }
     eprintln!("ran on the hardware device: partial counts 45, 1, 33, 0 exact in 32-lane waves");
+}
+
+// ---- a wave64 backward permute reads its own half (`super::lower::half_permute`) ----
+
+/// `body` as one console wave of 64 (or 32 when `wave64` is not set) whose lanes each store
+/// v3 at dword v0 of the raw UAV.
+fn permute_program(body: &[u32], wave64: bool) -> NativeProgram {
+    let mut w = body.to_vec();
+    w.push(vop2(0x1A, 6, k(2), 0)); // v_lshlrev_b32 v6, 2, v0
+    w.extend(store(3, 6, 0));
+    native_of(&w, wave64, if wave64 { 64 } else { 32 })
+}
+
+/// What `emit`'s forms give a host of 32-lane waves for `native`, with the halves switch at
+/// `halves`; validated by `dxil.dll` when present.
+fn forms_with_halves(native: &NativeProgram, halves: bool) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_halves = lower::half_permute::TEST_ON.replace(Some(halves));
+    let r = super::emit_forms(&c, native, &p, &st, &io, &res);
+    lower::half_permute::TEST_ON.set(was_halves);
+    lower::TEST_HOST_WAVE.set(was);
+    if let Ok((shader, _)) = &r
+        && let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    r
+}
+
+/// v1 = ((lane & 31) << 2) + 0x103 with offset 12: the sub-dword bits and bit 8 drop, and the
+/// lane named wraps inside each half (lanes 29..31 read 0..2, lanes 61..63 read 32..34, lane 32
+/// reads lane 35, not 3).
+fn half_permute_body() -> Vec<u32> {
+    let mut w = vec![
+        vop2(0x25, 2, LIT, 0), // v_add_nc_u32 v2, 0x4000, v0
+        0x4000,
+        vop2(0x1B, 1, k(31), 0), // v_and_b32 v1, 31, v0
+        vop2(0x1A, 1, k(2), 1),  // v_lshlrev_b32 v1, 2, v1
+        vop2(0x25, 1, LIT, 1),   // v_add_nc_u32 v1, 0x103, v1
+        0x103,
+    ];
+    w.extend(ds(0xB3, 3, 1, 2, 12)); // ds_bpermute_b32 v3, v1, v2 offset:12
+    w
+}
+
+#[test]
+fn a_wave64_backward_permute_runs_in_32_lane_waves_and_stays_in_each_half() {
+    let native = permute_program(&half_permute_body(), true);
+    let (shader, wave) = forms_with_halves(&native, true).expect("the permute translates");
+    // each host wave of 32 is one console half: nothing to exchange, no 64-lane waves
+    assert_eq!(wave, Some(32), "the permute kept the program from 32-lane waves");
+    if let Ok((off, _)) = forms_with_halves(&native, false) {
+        assert_ne!(off.dxil, shader.dxil, "DILIH_HALF_PERMUTE=0 gives the same program");
+    }
+    let want: Vec<u32> = (0..64).map(|l| 0x4000 + ((l & !31) | ((l + 3) & 31))).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&shader, [0; 4], 64) else { return };
+    assert_eq!(got, want);
+    eprintln!("ran on the hardware device: each half permuted on its own");
+}
+
+/// EXEC is read by halves too: with lanes 0..39 running, lanes 32..39 name upper lanes 40..47,
+/// which are not running, and get 0, though lower lanes 8..15 run. Lanes 40..63 keep their v3.
+#[test]
+fn a_wave64_backward_permute_reads_exec_in_its_own_half() {
+    let mut w = vec![
+        vop2(0x25, 2, LIT, 0), // v_add_nc_u32 v2, 0x5000, v0
+        0x5000,
+        vop2(0x25, 3, LIT, 0), // v_add_nc_u32 v3, 0xcafe0000, v0
+        0xCAFE_0000,
+        vop2(0x25, 1, k(8), 0),  // v_add_nc_u32 v1, 8, v0
+        vop2(0x1B, 1, k(31), 1), // v_and_b32 v1, 31, v1
+        vop2(0x1A, 1, k(2), 1),  // v_lshlrev_b32 v1, 2, v1
+        vopc(0xC4, k(40), 0),    // v_cmp_gt_u32 vcc, 40, v0
+        sop1(0x24, 20, VCC),     // s_and_saveexec_b64 s[20:21], vcc
+    ];
+    w.extend(ds(0xB3, 3, 1, 2, 0)); // ds_bpermute_b32 v3, v1, v2
+    w.push(sop1(0x04, EXEC, 20)); // s_mov_b64 exec, s[20:21]
+    let native = permute_program(&w, true);
+    let (shader, _) = forms_with_halves(&native, true).expect("the permute translates");
+    let want: Vec<u32> = (0..64)
+        .map(|l| match l {
+            0..32 => 0x5000 + ((l + 8) & 31),
+            32..40 => 0,
+            _ => 0xCAFE_0000 + l,
+        })
+        .collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&shader, [0; 4], 64) else { return };
+    assert_eq!(got, want);
+    eprintln!("ran on the hardware device: a lane of the same half outside EXEC gives 0");
+}
+
+/// The fold (`DILIH_EXACT64`) takes a program with a backward permute when it stays in each
+/// half (its low and high copies each permute one half), and gives what the console does.
+#[test]
+fn a_folded_wave64_backward_permute_stays_in_each_half() {
+    let native = permute_program(&half_permute_body(), true);
+    let was = lower::half_permute::TEST_ON.replace(Some(false));
+    let refused = crate::fold::fold(&native).map(|_| ());
+    lower::half_permute::TEST_ON.set(Some(true));
+    let folded = crate::fold::fold(&native).map(|_| ());
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let host = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = super::folded(&c, &native, false);
+    lower::TEST_HOST_WAVE.set(host);
+    lower::half_permute::TEST_ON.set(was);
+    assert!(matches!(refused, Err((_, "ds_(b)permute"))), "{refused:?}");
+    folded.expect("the fold takes a half permute");
+    let (shader, wave) = shader.expect("the folded program translates");
+    assert_ne!(wave, Some(64));
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let want: Vec<u32> = (0..64).map(|l| 0x4000 + ((l & !31) | ((l + 3) & 31))).collect();
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&shader, [0; 4], 64) else { return };
+    assert_eq!(got, want);
+    eprintln!("ran on the hardware device: the folded permute, each half on its own");
+}
+
+// ---- LDS accumulators every thread starts (`super::lower::lds_seed`) ----
+
+/// DS `op` with two data VGPRs and two byte offsets (`ds_write2_b32`, `ds_read2_b32`).
+const fn ds2(op: u32, vdst: u32, addr: u32, data0: u32, data1: u32, offset0: u32, offset1: u32) -> [u32; 2] {
+    [0xD800_0000 | op << 18 | offset1 << 8 | offset0, vdst << 24 | data1 << 16 | data0 << 8 | addr]
+}
+
+const S_WAITCNT_LGKM0: u32 = 0xBF8C_C07F;
+
+/// One 8x8 console wave64 (thread ids x in v0, y in v1) with 512 bytes of LDS, the shape of the
+/// water's tiled light programs. Every thread but number s0 goes on (that one skips the rest
+/// with `s_cbranch_execz`); of those, thread (0, 0), if it goes on, stores the tile's start:
+/// the greatest at dword 0 (0, or `max_start`), the least at dword 1 (-1). Then every thread
+/// folds its key (its number + 10) in with `ds_max_u32` / `ds_min_u32` (with `atomics`), reads
+/// both back, and stores them at `out[2 * number]` (greatest) and `out[2 * number + 1]`. No
+/// barrier: on the console the group is one wave. `stray`: one more write, at an address that
+/// is not a constant.
+fn tile_program(max_start: u32, stray: bool, atomics: bool) -> NativeProgram {
+    let mut after = vec![
+        vop2(0x1C, 3, v(1), 0), // v_or_b32 v3, v1, v0
+        sop1(0x04, 14, EXEC),   // s_mov_b64 s[14:15], exec
+        vopc(0xD2, k(0), 3),    // v_cmpx_eq_u32 exec, 0, v3: thread (0, 0)
+        vop1(0x01, 4, k(0)),    // v_mov_b32 v4, 0
+        vop1(0x01, 5, 193),     // v_mov_b32 v5, -1
+    ];
+    let start = if max_start != 0 {
+        after.extend([vop1(0x01, 10, LIT), max_start]); // v_mov_b32 v10, max_start
+        10
+    } else {
+        4
+    };
+    after.extend(ds2(0x0E, 0, 4, start, 5, 0, 1)); // ds_write2_b32 v4, v<start>, v5 offset1:1
+    after.extend([
+        sop1(0x04, EXEC, 14),   // s_mov_b64 exec, s[14:15]
+        vop2(0x25, 6, k(10), 2), // v_add_nc_u32 v6, 10, v2: the key
+        vop1(0x01, 4, k(0)),    // v_mov_b32 v4, 0
+    ]);
+    if stray {
+        after.extend(ds(0x0D, 0, 2, 6, 0)); // ds_write_b32 v2, v6: an address of the thread's
+    }
+    if atomics {
+        after.extend(ds(0x07, 0, 4, 6, 4)); // ds_min_u32 v4, v6 offset:4
+        after.extend(ds(0x08, 0, 4, 6, 0)); // ds_max_u32 v4, v6
+    }
+    after.push(S_WAITCNT_LGKM0);
+    after.extend(ds2(0x37, 7, 4, 0, 0, 0, 1)); // ds_read2_b32 v[7:8], v4 offset1:1
+    after.extend([
+        S_WAITCNT_LGKM0,
+        vop2(0x1A, 9, k(3), 2), // v_lshlrev_b32 v9, 3, v2
+    ]);
+    after.extend(store(7, 9, 0));
+    after.extend(store(8, 9, 4));
+    let mut body = vec![
+        vop2(0x1A, 2, k(3), 1),  // v_lshlrev_b32 v2, 3, v1
+        vop2(0x25, 2, v(2), 0),  // v_add_nc_u32 v2, v2, v0: the thread's number
+        vopc(0xC5, 0, 2),        // v_cmp_ne_u32 vcc, s0, v2
+        sop1(0x24, 12, VCC),     // s_and_saveexec_b64 s[12:13], vcc
+        sopp(0x08, after.len() as i16), // s_cbranch_execz to the restore of EXEC
+    ];
+    body.extend(after);
+    body.push(sop1(0x04, EXEC, 12)); // s_mov_b64 exec, s[12:13]
+    let mut native = native_with(&body, true, 64, 512);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 11 | 1 << 15, // 5 user SGPRs, thread ids x and y, 512 bytes of LDS
+        threads: [8, 8, 1],
+    });
+    native
+}
+
+fn seeds_of(native: &NativeProgram) -> Vec<(u32, u32)> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    lower::lds_seed::seeds(&p, 128)
+}
+
+#[test]
+fn the_starts_of_lds_accumulators_are_seeds() {
+    assert_eq!(seeds_of(&tile_program(0, false, true)), [(0, 0), (1, u32::MAX)]);
+    // a start that is not the greatest's identity stays where the program has it
+    assert_eq!(seeds_of(&tile_program(5, false, true)), [(1, u32::MAX)]);
+    // plain stores (a flag, data) are no accumulators
+    assert_eq!(seeds_of(&tile_program(0, false, false)), []);
+    // a write that could land anywhere: nothing is known
+    assert_eq!(seeds_of(&tile_program(0, true, true)), []);
+}
+
+/// `native` as `emit` gives it to a host of 32-lane waves, seeds at `seeded`; validated by
+/// `dxil.dll` when present.
+fn tile_translated(native: &NativeProgram, seeded: bool) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_seed = lower::lds_seed::TEST_ON.replace(Some(seeded));
+    let shader = super::emit(&c, native, &p, &st, &io, &res);
+    lower::lds_seed::TEST_ON.set(was_seed);
+    lower::TEST_HOST_WAVE.set(was);
+    let shader = shader.expect("the tile program translates for 32-lane waves");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// What the console leaves: `(greatest, least)` of the keys of the threads that went on, at
+/// each of them; nothing for the one that returned.
+fn tile_expected(returned: u32) -> Vec<u32> {
+    let keys: Vec<u32> = (0..64).filter(|&t| t != returned).map(|t| t + 10).collect();
+    let (max, min) = (*keys.iter().max().unwrap(), *keys.iter().min().unwrap());
+    (0..64u32).flat_map(|t| if t == returned { [0, 0] } else { [max, min] }).collect()
+}
+
+#[test]
+fn a_tile_whose_corner_thread_returned_still_starts_its_least_and_greatest() {
+    let native = tile_program(0, false, true);
+    let shader = tile_translated(&native, true);
+    assert_ne!(shader.dxil, tile_translated(&native, false).dxil, "no seeds stored");
+    // a program with no seeds is as it was
+    let stray = tile_program(0, true, true);
+    assert_eq!(tile_translated(&stray, true).dxil, tile_translated(&stray, false).dxil);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // 0: the corner returns (the least is then the next thread's key); 5, 32, 63: another one
+    // does (63: the greatest drops); 64: none
+    for returned in [0u32, 5, 32, 63, 64] {
+        // (twice: a group finds in LDS what an earlier one left)
+        for _ in 0..2 {
+            let Some(got) = run_paired(&shader, [returned, 0, 0, 0], 128) else { return };
+            assert_eq!(got, tile_expected(returned), "thread {returned} returned early");
+        }
+    }
+    eprintln!("ran on the hardware device: the tile's least and greatest for every early return");
 }

@@ -99,6 +99,7 @@ mod idiom;
 mod levers;
 mod link;
 mod lower;
+pub(crate) use lower::half_permute::on as half_permute;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
