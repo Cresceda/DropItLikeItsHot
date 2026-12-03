@@ -214,7 +214,8 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input
             || (compute_first() && is_compute(&shaders))
-            || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
+            || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()))
+            || cull_chain(&shaders);
         let family = family(&shaders);
         let left_out = left_out(&shaders, family);
         let for_rays = family.is_some() && left_out.is_some() && !listed(&shaders);
@@ -456,6 +457,15 @@ fn colour_first() -> bool {
         tracing::info!(on, "colour draws over a depth pass queued and waited for as passes over the screen (DILIH_COLOUR_FIRST)");
         on
     })
+}
+
+/// (`DILIH_CULL_FIRST`, on) Whether `shaders` are a compute pipeline of the title's culling
+/// chain ([`crate::cullwatch`]: its depth pyramid, culling and count resets): queued and
+/// waited for as passes over the screen are, as all compute is with `DILIH_COMPUTE_FIRST`. One
+/// dropped while it is made leaves the indirect mesh draws with another frame's counts: objects
+/// pop in late or vanish for frames.
+fn cull_chain(shaders: &[Arc<Shader>]) -> bool {
+    is_compute(shaders) && shaders.iter().any(|s| s.cull.chain()) && crate::cullwatch::cull_first()
 }
 
 /// Whether `shaders` are those of a compute pipeline.

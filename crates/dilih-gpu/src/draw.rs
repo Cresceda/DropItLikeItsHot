@@ -1801,7 +1801,9 @@ fn root_uav_retry() -> bool {
 /// Counts a draw or dispatch of `pipeline` not run on the host.
 fn note_dropped(pipeline: usize, dispatch: bool) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
-    if crate::pipeline::being_made(pipeline as This) {
+    let making = crate::pipeline::being_made(pipeline as This);
+    crate::cullwatch::dropped(crate::pipeline::cull_role(pipeline as This), making);
+    if making {
         DROPPED_MAKING.fetch_add(1, Ordering::Relaxed);
         if dispatch {
             DROPPED_MAKING_DISPATCHES.fetch_add(1, Ordering::Relaxed);
@@ -2693,6 +2695,14 @@ impl State {
     /// As [`State::prepare_for_once`], with a depth plane used before its pass
     /// given its twin's contents first (`DILIH_PLANE_NOW`), and logged.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        // (`DILIH_CULL_LINE`) A draw of the culling chain (the pyramid's downsample), and what it draws into.
+        let role = crate::pipeline::cull_role(self.pipeline as This);
+        let _cull = crate::cullwatch::recorded(role);
+        if role == crate::cullwatch::Role::Pyramid
+            && let Some(&target) = self.targets.iter().find(|&&t| t != 0)
+        {
+            crate::cullwatch::texture_used(target as This, true);
+        }
         #[cfg(feature = "diagnostics")]
         if crate::resource::e5_meter() {
             for (i, &t) in self.targets.iter().enumerate() {
@@ -4989,6 +4999,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        // (`DILIH_CULL_LINE`) Counted by its part in the culling; its tables' textures noted under it.
+        let _cull = crate::cullwatch::recorded(crate::pipeline::cull_role(self.pipeline as This));
         self.uav_clean = false;
         self.quiet_since_wait = false;
         // It may write the arguments a window holds clamped.
@@ -7059,6 +7071,29 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        shape: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        // (`DILIH_CULL_LINE`) An indirect dispatch of the culling chain, counted (draws are, in
+        // `prepare_for`), and dropped if it does not run.
+        const DISPATCH: u32 = 2;
+        if shape.0 != DISPATCH {
+            return self.execute_indirect_once(list, shape, arguments, count);
+        }
+        let role = crate::pipeline::cull_role(self.pipeline as This);
+        let _cull = crate::cullwatch::recorded(role);
+        let ran = self.execute_indirect_once(list, shape, arguments, count);
+        if !ran {
+            crate::cullwatch::dropped(role, crate::pipeline::being_made(self.pipeline as This));
+        }
+        ran
+    }
+
+    /// As [`State::execute_indirect`], without the culling's count.
+    fn execute_indirect_once(
+        &mut self,
+        list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -7816,6 +7851,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
                 #[cfg(feature = "diagnostics")]
                 drop(step);
             }
+            // (`DILIH_CULL_LINE`) Read by a pyramid build: its source.
+            crate::cullwatch::texture_used(*resource as This, false);
             // A depth texture shaders also write: what they wrote, first.
             #[cfg(feature = "diagnostics")]
             let step = LayerStep::named(list, || texture_label("tables: depth twin before a read of", *resource));
@@ -7856,6 +7893,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View, record: u64) {
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
             list.texture_written(*resource as This);
+            // (`DILIH_CULL_LINE`) Written by a pyramid build: the pyramid.
+            crate::cullwatch::texture_used(*resource as This, true);
             // Unordered access to a depth texture is its colour twin's.
             #[cfg(feature = "diagnostics")]
             let step = LayerStep::named(list, || texture_label("tables: to unordered access (or its depth twin):", *resource));
