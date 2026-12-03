@@ -2903,7 +2903,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(crate::backpool::Back, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4829,6 +4829,7 @@ fn read_backs(list: &HostList) {
                     );
                 }
                 buffer.Unmap(0, None);
+                buffer.landed();
             }
         }
     }
@@ -6986,6 +6987,7 @@ impl Host {
         // title texture).
         let mut hoisted = if crate::thinorder::uploads_on() { crate::thinorder::drain_uploads() } else { Vec::new() };
         let first_title = usize::from(own.is_some());
+        crate::thinonce::begin();
         for (run, list) in runs.iter().enumerate() {
             let claimed = if run == first_title && !hoisted.is_empty() {
                 list.claim_uploads(&mut batch, std::mem::take(&mut hoisted))
@@ -6999,6 +7001,8 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        // (`DILIH_THIN_UPLOAD_ONCE`) Own copies of uploads copied ahead left out.
+        crate::thinonce::settle();
         batch.fill();
         if place::fill_from_placed() != 0 {
             place::check_fills();
@@ -7964,12 +7968,20 @@ impl HostList {
                 late: false,
             });
         let was = (u.needs, u.behind, u.writing);
+        // (`DILIH_TWIN_WHOLE`) A write over all the twin's copy would bring.
+        let whole = write && !colour && twin.plane.is_none() && crate::twinwhole::covers(twin.through.is_some());
         let copy = match u.behind[side] {
             Some(behind) => behind,
             None => {
-                u.needs[side] = true;
+                u.needs[side] = !whole;
                 false
             }
+        };
+        let copy = if whole {
+            crate::twinwhole::spared(copy, u.behind[side].is_none());
+            false
+        } else {
+            copy
         };
         u.behind[side] = Some(false);
         match (write, colour) {
@@ -8326,6 +8338,9 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        for upload in &ahead {
+            crate::thinonce::copied_ahead(&upload.staging, &upload.copy.texture);
+        }
         list.cast().ok()
     }
 
@@ -8590,7 +8605,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: crate::backpool::Back, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 

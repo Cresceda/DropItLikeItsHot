@@ -188,6 +188,15 @@ mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order
 #[cfg(windows)]
 mod thinorder;
+// DILIH_THIN_UPLOAD_ONCE: a claimed upload's own copy left out when its prelude copied the same bytes
+#[cfg(windows)]
+mod thinonce;
+// DILIH_READ_BACK_POOL: read-back buffers of the title's texture copies used again
+#[cfg(windows)]
+mod backpool;
+// DILIH_TWIN_WHOLE: no copy from a depth texture's twin before a write over all of it
+#[cfg(windows)]
+mod twinwhole;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
