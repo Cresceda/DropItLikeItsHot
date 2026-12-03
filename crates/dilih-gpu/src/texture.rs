@@ -2425,6 +2425,13 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let whole = fingerprint_whole(crate::requeue::recheck_on() != 0, len, || {
         !crate::inplace::shown_elsewhere(at as usize & !0xffff, at as usize + len).is_empty()
     });
+    // (One seen through many slots is read once a frame: [`FramePrints`].)
+    let frame = crate::frame::current();
+    if whole
+        && let Some(print) = WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).get(frame, (at, len as u64))
+    {
+        return print;
+    }
     let mut print = 0u128;
     READ.with(|read| {
         let mut read = read.borrow_mut();
@@ -2443,8 +2450,42 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
         }
     });
     let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
-    u64::from_le_bytes(first) | 1
+    let print = u64::from_le_bytes(first) | 1;
+    if whole {
+        WHOLE_PRINTS.lock().unwrap_or_else(|e| e.into_inner()).put(frame, (at, len as u64), print);
+    }
+    print
 }
+
+/// (`DILIH_RECHECK_ON`) The prints [`fingerprint`] took of whole textures in
+/// one frame, by span (address, bytes): a texture seen through many slots
+/// (two textures of 2.2 MB through 83 slots in run AO27) is read once a
+/// frame, not once for each slot's look.
+struct FramePrints {
+    frame: u64,
+    prints: Vec<((u64, u64), u64)>,
+}
+
+impl FramePrints {
+    /// The print taken of `span` in `frame`, if one was; what an earlier
+    /// frame took is forgotten.
+    fn get(&mut self, frame: u64, span: (u64, u64)) -> Option<u64> {
+        if self.frame != frame {
+            self.frame = frame;
+            self.prints.clear();
+        }
+        self.prints.iter().find(|(of, _)| *of == span).map(|&(_, print)| print)
+    }
+
+    /// Notes the print taken of `span` in `frame` (not one of a frame that is over).
+    fn put(&mut self, frame: u64, span: (u64, u64), print: u64) {
+        if self.frame == frame && self.get(frame, span).is_none() {
+            self.prints.push((span, print));
+        }
+    }
+}
+
+static WHOLE_PRINTS: Mutex<FramePrints> = Mutex::new(FramePrints { frame: 0, prints: Vec::new() });
 
 /// Whether [`fingerprint`] reads all `len` bytes of a texture larger than
 /// its three windows: with the switch `on`, up to 8 MiB, and only one whose
@@ -2994,6 +3035,26 @@ mod title_memory_tests {
         assert!(!super::fingerprint_whole(false, 2_228_224, || unreachable!("not asked with the switch off")));
         assert!(!super::fingerprint_whole(true, 48 << 10, || unreachable!("read whole anyway")));
         assert!(!super::fingerprint_whole(true, (8 << 20) + 1, || unreachable!("too large")));
+    }
+
+    /// A whole texture's print is kept for the frame it was taken in.
+    #[test]
+    fn a_whole_print_is_kept_for_its_frame() {
+        let mut prints = super::FramePrints { frame: 0, prints: Vec::new() };
+        assert_eq!(prints.get(7, (0x1000, 64)), None);
+        prints.put(7, (0x1000, 64), 11);
+        prints.put(7, (0x2000, 64), 13);
+        assert_eq!(prints.get(7, (0x1000, 64)), Some(11));
+        assert_eq!(prints.get(7, (0x2000, 64)), Some(13));
+        // Another span of the same start is another texture's.
+        assert_eq!(prints.get(7, (0x1000, 128)), None);
+        // The first print of a frame stays.
+        prints.put(7, (0x1000, 64), 99);
+        assert_eq!(prints.get(7, (0x1000, 64)), Some(11));
+        // The next frame reads again, and a print of the frame before is not noted in it.
+        assert_eq!(prints.get(8, (0x1000, 64)), None);
+        prints.put(7, (0x1000, 64), 11);
+        assert_eq!(prints.get(8, (0x1000, 64)), None);
     }
 
     /// A pass upload's step that is dropped without having run is counted,
