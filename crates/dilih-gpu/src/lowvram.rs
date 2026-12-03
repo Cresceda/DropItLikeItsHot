@@ -1,4 +1,4 @@
-//! The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight`, `auto`
+//! The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight|min`, `auto`
 //! by default), and what the layer does once the card is past its budget
 //! ([`evict`], `DILIH_VRAM_EVICT`).
 //!
@@ -18,15 +18,30 @@
 //!
 //! | budget at the start      | tier   | cards                      |
 //! |--------------------------|--------|----------------------------|
-//! | 10,240 MB or more        | normal | 12 GB and more             |
-//! | 8,704 to 10,239 MB       | low    | 10 and 11 GB               |
-//! | under 8,704 MB           | tight  | 8 GB and less              |
+//! | 10,240 MB or more        | normal  | 12 GB and more            |
+//! | 8,704 to 10,239 MB       | low     | 10 and 11 GB              |
+//! | 6,656 to 8,703 MB        | tight   | 8 GB                      |
+//! | under 6,656 MB           | minimal | 6 GB and less             |
 //!
 //! A PC with 16.5 GB of RAM or less is "low RAM" in any tier. What each tier
 //! sets is [`caps_of`]; every cap is a `DILIH_*` switch of its own, and a
 //! switch given wins over the profile. `DILIH_LOW_VRAM=0`: normal whatever
-//! the card (the layer as before); `=1`: at least low; `=tight`: tight
-//! (to try the profile on a big card).
+//! the card (the layer as before); `=1`: at least low; `=tight`: tight, and
+//! `=min`: minimal (to try a profile on a bigger card).
+//!
+//! The minimal tier is for 6 GB cards: a budget of about 5,300 to 5,700 MB at
+//! the start, by the share of its memory an 8 GB card shows (7,300 to 7,700).
+//! Not run on one yet, and its figures are reckoned: with the development
+//! card's render targets (2.2 to 3.1 GB, `crate::tiles`' notes) and the card
+//! copies of title buffers the start command holds to 768 MB on such a card,
+//! textures are left one to two gigabytes of it. Beyond the tight caps it
+//! keeps two empty texture blocks, makes new ones only under 84 % of the
+//! budget, lets a slot no draw has shown go after 480 frames instead of 900
+//! while the card is over its line, and starts host copies of textures of
+//! 2,048 texels or more one level further down. The textures that still do
+//! not fit are parked whole in the PC's memory by the governor, as in every
+//! tier: sharp, slower to sample. Ray tracing has no room on such a card: its
+//! line says so, and with it asked for the warning does (below).
 //!
 //! Ray tracing is not turned off here: the switches that ask for it change
 //! the shaders' translation, which the launcher and the script prepare
@@ -44,8 +59,11 @@ const MB: u64 = 1 << 20;
 
 /// Budgets at the start under which a card is in the low tier...
 pub(crate) const LOW_BELOW_MB: u64 = 10_240;
-/// ...and in the tight tier.
+/// ...in the tight tier...
 pub(crate) const TIGHT_BELOW_MB: u64 = 8_704;
+/// ...and in the minimal tier: 6.5 GiB, between what 6 GB cards should show
+/// (about 5,300 to 5,700 MB) and what 8 GB cards show (7,300 to 7,700).
+pub(crate) const MINIMAL_BELOW_MB: u64 = 6_656;
 /// Physical memory at or under which the PC is "low RAM" (16 GB PCs show
 /// 15.8-16.0 GB).
 pub(crate) const LOW_RAM_MB: u64 = 16_896;
@@ -56,6 +74,7 @@ pub(crate) enum Tier {
     Normal,
     Low,
     Tight,
+    Minimal,
 }
 
 impl Tier {
@@ -64,6 +83,17 @@ impl Tier {
             Tier::Normal => "normal",
             Tier::Low => "low",
             Tier::Tight => "tight",
+            Tier::Minimal => "minimal",
+        }
+    }
+
+    /// How hard the tier caps: 0 (normal) to 3 (minimal).
+    pub(crate) fn level(self) -> u8 {
+        match self {
+            Tier::Normal => 0,
+            Tier::Low => 1,
+            Tier::Tight => 2,
+            Tier::Minimal => 3,
         }
     }
 }
@@ -79,6 +109,8 @@ pub(crate) enum Mode {
     On,
     /// `tight`: tight whatever the card.
     Tight,
+    /// `min`: minimal whatever the card.
+    Minimal,
 }
 
 impl Mode {
@@ -88,6 +120,7 @@ impl Mode {
             Mode::Off => "0",
             Mode::On => "1",
             Mode::Tight => "tight",
+            Mode::Minimal => "min",
         }
     }
 }
@@ -98,6 +131,7 @@ pub(crate) fn mode_of(value: Option<&str>) -> Mode {
         Some("0" | "off" | "no") => Mode::Off,
         Some("1" | "on" | "yes" | "low") => Mode::On,
         Some("2" | "tight") => Mode::Tight,
+        Some("3" | "min" | "minimal") => Mode::Minimal,
         _ => Mode::Auto,
     }
 }
@@ -106,6 +140,7 @@ pub(crate) fn mode_of(value: Option<&str>) -> Mode {
 /// not known, normal unless asked).
 pub(crate) fn tier_of(budget_mb: Option<u64>, mode: Mode) -> Tier {
     let by_budget = match budget_mb {
+        Some(b) if b < MINIMAL_BELOW_MB => Tier::Minimal,
         Some(b) if b < TIGHT_BELOW_MB => Tier::Tight,
         Some(b) if b < LOW_BELOW_MB => Tier::Low,
         _ => Tier::Normal,
@@ -113,6 +148,7 @@ pub(crate) fn tier_of(budget_mb: Option<u64>, mode: Mode) -> Tier {
     match mode {
         Mode::Off => Tier::Normal,
         Mode::Tight => Tier::Tight,
+        Mode::Minimal => Tier::Minimal,
         Mode::On if by_budget == Tier::Normal => Tier::Low,
         Mode::On | Mode::Auto => by_budget,
     }
@@ -165,6 +201,14 @@ pub(crate) struct Caps {
     pub(crate) as_priority_high: bool,
     /// The reaction past the budget ([`evict`], `DILIH_VRAM_EVICT`).
     pub(crate) evict: bool,
+    /// Frames a title slot goes without a draw's table showing it before the
+    /// governor may release it while the card is over its line
+    /// (`DILIH_SLOT_RELEASE_FRAMES`, at least 240; `crate::governor`).
+    pub(crate) slot_release_frames: u64,
+    /// Top levels left out of host copies of placed textures of 2,048 texels
+    /// or more on both sides, beyond the card's mip drop
+    /// (`DILIH_TEXTURE_MIP_DROP_BIG`, 0 to 2; `crate::resource`).
+    pub(crate) mip_drop_big: u32,
 }
 
 /// The profile's caps for `tier`, on a PC that is `low_ram` or not.
@@ -185,6 +229,8 @@ pub(crate) const fn caps_of(tier: Tier, low_ram: bool) -> Caps {
         twin_mirror: true,
         as_priority_high: false,
         evict: true,
+        slot_release_frames: 900,
+        mip_drop_big: 0,
     };
     let caps = match tier {
         Tier::Normal => normal,
@@ -213,6 +259,23 @@ pub(crate) const fn caps_of(tier: Tier, low_ram: bool) -> Caps {
             pso_library_mb: 1024,
             twin_mirror: false,
             as_priority_high: true,
+            ..normal
+        },
+        Tier::Minimal => Caps {
+            texture_spares: 2,
+            pool_raw_pct: Some(84),
+            keep_free_mb: 1024,
+            park_max_mb: 3072,
+            blas_share: 5,
+            blas_least_mb: 96,
+            blas_most_mb: 256,
+            staging_spares: Some(2),
+            spares_by_headroom: true,
+            pso_library_mb: 1024,
+            twin_mirror: false,
+            as_priority_high: true,
+            slot_release_frames: 480,
+            mip_drop_big: 1,
             ..normal
         },
     };
@@ -244,6 +307,7 @@ pub(crate) fn with_env(caps: Caps, get: impl Fn(&str) -> Option<String>) -> Caps
         twin_mirror: flag("DILIH_TWIN_MIRROR", caps.twin_mirror),
         as_priority_high: flag("DILIH_AS_RESIDENCY_HIGH", caps.as_priority_high),
         evict: flag("DILIH_VRAM_EVICT", caps.evict),
+        mip_drop_big: number("DILIH_TEXTURE_MIP_DROP_BIG").map_or(caps.mip_drop_big, |n| n.min(2) as u32),
         ..caps
     }
 }
@@ -351,7 +415,8 @@ fn say(p: &Profile) {
          BLAS budget {} % of the card's budget between {} and {} MB (DILIH_BLAS_BUDGET_SHARE, _LEAST_MB, _MB), \
          empty staging blocks {} (DILIH_STAGING_SPARE_BLOCKS{}), blocks kept by headroom {} (DILIH_SPARES_BY_HEADROOM{}), \
          pipeline library at most {} MB (DILIH_PSO_LIBRARY_MB{}), graphics heap mirror {} (DILIH_TWIN_MIRROR), \
-         ray-tracing structures at high residency {} (DILIH_AS_RESIDENCY_HIGH), past the budget the layer trims and evicts {} (DILIH_VRAM_EVICT)",
+         ray-tracing structures at high residency {} (DILIH_AS_RESIDENCY_HIGH), past the budget the layer trims and evicts {} (DILIH_VRAM_EVICT), \
+         slots no draw shows released after {} frames over the line (DILIH_SLOT_RELEASE_FRAMES{}), textures of 2,048 texels or more {} more levels down (DILIH_TEXTURE_MIP_DROP_BIG)",
         c.tier.name(),
         p.mode.name(),
         mb(p.budget),
@@ -376,17 +441,44 @@ fn say(p: &Profile) {
         if c.twin_mirror { "on" } else { "off" },
         if c.as_priority_high { "on" } else { "off" },
         if c.evict { "on" } else { "off" },
+        c.slot_release_frames,
+        given("DILIH_SLOT_RELEASE_FRAMES"),
+        c.mip_drop_big,
     );
-    if c.tier != Tier::Normal
-        && let Some(rt) = ray_tracing_asked()
-    {
-        tracing::warn!(
-            "{rt} is on with a card budget of {} MB ({} tier): past the budget the driver pages the card's memory to the PC's and \
+    if let Some(text) = ray_tracing_line(c.tier, ray_tracing_asked(), &mb(p.budget)) {
+        if ray_tracing_asked().is_some() {
+            tracing::warn!("{text}");
+        } else {
+            tracing::info!("{text}");
+        }
+    }
+}
+
+/// What the profile says of ray tracing on a card of `tier` (budget `budget_mb`, as text)
+/// with `asked` asked for (`None`: off): nothing on a normal card or with ray tracing off
+/// above the minimal tier; on a minimal card that ray tracing is off as it should be, or,
+/// asked for, that the card has no room for it; in the low and tight tiers the warning
+/// with the way back.
+pub(crate) fn ray_tracing_line(tier: Tier, asked: Option<&str>, budget_mb: &str) -> Option<String> {
+    match (tier, asked) {
+        (Tier::Normal, _) | (Tier::Low | Tier::Tight, None) => None,
+        (Tier::Minimal, None) => Some(format!(
+            "ray tracing is off, as it should be on this card (a budget of {budget_mb} MB, minimal tier: 6 GB cards and less): the launcher's \
+             default is RTX Off under 10 GB and the script asks for ray tracing only with -RayTracing / -Dxr / -Raycast. Its structures \
+             and the title's textures do not both fit such a card"
+        )),
+        (Tier::Minimal, Some(rt)) => Some(format!(
+            "{rt} is on with a card budget of {budget_mb} MB (minimal tier: 6 GB cards and less): this card has no room for ray tracing. \
+             Its structures are held to 256 MB and still take what the textures need; past the budget the driver pages the card's \
+             memory to the PC's and the game falls to a few fps. Choose RTX Off in the launcher (the script without -RayTracing / \
+             -Dxr / -Raycast): it is the default on this card"
+        )),
+        (tier, Some(rt)) => Some(format!(
+            "{rt} is on with a card budget of {budget_mb} MB ({} tier): past the budget the driver pages the card's memory to the PC's and \
              ray tracing can fall to a few fps. The low-VRAM profile caps its structures; if it still falls, RTX Off in the launcher \
              (the script without -RayTracing / -Dxr / -Raycast) is the default for cards under 10 GB",
-            mb(p.budget),
-            c.tier.name()
-        );
+            tier.name()
+        )),
     }
 }
 
@@ -428,12 +520,18 @@ mod tests {
         assert_eq!(tier_of(Some(9_500), Mode::Auto), Tier::Low);
         // 8 GB cards: 7,300-7,700 MB.
         assert_eq!(tier_of(Some(7_620), Mode::Auto), Tier::Tight);
-        assert_eq!(tier_of(Some(5_600), Mode::Auto), Tier::Tight);
+        assert_eq!(tier_of(Some(7_300), Mode::Auto), Tier::Tight);
+        // 6 GB cards: about 5,300-5,700 MB; 4 GB cards: about 3,500.
+        assert_eq!(tier_of(Some(5_600), Mode::Auto), Tier::Minimal);
+        assert_eq!(tier_of(Some(5_300), Mode::Auto), Tier::Minimal);
+        assert_eq!(tier_of(Some(3_500), Mode::Auto), Tier::Minimal);
         // Edges.
         assert_eq!(tier_of(Some(LOW_BELOW_MB), Mode::Auto), Tier::Normal);
         assert_eq!(tier_of(Some(LOW_BELOW_MB - 1), Mode::Auto), Tier::Low);
         assert_eq!(tier_of(Some(TIGHT_BELOW_MB), Mode::Auto), Tier::Low);
         assert_eq!(tier_of(Some(TIGHT_BELOW_MB - 1), Mode::Auto), Tier::Tight);
+        assert_eq!(tier_of(Some(MINIMAL_BELOW_MB), Mode::Auto), Tier::Tight);
+        assert_eq!(tier_of(Some(MINIMAL_BELOW_MB - 1), Mode::Auto), Tier::Minimal);
         // Not known: normal.
         assert_eq!(tier_of(None, Mode::Auto), Tier::Normal);
     }
@@ -445,6 +543,14 @@ mod tests {
         assert_eq!(tier_of(Some(7_620), Mode::On), Tier::Tight, "1 is at least low");
         assert_eq!(tier_of(None, Mode::On), Tier::Low);
         assert_eq!(tier_of(Some(15_209), Mode::Tight), Tier::Tight);
+        assert_eq!(tier_of(Some(5_600), Mode::Tight), Tier::Tight, "tight is tight on a smaller card too");
+        assert_eq!(tier_of(Some(15_209), Mode::Minimal), Tier::Minimal);
+        assert_eq!(tier_of(None, Mode::Minimal), Tier::Minimal);
+        assert_eq!(tier_of(Some(5_600), Mode::Off), Tier::Normal);
+        assert_eq!(tier_of(Some(5_600), Mode::On), Tier::Minimal, "1 is at least low");
+        assert_eq!(mode_of(Some("min")), Mode::Minimal);
+        assert_eq!(mode_of(Some(" Minimal ")), Mode::Minimal);
+        assert_eq!(mode_of(Some("3")), Mode::Minimal);
         assert_eq!(mode_of(None), Mode::Auto);
         assert_eq!(mode_of(Some("auto")), Mode::Auto);
         assert_eq!(mode_of(Some(" 0 ")), Mode::Off);
@@ -476,6 +582,8 @@ mod tests {
         assert!(c.twin_mirror);
         assert!(!c.as_priority_high);
         assert!(c.evict);
+        assert_eq!(c.slot_release_frames, 900, "governor::release_frames");
+        assert_eq!(c.mip_drop_big, 0);
     }
 
     #[test]
@@ -493,9 +601,64 @@ mod tests {
         assert_eq!((7_620 / 100 * t.blas_share).clamp(t.blas_least_mb, t.blas_most_mb), 448);
     }
 
+    /// The minimal tier (6 GB cards) caps no looser than tight anywhere, and harder where the
+    /// card's memory is at stake: empty texture blocks, the share new blocks stop at, the
+    /// BLAS budget, how long an unshown slot is kept, big textures' top levels.
+    #[test]
+    fn the_minimal_tier_caps_harder_than_tight() {
+        let [t, m] = [Tier::Tight, Tier::Minimal].map(|tier| caps_of(tier, false));
+        assert_eq!(m.tier, Tier::Minimal);
+        assert_eq!((t.texture_spares, m.texture_spares), (6, 2));
+        assert_eq!((t.pool_raw_pct, m.pool_raw_pct), (Some(88), Some(84)));
+        assert!(m.keep_free_mb >= t.keep_free_mb && m.keep_free_mb == 1024);
+        assert!(m.park_max_mb <= t.park_max_mb);
+        assert!(m.blas_share < t.blas_share && m.blas_least_mb < t.blas_least_mb && m.blas_most_mb < t.blas_most_mb);
+        // A 6 GB card's BLAS budget, if ray tracing is asked for all the same: 5 % of
+        // 5,600 MB, 280 MB, capped at 256.
+        assert_eq!((5_600 / 100 * m.blas_share).clamp(m.blas_least_mb, m.blas_most_mb), 256);
+        assert_eq!(m.staging_spares, Some(2));
+        assert!(m.spares_by_headroom && !m.twin_mirror && m.as_priority_high && m.evict);
+        assert!(m.pso_library_mb <= t.pso_library_mb);
+        assert_eq!((t.slot_release_frames, m.slot_release_frames), (900, 480));
+        assert_eq!((t.mip_drop_big, m.mip_drop_big), (0, 1));
+        // The tiers in order, each no looser than the one before.
+        let all = [Tier::Normal, Tier::Low, Tier::Tight, Tier::Minimal];
+        assert_eq!(all.map(Tier::level), [0, 1, 2, 3]);
+        for pair in all.windows(2) {
+            let (a, b) = (caps_of(pair[0], false), caps_of(pair[1], false));
+            assert!(b.texture_spares < a.texture_spares, "{pair:?}");
+            assert!(b.keep_free_mb >= a.keep_free_mb, "{pair:?}");
+            assert!(b.blas_most_mb < a.blas_most_mb && b.blas_share < a.blas_share, "{pair:?}");
+            assert!(b.slot_release_frames <= a.slot_release_frames && b.mip_drop_big >= a.mip_drop_big, "{pair:?}");
+        }
+        // Low RAM caps the PC's side of it as in every tier.
+        let low_ram = caps_of(Tier::Minimal, true);
+        assert!(low_ram.park_max_mb <= 2048 && low_ram.pso_library_mb <= 1024);
+        assert_eq!(low_ram.texture_spares, m.texture_spares);
+    }
+
+    /// Ray tracing on a 6 GB card: off is said to be right, on is said to have no room; the
+    /// tiers above keep their warning, and a normal card says nothing.
+    #[test]
+    fn the_minimal_tier_says_ray_tracing_is_off_and_warns_when_it_is_not() {
+        let off = ray_tracing_line(Tier::Minimal, None, "5600").unwrap();
+        assert!(off.contains("ray tracing is off, as it should be"), "{off}");
+        assert!(off.contains("5600 MB") && off.contains("minimal tier"), "{off}");
+        let on = ray_tracing_line(Tier::Minimal, Some("native ray tracing (DILIH_RT_NATIVE)"), "5600").unwrap();
+        assert!(on.starts_with("native ray tracing (DILIH_RT_NATIVE) is on"), "{on}");
+        assert!(on.contains("no room for ray tracing") && on.contains("RTX Off"), "{on}");
+        let tight = ray_tracing_line(Tier::Tight, Some("legacy DXR (DILIH_DXR)"), "7620").unwrap();
+        assert!(tight.contains("(tight tier)") && tight.contains("under 10 GB"), "{tight}");
+        assert!(ray_tracing_line(Tier::Low, Some("x"), "9500").unwrap().contains("(low tier)"));
+        assert_eq!(ray_tracing_line(Tier::Tight, None, "7620"), None);
+        assert_eq!(ray_tracing_line(Tier::Low, None, "9500"), None);
+        assert_eq!(ray_tracing_line(Tier::Normal, None, "15209"), None);
+        assert_eq!(ray_tracing_line(Tier::Normal, Some("x"), "15209"), None);
+    }
+
     #[test]
     fn low_ram_caps_the_pcs_side_in_every_tier() {
-        for tier in [Tier::Normal, Tier::Low, Tier::Tight] {
+        for tier in [Tier::Normal, Tier::Low, Tier::Tight, Tier::Minimal] {
             let c = caps_of(tier, true);
             assert!(c.low_ram);
             assert!(c.park_max_mb <= 2048);
@@ -533,5 +696,10 @@ mod tests {
         let c = with_env(tight, env(&[("DILIH_TEXTURE_SPARE_BLOCKS", "0"), ("DILIH_BLAS_BUDGET_SHARE", "x")]));
         assert_eq!(c.texture_spares, 2);
         assert_eq!(c.blas_share, tight.blas_share);
+        // Big textures' further levels: given, it wins either way (0 lifts the minimal tier's).
+        let minimal = caps_of(Tier::Minimal, false);
+        assert_eq!(with_env(minimal, env(&[("DILIH_TEXTURE_MIP_DROP_BIG", "0")])).mip_drop_big, 0);
+        assert_eq!(with_env(tight, env(&[("DILIH_TEXTURE_MIP_DROP_BIG", "1")])).mip_drop_big, 1);
+        assert_eq!(with_env(tight, env(&[("DILIH_TEXTURE_MIP_DROP_BIG", "9")])).mip_drop_big, 2, "at most 2");
     }
 }

@@ -124,6 +124,8 @@ mod governor;
 // The low-VRAM / low-RAM profile (DILIH_LOW_VRAM=auto) and the reaction past the card's budget (DILIH_VRAM_EVICT).
 #[cfg(windows)]
 mod lowvram;
+#[cfg(windows)]
+mod meshfall; // DILIH_MESH_FALLBACK: mesh draws on a card without mesh shaders
 // Driver compiles started only while the PC's commit has room (DILIH_COMPILE_ADMIT).
 #[cfg(windows)]
 mod compileadmit;

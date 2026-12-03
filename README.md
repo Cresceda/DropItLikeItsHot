@@ -74,7 +74,8 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
 | `-SubmitSplit` | Prepares the next submission while a thread of its own sends this one (`DILIH_SUBMIT_SPLIT`). |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
-| `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
+| `-LowVram auto\|0\|1\|tight\|min` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
+| `-MeshFallback auto\|0\|1` | Mesh draws without mesh shaders (`DILIH_MESH_FALLBACK`, see below); `auto` by default: only on a card that has none. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 ### Ray tracing names
@@ -154,9 +155,9 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   not for `DILIH_SLOT_RELEASE_FRAMES` (900) frames are released and the idle copies only they showed let go;
   slots only shaders pick by index are never released. Its line in the log (`dilih_gpu::governor`, every
   10 s): budget, in use, line, parked textures and MB, released slots.
-- The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight`, #48), chosen once from the card's budget
+- The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight|min`, #48), chosen once from the card's budget
   at the start: 10,240 MB or more normal (the layer as before), under that low (10-11 GB cards), under 8,704 MB
-  tight (8 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6
+  tight (8 GB), under 6,656 MB minimal (6 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6
   (`DILIH_TEXTURE_SPARE_BLOCKS`, 64 before), new texture blocks under 92 / 88 % of the budget (`DILIH_POOL_CAP`,
   `DILIH_POOL_RAW_PCT`), 768 / 1024 MB kept free (`DILIH_VRAM_KEEP_FREE_MB`), BLAS budget 8 % up to 768 MB /
   6 % up to 448 MB (`DILIH_BLAS_BUDGET_SHARE`, `_LEAST_MB`, `_MB`), staging spares 4 / 2
@@ -165,6 +166,25 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   caps the pipeline library at 1024 MB (`DILIH_PSO_LIBRARY_MB`) and parked textures at 3072 MB. Low RAM:
   parked at most 2048 MB, staging spares 2, library 1024 MB. A switch given wins. Its line in the log
   (`dilih_gpu::lowvram`) says the tier and each cap, and warns when ray tracing is on in the low or tight tier.
+  Minimal (6 GB cards; not yet run on one): the tight caps, and 2 empty texture blocks, new blocks under 84 % of
+  the budget, BLAS budget 5 % up to 256 MB, slots no draw shows released after 480 frames instead of 900
+  (`DILIH_SLOT_RELEASE_FRAMES`), host copies of textures of 2,048 texels or more one level further down
+  (`DILIH_TEXTURE_MIP_DROP_BIG`); the start command gives such a card 768 MB
+  of card copies of title buffers. Ray tracing has no room there: off, the profile's line says so; asked for, it
+  warns that the card cannot hold it, as the launcher and the start command do.
+- Mesh draws on a card without mesh shaders (`DILIH_MESH_FALLBACK=auto|1|0`; GTX 10 series, GTX 16 series on
+  old drivers, RX 5000, Vega). The title draws most of its world with mesh shaders, and such a card got no
+  pipeline for any of them: every mesh draw was dropped. With `auto` (the default) such a card runs each mesh
+  program as a compute program that writes its vertices and primitives to a buffer of ours (128 MB,
+  `DILIH_MESH_FALLBACK_MB`), then draws that buffer with a vertex program of ours and the title's pixel program
+  (`dilih_shader::emit::mesh_fallback`, `crate::meshfall`). `1` takes that path on a card that has mesh shaders
+  (to test it: the picture should be the same, slower); `0` drops the mesh draws as before. Not yet run in
+  the game: the translation is tested against the mesh pipeline's picture on the development card and on
+  WARP. Every mesh draw costs a dispatch, a wait and a draw; an indirect mesh draw of several records or
+  with a count buffer is not drawn (the title has none), and a draw of more groups than half the buffer holds
+  is cut to those (reckoned: 2,180 groups of about the largest records D3D12's 32 KiB of mesh outputs allow in
+  64 MB; the most one record asked for in the runs so far was 2,124). Its line in the log every 600 frames:
+  `dilih_gpu::meshfall`.
 - Past the card's budget (`DILIH_VRAM_EVICT`, on; `=0` off): once the card's use passes its budget the pools keep
   only two empty blocks, the BLAS budget is cut to four fifths of what is alive (least recently named go),
   again every 5 s still over (three steps at most), until the use is under 95 % of the budget; each change is

@@ -56,6 +56,12 @@ What it does
 - Under the settings a notice says what may hurt on this PC: RTX On's known drops to a few fps (with an
   RTX Off button), RAM, page file or system drive short. It never blocks Play. To check it without
   changing the PC: DILIH_TEST_RAM_GB, DILIH_TEST_FREE_RAM_GB, DILIH_TEST_PAGEFILE_GB, DILIH_TEST_SYSTEM_FREE_GB.
+- Small and old cards: on a card of 6 GB or less (under 7 GB) the notice and the recommendations say that
+  ray tracing has no room (RTX Off stays the default there, and a tester package's "RTX On" is not put in
+  place), and that the layer's low-VRAM profile runs in its minimal tier. On a default graphics card
+  without mesh shaders (GTX 10 series, GTX 16 series on old drivers, RX 5000, Vega) they say that the
+  world is drawn through the layer's mesh fallback (MESH_FALLBACK=0 in "Further switches" turns it off;
+  =1 tries it on any card).
 
 Left out because DILIH's layer does not read them: the Display mode, the
 VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime download. F1 while

@@ -37,7 +37,9 @@ ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
 // The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
-// record's offset in the source; its place in the scratch buffer; nothing.
+// record's offset in the source; its place in the scratch buffer; 0, or for
+// a mesh record drawn without mesh shaders (`mesh_draw`) the vertices an
+// instance (bits 0-11) and the most groups there is room for (from bit 12).
 ByteAddressBuffer jobs : register(t4);
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
@@ -110,6 +112,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
+            // (`mesh_draw`) No more groups than the buffer their outputs go to holds.
+            if (job.w != 0u) {
+                record[0] = min(record[0], job.w >> 12);
+            }
             // MESH_X (`super::mesh_x`): y and z are not read where groups are asked
             // (the title leaves them 0 in some records it means to run).
             bool x_only = MESH_X != 0 && record[0] != 0u;
@@ -194,8 +200,30 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (SPLIT != 0 && kind == 2) {
         dst_args.Store4(job.z + WIDE_AT, wide);
     }
+    // (`mesh_draw`) A mesh record drawn without mesh shaders: after it in its
+    // slot (`MESH_DRAW_AT`), the draw of its groups, an instance each.
+    // (No instance where the record dispatches no group: with MESH_X off, one whose y or z
+    // is 0. The draw would read records nothing wrote.)
+    if (kind > 2 && job.w != 0u) {
+        uint instances = (record[1] != 0u && record[2] != 0u) ? record[0] : 0u;
+        dst_args.Store4(job.z + WIDE_AT, uint4(job.w & 0xFFFu, instances, 0u, 0u));
+    }
 }
 "#;
+
+/// The byte offset, from a clamped mesh record's place, of the draw that stands in for it on a
+/// card without mesh shaders (`crate::meshfall`, [`mesh_draw`]): a `DrawInstanced` record of
+/// the job's vertices an instance and the record's groups (clamped, and no more than the
+/// job's room) as instances. A mesh record is 12 bytes, a place [`SLOT`]: the place the wide
+/// form has in a dispatch's.
+pub(crate) const MESH_DRAW_AT: u32 = super::WIDE_AT;
+
+/// A job's last word for a mesh record drawn without mesh shaders ([`MESH_DRAW_AT`]):
+/// `vertices` an instance (three a primitive a group can draw, 384 at most) and the most
+/// `groups` a record may run (65,535 at most). Never 0.
+pub(crate) fn mesh_draw(vertices: u32, groups: u32) -> u32 {
+    vertices.clamp(1, 0xFFF) | groups.min(0xFFFF) << 12
+}
 
 /// The words of a record of `kind` (PC argument numbering).
 pub(crate) fn words(kind: u32) -> Option<u32> {
@@ -220,8 +248,8 @@ pub(crate) struct Table {
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind, the job's last word).
+    known: std::collections::HashMap<(u32, u32, u32, u32), u32>,
 }
 
 impl Table {
@@ -237,15 +265,23 @@ impl Table {
         Table { at: at as usize, base, sources, ..Table::default() }
     }
 
+    /// [`Table::place_with`] no last word (tests).
+    #[cfg(test)]
+    pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_with(id, offset, kind, 0)
+    }
+
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
     /// there is none. `None` if the pass cannot read that copy or has no
-    /// room for another job.
-    pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+    /// room for another job. `extra`: the job's last word ([`mesh_draw`]; 0:
+    /// none); a record asked for with another word is another job, clamped
+    /// for itself.
+    pub(crate) fn place_with(&mut self, id: u64, offset: u64, kind: u32, extra: u32) -> Option<u64> {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let key = (source, offset, kind, extra);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key)
@@ -268,7 +304,7 @@ impl Table {
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
             to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            to.add(3).write_volatile(extra);
             table.write_volatile(i + 1);
         }
         Some(place(i))

@@ -66,6 +66,10 @@ namespace Dilih
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CheckFeatureSupport(IntPtr self, int feature, IntPtr data, int size);
         [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint Release(IntPtr self);
         static int tier = -1;
+        // Mesh shaders on that device (D3D12_FEATURE_D3D12_OPTIONS7, 32, whose first dword is the mesh shader
+        // tier, 0: none): 1 yes, 0 no, -1 not known (no device). The layer draws the title's mesh draws through
+        // its mesh fallback on a card without them (DILIH_MESH_FALLBACK).
+        static int mesh = -1;
 
         public static int Tier()
         {
@@ -83,6 +87,8 @@ namespace Dilih
                 IntPtr data = Marshal.AllocHGlobal(12);
                 for (int k = 0; k < 12; k += 4) Marshal.WriteInt32(data, k, 0);
                 if (check(device, 27, data, 12) >= 0) tier = Marshal.ReadInt32(data, 8);
+                for (int k = 0; k < 8; k += 4) Marshal.WriteInt32(data, k, 0);
+                mesh = check(device, 32, data, 8) >= 0 && Marshal.ReadInt32(data, 0) != 0 ? 1 : 0;
                 Marshal.FreeHGlobal(data);
                 Release release = (Release)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(table, 2 * IntPtr.Size), typeof(Release));
                 release(device);
@@ -93,6 +99,9 @@ namespace Dilih
 
         /// DirectX Raytracing tier 1.1 or higher on this card: what native ray tracing and legacy DXR need.
         public static bool Native() { return Tier() >= 11; }
+
+        /// The card is known to have no mesh shaders (GTX 10 series, GTX 16 series on old drivers, RX 5000, Vega).
+        public static bool NoMeshShaders() { Tier(); return mesh == 0; }
     }
 
     // DXGI's list of graphics adapters (only the calls the card choice makes; the others hold their
@@ -637,6 +646,7 @@ namespace Dilih
                     "Legacy DXR: the earlier path, which decodes the title's console structures on the card each frame, with the settings measured best for it (at Jason's house 14.0 fps against 7.3 for the title's own ray casting, runs J1); kept for comparison. " +
                     "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
                     "RTX Off: a lighting stand-in, the lightest, and the default on cards under 10 GB: there RTX On runs out of the card's memory and can fall to 2-3 fps. " +
+                    "A 6 GB card has no room for ray tracing at all: leave RTX Off there (the layer's log says so too). " +
                     "The layer's low-VRAM profile (cards under 12 GB: smaller texture pools and ray-tracing structures, memory given back past the card's budget) is on either way; DILIH_LOW_VRAM=0 in Further switches turns it off. " +
                     "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
                 new Opt("rr", "Ray reconstruction", false, "off",
@@ -750,7 +760,7 @@ namespace Dilih
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
-            "DILIH_LOW_VRAM",
+            "DILIH_LOW_VRAM", "DILIH_MESH_FALLBACK", "DILIH_MESH_FALLBACK_MB",
         };
 
         // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
@@ -818,6 +828,13 @@ namespace Dilih
         public static bool SmallCard(Card card)
         {
             return card.Gb > 0 && card.Gb < 10;
+        }
+
+        /// A 6 GB card or less (under 7 GB; 0: not found, not tiny): the layer's minimal low-VRAM profile, where
+        /// ray tracing has no room at all.
+        public static bool TinyCard(Card card)
+        {
+            return card.Gb > 0 && card.Gb < 7;
         }
 
         public static bool DlssUsable(Store s, Card card)
@@ -976,6 +993,9 @@ namespace Dilih
                 // ray tracing fell to 2-3 fps.
                 if (level.IndexOf("dilih_gpu::lowvram", StringComparison.Ordinal) < 0) level += ",dilih_gpu::lowvram=info";
                 if (level.IndexOf("dilih_gpu::governor", StringComparison.Ordinal) < 0) level += ",dilih_gpu::governor=info";
+                // A card without mesh shaders (or MESH_FALLBACK=1): that the mesh fallback draws the world, what it
+                // could not draw, and its line every 600 frames. Nothing is logged there on other cards.
+                if (level.IndexOf("dilih_gpu::meshfall", StringComparison.Ordinal) < 0) level += ",dilih_gpu::meshfall=info";
                 // DLSS / frame generation write their per-second line (evaluations, sizes, what failed) from
                 // dilih_gpu::streamline: without it a report cannot say whether DLSS ran.
                 if (env.ContainsKey("DILIH_DLSS") || env.ContainsKey("DILIH_FRAMEGEN") || env.ContainsKey("DILIH_FSR_FRAMEGEN"))
@@ -1166,6 +1186,10 @@ namespace Dilih
             foreach (string said in MemoryCheck.Notices(rtFits)) notes.Add(said);
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (card.Gb > 0 && card.Gb < 12) notes.Add(string.Format("{0:0} GB of card memory: the layer's low-VRAM profile is on (smaller texture pools and ray-tracing structures; past the card's budget it gives memory back instead of letting the driver page). DILIH_LOW_VRAM=0 in Further switches turns it off.", card.Gb));
+            // 6 GB cards: the profile's minimal tier, and no ray tracing.
+            if (Settings.TinyCard(card)) notes.Add(string.Format("{0:0} GB of card memory is less than the game was tested with (8 GB): the profile's minimal tier keeps it inside the card (fewer textures on the card, the largest a level softer, the rest read from the PC's memory, which is slower). Ray tracing has no room on this card: leave RTX Off.", card.Gb));
+            // No mesh shaders: the layer's mesh fallback draws the world.
+            if (Dxr.NoMeshShaders()) notes.Add("This card has no mesh shaders (GTX 10 series, GTX 16 series on old drivers, RX 5000, Vega): the game's world is drawn through the layer's mesh fallback (compute passes in their place). Slower than on a card with mesh shaders, and not yet tested on such a card: reports are welcome. MESH_FALLBACK=0 in Further switches turns it off (no world then).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
@@ -2506,7 +2530,7 @@ namespace Dilih
             saveBox = PathRow(folders, "Game save folder", pad, 38 + 102, w, PickSave);
             folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
             // (A tester package's package.ini beside the launcher: its settings, once per package.)
-            PackageDefaults.Apply(store, here);
+            PackageDefaults.Apply(store, here, Settings.TinyCard(card));
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);
@@ -2594,8 +2618,14 @@ namespace Dilih
             bool rt = store.Get("raytracing", Settings.RtDefault(card)) != "off";
             List<string> lines = MemoryCheck.Notices(rt);
             // (#48) RTX On on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
-            if (rt && Settings.SmallCard(card))
+            // On a 6 GB card there is no room for it at all.
+            if (rt && Settings.TinyCard(card))
+                lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: this card has no room for ray tracing (a few fps once its memory runs out). Choose RTX Off.", card.Gb));
+            else if (rt && Settings.SmallCard(card))
                 lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: once the card's memory runs out, ray tracing falls to 2-3 fps. RTX Off is the default for cards under 10 GB.", card.Gb));
+            // A card without mesh shaders: the layer's mesh fallback draws the world.
+            if (Dxr.NoMeshShaders())
+                lines.Add("This card has no mesh shaders: the world is drawn through the mesh fallback (slower; not yet tested on such a card).");
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());
@@ -3220,7 +3250,9 @@ namespace Dilih
             return Read(here).TryGetValue("package_id", out id) && id.Length > 0 ? "; package " + id : "";
         }
 
-        public static void Apply(Store store, string here)
+        // `tinyCard`: a 6 GB card or less (Settings.TinyCard), which has no room for ray tracing: a package's
+        // ray tracing setting is not put in place there (RTX Off stays the default; the player can still choose).
+        public static void Apply(Store store, string here, bool tinyCard)
         {
             Dictionary<string, string> d = Read(here);
             string id;
@@ -3228,6 +3260,7 @@ namespace Dilih
             foreach (KeyValuePair<string, string> p in d)
             {
                 if (p.Key == "package_id" || p.Key == "extra_drop") continue;
+                if (tinyCard && p.Key == "raytracing" && p.Value != "off") continue;
                 store.Set(p.Key, p.Value);
             }
             string drop;

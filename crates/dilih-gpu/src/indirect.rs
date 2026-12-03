@@ -3510,6 +3510,103 @@ void main(uint3 group : SV_GroupID) {
         }
     }
 
+    /// (`crate::meshfall`) A mesh record asked for with a draw word (`batch::mesh_draw`) is a
+    /// job of its own, with the word as its last; without one the job's last word stays 0.
+    #[test]
+    fn a_mesh_record_with_a_draw_word_is_a_job_of_its_own() {
+        use batch::{SLOT, TABLE, Table, job, mesh_draw};
+        let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        // SAFETY: the vector holds the table and outlives its use.
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, [7, 0, 0, 0]) };
+        let word = mesh_draw(96, 5_000);
+        assert_eq!(word, 96 | 5_000 << 12);
+        assert_eq!(t.place_with(7, 64, 10, word), Some(0));
+        assert_eq!(t.place(7, 64, 10), Some(u64::from(SLOT)), "the mesh pipeline's own record");
+        assert_eq!(t.place_with(7, 64, 10, mesh_draw(384, 5_000)), Some(2 * u64::from(SLOT)), "another pipeline's draw");
+        assert_eq!(t.place_with(7, 64, 10, word), Some(0), "the same draw again: the same place");
+        assert_eq!(memory[4..8], [job(0, 10, 2), 64, 0, word]);
+        assert_eq!(memory[8..12], [job(0, 10, 1), 64, SLOT, 0]);
+        assert_eq!(memory[12..16], [job(0, 10, 1), 64, 2 * SLOT, 384 | 5_000 << 12]);
+        // Never 0 (the pass takes 0 for no draw), and never past its fields.
+        assert_eq!(mesh_draw(0, 0), 1);
+        assert_eq!(mesh_draw(u32::MAX, u32::MAX), 0xFFF | 0xFFFF << 12);
+        assert_eq!(batch::MESH_DRAW_AT + 16, SLOT, "the draw's arguments end with the place");
+    }
+
+    /// (`crate::meshfall`) The pass of a batch on WARP: a mesh job with a draw word is
+    /// clamped as any mesh record, cut to the groups the job has room for, and the draw of
+    /// its groups (the job's vertices an instance, the groups as instances) stands beside
+    /// it; the same record without the word is clamped as before and has no draw written
+    /// beside it; a record of garbage or over the budget draws nothing.
+    #[test]
+    fn warp_batch_writes_the_draw_of_a_mesh_record() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(1024);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(1024);
+        let dst = warp.default_uav(64 << 10);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let slot = batch::SLOT as usize / 4;
+        let draw_at = batch::MESH_DRAW_AT as usize / 4;
+        // (groups asked, the budget spent before, the job's room): the groups run with the
+        // draw word, and without it.
+        let cases: [(u32, u32, u32, u32, u32); 7] = [
+            (7, 0, 100, 7, 7),
+            (2_124, 0, 100, 100, 2_124),
+            (100, 0, 100, 100, 100),
+            (0, 0, 100, 0, 0),
+            (65_535, 0, 65_535, 65_535, 65_535),
+            // Garbage (a slot the title has not filled), and a list whose budget is spent.
+            (u32::MAX, 0, 100, 0, 0),
+            (7, 1 << 27, 100, 0, 0),
+        ];
+        for (asked, spent, room, with_word, without) in cases {
+            // SAFETY: mapped buffers; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                budget_ptr.cast::<u32>().write_volatile(spent);
+                for (w, word) in [asked, 1, 1].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(w).write_volatile(word);
+                }
+            }
+            // Both places marked first: what the pass leaves alone still shows the marks.
+            let (marks, marks_ptr, _) = warp.shared_buffer(256);
+            // SAFETY: a mapped buffer of 256 bytes; an open list.
+            unsafe {
+                for w in 0..64 {
+                    marks_ptr.cast::<u32>().add(w).write_volatile(0xAAAA_0000 | w as u32);
+                }
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                warp.list.CopyBufferRegion(&dst, 0, &marks, 0, 256);
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            // SAFETY: the mapped table; the list has not run.
+            let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 0, 0, 0]) };
+            assert_eq!(table.place_with(1, 0, 10, batch::mesh_draw(96, room)), Some(0));
+            assert_eq!(table.place(1, 0, 10), Some(u64::from(batch::SLOT)));
+            // SAFETY: an open list; the records are readable as arguments.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the list has run; mapped words.
+            let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+            let what = format!("{asked} groups asked, budget spent {spent}, room for {room}");
+            assert_eq!(word(0), with_word, "the record of the job with a draw: {what}");
+            assert_eq!([word(draw_at), word(draw_at + 1), word(draw_at + 2), word(draw_at + 3)], [96, with_word, 0, 0], "its draw: {what}");
+            assert_eq!(word(slot), without, "the record of the job without: {what}");
+            let mark: Vec<u32> = (0..4).map(|w| 0xAAAA_0000 | (slot + draw_at + w) as u32).collect();
+            let beside: Vec<u32> = (0..4).map(|w| word(slot + draw_at + w)).collect();
+            assert_eq!(beside, mark, "nothing written beside the record of the job without: {what}");
+        }
+    }
+
     /// Two batches through a host list, twice (the second recording finds
     /// the scratch buffer as the first one's end left it): executions with
     /// nothing between them read what they asked for, of two source buffers,
