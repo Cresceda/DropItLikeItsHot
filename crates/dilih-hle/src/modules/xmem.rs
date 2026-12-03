@@ -3234,7 +3234,7 @@ const GROUP: usize = 64;
 
 /// How many threads map a group of pages side by side (`DILIH_MAP_THREADS`;
 /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
-/// mapping takes little of the time, [`WIDE`] while the title streams as fast
+/// mapping takes little of the time, [`wide`] while the title streams as fast
 /// as its pages are mapped, [`Busy`]).
 ///
 /// shortcut: `auto` is not the default. The intro's diner was there in time
@@ -3261,7 +3261,7 @@ fn side_by_side() -> usize {
     }
     match asked_threads() {
         Some(n) => n,
-        None if BUSY.2.load(Ordering::Relaxed) => WIDE,
+        None if BUSY.2.load(Ordering::Relaxed) => wide(),
         None => 1,
     }
 }
@@ -3274,14 +3274,17 @@ thread_local! {
 
 /// Threads while the title streams fast: they stand in the host's queue side
 /// by side, each for a millisecond or two a page in the world's first seconds.
-const WIDE: usize = 16;
+/// 16, or by the budget with `DILIH_THREADS_AUTO=1`.
+fn wide() -> usize {
+    dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::MappingWide, 16)
+}
 
 /// `DILIH_MAP_THREADS` as a number; `None`: by how much there is to map.
 fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
         match std::env::var("DILIH_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Mapping, 8)).clamp(1, 32)),
         }
     });
     *ASKED
@@ -3504,7 +3507,7 @@ mod pool {
         static STARTED: std::sync::Once = std::sync::Once::new();
         let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
         STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
+            let started = (1..super::asked_threads().unwrap_or_else(super::wide).max(side_by_side()))
                 .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
                 .count();
             tracing::info!(started, "threads that map pages side by side (DILIH_MAP_THREADS=1: none)");

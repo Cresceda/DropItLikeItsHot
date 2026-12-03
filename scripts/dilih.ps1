@@ -80,6 +80,9 @@ param(
     [ValidateRange(0, 3600)][int]$ListIdle = 0,
     # (#140) Threads translating list calls (DILIH_THIN); 0 keeps this launcher's 4.
     [ValidateRange(0, 16)][int]$ThinThreads = 0,
+    # Our thread pools sized from this PC's cores (DILIH_THREADS_AUTO=1); this launcher's 4 list threads then
+    # step aside for the layer's count unless -ThinThreads is given.
+    [switch]$ThreadsAuto,
     # (#136) Presents that may still be waiting to be sent when a present returns (DILIH_SUBMIT_FRAMES;
     # 0: keep the default 1). 2: one more frame of latency, the title runs on while the frame before is sent.
     [ValidateRange(0, 4)][int]$SubmitFrames = 0,
@@ -414,6 +417,10 @@ if ($ListIdle -gt 0) {
 }
 if ($ThinThreads -gt 0) {
     $set.DILIH_THIN_THREADS = "$ThinThreads"
+}
+if ($ThreadsAuto) {
+    $set.DILIH_THREADS_AUTO = '1'
+    if ($ThinThreads -le 0) { $set.Remove('DILIH_THIN_THREADS') }
 }
 if ($SubmitFrames -gt 0) {
     $set.DILIH_SUBMIT_FRAMES = "$SubmitFrames"
