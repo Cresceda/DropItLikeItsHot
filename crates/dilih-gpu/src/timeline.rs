@@ -18,7 +18,8 @@
 //! - the card: when each submission began and ended on it (timestamps).
 //!
 //! Without the variable nothing is wrapped and a span is one load of a
-//! flag; a build without `diagnostics` has nothing of it.
+//! flag; a build without `diagnostics` has nothing of it but the span's
+//! profiling zone (`crate::prof`).
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod hooks;
@@ -30,19 +31,30 @@ mod report;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
-pub use record::{Span, span};
-#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
 
-/// A span of ours: from where it is made until it is dropped.
-#[cfg(not(all(windows, feature = "diagnostics")))]
-pub struct Span;
+/// A span of ours: from where it is made until it is dropped. Besides the
+/// timeline's record (diagnostics builds), a profiling zone
+/// ([`crate::prof::Zone`]: Tracy with `--features tracy`, the stage columns
+/// of `DILIH_FRAME_CSV`).
+pub struct Span {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    record: record::Span,
+    #[cfg(windows)]
+    zone: crate::prof::Zone,
+}
 
-#[cfg(not(all(windows, feature = "diagnostics")))]
 impl Span {
     /// The span ends here and another begins.
     #[inline(always)]
-    pub fn next(&mut self, _name: &'static str) {}
+    pub fn next(&mut self, name: &'static str) {
+        #[cfg(windows)]
+        self.zone.next(name);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        self.record.next(name);
+        #[cfg(not(windows))]
+        let _ = name;
+    }
 
     /// The span ends here.
     #[inline(always)]
@@ -50,8 +62,14 @@ impl Span {
 }
 
 /// A span named `name`.
-#[cfg(not(all(windows, feature = "diagnostics")))]
 #[inline(always)]
-pub fn span(_name: &'static str) -> Span {
-    Span
+pub fn span(name: &'static str) -> Span {
+    #[cfg(not(windows))]
+    let _ = name;
+    Span {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        record: record::span(name),
+        #[cfg(windows)]
+        zone: crate::prof::zone(name),
+    }
 }

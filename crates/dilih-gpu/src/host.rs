@@ -1678,6 +1678,7 @@ pub(crate) struct HostList {
     /// With `DILIH_PSO_PROF=1`: the stamps where its runs start
     /// ([`psoprof`]).
     prof: psoprof::Slot,
+    pix: crate::prof::pix::Slot,
     /// With `DILIH_BVH_WALK=1`: the node-test counts its dispatches copied
     /// ([`walk`]).
     #[cfg(feature = "diagnostics")]
@@ -4404,6 +4405,7 @@ fn relay_worker() {
             Ok(items) => {
                 #[cfg(feature = "diagnostics")]
                 readwait::card_done();
+                let _relay = crate::timeline::span("relay: a landing");
                 host.relay_land(items, &mut fetch)
             }
             Err(target) => {
@@ -4660,7 +4662,7 @@ mod send;
 mod sendcalls;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
-#[cfg(feature = "diagnostics")]
+#[cfg(any(feature = "diagnostics", feature = "tracy"))]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod passtimes;
@@ -5131,6 +5133,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 passes: Mutex::new(None),
                 prof: Mutex::new(None),
+                pix: Default::default(),
                 #[cfg(feature = "diagnostics")]
                 walks: Mutex::new(Vec::new()),
             })
@@ -6483,7 +6486,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        #[cfg(feature = "diagnostics")]
+        #[cfg(any(feature = "diagnostics", feature = "tracy"))]
         if let Some([front, behind]) = self.span_lists() {
             h.lists.insert(0, Some(front));
             h.lists.push(Some(behind));
@@ -7179,7 +7182,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
+            #[cfg(any(feature = "diagnostics", feature = "tracy"))]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
@@ -7774,6 +7777,7 @@ impl HostList {
         if psoprof::on() {
             psoprof::close(&self.prof, &self.list);
         }
+        crate::prof::pix::close(&self.pix, &self.list);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7866,6 +7870,7 @@ impl HostList {
         if psoprof::on() {
             psoprof::reset(&self.prof);
         }
+        crate::prof::pix::reset(&self.pix);
         #[cfg(feature = "diagnostics")]
         if walk::on() {
             walk::reset(&self.walks);
@@ -8450,6 +8455,7 @@ impl HostList {
         if psoprof::on() {
             psoprof::mark(&self.prof, &self.list, pipeline, class, || crate::pipeline::prof_label(pipeline as crate::object::This));
         }
+        crate::prof::pix::mark(&self.pix, &self.list, pipeline, || crate::pipeline::prof_label(pipeline as crate::object::This));
     }
 
     /// A title copy, clear, resolve or wait named `name` is about to be
@@ -8461,6 +8467,7 @@ impl HostList {
                 std::sync::Arc::from(format!("title {name}"))
             });
         }
+        crate::prof::pix::mark(&self.pix, &self.list, name.as_ptr() as usize, || std::sync::Arc::from(format!("title {name}")));
     }
 
     /// Work of the layer's own named `name` is about to be recorded in a

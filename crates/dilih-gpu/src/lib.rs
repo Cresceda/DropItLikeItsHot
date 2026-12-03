@@ -290,6 +290,8 @@ pub mod timeline;
 #[cfg(windows)]
 pub mod titlewait;
 #[cfg(windows)]
+pub mod prof; // Tracy zones (--features tracy), DILIH_PIX_MARKERS, DILIH_FRAME_CSV
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;

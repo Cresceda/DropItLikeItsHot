@@ -53,6 +53,7 @@ this list and the licence to stay with every copy of DILIH and its source.
 | FFmpeg: the XMA (WMA Pro) frame decoder follows `wmaprodec.c`; its tables are converted from `wmaprodata.h` | LGPL-2.1-or-later | `crates/dilih-formats/src/xma.rs`, `crates/dilih-formats/src/xma/tables.rs` |
 | Mesa (AMD's address library, addrlib): the GFX10 texture tiling algorithm | MIT | `crates/dilih-formats/src/texture.rs` |
 | AMD FidelityFX Contrast Adaptive Sharpening (CAS): the method of the sharpen pass (`DILIH_SHARPEN=cas`; written here from its description, no code copied) | MIT | `crates/dilih-gpu/src/sharpen.rs` |
+| Tracy profiler (wolfpld/tracy, through the `tracy-client` crate by nagisa): built in only with `--features tracy` | BSD-3-Clause (`tracy-client`: MIT or Apache-2.0) | `crates/dilih-gpu/src/prof/tracy.rs` |
 
 Earlier versions of these files carried the notices in place; this file collects them. The full
 history of each change, with its source, is in the git log.

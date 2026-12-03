@@ -584,6 +584,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     #[cfg(windows)]
     let _timed = Timed(std::time::Instant::now());
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    #[cfg(windows)]
+    crate::prof::title_thread(false);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Frame generation's latency markers: the frame's render submission.
@@ -973,6 +975,8 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
+    #[cfg(windows)]
+    crate::prof::title_thread(true);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
@@ -1078,6 +1082,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
+        crate::prof::presented();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1122,6 +1127,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::prof::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK

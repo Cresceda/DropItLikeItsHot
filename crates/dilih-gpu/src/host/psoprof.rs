@@ -331,7 +331,7 @@ pub(crate) fn reset(slot: &Slot) {
 /// each stage's program name without its group in front (`group:`) and the
 /// hash at its end (`_` and 8 hex digits). The ~1,000 material shaders of
 /// one program add up to one line.
-fn family(name: &str) -> String {
+pub(crate) fn family(name: &str) -> String {
     let names = name.split(" [").next().unwrap_or(name);
     names
         .split(" + ")

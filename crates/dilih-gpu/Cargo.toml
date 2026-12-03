@@ -15,6 +15,7 @@ anyhow.workspace = true
 dilih-formats.workspace = true
 dilih-pipeline.workspace = true
 dilih-shader.workspace = true
+tracy-client = { workspace = true, optional = true }
 
 [build-dependencies]
 blake3.workspace = true
@@ -29,6 +30,11 @@ diagnostics = []
 # program's allocations are the system's heap's as they always were, nothing of mimalloc is in it, and
 # the switch does nothing.
 mimalloc = ["dep:mimalloc"]
+# Zones, frame marks, plots and GPU zones for the Tracy profiler
+# (`crate::prof`; README "Profiling"). Nothing of it without the feature.
+tracy = ["dep:tracy-client"]
+# With Tracy: sampling, context switches and system tracing (run as administrator).
+tracy-system = ["tracy", "tracy-client/system-tracing", "tracy-client/context-switch-tracing", "tracy-client/sampling"]
 
 [lints]
 workspace = true

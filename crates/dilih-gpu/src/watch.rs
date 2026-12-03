@@ -578,6 +578,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let started = std::time::Instant::now();
         // (`DILIH_ASK_COST`: every call that answers is timed for the fit.)
         let timed = crate::askfit::learning().then(std::time::Instant::now);
+        let zone = crate::timeline::span("write watch: an ask");
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
@@ -589,6 +590,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        zone.end();
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -5347,6 +5349,9 @@ pub(crate) fn install() {
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
     };
+    // The handler's own span made once here, so that what its first use sets
+    // up (the CSV's switch, Tracy's source location) is never set up in a fault.
+    crate::timeline::span("a fault looked at").end();
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
         // (Coder W, diagnostics) The handler's time, by thread.
         let began = std::time::Instant::now();

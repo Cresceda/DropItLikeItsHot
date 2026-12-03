@@ -426,6 +426,7 @@ fn start() {
                         }
                     }
                 };
+                let _zone = crate::timeline::span("list translation: a recording");
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }

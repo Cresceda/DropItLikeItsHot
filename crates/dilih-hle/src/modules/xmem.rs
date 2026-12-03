@@ -2276,7 +2276,9 @@ mod map_quiet {
         THREAD_KIND.try_with(|k| {
             if k.get() == usize::MAX {
                 let name = thread_name();
-                k.set(if name.is_empty() || name == "main" {
+                // (Tracy builds name the title's threads that call us so.)
+                let tracy = name.starts_with("title thread ") || name.starts_with("title render ");
+                k.set(if name.is_empty() || name == "main" || tracy {
                     0
                 } else if name.starts_with("dilih-submit") {
                     1

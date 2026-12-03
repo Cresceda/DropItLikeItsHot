@@ -548,7 +548,7 @@ mod tests {
         // A run that starts now reads the whole pieces, and the staging file not at all.
         {
             let (run, refused) = run_reads(&device, dir.path());
-            assert_eq!(refused, [damaged.clone()]);
+            assert_eq!(refused, std::slice::from_ref(&damaged));
             assert_eq!(run.pieces.len(), 2);
             for m in &made {
                 assert!(m.loads_from(&run));

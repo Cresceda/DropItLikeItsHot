@@ -426,6 +426,75 @@ is named by its piece with that number as `_` (`copies _ ms # MB`; a bare `_ MB`
 new log fields show up without code changes and keep their names across runs. A run shorter than `--from-secs`
 falls back to its second half (the report says so).
 
+## Profiling
+
+Three tools for finding where a frame's time goes. None of them changes the picture.
+
+**Tracy** (CPU zones, frame marks, plots, GPU zones). Build with the feature, then start the game as usual:
+
+```powershell
+cargo build --release -p dilih --features tracy
+```
+
+Then start the [Tracy](https://github.com/wolfpld/tracy/releases) viewer (`tracy-profiler.exe`, release
+**0.15.x**: the viewer and the client must be the same Tracy version) on the same PC and connect to
+`127.0.0.1` (the game also shows up in the viewer's list of clients). Tracy gathers nothing until a viewer is
+connected, so you can connect when the scene you want is on screen.
+
+- Zones: every span of ours is a zone: the submitting thread's stages (`submit: …`), sending and landing
+  (`sending: …`, `landing: …`, `relay: a landing`), list translation on the `dilih-list-N` threads, heap mirror
+  passes, write-watch asks, texture refreshes, pipeline compiles on the `dilih-pipelines-N` threads, and the
+  title's calls into us (`the title's Present`, `ExecuteCommandLists`, frame waits). Our threads carry their
+  names; the title's threads that call us are named `title thread <id>` / `title render <id>` (the one that
+  presents) unless they have a name already.
+- A frame mark at each present, and plots of frame ms, preparing, copies, textures, GPU wait, copy-back,
+  submissions and draws.
+- GPU zones: set `DILIH_CARD_SPANS=1` as well. Each submission to the card is a zone on a "drawing queue"
+  track, from the card's own timestamps (shown about 500 submissions late). Per-pass GPU zones are not done
+  yet; use PIX markers for passes.
+- `--features tracy-system` adds sampling, context switches and system tracing (run the game as administrator).
+- Cost: without the feature nothing of Tracy is built in. With it and no viewer, a span costs a table lookup and
+  a check for a viewer. With a viewer connected, every zone is
+  recorded as well (some thousands a frame; the cost has not been measured).
+- The client accepts local connections only and has no crash handler, because Tracy's crash handler would
+  take the access faults the write guards rely on.
+
+**PIX markers** (named passes in a PIX GPU capture), in any build:
+
+1. In [PIX on Windows](https://devblogs.microsoft.com/pix/download/), use *Launch Win32* on `dilih.exe` with
+   the arguments and environment the start command uses, and add the variable `DILIH_PIX_MARKERS=1`. (PIX can
+   take a GPU capture of a process only if the process was started with PIX's capturer loaded, so attaching to
+   a game that is already running does not work for GPU captures.)
+2. When the scene is on screen, take a GPU capture.
+3. In the capture's event list, each run of one pipeline family in our command lists is an event named after
+   the title's programs, without their group and hash (`CS_ScreenProbes_TraceRays…`, `VS_… + PS_…`), and title
+   copies, clears and waits are `title copy_buffer_region` and so on. Events are written as plain UTF-16
+   strings; WinPixEventRuntime is not needed.
+
+Cost: off, one flag read per pipeline run. On, one event pair per family run.
+
+**Per-frame CSV** (`DILIH_FRAME_CSV=<path>`, any build, off by default): one row per frame (from one title
+present to the next), written by a thread of its own and flushed once a second (the last second can be lost
+when the game is closed).
+
+```powershell
+$env:DILIH_FRAME_CSV = "C:\temp\frames.csv"
+```
+
+| Columns | What they are |
+|---|---|
+| `frame`, `t_s`, `frame_ms` | Frame number, seconds since the first row, and the frame's length. |
+| `present_ms`, `execute_ms` | The title's present and submit calls. |
+| `submissions`, `preparing_ms`, `copies_ms`, `copies_mb`, `textures_ms`, `gpu_wait_ms`, `copy_back_ms`, `copy_back_mb` | Submissions sent; preparing them on the CPU; title memory copies; texture refreshes; waiting for the card; copying shader writes back. |
+| `card_idle_ms`, `pipeline_wait_ms`, `frame_wait_ms`, `fence_wait_ms` | The card with nothing of ours queued; waits for pipelines being compiled; the title's frame-pacing sleeps; the title waiting on its fences. |
+| `uploads`, `draws` | Texture uploads recorded and draws. |
+| `<stage> ms` | Each submit, sending and landing stage, and a few single pieces of work (list translation, heap mirror passes, write-watch asks, texture refreshes, pipeline compiles, the title's calls). Each stage includes the stages inside it and is added up over threads. |
+| `cpu_<group>_ms` | Processor time per frame (`GetThreadTimes`) for each thread group: `title_main`, `title_render` (the thread that presents), `title_other`, `submit`, `relay`, `list`, `compile`, `storage`, `ours`. Read once a second and filled only on the row that ends each second (Windows counts thread time in 15.6 ms ticks, which is too coarse for one frame). |
+
+Next to it, `<path>.threads.csv` has every thread's processor time once a second (`t_s,thread_id,name,group,cpu_ms`).
+Open both in a spreadsheet, or with pandas: `pd.read_csv("frames.csv")`. Cost: off, a span is one flag read.
+On, a span reads the clock twice, and each present reads some 60 counters and hands one row to the writing thread.
+
 ## Known limits
 
 - About 1,100 pipelines are rebuilt at every start: loading them from
