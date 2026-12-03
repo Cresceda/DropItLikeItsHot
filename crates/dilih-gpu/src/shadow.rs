@@ -4713,13 +4713,16 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself. (`DILIH_TILED`: on the image,
-        // the submission's upload does it.)
-        if self.place.is_some() || self.tiled.is_some() {
-            return 0;
-        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
+        // In place: the card reads title memory itself. (`DILIH_TILED`: on the image,
+        // the submission's upload does it.) Counted for [`unwatched_line`] (#139): these
+        // are not write-watched either, but cost nothing here.
+        if self.place.is_some() || self.tiled.is_some() {
+            IN_PLACE[0].fetch_add(1, Ordering::Relaxed);
+            IN_PLACE[1].fetch_add(to.saturating_sub(from) as u64, Ordering::Relaxed);
+            return 0;
+        }
         if from >= to {
             return 0;
         }
@@ -7081,6 +7084,10 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// write-watched, by [`not_watched_why`]: how many, bytes, nanoseconds.
 static UNWATCHED: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
 
+/// (#139) Since the last frame-rate line, refreshes ([`Shadow::update`]) of copies in place or
+/// on the tiled image, which copy nothing: how many, bytes asked for.
+static IN_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Why title memory at `[from, to)` is not write-watched, as Windows tells it
 /// now (`crate::watch::writes` found the kernel refused and the range no view):
 /// 0 the title's image (code, static data), 1 private memory allocated without
@@ -7103,22 +7110,25 @@ fn not_watched_why(from: usize, to: usize) -> u8 {
 }
 
 /// With the frame line (#139): whole copies of copies not write-watched, per
-/// frame over `frames`, by why. Nothing while there are none.
+/// frame over `frames`, by why, and refreshes of copies in place (which copy nothing).
+/// Nothing while there are neither.
 pub(crate) fn unwatched_line(frames: f64) {
     let counts = UNWATCHED.each_ref().map(|why| why.each_ref().map(|c| c.swap(0, Ordering::Relaxed)));
-    if let Some(line) = unwatched_text(&counts, frames) {
+    let in_place = IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if let Some(line) = unwatched_text(&counts, in_place, frames) {
         // under the frame line's target, which the tester harness always keeps (this module's other lines are per buffer)
         tracing::info!(target: "dilih_gpu::host", "{line}");
     }
 }
 
-/// [`unwatched_line`]'s text; `None` with no copy.
-fn unwatched_text(counts: &[[u64; 3]; 4], frames: f64) -> Option<String> {
+/// [`unwatched_line`]'s text; `None` with no copy refreshed whole and none in place.
+fn unwatched_text(counts: &[[u64; 3]; 4], in_place: [u64; 2], frames: f64) -> Option<String> {
     let per = |c: [u64; 3]| (c[0] as f64 / frames, c[1] as f64 / (1 << 20) as f64 / frames, c[2] as f64 / 1e6 / frames);
     let all = counts.iter().fold([0; 3], |sum, c| std::array::from_fn(|i| sum[i] + c[i]));
-    if all[0] == 0 {
+    if all[0] == 0 && in_place[0] == 0 {
         return None;
     }
+    let (placed_n, placed_mb, _) = per([in_place[0], in_place[1], 0]);
     let (n, mb, ms) = per(all);
     let why: Vec<String> = ["title image", "private memory allocated without the watch", "across allocations", "else"]
         .iter()
@@ -7129,7 +7139,7 @@ fn unwatched_text(counts: &[[u64; 3]; 4], frames: f64) -> Option<String> {
         })
         .collect();
     Some(format!(
-        "unwatched copies per frame: {n:.1} refreshed whole, {mb:.2} MB, {ms:.2} ms (DILIH_UNWATCHED_FRAMES refreshes them every so many frames); by why not watched: {}",
+        "unwatched copies per frame: {n:.1} refreshed whole, {mb:.2} MB, {ms:.2} ms (DILIH_UNWATCHED_FRAMES refreshes them every so many frames); by why not watched: {}; in place or on the tiled image, nothing copied: {placed_n:.1} ({placed_mb:.2} MB)",
         why.join(", ")
     ))
 }
@@ -7139,14 +7149,23 @@ mod unwatched_tests {
     /// Per frame, summed over the reasons; nothing without a copy.
     #[test]
     fn per_frame_by_why() {
-        assert_eq!(super::unwatched_text(&[[0; 3]; 4], 2.0), None);
+        assert_eq!(super::unwatched_text(&[[0; 3]; 4], [0; 2], 2.0), None);
         let counts = [[2, 2 << 20, 4_000_000], [0; 3], [0; 3], [4, 6 << 20, 2_000_000]];
         assert_eq!(
-            super::unwatched_text(&counts, 2.0).unwrap(),
+            super::unwatched_text(&counts, [6, 348 << 20], 2.0).unwrap(),
             "unwatched copies per frame: 3.0 refreshed whole, 4.00 MB, 3.00 ms (DILIH_UNWATCHED_FRAMES refreshes them every so many frames); \
              by why not watched: title image 1.0 (1.00 MB, 2.00 ms), private memory allocated without the watch 0.0 (0.00 MB, 0.00 ms), \
-             across allocations 0.0 (0.00 MB, 0.00 ms), else 2.0 (3.00 MB, 1.00 ms)"
+             across allocations 0.0 (0.00 MB, 0.00 ms), else 2.0 (3.00 MB, 1.00 ms); \
+             in place or on the tiled image, nothing copied: 3.0 (174.00 MB)"
         );
+    }
+
+    /// (#139) Copies in place alone still give the line, so a run shows none was taken whole.
+    #[test]
+    fn in_place_alone() {
+        let line = super::unwatched_text(&[[0; 3]; 4], [2, 348 << 20], 2.0).unwrap();
+        assert!(line.starts_with("unwatched copies per frame: 0.0 refreshed whole, 0.00 MB, 0.00 ms"), "{line}");
+        assert!(line.ends_with("nothing copied: 1.0 (174.00 MB)"), "{line}");
     }
 
     /// Our own heap is private memory; a function of ours is in the image.
