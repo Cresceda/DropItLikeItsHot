@@ -1830,6 +1830,43 @@ pub(crate) unsafe fn texture(
     }
 }
 
+// Textures with memory of their own.
+
+/// Says of a host texture that it has memory of its own.
+const OWN_MEMORY: GUID = GUID::from_u128(0x3b7a9d52_8e14_4c0b_b6a1_52d0c94e7f18);
+
+/// Marks `texture` as one with memory of its own (a committed resource): a
+/// texture the title fills that no block, page or parked block took
+/// (`crate::resource` `host_texture_as`).
+pub(crate) fn own_memory(texture: &ID3D12Resource) {
+    let mark = 1u8;
+    // SAFETY: one byte of ours, which the texture copies.
+    let _ = unsafe { texture.SetPrivateData(&OWN_MEMORY, 1, Some((&raw const mark).cast())) };
+}
+
+/// Whether `texture` is marked by [`own_memory`].
+fn has_own_memory(texture: &ID3D12Resource) -> bool {
+    let (mut mark, mut size) = (0u8, 1u32);
+    // SAFETY: one byte of ours and its size.
+    unsafe { texture.GetPrivateData(&OWN_MEMORY, &mut size, Some((&raw mut mark).cast())) }.is_ok() && mark == 1
+}
+
+/// Whether the first upload into `texture` begins with an aliasing barrier:
+/// with the pool on, unless the texture has memory of its own
+/// ([`own_memory`]).
+///
+/// A texture cut from a block, a page heap or a parked block may lie where
+/// another did, and the barrier says so. A texture with memory of its own
+/// lies where nothing did, and the host refuses the barrier for it: the
+/// list that holds it does not close (`E_INVALIDARG`, "a host command list
+/// did not close"). Such textures were rare (a texture of more than a
+/// block); with the card-memory governor every texture that fits no hole
+/// while neither the card nor the parked blocks may grow is one (runs AO24
+/// and AO55 ended at the first).
+pub(crate) fn first_upload_aliases(texture: &ID3D12Resource) -> bool {
+    on() && !has_own_memory(texture)
+}
+
 // Parked textures (`DILIH_VRAM_GOVERNOR`, `crate::governor`).
 
 /// Empty parked blocks kept (the PC's memory: one, none under pressure).
@@ -2020,6 +2057,70 @@ mod tests {
         assert!((SPARE..SPARE_KEPT).contains(&near), "{near}");
         assert_eq!(spares_of(m(14 * GB), true, true), SPARE);
         assert!(spares_of(m(GB), true, true) <= SPARE_KEPT);
+    }
+
+    /// What ended runs AO24 and AO55: the host refuses an aliasing barrier
+    /// that names a texture with memory of its own (the list does not
+    /// close), and takes one that names a texture in a block. The first
+    /// upload asks [`first_upload_aliases`], which knows the two apart.
+    #[test]
+    fn an_aliasing_barrier_names_no_texture_with_memory_of_its_own() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(98),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // Whether a list with only an aliasing barrier to `texture` closes.
+        let closes = |texture: &ID3D12Resource| -> windows::core::Result<()> {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: std::mem::ManuallyDrop::new(None),
+                        // SAFETY: a borrowed pointer the barrier never releases.
+                        pResourceAfter: unsafe { std::mem::transmute_copy(texture) },
+                    }),
+                },
+            };
+            // SAFETY: plain creation; an open list of ours and a live texture.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.ResourceBarrier(&[barrier]);
+                list.Close()
+            }
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut own: Option<ID3D12Resource> = None;
+        // SAFETY: a valid description; the out pointer is ours.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut own)
+                .unwrap();
+        }
+        let own = own.unwrap();
+        assert!(!has_own_memory(&own));
+        own_memory(&own);
+        assert!(has_own_memory(&own) && !first_upload_aliases(&own));
+        let refused = closes(&own).expect_err("the host takes an aliasing barrier to a committed texture");
+        println!("an aliasing barrier to a committed texture: {refused}");
+        assert_eq!(refused.code(), HRESULT(0x8007_0057_u32 as i32));
+        // SAFETY: a valid description.
+        if let Some(pooled) = unsafe { texture(device, &desc, D3D12_RESOURCE_STATE_COMMON) } {
+            assert!(!has_own_memory(&pooled));
+            assert_eq!(first_upload_aliases(&pooled), on());
+            closes(&pooled).expect("an aliasing barrier to a texture in a block");
+        }
     }
 
     /// Tests that set the card's figures ([`CARD`]) one at a time.

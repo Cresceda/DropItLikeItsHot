@@ -2913,6 +2913,67 @@ enum Step {
     Placed(place::Placed),
 }
 
+impl Step {
+    /// The step's kind, for the report of a list that did not close.
+    fn kind(&self) -> &'static str {
+        match self {
+            Step::Copy(..) => "title copy",
+            Step::Fill(..) => "scratch fill",
+            Step::Refresh(..) => "buffer refresh",
+            Step::Run(..) => "run",
+            Step::Host(..) => "host work",
+            Step::GpuWrite(..) => "shader write",
+            Step::Texture(..) => "texture upload",
+            Step::Plane(..) => "movie plane",
+            Step::Placed(..) => "copy on the card",
+        }
+    }
+}
+
+/// The steps of a list that did not close, from their kinds in recorded
+/// order: how many of each kind (the most first), and the last `last` in
+/// order, runs of one kind as one ("texture upload x3").
+fn step_trail(kinds: &[&'static str], last: usize) -> String {
+    if kinds.is_empty() {
+        return "no steps".into();
+    }
+    let mut tally: Vec<(&'static str, usize)> = Vec::new();
+    for &kind in kinds {
+        match tally.iter_mut().find(|t| t.0 == kind) {
+            Some(t) => t.1 += 1,
+            None => tally.push((kind, 1)),
+        }
+    }
+    tally.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let counts: Vec<String> = tally.iter().map(|(kind, n)| format!("{n} {kind}")).collect();
+    let mut runs: Vec<(&'static str, usize)> = Vec::new();
+    for &kind in &kinds[kinds.len().saturating_sub(last)..] {
+        match runs.last_mut() {
+            Some(run) if run.0 == kind => run.1 += 1,
+            _ => runs.push((kind, 1)),
+        }
+    }
+    let tail: Vec<String> =
+        runs.iter().map(|&(kind, n)| if n > 1 { format!("{kind} x{n}") } else { kind.to_string() }).collect();
+    format!("{} steps ({}), the last: {}", kinds.len(), counts.join(", "), tail.join(", "))
+}
+
+#[cfg(test)]
+mod step_trail_tests {
+    use super::step_trail;
+
+    #[test]
+    fn the_trail_counts_the_kinds_and_names_the_last_in_order() {
+        assert_eq!(step_trail(&[], 8), "no steps");
+        let kinds = ["title copy", "texture upload", "texture upload", "buffer refresh", "texture upload", "texture upload"];
+        assert_eq!(
+            step_trail(&kinds, 4),
+            "6 steps (4 texture upload, 1 buffer refresh, 1 title copy), the last: texture upload, buffer refresh, texture upload x2"
+        );
+        assert_eq!(step_trail(&kinds[..1], 4), "1 steps (1 title copy), the last: title copy");
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -7781,9 +7842,50 @@ impl HostList {
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid; the list: {}",
+                self.close_context()
             ));
         }
+    }
+
+    /// What is known of the list without a note per command, for the report
+    /// of a close the host refused: what kinds of work it holds. Looked up
+    /// only then.
+    fn close_context(&self) -> String {
+        const LAST: usize = 12;
+        const NAMED: usize = 6;
+        let (trail, uploads, textures, backs, tiled, readable) = {
+            let d = self.deferred();
+            let kinds: Vec<&'static str> = d.copies.iter().map(Step::kind).collect();
+            (
+                step_trail(&kinds, LAST),
+                d.uploads.len(),
+                d.textures.len(),
+                d.backs.len() + d.texture_backs.len(),
+                d.tiled.len(),
+                d.indirect_readable != 0,
+            )
+        };
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let batches = self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).1;
+        let clamps = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let pipelines = {
+            let bound = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+            let named: Vec<&str> = bound.iter().filter(|name| !name.is_empty()).take(NAMED).map(String::as_str).collect();
+            match (bound.len(), named.is_empty()) {
+                (0, _) => "no pipeline bound (a list of copies, clears or our own passes)".to_string(),
+                (n, true) => format!("{n} pipelines bound, none named"),
+                (n, false) => format!("{n} pipelines bound, among them {}", named.join(", ")),
+            }
+        };
+        format!(
+            "{trail}; {uploads} upload buffers, {textures} textures brought up to date, {states} textures whose state it              changes, {twins} depth twins, {backs} read-backs, {tiled} ranges of tiled textures used; indirect clamps: {}{}, {batches}              batches; upscaling recorded: {}; frame generation's copy of the colour recorded: {}; {pipelines}",
+            if clamps { "yes" } else { "no" },
+            if readable { " (scratch left readable)" } else { "" },
+            if self.upscale.load(Ordering::Relaxed) != 0 { "yes" } else { "no" },
+            if self.hudless.load(Ordering::Relaxed) != 0 { "yes" } else { "no" },
+        )
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -8371,7 +8473,7 @@ impl HostList {
                     }
                 }
             }
-            if crate::pool::on() && upload.staging.never_uploaded() {
+            if upload.staging.never_uploaded() && crate::pool::first_upload_aliases(&copy.texture) {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
