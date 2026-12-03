@@ -25,6 +25,9 @@
 //! - a number: that share of the estimate (1: all of it).
 //!
 //! `DILIH_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
+//! `DILIH_AMBIENT_OCCLUSION=<strength>[,<metres>]` and `DILIH_AMBIENT_STEADY=<share>` (both
+//! off unless set, [`plus`]): shade from what stands around a point with its light from the
+//! open side, and cells that keep a share of their light from frame to frame.
 //! `DILIH_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
 //!
@@ -59,6 +62,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+
+// DILIH_AMBIENT_OCCLUSION, DILIH_AMBIENT_STEADY: shade from what stands around a point, steadier cells
+mod plus;
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -482,7 +488,15 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
+#ifdef STEADY
+    // (DILIH_AMBIENT_STEADY) The cell keeps that share of what it held: a lamp or a glint
+    // that crosses the 25 places read fades in and out, it does not switch the room's light.
+    float4 held = cells[at.y * CX + at.x];
+    float3 now = sum / 25.0;
+    cells[at.y * CX + at.x] = float4(held.a > 0.0 ? lerp(now, held.rgb, STEADY) : now, 1.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#endif
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -661,6 +675,37 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = saturate(1.0 - strength * 2.0 * sum / N);
     }
+#ifdef REACH
+    // (DILIH_AMBIENT_OCCLUSION) What stands around the point, out to REACH metres: as the
+    // creases above, over a wider disc of the screen. Each thing seen above the point's own
+    // plane shuts out light by the sine of its height over that plane, less the farther it is;
+    // and it stands on one side, so the light that does arrive comes from the other: the
+    // estimate is read along the normal leant away from what shuts it out (up to 35 degrees;
+    // half the dome shut is 32). With the creases the darker of the two counts, not both.
+    float3 toward_open = n;
+    float reach_px = min(REACH * size.y / (2.0 * tan_y * c.z), 512.0);
+    if (reach_px >= 4.0 && c.z < 400.0) {
+        const int M = 24;
+        float shut = 0.0;
+        float3 lean = 0.0;
+        for (int j = 0; j < M; j++) {
+            float a = j * 2.399963 + noise * 6.2831853 + 1.3;
+            float2 o = float2(cos(a), sin(a)) * (sqrt((j + 0.5) / M) * reach_px);
+            float3 v = seen(p + int2(round(o)), size) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - 0.004 * c.z - 0.005;
+            float w = max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (REACH * REACH));
+            shut += w;
+            // Where on the point's plane that thing stands.
+            float3 flat = v - n * dot(v, n);
+            lean -= w * flat / sqrt(dot(flat, flat) + 1e-6);
+        }
+        open = min(open, saturate(1.0 - REACH_STRENGTH * 2.0 * shut / M));
+        lean *= 6.0 / M;
+        float lean_len = length(lean);
+        toward_open = normalize(n + lean * min(1.0, 0.7 / max(lean_len, 1e-6)));
+    }
+#endif
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
@@ -686,7 +731,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+#ifdef REACH
+    float3 facing = toward_open;
+#else
+    float3 facing = n;
+#endif
+    found = all + 1.2 * float3(dot(sr.xyz, facing), dot(sg.xyz, facing), dot(sb.xyz, facing)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = max(found, float3(1.0, 0.98, 0.94) * FLOOR * open);
@@ -742,8 +792,9 @@ unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    // (`DILIH_AMBIENT_OCCLUSION`, `DILIH_AMBIENT_STEADY`: their names in front of each text, `plus`.)
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{}", source()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{}{}", plus::defines(), source()), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {

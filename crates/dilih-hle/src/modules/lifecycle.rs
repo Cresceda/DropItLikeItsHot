@@ -110,7 +110,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, (x, y, width, height)) = placed(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -136,7 +136,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, (x, y, width, height)) = placed(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -145,6 +145,34 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// A title window's style and place: fitted to the screen ([`fit`]), or with
+/// `DILIH_DISPLAY=borderless` (`dilih_gpu::display`) a top-level window of a
+/// picture's size without caption and borders over the whole main monitor, so
+/// that a picture of the monitor's size is shown pixel for pixel instead of
+/// stretched into a window that had to be made smaller.
+fn placed(parent: HWND, style: u32, x: i32, y: i32, width: i32, height: i32) -> (u32, (i32, i32, i32, i32)) {
+    if picture_sized(parent.is_null(), width, height)
+        && let Some([left, top, w, h]) = dilih_gpu::display::borderless()
+    {
+        return (borderless_style(style), (left, top, w, h));
+    }
+    (style, fit(parent, x, y, width, height))
+}
+
+/// Whether a window is the title's picture: top-level, and at least 640x360
+/// (not a helper window of a few pixels or of the system's default size).
+fn picture_sized(top_level: bool, width: i32, height: i32) -> bool {
+    top_level && width >= 640 && height >= 360
+}
+
+/// `style` without caption and borders: a pop-up, shown or hidden as the title
+/// asked. Its window menu and minimise box stay if it had them (nothing of them
+/// is drawn without a caption): the taskbar's Close and a click on its button
+/// work as before, and so does Alt+F4.
+fn borderless_style(style: u32) -> u32 {
+    (style & !(wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX)) | wm::WS_POPUP
 }
 
 /// A console title sizes its window to its render target (
@@ -419,6 +447,34 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    /// (`DILIH_DISPLAY=borderless`) Only the title's picture window is taken: top-level and
+    /// of a picture's size.
+    #[test]
+    fn only_a_picture_sized_top_level_window_goes_borderless() {
+        assert!(picture_sized(true, 2560, 1440));
+        assert!(picture_sized(true, 3840, 2160));
+        assert!(picture_sized(true, 640, 360));
+        // A child or message-only window, a helper of a few pixels, the system's default size.
+        assert!(!picture_sized(false, 2560, 1440));
+        assert!(!picture_sized(true, 1, 1));
+        assert!(!picture_sized(true, 639, 1440));
+        assert!(!picture_sized(true, wm::CW_USEDEFAULT, wm::CW_USEDEFAULT));
+    }
+
+    /// The caption, the borders and the maximise box go, a pop-up comes; what else the title
+    /// asked (shown or not, clipping, the window menu) stays.
+    #[test]
+    fn a_borderless_style_keeps_what_is_not_the_frame() {
+        let asked = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN;
+        let got = borderless_style(asked);
+        assert_eq!(got, wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN);
+        assert_eq!(got & (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX), 0);
+        // Hidden stays hidden (the title shows it itself); twice is once.
+        assert_eq!(borderless_style(wm::WS_OVERLAPPEDWINDOW), wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX);
+        assert_eq!(borderless_style(wm::WS_VISIBLE), wm::WS_POPUP | wm::WS_VISIBLE);
+        assert_eq!(borderless_style(got), got);
+    }
 
     #[test]
     fn registrations_come_and_go() {

@@ -12334,7 +12334,10 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
                 list.ResourceBarrier(&pre);
-                list.CopyResource(&back, texture);
+                // (`DILIH_SHARPEN`) The one plane sharpened on its way (`crate::sharpen`), else copied.
+                if !crate::sharpen::record(self, copy, slot.map_or(0, |i| i + 1), texture, &back, format) {
+                    list.CopyResource(&back, texture);
+                }
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
@@ -13125,6 +13128,10 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
+        // (`DILIH_DISPLAY=borderless`) No caption or borders, over the whole monitor (`crate::display`).
+        if let Some([x, y, w, h]) = crate::display::borderless() {
+            return CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("DILIH"), WS_POPUP | WS_VISIBLE, x, y, w, h, None, None, Some(instance.into()), None);
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,

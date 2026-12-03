@@ -5501,14 +5501,19 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            // (The bias the title asked for: what `DILIH_LOD_BIAS` adds comes after.)
             crate::cullwatch::sampler_made(desc.MipLODBias);
+            // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.)
+            let desc = crate::texfilter::heap(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console_for(words, device);
+            // (The title's own bias for the cull watch, then the switches' sampler, as above.)
             crate::cullwatch::sampler_made(desc.MipLODBias);
+            let desc = crate::texfilter::heap(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)

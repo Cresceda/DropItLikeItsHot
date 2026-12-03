@@ -5280,8 +5280,12 @@ impl State {
         self.walked(list, p);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // (`DILIH_RT_REFLECT_FILTER`: the miss program is followed for it too, `crate::reflect`.)
+        if crate::reflect::on() {
+            crate::reflect::note_shading(&p.name);
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && (crate::ambient::on() || (role == crate::ambient::Role::Miss && crate::reflect::on()))
         {
             let ran = self.ambient(list, p, role);
             if role == crate::ambient::Role::Resolve {
@@ -5564,17 +5568,23 @@ impl State {
             }
             return false;
         }
-        let ran = crate::ambient::after(list, role, &Views {
+        let views = Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
-        });
+        };
+        // (The stand-in's own passes only where it is on: the miss program is followed for the
+        // reflections' filter too.)
+        let ran = crate::ambient::on() && crate::ambient::after(list, role, &views);
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
         }
-        ran
+        // (`DILIH_RT_REFLECT_FILTER`) With native ray tracing, the traced reflections of opaque
+        // surfaces smoothed (`crate::reflect`), after the stand-in's texels if it wrote any.
+        let smoothed = role == Role::Miss && layer == crate::ambient::MISS_OPAQUE && crate::reflect::after(list, &views);
+        ran || smoothed
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -6884,6 +6894,17 @@ impl State {
         list.prof_mark(self.pipeline, crate::host::psoprof::Class::Draw);
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        // (`DILIH_SHARPEN`) The frame sharpened in front of the title's interface composite
+        // (`crate::sharpen`), before the copy frame generation takes there. Our pass set its
+        // own view heap, compute root signature and pipeline: the draw's bind sets the
+        // title's again.
+        if crate::sharpen::early() && vertices == 3 && instances == 1 && self.sharpen_before_interface(list) {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.given = [Vec::new(), Vec::new()];
+            self.host_heaps = [0; 2];
+            self.host_heaps_set = false;
+        }
         if crate::streamline::hudless_wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
@@ -6943,6 +6964,22 @@ impl State {
             return;
         }
         crate::streamline::before_target_draw(list, target as This, p, triangle);
+    }
+
+    /// (`DILIH_SHARPEN`) Before a draw of one triangle into one target without depth: the
+    /// frame sharpened in place if the draw is the title's interface composite into a texture
+    /// it presents (`crate::sharpen::before_interface`). Whether the pass was recorded.
+    fn sharpen_before_interface(&self, list: &HostList) -> bool {
+        if self.depth != 0 {
+            return false;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return false;
+        };
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        !p.compute && !p.mesh && crate::sharpen::before_interface(list, target as This, p)
     }
 
     fn completes_rects(&self) -> bool {
@@ -7541,11 +7578,14 @@ impl State {
         } else {
             self.drew(Some(p));
         }
+        if kind == DISPATCH && crate::reflect::on() {
+            crate::reflect::note_shading(&p.name);
+        }
         // The stand-in for reflections after the program that gives rays that found nothing the sky
         // (`crate::ambient`, `Role::Miss`).
         if kind == DISPATCH
             && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
-            && crate::ambient::on()
+            && (crate::ambient::on() || crate::reflect::on())
             && self.ambient(list, p, role)
         {
             self.host_pipeline = 0;

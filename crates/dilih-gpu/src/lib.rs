@@ -23,6 +23,12 @@ mod capture;
 mod compose;
 #[cfg(windows)]
 mod nis; // DILIH_SHARPEN=nis|cas: the composed picture's sharpening
+#[cfg(windows)]
+mod reflect; // DILIH_RT_REFLECT_FILTER: traced reflections smoothed after the title's miss program
+#[cfg(windows)]
+mod sharpen; // DILIH_SHARPEN: a picture presented as one plane sharpened too (our own pass)
+#[cfg(windows)]
+mod texfilter; // DILIH_ANISO, DILIH_LOD_BIAS: surface samplers past the title's own
 mod ripsample; // where the presenting thread runs (DILIH_RIP_SAMPLE, diagnostics)
 pub mod console;
 mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
@@ -39,6 +45,8 @@ mod faultbook;
 pub mod cores;
 pub mod descriptor;
 pub mod device;
+#[cfg(windows)]
+pub mod display; // DILIH_DISPLAY=borderless: the picture's window over the whole monitor, pixel for pixel
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
