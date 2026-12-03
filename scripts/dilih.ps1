@@ -94,6 +94,15 @@ param(
     [switch]$NoPrewarm,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
+    # The title's own draw-distance settings, a set at a time (DILIH_ENGINE_PRESET; off unless given): performance
+    # is the Series S profile's draw distance (0.5 against 0.75), small far things left out, vehicles simpler
+    # sooner and 1,280 px shadows; low goes further (0.35, 1,024 px). Fewer draws, so less work for the processor;
+    # things far away are simpler. A switch of its own (DILIH_LOD_SCALE, ...) set beside it wins. Not measured yet.
+    [ValidateSet('', 'performance', 'low')][string]$EnginePreset = '',
+    # The layer's own memory from mimalloc, not the Windows heap (DILIH_ALLOC=mimalloc; off unless given). Not
+    # measured here yet. Only a build with the cargo feature `mimalloc` has it (scripts\build-fast.ps1 -Mimalloc);
+    # any other build says in its first lines that the switch does nothing there, and keeps the Windows heap.
+    [switch]$Mimalloc,
     # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
     # and exit without starting anything: the test harness starts runs the same way as this script.
     [switch]$PrintEnv
@@ -378,6 +387,12 @@ if ($WatchTitleAt) {
 if ($SubmitSplit) {
     $set.DILIH_SUBMIT_SPLIT = '1'
 }
+if ($EnginePreset) {
+    $set.DILIH_ENGINE_PRESET = $EnginePreset
+}
+if ($Mimalloc) {
+    $set.DILIH_ALLOC = 'mimalloc'
+}
 if ($LowRam) {
     $low = [ordered]@{
         DILIH_SEND_SPARE_MB         = '128'
@@ -452,6 +467,8 @@ if (-not $NoPrewarm) {
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
         'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM'
     $layer = Get-Item -LiteralPath $exe
+    # (Neither the title's engine settings as a set nor our own allocator is the shaders' business.)
+    $notOfShaders += 'DILIH_ENGINE_PRESET', 'DILIH_ALLOC'
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
     $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
     $stampDir = Join-Path $env:LOCALAPPDATA 'dilih'
