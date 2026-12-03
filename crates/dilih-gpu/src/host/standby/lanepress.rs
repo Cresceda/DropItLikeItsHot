@@ -1,6 +1,7 @@
-//! The lanes kept filled while memory is short (`DILIH_LANES_PRESSED=1`; off unless given: the
-//! PC's lanes emptied while commit is short, the card's lane filled only under four fifths of
-//! its budget, the thread below normal priority, as before).
+//! The lanes kept filled while memory is short (`DILIH_LANES_PRESSED`; on by default since
+//! 2026-12-03, tested in the pan bench AO113 and the live A/B AO114; `=0` off: the PC's lanes
+//! emptied while commit is short, the card's lane filled only under four fifths of its budget,
+//! the thread below normal priority, as before).
 //!
 //! In the pan benches (AO107, d5b57c5cc) the lanes stood empty for the whole pan: the PC's
 //! commit left was 320 to 1,700 MB from the world's first seconds on (under the 1.5 GiB of
@@ -39,13 +40,14 @@ pub(super) const FLOOR: u64 = 512 << 20;
 /// Bytes of the card's budget that stay free past a lane's ready bytes, with the switch.
 pub(super) const CARD_FREE: u64 = 512 << 20;
 
-/// Whether the lanes keep serving under pressure (off in unit tests, which start no thread).
+/// Whether the lanes keep serving under pressure: on unless `DILIH_LANES_PRESSED=0` (off in
+/// unit tests, which start no thread).
 pub(super) fn on() -> bool {
     if cfg!(test) {
         return false;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_LANES_PRESSED"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_LANES_PRESSED"))
 }
 
 /// What the PC's lanes may hold now.

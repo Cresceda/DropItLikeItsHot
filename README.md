@@ -485,24 +485,24 @@ game run. Each names what turns it off.
   every 5 s, with the switch on or off (log target `dilih_hle::modules::xmem::notejoin`; add
   `dilih_hle::modules::xmem=info`), gives the title's mapping calls by kind (count, pages, ms, the longest), the
   copies' ranges and the groups they went in, and the notes asked for and made with their ms.
-- `DILIH_HW_RT_FREED_GATHERED=1` (off, to be measured; a live switch, `DILIH_LIVE_FILE`; native RT only): the ranges
-  a page-mapping copy of the GPU view unmaps leave the native RT tables once, at the copy's end before it returns to
-  the title, instead of once per range: the RT manager's six locks taken once and its queue, LRU lists and index
-  buffer tables walked once for all of them. With or without `DILIH_MAP_JOIN` (which joins the notes per run of
-  views; each run still reaches the tables as one range). The tables lose the same entries; only when moves, to the
-  copy's end. A line every 5 s while native RT is on, with the switch on or off (log target
-  `dilih_gpu::hwrt::gather`): ranges told one at a time and their ms, copies gathered with their ranges, pages, walk
-  ms and the structures they removed (after Darner's 7a9d3fd).
-- `DILIH_LANES_PRESSED=1` (off, to be measured): the lanes of buffers made ahead (`DILIH_ALLOC_AHEAD`) keep serving
-  while memory is short. Without it the PC's lanes are emptied whenever commit left is under 1.5 GiB and the card's
-  lane is filled only under 80 % of the card's budget; in the pan benches both held for the whole pan, and every
-  buffer was made by the thread that asked (0.8 ms each, a fifth of the slow frames' lost time). With it the PC's
-  lanes keep a quarter of their caps (17 MB at most) down to 512 MB of commit left (emptied below that, or after an
-  allocation was refused), the card's lane fills while 512 MB of the budget stay free, and the standby thread runs at
-  normal priority. A buffer handed out is new and made as the asker would have made it. A line every 5 s, with the
-  switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks served ready and made by the asker
-  (ms, the longest), what was made ahead and its cost, the ms the askers were spared, and how often pressure held a
-  fill back.
+- `DILIH_HW_RT_FREED_GATHERED` (on by default since 2026-12-03, tested in AO113/AO114; `=0` turns it off; a live
+  switch, `DILIH_LIVE_FILE`; native RT only): the ranges a page-mapping copy of the GPU view unmaps leave the native RT
+  tables once, at the copy's end before it returns to the title, instead of once per range: the RT manager's six locks
+  taken once and its queue, LRU lists and index buffer tables walked once for all of them. With or without
+  `DILIH_MAP_JOIN` (which joins the notes per run of views; each run still reaches the tables as one range). The tables
+  lose the same entries; only when moves, to the copy's end. A line every 5 s while native RT is on, with the switch on
+  or off (log target `dilih_gpu::hwrt::gather`): ranges told one at a time and their ms, copies gathered with their
+  ranges, pages, walk ms and the structures they removed (after Darner's 7a9d3fd).
+- `DILIH_LANES_PRESSED` (on by default since 2026-12-03, tested in AO113/AO114; `=0` turns it off): the lanes of
+  buffers made ahead (`DILIH_ALLOC_AHEAD`) keep serving while memory is short. Without it the PC's lanes are emptied
+  whenever commit left is under 1.5 GiB and the card's lane is filled only under 80 % of the card's budget; in the pan
+  benches both held for the whole pan, and every buffer was made by the thread that asked (0.8 ms each, a fifth of the
+  slow frames' lost time). With it the PC's lanes keep a quarter of their caps (17 MB at most) down to 512 MB of commit
+  left (emptied below that, or after an allocation was refused), the card's lane fills while 512 MB of the budget stay
+  free, and the standby thread runs at normal priority. A buffer handed out is new and made as the asker would have
+  made it. A line every 5 s, with the switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks
+  served ready and made by the asker (ms, the longest), what was made ahead and its cost, the ms the askers were
+  spared, and how often pressure held a fill back.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
@@ -526,24 +526,25 @@ game run. Each names what turns it off.
   for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
   mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
   requests whose source was decompressed in the last 30 to 60 s already, and those served from the cache.
-- `DILIH_BURY_PACE=<ms>` (off, to be measured; e.g. `2`): what the title let go of while a submission could still use
-  it (texture copies, copies of title memory, resources slots showed, ray-tracing buffers) is dropped by a thread of
-  ours ("dilih-bury") once that submission and the usual lag have finished, in slices of `<ms>` with a 1 ms pause
-  between them, instead of all at once by the thread that saw the submission finish (the submitting thread or the
-  one landing flights). In the pan bench that drop was 7 % of the time lost in frames over 100 ms, and one frame of
-  311 ms in run AO107 spent 302 ms in it. Objects are still dropped whole and only after the card is done with them;
-  they are only dropped later. With the switch the drop also finds due objects behind one pushed out of order (the
-  idea of Darner's PR #81, rewritten), looking no farther than the deepest out-of-order push of the last two seconds
-  (16 submissions at most). A line every 5 s (`dilih_gpu::host::burypace`), on or off: objects dropped and their time,
-  the most in one frame, the longest drop (or slice) and with the switch the longest single drop by type, how many
-  wait and the longest wait, and the pushes out of order.
-- `DILIH_SWEEP_SLICES=<ms>` (off, to be measured; e.g. `2`): the once-a-second sweep runs a step a frame (seven steps,
-  the same calls in the same order) instead of all at once on the submitting thread. Under memory pressure the sweep
-  lets every spare scratch chunk go (about 125, 80 MB, 15 to 27 ms a sweep in run AO107): they are taken out of the
-  pool at once as before and dropped a few a frame, each slice dropping them for at most `<ms>` (between rounds a
-  slice drops one at least). With `DILIH_DROP_ASIDE=1` they go to that thread instead. A line every 10 s
-  (`dilih_gpu::host::sweepslice`): rounds, slices, their mean and longest time and its step, chunks dropped and still
-  carried. Without the switch the sweep's own line (`dilih_gpu::host::sparetrim`) times it by part, as before.
+- `DILIH_BURY_PACE=<ms>` (on by default since 2026-12-03 at 2 ms, tested in AO113/AO114; `=0` turns it off): what the
+  title let go of while a submission could still use it (texture copies, copies of title memory, resources slots
+  showed, ray-tracing buffers) is dropped by a thread of ours ("dilih-bury") once that submission and the usual lag
+  have finished, in slices of `<ms>` with a 1 ms pause between them, instead of all at once by the thread that saw the
+  submission finish (the submitting thread or the one landing flights). In the pan bench that drop was 7 % of the time
+  lost in frames over 100 ms, and one frame of 311 ms in run AO107 spent 302 ms in it. Objects are still dropped whole
+  and only after the card is done with them; they are only dropped later. With the switch the drop also finds due
+  objects behind one pushed out of order (the idea of Darner's PR #81, rewritten), looking no farther than the deepest
+  out-of-order push of the last two seconds (16 submissions at most). A line every 5 s (`dilih_gpu::host::burypace`),
+  on or off: objects dropped and their time, the most in one frame, the longest drop (or slice) and with the switch the
+  longest single drop by type, how many wait and the longest wait, and the pushes out of order.
+- `DILIH_SWEEP_SLICES=<ms>` (on by default since 2026-12-03 at 2 ms, tested in AO113/AO114; `=0` turns it off): the
+  once-a-second sweep runs a step a frame (seven steps, the same calls in the same order) instead of all at once on the
+  submitting thread. Under memory pressure the sweep lets every spare scratch chunk go (about 125, 80 MB, 15 to 27 ms a
+  sweep in run AO107): they are taken out of the pool at once as before and dropped a few a frame, each slice dropping
+  them for at most `<ms>` (between rounds a slice drops one at least). With `DILIH_DROP_ASIDE=1` they go to that thread
+  instead. A line every 10 s (`dilih_gpu::host::sweepslice`): rounds, slices, their mean and longest time and its step,
+  chunks dropped and still carried. Without the switch the sweep's own line (`dilih_gpu::host::sparetrim`) times it by
+  part, as before.
 - `DILIH_TAKE_BLOCKS=1` (off, to be measured; from Darner): a copy of a title buffer in the card's memory sends up only
   the 4 KiB blocks whose bytes the title changed. A refresh reads what the write watch found written, compares it
   4 KiB at a time with the copy's CPU side (what the card holds) and copies and sends only the blocks that differ;

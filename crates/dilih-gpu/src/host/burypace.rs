@@ -1,6 +1,7 @@
 //! Retired objects dropped by a thread of ours, a slice at a time
-//! (`DILIH_BURY_PACE=<ms>`; off unless given: by the thread that finished the
-//! submission, all at once, as before). Not run in the title yet.
+//! (`DILIH_BURY_PACE=<ms>`; on by default since 2026-12-03, 2 ms, tested in the
+//! pan bench AO113 and the live A/B AO114; `=0` off: by the thread that finished
+//! the submission, all at once, as before).
 //!
 //! What the title lets go of while a submission may still use it (textures'
 //! host copies, copies of title memory, the resources descriptor slots showed,
@@ -43,16 +44,26 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
-/// A value of milliseconds, 0.1 to 100: `None` unset, `0` or not a number.
-pub(super) fn parse_ms(value: Option<&str>) -> Option<Duration> {
-    let ms: f64 = value?.trim().parse().ok()?;
+/// A slice's time with `DILIH_BURY_PACE` unset.
+const ON_BY_DEFAULT: Duration = Duration::from_millis(2);
+
+/// A switch of milliseconds, 0.1 to 100: `default` unset (or blank); `None`
+/// (off) at `0`, under it or not a number.
+pub(super) fn read_ms(value: Option<&str>, default: Option<Duration>) -> Option<Duration> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty());
+    let Some(value) = value else { return default };
+    let ms: f64 = value.parse().ok()?;
     (ms.is_finite() && ms > 0.0).then(|| Duration::from_secs_f64(ms.clamp(0.1, 100.0) / 1e3))
 }
 
-/// A slice's time; `None`: off (`DILIH_BURY_PACE=<ms>`).
+/// A slice's time; `None`: off (`DILIH_BURY_PACE=0`). Unset, [`ON_BY_DEFAULT`];
+/// in unit tests off, as before (they start no thread of ours unless asked).
 fn budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    *BUDGET.get_or_init(|| parse_ms(std::env::var("DILIH_BURY_PACE").ok().as_deref()))
+    *BUDGET.get_or_init(|| {
+        let default = (!cfg!(test)).then_some(ON_BY_DEFAULT);
+        read_ms(std::env::var("DILIH_BURY_PACE").ok().as_deref(), default)
+    })
 }
 
 /// Whether retired objects are dropped by the thread of ours.
@@ -497,17 +508,22 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
 
+    /// Unset (or blank), 2 ms; `0` turns it off; a value is read in milliseconds.
     #[test]
-    fn the_budget_is_read_in_milliseconds() {
-        assert_eq!(parse_ms(None), None);
-        assert_eq!(parse_ms(Some("0")), None);
-        assert_eq!(parse_ms(Some("-1")), None);
-        assert_eq!(parse_ms(Some("x")), None);
-        assert_eq!(parse_ms(Some("NaN")), None);
-        assert_eq!(parse_ms(Some("2")), Some(Duration::from_millis(2)));
-        assert_eq!(parse_ms(Some(" 0.5 ")), Some(Duration::from_micros(500)));
-        assert_eq!(parse_ms(Some("0.01")), Some(Duration::from_micros(100)));
-        assert_eq!(parse_ms(Some("1000")), Some(Duration::from_millis(100)));
+    fn the_pace_is_on_unless_turned_off() {
+        let read = |value| read_ms(value, Some(ON_BY_DEFAULT));
+        assert_eq!(read(None), Some(Duration::from_millis(2)));
+        assert_eq!(read(Some(" ")), Some(Duration::from_millis(2)));
+        assert_eq!(read(Some("0")), None);
+        assert_eq!(read(Some(" 0 ")), None);
+        assert_eq!(read(Some("-1")), None);
+        assert_eq!(read(Some("x")), None);
+        assert_eq!(read(Some("NaN")), None);
+        assert_eq!(read(Some("2")), Some(Duration::from_millis(2)));
+        assert_eq!(read(Some(" 0.5 ")), Some(Duration::from_micros(500)));
+        assert_eq!(read(Some("0.01")), Some(Duration::from_micros(100)));
+        assert_eq!(read(Some("1000")), Some(Duration::from_millis(100)));
+        assert_eq!(read_ms(None, None), None, "unit tests: off unless given, as before");
     }
 
     fn numbers<T>(entries: &[(u64, T)]) -> Vec<u64> {
