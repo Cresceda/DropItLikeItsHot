@@ -380,6 +380,29 @@ game run. Each names what turns it off.
   `dilih_hle::modules::xmem::unmapruns`, not in the default filter: add `dilih_hle::modules::xmem=info`), counts the
   scatter calls and their time, their unmappings, the runs the switch joins (or would join), and of every unmapping
   the views it cut and their pages mapped again: with the switch off, many pages mapped again means it has work to do.
+- Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
+  camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
+  processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
+  from request to request instead of allocating them for each. The number of workers scales with the PC:
+  - `DILIH_DSTORAGE_WORKERS=<n>`, `physical` or `all` (unset: half the logical processors, 2 to 8; 8 on an 8-core,
+    16-thread PC, where it was 16 before): how many workers run; `all` is one per logical processor, as before.
+
+  The switches below are off unless set and have not been through a game run:
+  - `DILIH_DSTORAGE_PRIORITY=below` (or `lowest`): workers inflate and unpack below normal priority, so the title's
+    threads and ours (the submitting thread is above normal) go first. Only the arithmetic runs lowered, into a buffer
+    of the worker's own; reads, writes and locks stay at normal priority.
+  - `DILIH_DSTORAGE_LATE_DECODERS=<n>`: while the title's frame has run past `DILIH_DSTORAGE_LATE_MS` (34 unless set),
+    at most n requests inflate or unpack at once; the others wait, each at most `DILIH_DSTORAGE_LATE_HOLD_MS` (50
+    unless set).
+  - `DILIH_DSTORAGE_CACHE_MB=<n>`: the last n MB of decompressed results are kept by file, offset and sizes, and a
+    request for the same source again is copied from there. Worth it only if the streaming line below counts many
+    sources decompressed again.
+
+  Any of the last three makes a request decompress into a buffer of the worker's and then copy it (one copy more); on
+  a bad stream that leaves the destination unwritten where before it held what was written. The streaming line says,
+  for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
+  mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
+  requests whose source was decompressed in the last 30 to 60 s already, and those served from the cache.
 - One line a second, `dilih_gpu::streamlog` (`DILIH_STREAM_LINE`, on; `=0` off): megabytes read from disk and written
   by the storage workers, the title's own file reads, mapping calls with their time and the megabytes mapped and
   unmapped, textures uploaded, left as the same and let go, stand-ins shown, the queue (slots, new and due with the

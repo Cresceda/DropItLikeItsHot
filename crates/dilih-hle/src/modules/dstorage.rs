@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -34,6 +33,8 @@ use dilih_formats::bcpack::{self, Tables};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
+
+mod cpu;
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -153,7 +154,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     super::prefetch::start();
     let opened = if super::prefetch::on() { file.try_clone().ok() } else { None };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    static IDS: AtomicU64 = AtomicU64::new(1);
+    let id = IDS.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id });
     if let Some(opened) = opened {
         super::prefetch::file_opened(file as usize, &opened);
     }
@@ -284,6 +287,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// This file object's own number (never reused, unlike its address): the
+    /// key of decompressed results (`cpu::Key`).
+    id: u64,
 }
 
 /// How files are read (`DILIH_DSTORAGE_IO`).
@@ -551,15 +557,24 @@ fn worker_count() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        // Unset: the base's count (every logical processor)
-        // until an A/B run; `physical` (our tree's default): the physical
-        // cores; a number 1..=64: that many.
+        // Unset: half the logical processors, 2 to 8 (the owner's rule: the
+        // threads scale with the PC; 8 on an 8-core, 16-thread PC, where it
+        // was all 16 before, which crowded the frame's threads while the
+        // camera panned, run AO97); `physical`: the physical cores; `all`:
+        // every logical processor (as before); a number 1..=64: that many.
         match std::env::var("DILIH_DSTORAGE_WORKERS").ok().as_deref().map(str::trim) {
             Some("physical") => physical_cores().unwrap_or_else(|| (logical / 2).max(2)).clamp(1, 32),
-            Some(v) => v.parse::<usize>().ok().filter(|n| (1..=64).contains(n)).unwrap_or(logical),
-            None => logical,
+            Some("all") => logical,
+            Some(v) if v.parse::<usize>().is_ok_and(|n| (1..=64).contains(&n)) => v.parse().unwrap_or(logical),
+            _ => default_workers(logical),
         }
     })
+}
+
+/// The workers when `DILIH_DSTORAGE_WORKERS` does not say: half the
+/// logical processors, at least 2 and at most 8.
+fn default_workers(logical: usize) -> usize {
+    (logical / 2).clamp(2, 8)
 }
 
 /// The PC's physical cores, if the system says (one `RelationProcessorCore`
@@ -719,7 +734,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             workers = started,
             logical = std::thread::available_parallelism().map_or(0, |n| n.get()),
             oldest_first = oldest_first(),
-            "dstorage: workers (DILIH_DSTORAGE_WORKERS; physical cores unless set; DILIH_DSTORAGE_OLDEST_FIRST)"
+            "dstorage: workers (DILIH_DSTORAGE_WORKERS; half the logical processors, 2 to 8, unless set; DILIH_DSTORAGE_OLDEST_FIRST)"
         );
     });
     Some(scheduler)
@@ -866,8 +881,17 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = dilih_gpu::timeline::span("streaming: a request");
+        cpu::COSTS.set(cpu::Costs::default());
         let result = execute(&job.request);
         reading.end();
+        if dilih_gpu::streamlog::on() {
+            let costs = cpu::COSTS.get();
+            let us = |d: std::time::Duration| d.as_micros() as u64;
+            let queued = job.note.submitted.map_or(0, |t| us(started.saturating_duration_since(t)));
+            let waited = job.note.submitted.map_or(0, |t| us(t.elapsed()));
+            let repeat = costs.repeat.then_some(u64::from(job.request.destination_size));
+            dilih_gpu::streamlog::disk_waits(queued, waited, costs.held_us, costs.decode_ns, repeat, costs.cached);
+        }
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
         if let Some(traced) = traced {
@@ -1550,22 +1574,95 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    // The console's order: zlib first, then BCPack.
-    let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
-    } else {
-        source
-    };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+    // The same source decompressed again lately (for the streaming line), and
+    // the cache (`DILIH_DSTORAGE_CACHE_MB`).
+    let key = (options & MEMORY_SOURCE == 0).then(|| cpu::Key {
+        // SAFETY: a file object we created; the title keeps it open.
+        file: unsafe { &*request.source.cast::<Instance<File>>() }.state.id,
+        offset: request.offset,
+        source: request.source_size,
+        options: options & (ZLIB | BCPACK),
+        destination: request.destination_size,
+        intermediate: request.intermediate_size,
+    });
+    if let Some(key) = &key
+        && dilih_gpu::streamlog::on()
+        && cpu::seen_again(key)
+    {
+        cpu::COSTS.set(cpu::Costs { repeat: true, ..cpu::COSTS.get() });
+    }
+    if let Some(kept) = key.as_ref().and_then(cpu::cached) {
+        cpu::COSTS.set(cpu::Costs { cached: true, ..cpu::COSTS.get() });
+        let n = kept.len();
+        return into_destination(request, size, |out| {
+            out[..n].copy_from_slice(&kept);
+            Ok(n)
+        })
+        .map_err(|hr| fail(hr, "copying a kept result"));
+    }
+    // Buffers of this worker's own, kept from request to request.
+    let mut scratch = cpu::Scratch::take();
+    let result = (|| {
+        let cpu::Scratch { source: read, packed, records, out: staged } = &mut scratch;
+        let source: &[u8] = if options & MEMORY_SOURCE != 0 {
+            // SAFETY: the title's source holds `source_size` bytes until completion.
+            unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
+        } else {
+            let read = cpu::first(read, request.source_size as usize);
+            read_into(request, read).map_err(|hr| fail(hr, "reading the source"))?;
+            read
+        };
+        // Sized before any decompressing: nothing allocates in it (with
+        // `DILIH_DSTORAGE_PRIORITY` it runs lowered, and a lowered thread
+        // must not hold the heap's lock).
+        let packed = cpu::first(packed, if bc != 0 && options & ZLIB != 0 { request.intermediate_size as usize } else { 0 });
+        cpu::first(records, bcpack::records_len(bc, size));
+        // The console's order: zlib first, then BCPack.
+        let decompress = |packed: &mut [u8], records: &mut Vec<u8>, out: &mut [u8]| -> Result<usize, HRESULT> {
+            let started = std::time::Instant::now();
+            let result = match tables {
+                Some(tables) => {
+                    let source = if options & ZLIB != 0 {
+                        let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+                        &packed[..n]
+                    } else {
+                        source
+                    };
+                    bcpack::decode_into(bc, source, out, tables, records)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                }
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            };
+            let ns = started.elapsed().as_nanos() as u64;
+            cpu::COSTS.set(cpu::Costs { decode_ns: cpu::COSTS.get().decode_ns + ns, ..cpu::COSTS.get() });
+            result
+        };
+        if !cpu::staged() {
+            // Straight into the destination.
+            return into_destination(request, size, |out| decompress(packed, records, out));
+        }
+        // Into the worker's own buffer, below normal priority and in its turn
+        // while a frame runs late (`cpu`), then copied.
+        let (permit, held_us) = cpu::permit();
+        cpu::COSTS.set(cpu::Costs { held_us, ..cpu::COSTS.get() });
+        let staged = cpu::first(staged, size);
+        let n = {
+            let _lowered = cpu::lowered();
+            decompress(packed, records, staged)?
+        };
+        drop(permit);
+        let result = &staged[..n];
+        if let Some(key) = key {
+            cpu::keep(key, result);
+        }
+        into_destination(request, size, |out| {
+            out[..n].copy_from_slice(result);
+            Ok(n)
+        })
+    })();
+    scratch.give_back();
+    result?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1660,20 +1757,6 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     let dir = BCPACK_DIR.get().ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
     Tables::parse(&bytes).map_err(|e| e.to_string())
-}
-
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2086,6 +2169,11 @@ mod tests {
         read(&mut l3, 1, 0, 4096);
         l3.submit(1, false);
         assert_eq!(l3.start_as(2).unwrap().lane, 0, "the low-priority batch is older");
+    }
+
+    #[test]
+    fn workers_scale_with_the_processors() {
+        assert_eq!([2, 4, 8, 12, 16, 32, 64].map(default_workers), [2, 2, 4, 6, 8, 8, 8]);
     }
 
     #[test]
@@ -2573,6 +2661,48 @@ mod tests {
         out[..8].copy_from_slice(&block(138, 125, 0));
         out[8..].copy_from_slice(&block(139, 126, 1));
         out
+    }
+
+    /// A request decompressed into a worker's own buffer (any of the `cpu`
+    /// switches) writes the bytes it writes straight; with the cache, the
+    /// same source again is copied from the kept result.
+    #[test]
+    fn staged_and_kept_results_are_the_same_bytes() {
+        with_test_tables();
+        let _turn = cpu::CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let packed = compress_zlib(&BC4_STREAM);
+        let (_dir, file) = file_with(&packed);
+        let run = |staged: Option<usize>| {
+            cpu::TEST_STAGED.set(staged);
+            cpu::COSTS.set(cpu::Costs::default());
+            let mut out = [0u8; 16];
+            let mut r = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
+            r.intermediate_size = BC4_STREAM.len() as u32;
+            let result = execute_inner(&r);
+            cpu::TEST_STAGED.set(None);
+            (result, out, cpu::COSTS.get())
+        };
+        let (result, direct, costs) = run(None);
+        assert_eq!((result, direct), (Ok(()), bc4_blocks()));
+        assert!(!costs.cached && costs.decode_ns > 0);
+        let (result, staged, costs) = run(Some(0));
+        assert_eq!((result, staged), (Ok(()), direct));
+        assert!(!costs.cached && costs.repeat, "decompressed before");
+        let (result, first, costs) = run(Some(1 << 20));
+        assert_eq!((result, first, costs.cached), (Ok(()), direct, false));
+        let (result, again, costs) = run(Some(1 << 20));
+        assert_eq!((result, again, costs.cached), (Ok(()), direct, true));
+        // A stream cut short fails either way.
+        let bad = packed[..packed.len() / 2].to_vec();
+        let (_bad_dir, bad_file) = file_with(&bad);
+        for staged in [None, Some(0)] {
+            cpu::TEST_STAGED.set(staged);
+            let mut out = [0u8; 16];
+            let mut r = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, bad_file, 0, bad.len());
+            r.intermediate_size = BC4_STREAM.len() as u32;
+            assert_eq!(execute_inner(&r), Err(INVALID_DATA));
+            cpu::TEST_STAGED.set(None);
+        }
     }
 
     #[test]
