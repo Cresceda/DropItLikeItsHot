@@ -192,6 +192,15 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
+// DILIH_HOST_WRITTEN_WHOLE: a texture the host wrote by a copy keeps its host copy, with every level
+#[cfg(windows)]
+mod hostwhole;
+// DILIH_LETTERBOX_LINE: when the title's large viewports change shape (idle camera bars)
+#[cfg(windows)]
+mod letterbox;
+// DILIH_BAKE_MAPPED_CHECK / DILIH_BAKE_KEEP_AWAY: a bake's sources judged by the host, slots away kept
+#[cfg(windows)]
+mod bakemap;
 // DILIH_VT_BAKE: the terrain virtual texture's page writes baked like the decoration bake (#59)
 #[cfg(windows)]
 mod vtbake;
