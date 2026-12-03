@@ -30,6 +30,9 @@ pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touc
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) DILIH_REFRESH_ACCOUNT=1 (per-copy refresh account)
+mod regionacct; // (plan step 0) DILIH_REFRESH_ACCOUNT=1: the per-region table
+mod askcut; // (plan step 1) DILIH_ASK_CUT: the submission's asking leaves out what the rules answer
+pub mod coherent; // (plan step 3) DILIH_COHERENT_SET: no copy-back outside the coherent set
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
