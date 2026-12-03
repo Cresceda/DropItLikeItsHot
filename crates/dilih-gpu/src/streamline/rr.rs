@@ -9,15 +9,56 @@
 //!   roughness), taken from the title's G-buffer.
 //! - `DILIH_DLSS_RR_PRESET`: the ray reconstruction model for every mode
 //!   (`default`, `d`, `e`, `f`; `sl::DLSSDPreset`).
-//! - `DILIH_DLSS_RR_GBUFFER`: which G-buffer target holds which guide, as
-//!   `albedo=<slot>,specular=<slot>,normals=<slot>,roughness=<slot>|a`
-//!   (`a`: roughness in the alpha of the normals' target; a slot: its red
-//!   channel). Unnamed roles keep [`GbufferMap::DEFAULT`].
+//! - `DILIH_DLSS_RR_GBUFFER`: which G-buffer target holds which guide and
+//!   how, as `albedo=<slot>,specular=<slot>[/sqrt|/raw],
+//!   normals=<slot>[/oct24|/unorm|/raw],roughness=<slot>[<r|g|b|a>]|a[/smooth]`
+//!   ([`GbufferMap::parse`]). Unnamed roles keep [`GbufferMap::DEFAULT`],
+//!   `albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth`.
 //!
-//! The G-buffer is the render target set of the title's deferred pass: five
-//! RGBA8 targets and one RG16F (motion) with depth ([`is_gbuffer`]), seen at
-//! every bind ([`targets_bound`]); its targets, at the scene's size, are what
-//! the guides are tagged from.
+//! The G-buffer is the render target set of the title's opaque deferred
+//! pass ([`is_gbuffer`]), seen at every bind ([`targets_bound`]); its
+//! targets, at the scene's size, are what the guides come from. Encoded
+//! guides go through a small compute pass first ([`super::rr_decode`]):
+//! world normals (`[-1, 1]`) with roughness in their alpha, and linear
+//! specular albedo, as ray reconstruction takes them.
+//!
+//! ## The title's G-buffer (task #81: read, not measured in a frame)
+//!
+//! From `known-pipelines.bin` (the pipelines the title creates): its opaque
+//! deferred pipelines (5,427) declare `[29, 28, 28, 28, 34, 28]` with depth,
+//! no blending: RGBA8 sRGB, RGBA8 x3, RG16F, RGBA8; write masks 15, 15, 15,
+//! 15, 3 (red and green) and 15 or 0. Its decal pipelines blend (source
+//! alpha) into six RGBA8 targets with masks 7, 1, 7, 0..3, 15, 8. Earlier
+//! notes had five RGBA8 then RG16F: no pipeline declares that order.
+//!
+//! From the translations of the G-buffer pixel shaders in the shader cache
+//! (`dxc -dumpbin`, twelve sampled from the 2,158 six-target ones of the
+//! current translator, and two traced by hand), every one alike in targets
+//! 0 to 3:
+//!
+//! - 0 (sRGB): `base * (1 - metalness)`, the diffuse albedo, linear.
+//! - 1: red `1 - roughness` (smoothness; the decals blend this channel
+//!   only); green, blue, alpha the three bytes of a 24-bit octahedral world
+//!   normal: `u = 2047.5 * o.x + 2047.5`, `v` likewise (12 bits each,
+//!   truncated), `bytes = u | v << 12`, low byte in green. The shader decodes
+//!   it right back (`* 2 / 4095 - 1`, `z = 1 - |x| - |y|`, the fold
+//!   `x += x >= 0 ? -t : t` with `t = saturate(-z)`) for its other outputs.
+//!   Roughness is the material's plus a normal-variance term (specular
+//!   anti-aliasing from the quad's normals), so it is the shading roughness.
+//! - 2: `sqrt(1 - sqrt(1 - F0))` per channel, F0 `lerp(specular * k, base,
+//!   metalness)`: the specular albedo, encoded.
+//! - 3: two dithered material terms and a byte from instance data (not a
+//!   guide).
+//! - 4 (RG16F): the previous position's screen pixel minus `SV_Position`
+//!   plus a constant (jitter): motion vectors in pixels.
+//! - 5: four further terms (opaque); the decals write their normal as
+//!   `n * 0.5 + 0.5` into their target 4 and only alpha into 5.
+//!
+//! Confidence: high for targets 0 to 2 and the RG16F slot (every sample and
+//! the pipelines agree), medium for the axis order of the normal (the
+//! decoded axes are the encoder's `(u, v, z)`, the title's world axes in
+//! some order; ray reconstruction is given identity view matrices, so it
+//! takes them as they are).
 //!
 //! What ray reconstruction is given as its noisy colour is what the title
 //! hands its own upscaler: the lit scene after the title's own denoisers
@@ -39,33 +80,81 @@ use crate::object::This;
 pub const PLUGIN: &str = "sl.dlss_d.dll";
 pub const NETWORK: &str = "nvngx_dlssd.dll";
 
+/// How the normals' target holds the normal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NormalCode {
+    /// The title's: an octahedral normal of 12 + 12 bits in the green, blue
+    /// and alpha bytes (`oct24`); the decode pass unpacks it.
+    Oct24,
+    /// `rgb * 2 - 1` (`unorm`); the decode pass unpacks it.
+    Unorm,
+    /// Signed normals as they are (`raw`): the target is tagged itself.
+    Raw,
+}
+
+/// How the specular target holds the specular albedo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecularCode {
+    /// The title's: `sqrt(1 - sqrt(1 - F0))` per channel (`sqrt`); the
+    /// decode pass gives F0 back.
+    Sqrt,
+    /// Linear (`raw`): the target is tagged itself.
+    Raw,
+}
+
 /// Where roughness is read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Roughness {
-    /// The red channel of this G-buffer target.
-    Slot(u8),
-    /// The alpha channel of the normals' target (`sl::DLSSDNormalRoughnessMode::ePacked`).
-    NormalsAlpha,
+pub struct Roughness {
+    /// The G-buffer target; `None`: the normals' target.
+    pub slot: Option<u8>,
+    /// Its channel (0 to 3: red to alpha).
+    pub channel: u8,
+    /// The channel holds smoothness (`1 - roughness`).
+    pub smooth: bool,
 }
 
 /// Which G-buffer target (render target slot of the deferred pass) holds
-/// each guide.
+/// each guide, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GbufferMap {
     pub albedo: u8,
     pub specular: u8,
+    pub specular_code: SpecularCode,
     pub normals: u8,
+    pub normal_code: NormalCode,
     pub roughness: Roughness,
 }
 
-impl GbufferMap {
-    /// A first guess at the title's layout (base colour first, normals next,
-    /// material terms after); not confirmed against a capture yet, hence
-    /// `DILIH_DLSS_RR_GBUFFER`.
-    pub const DEFAULT: GbufferMap = GbufferMap { albedo: 0, specular: 2, normals: 1, roughness: Roughness::NormalsAlpha };
+/// What the guides are made of ([`GbufferMap::plan`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// The targets tagged as they are: (G-buffer slot, Streamline buffer
+    /// type) and the normal/roughness mode.
+    Direct { tags: Vec<(u8, u32)>, mode: u32 },
+    /// The decode pass ([`super::rr_decode`]) makes normals with roughness
+    /// (packed), and the specular albedo if `specular` is decoded; the
+    /// targets in `tags` are tagged as they are.
+    Decode { tags: Vec<(u8, u32)>, specular: bool },
+}
 
-    /// `albedo=0,specular=2,normals=1,roughness=a`: the roles named take
-    /// those slots (0 to 4, the RGBA8 targets), the others the default's.
+impl GbufferMap {
+    /// The title's layout, read from its G-buffer pixel shaders (their
+    /// translations in the shader cache) and the pipelines it creates
+    /// (`known-pipelines.bin`); see the module notes.
+    pub const DEFAULT: GbufferMap = GbufferMap {
+        albedo: 0,
+        specular: 2,
+        specular_code: SpecularCode::Sqrt,
+        normals: 1,
+        normal_code: NormalCode::Oct24,
+        roughness: Roughness { slot: Some(1), channel: 0, smooth: true },
+    };
+
+    /// `albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth`: the
+    /// roles named take those slots (0 to 3 and 5, the RGBA8 targets), the
+    /// others the default's. A slot without a code keeps the default's code.
+    /// Roughness: `<slot>` (its red channel), `<slot><r|g|b|a>`, or `a` (the
+    /// normals' alpha); `/smooth` when the channel holds `1 - roughness`.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut map = Self::DEFAULT;
         for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -73,41 +162,107 @@ impl GbufferMap {
                 .split_once(['=', ':'])
                 .ok_or_else(|| format!("{part}: not role=slot"))?;
             let value = value.trim().to_ascii_lowercase();
-            let slot = || -> Result<u8, String> {
-                value
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|&s| (s as usize) < GBUFFER_COLOUR_TARGETS)
-                    .ok_or_else(|| format!("{part}: the slot is 0 to {}", GBUFFER_COLOUR_TARGETS - 1))
+            let (place, code) = match value.split_once('/') {
+                Some((p, c)) => (p.trim(), Some(c.trim())),
+                None => (value.as_str(), None),
             };
+            let slot = |text: &str| -> Result<u8, String> {
+                text.parse::<u8>()
+                    .ok()
+                    .filter(|&s| slot_holds_rgba8(s))
+                    .ok_or_else(|| format!("{part}: the slot is 0 to 3 or 5 (4 is the motion vectors)"))
+            };
+            let bad_code = |c: &str| format!("{part}: {c} is not a code of this role");
             match role.trim().to_ascii_lowercase().as_str() {
-                "albedo" | "diffuse" => map.albedo = slot()?,
-                "specular" => map.specular = slot()?,
-                "normals" | "normal" => map.normals = slot()?,
-                "roughness" if value == "a" || value == "alpha" => map.roughness = Roughness::NormalsAlpha,
-                "roughness" => map.roughness = Roughness::Slot(slot()?),
+                "albedo" | "diffuse" => {
+                    if let Some(c) = code {
+                        return Err(bad_code(c));
+                    }
+                    map.albedo = slot(place)?;
+                }
+                "specular" => {
+                    map.specular = slot(place)?;
+                    map.specular_code = match code {
+                        None => map.specular_code,
+                        Some("sqrt") => SpecularCode::Sqrt,
+                        Some("raw" | "linear") => SpecularCode::Raw,
+                        Some(c) => return Err(bad_code(c)),
+                    };
+                }
+                "normals" | "normal" => {
+                    map.normals = slot(place)?;
+                    map.normal_code = match code {
+                        None => map.normal_code,
+                        Some("oct24") => NormalCode::Oct24,
+                        Some("unorm") => NormalCode::Unorm,
+                        Some("raw") => NormalCode::Raw,
+                        Some(c) => return Err(bad_code(c)),
+                    };
+                }
+                "roughness" => {
+                    let smooth = match code {
+                        None | Some("rough") => false,
+                        Some("smooth") => true,
+                        Some(c) => return Err(bad_code(c)),
+                    };
+                    map.roughness = if place == "a" || place == "alpha" {
+                        Roughness { slot: None, channel: 3, smooth }
+                    } else {
+                        let (digits, channel) = match place.char_indices().last() {
+                            Some((at, c @ ('r' | 'g' | 'b' | 'a' | 'x' | 'y' | 'z' | 'w'))) => {
+                                (&place[..at], "rgbaxyzw".find(c).map_or(0, |i| (i % 4) as u8))
+                            }
+                            _ => (place, 0),
+                        };
+                        Roughness { slot: Some(slot(digits)?), channel, smooth }
+                    };
+                }
                 other => return Err(format!("{other}: not one of albedo, specular, normals, roughness")),
             }
         }
         Ok(map)
     }
 
-    /// The tags the guides are given: (G-buffer slot, Streamline buffer
-    /// type), and the normal/roughness mode the options name.
-    pub fn tags(&self) -> (Vec<(u8, u32)>, u32) {
-        let mut tags = vec![(self.albedo, abi::BUFFER_ALBEDO), (self.specular, abi::BUFFER_SPECULAR_ALBEDO)];
-        let mode = match self.roughness {
-            Roughness::NormalsAlpha => {
+    /// The slot roughness is read from.
+    pub fn roughness_slot(&self) -> u8 {
+        self.roughness.slot.unwrap_or(self.normals)
+    }
+
+    /// Whether the guides need the decode pass: anything but signed normals
+    /// tagged as they are with roughness beside them as Streamline takes it
+    /// (the normals' alpha, or a target's red channel), and linear specular.
+    pub fn decodes(&self) -> bool {
+        let plain_roughness = !self.roughness.smooth
+            && match self.roughness.slot {
+                None => self.roughness.channel == 3,
+                Some(_) => self.roughness.channel == 0,
+            };
+        self.normal_code != NormalCode::Raw || self.specular_code != SpecularCode::Raw || !plain_roughness
+    }
+
+    /// What the guides are made of.
+    pub fn plan(&self) -> Plan {
+        let mut tags = vec![(self.albedo, abi::BUFFER_ALBEDO)];
+        if self.decodes() {
+            let specular = self.specular_code != SpecularCode::Raw;
+            if !specular {
+                tags.push((self.specular, abi::BUFFER_SPECULAR_ALBEDO));
+            }
+            return Plan::Decode { tags, specular };
+        }
+        tags.push((self.specular, abi::BUFFER_SPECULAR_ALBEDO));
+        let mode = match self.roughness.slot {
+            None => {
                 tags.push((self.normals, abi::BUFFER_NORMAL_ROUGHNESS));
                 abi::DLSSD_PACKED
             }
-            Roughness::Slot(slot) => {
+            Some(slot) => {
                 tags.push((self.normals, abi::BUFFER_NORMALS));
                 tags.push((slot, abi::BUFFER_ROUGHNESS));
                 abi::DLSSD_UNPACKED
             }
         };
-        (tags, mode)
+        Plan::Direct { tags, mode }
     }
 }
 
@@ -201,15 +356,26 @@ pub fn decide(asked: &Asked, dlss: bool, ray_tracing: bool, missing: &[&str]) ->
 const RGBA8_UNORM: u32 = 28;
 const RGBA8_UNORM_SRGB: u32 = 29;
 const RG16_FLOAT: u32 = 34;
-/// The G-buffer's colour targets the guides can come from.
-pub const GBUFFER_COLOUR_TARGETS: usize = 5;
+/// The G-buffer's colour targets: four RGBA8, the motion vectors (RG16F),
+/// one more RGBA8.
+pub const GBUFFER_COLOUR_TARGETS: usize = 6;
+/// The slot of the motion vectors (RG16F, signed pixel offsets): no guide.
+pub const MOTION_SLOT: u8 = 4;
+
+/// Whether G-buffer slot `slot` is one of its RGBA8 targets.
+pub fn slot_holds_rgba8(slot: u8) -> bool {
+    (slot as usize) < GBUFFER_COLOUR_TARGETS && slot != MOTION_SLOT
+}
 
 /// Whether a render target set (eight colour formats, then depth's) is the
-/// title's G-buffer: five RGBA8 targets, then RG16F, with depth.
+/// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
+/// slot 4, with depth. The set its opaque deferred pipelines declare, 5,427
+/// of them in `known-pipelines.bin` (`[29, 28, 28, 28, 34, 28]`); its
+/// blended decal pipelines draw into six RGBA8 targets instead.
 pub fn is_gbuffer(formats: &[u32; 9]) -> bool {
-    formats[..GBUFFER_COLOUR_TARGETS].iter().all(|&f| f == RGBA8_UNORM || f == RGBA8_UNORM_SRGB)
-        && formats[GBUFFER_COLOUR_TARGETS] == RG16_FLOAT
-        && formats[GBUFFER_COLOUR_TARGETS + 1..8].iter().all(|&f| f == 0)
+    let rgba8 = |f: u32| f == RGBA8_UNORM || f == RGBA8_UNORM_SRGB;
+    (0..GBUFFER_COLOUR_TARGETS as u8).all(|s| if s == MOTION_SLOT { formats[s as usize] == RG16_FLOAT } else { rgba8(formats[s as usize]) })
+        && formats[GBUFFER_COLOUR_TARGETS..8].iter().all(|&f| f == 0)
         && formats[8] != 0
 }
 
@@ -294,22 +460,39 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
     }
 }
 
-/// The guides for a `render`-sized scene, as (title resource, Streamline
-/// buffer type), and the normal/roughness mode; why not if they cannot be.
-pub(crate) fn guides(render: [u32; 2], map: &GbufferMap) -> Result<(Vec<(This, u32)>, u32), &'static str> {
+/// The G-buffer targets the guides come from ([`guides`]).
+pub(crate) struct Found {
+    /// Tagged as they are: (title resource, Streamline buffer type).
+    pub tags: Vec<(This, u32)>,
+    /// The normal/roughness mode of a [`Plan::Direct`].
+    pub mode: u32,
+    /// What the decode pass reads (the normals', roughness's and specular
+    /// targets) and whether it gives the specular albedo, for a
+    /// [`Plan::Decode`].
+    pub decode: Option<([This; 3], bool)>,
+}
+
+/// The guides for a `render`-sized scene; why not if they cannot be.
+pub(crate) fn guides(render: [u32; 2], map: &GbufferMap) -> Result<Found, &'static str> {
     let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.as_ref().ok_or("no G-buffer bound yet")?;
     usable(seen.frame, crate::frame::current(), seen.size, render)?;
-    let (tags, mode) = map.tags();
-    let mut out = Vec::with_capacity(tags.len());
-    for (slot, kind) in tags {
+    let target = |slot: u8| -> Result<This, &'static str> {
         let resource = seen.slots[slot as usize] as This;
         if resource.is_null() || !crate::resource::is_resource(resource) {
             return Err("a G-buffer target of a guide is gone");
         }
-        out.push((resource, kind));
-    }
-    Ok((out, mode))
+        Ok(resource)
+    };
+    let (tags, mode, decode) = match map.plan() {
+        Plan::Direct { tags, mode } => (tags, mode, None),
+        Plan::Decode { tags, specular } => {
+            let read = [target(map.normals)?, target(map.roughness_slot())?, target(map.specular)?];
+            (tags, abi::DLSSD_PACKED, Some((read, specular)))
+        }
+    };
+    let tags = tags.into_iter().map(|(slot, kind)| Ok((target(slot)?, kind))).collect::<Result<Vec<_>, &str>>()?;
+    Ok(Found { tags, mode, decode })
 }
 
 #[cfg(test)]
@@ -346,24 +529,61 @@ mod tests {
     #[test]
     fn gbuffer_map_parses_over_the_default() {
         assert_eq!(GbufferMap::parse("").unwrap(), GbufferMap::DEFAULT);
-        let m = GbufferMap::parse("albedo=3, roughness=4").unwrap();
+        assert_eq!(
+            GbufferMap::parse("albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth").unwrap(),
+            GbufferMap::DEFAULT
+        );
+        let m = GbufferMap::parse("albedo=3, roughness=5").unwrap();
         assert_eq!(m.albedo, 3);
         assert_eq!(m.normals, GbufferMap::DEFAULT.normals);
-        assert_eq!(m.roughness, Roughness::Slot(4));
-        assert_eq!(GbufferMap::parse("roughness:alpha").unwrap().roughness, Roughness::NormalsAlpha);
+        assert_eq!(m.normal_code, NormalCode::Oct24);
+        assert_eq!(m.roughness, Roughness { slot: Some(5), channel: 0, smooth: false });
+        assert_eq!(GbufferMap::parse("roughness:alpha").unwrap().roughness, Roughness { slot: None, channel: 3, smooth: false });
+        assert_eq!(GbufferMap::parse("roughness=3b/smooth").unwrap().roughness, Roughness { slot: Some(3), channel: 2, smooth: true });
+        assert_eq!(GbufferMap::parse("roughness=1w").unwrap().roughness.channel, 3);
+        let m = GbufferMap::parse("normals=3/unorm,specular=5/raw").unwrap();
+        assert_eq!((m.normals, m.normal_code, m.specular, m.specular_code), (3, NormalCode::Unorm, 5, SpecularCode::Raw));
         assert!(GbufferMap::parse("albedo").is_err());
-        assert!(GbufferMap::parse("albedo=5").is_err());
+        assert!(GbufferMap::parse("albedo=6").is_err());
+        // The motion vectors are no guide.
+        assert!(GbufferMap::parse("albedo=4").is_err());
+        assert!(GbufferMap::parse("albedo=0/sqrt").is_err());
+        assert!(GbufferMap::parse("normals=1/hemi").is_err());
+        assert!(GbufferMap::parse("roughness=1q").is_err());
         assert!(GbufferMap::parse("emissive=1").is_err());
     }
 
     #[test]
-    fn tags_pack_roughness_or_not() {
-        let (tags, mode) = GbufferMap::DEFAULT.tags();
-        assert_eq!(mode, abi::DLSSD_PACKED);
-        assert_eq!(tags, vec![(0, abi::BUFFER_ALBEDO), (2, abi::BUFFER_SPECULAR_ALBEDO), (1, abi::BUFFER_NORMAL_ROUGHNESS)]);
-        let (tags, mode) = GbufferMap::parse("roughness=3").unwrap().tags();
+    fn the_title_layout_is_decoded() {
+        let m = GbufferMap::DEFAULT;
+        assert_eq!(m.roughness_slot(), 1);
+        assert!(m.decodes());
+        assert_eq!(m.plan(), Plan::Decode { tags: vec![(0, abi::BUFFER_ALBEDO)], specular: true });
+        let raw_specular = GbufferMap::parse("specular=2/raw").unwrap();
+        assert_eq!(
+            raw_specular.plan(),
+            Plan::Decode { tags: vec![(0, abi::BUFFER_ALBEDO), (2, abi::BUFFER_SPECULAR_ALBEDO)], specular: false }
+        );
+    }
+
+    #[test]
+    fn plain_targets_are_tagged_as_they_are() {
+        let packed = GbufferMap::parse("specular=2/raw,normals=1/raw,roughness=a").unwrap();
+        assert!(!packed.decodes());
+        assert_eq!(
+            packed.plan(),
+            Plan::Direct {
+                tags: vec![(0, abi::BUFFER_ALBEDO), (2, abi::BUFFER_SPECULAR_ALBEDO), (1, abi::BUFFER_NORMAL_ROUGHNESS)],
+                mode: abi::DLSSD_PACKED
+            }
+        );
+        let apart = GbufferMap::parse("specular=2/raw,normals=1/raw,roughness=3").unwrap();
+        let Plan::Direct { tags, mode } = apart.plan() else { panic!("not direct") };
         assert_eq!(mode, abi::DLSSD_UNPACKED);
         assert_eq!(&tags[2..], &[(1, abi::BUFFER_NORMALS), (3, abi::BUFFER_ROUGHNESS)]);
+        // Smoothness, or another channel than Streamline reads: decoded.
+        assert!(GbufferMap::parse("specular=2/raw,normals=1/raw,roughness=3/smooth").unwrap().decodes());
+        assert!(GbufferMap::parse("specular=2/raw,normals=1/raw,roughness=3g").unwrap().decodes());
     }
 
     #[test]
@@ -395,14 +615,20 @@ mod tests {
 
     #[test]
     fn the_gbuffer_is_recognised() {
-        let mut f = [28, 28, 28, 28, 28, 34, 0, 0, 45];
+        // The title's opaque deferred set: sRGB albedo, RGBA8, RGBA8, RGBA8,
+        // RG16F motion, RGBA8, with depth.
+        let mut f = [29, 28, 28, 28, 34, 28, 0, 0, 45];
         assert!(is_gbuffer(&f));
-        f[0] = 29;
+        f[0] = 28;
         assert!(is_gbuffer(&f));
-        // Without depth, with a sixth RGBA8, the lit scene's targets: not it.
-        assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 0]));
-        assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 28, 0, 45]));
+        // Without depth, with a seventh target, RG16F last, the decals' six
+        // RGBA8, the lit scene's targets: not it.
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 0, 0, 0]));
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 28, 0, 45]));
+        assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 45]));
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 45]));
         assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 45]));
+        assert!(slot_holds_rgba8(5) && !slot_holds_rgba8(MOTION_SLOT) && !slot_holds_rgba8(6));
     }
 
     #[test]
