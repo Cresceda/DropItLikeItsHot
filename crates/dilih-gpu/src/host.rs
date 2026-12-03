@@ -378,6 +378,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     if let Ok(pageable) = object.cast::<ID3D12Pageable>() {
         raise_residency(device, &pageable);
     }
+    vidbook::made(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -505,6 +506,7 @@ fn sweep() {
     recycle::sweep();
     let memory = host().and_then(|h| h.video_memory());
     crate::pool::room(memory);
+    vidbook::tick();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -4680,6 +4682,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]

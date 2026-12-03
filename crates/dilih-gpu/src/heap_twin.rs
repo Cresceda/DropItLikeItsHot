@@ -258,6 +258,8 @@ fn make(start: usize, end: usize) -> Result<(), String> {
     let heap = heap.ok_or("no heap")?;
     // Written by the CPU before every submission: never the memory the driver moves out first.
     crate::lowvram::raise(&host.device, &heap);
+    // (#175) Counted as the heap's mirror, and held in the card's memory first (`DILIH_HOT_RESIDENCY`).
+    crate::host::vidbook::made_as(&host.device, &heap, crate::host::vidbook::Pool::HeapMirror);
     let buffer = buffer_in(&host.device, &heap, 0, len as u64).map_err(|e| format!("no buffer over the heap: {e}"))?;
     let mut cpu: *mut std::ffi::c_void = std::ptr::null_mut();
     let nothing_read = D3D12_RANGE { Begin: 0, End: 0 };
