@@ -35,6 +35,7 @@
 pub(crate) mod abi;
 pub mod plan;
 pub mod rr;
+pub(crate) mod rr_decode;
 
 pub use plan::Mode;
 
@@ -1252,8 +1253,11 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    // (The guide decode pass changes the list's heaps and pipeline: once it
+    // recorded, the title's state is set again whatever happens next.)
+    let mut decoded = false;
     let guides = if rr::ready() {
-        match guide_textures(host, &camera, &plan.asked.rr.map) {
+        match guide_textures(host, &camera, &plan.asked.rr.map, &mut decoded) {
             Ok(guides) => Some(guides),
             Err(why) => {
                 rr::FELL_BACK.fetch_add(1, Relaxed);
@@ -1266,7 +1270,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     };
     let recorded = match record(host.list.as_raw(), &textures, guides.as_ref(), &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+        Err(why) => return fail(&why) || decoded,
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
@@ -1310,23 +1314,43 @@ struct Guides {
 }
 
 /// The guides of the G-buffer last bound, prepared on `host` as the other
-/// inputs are and put in a state a shader reads them in.
-fn guide_textures(host: &crate::host::HostList, camera: &plan::Camera, map: &rr::GbufferMap) -> Result<Guides, &'static str> {
+/// inputs are and put in a state a shader reads them in; the encoded ones
+/// (the title's normals, roughness, specular albedo) decoded first by our
+/// pass ([`rr_decode`]), which then has recorded into the list (`decoded`).
+fn guide_textures(
+    host: &crate::host::HostList,
+    camera: &plan::Camera,
+    map: &rr::GbufferMap,
+    decoded: &mut bool,
+) -> Result<Guides, &'static str> {
     if camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE == 0 {
         return Err("the title's colour is not marked HDR (ray reconstruction takes HDR colour only)");
     }
-    let (found, normal_roughness_mode) = rr::guides(camera.render, map)?;
-    let mut textures = Vec::with_capacity(found.len());
-    for (resource, kind) in found {
+    let found = rr::guides(camera.render, map)?;
+    let wanted = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32;
+    let read = |resource: crate::object::This| -> Result<ID3D12Resource, &'static str> {
         crate::external::prepare_input(host, resource).ok_or("a guide could not be prepared")?;
-        let wanted = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32;
         let (texture, legal) = crate::external::host_texture(host, resource, wanted).ok_or("a guide has no host copy")?;
         if legal != wanted {
             return Err("a guide cannot be read by a shader");
         }
-        textures.push((texture, legal, kind));
+        Ok(texture)
+    };
+    let mut textures = Vec::with_capacity(found.tags.len() + 2);
+    for (resource, kind) in found.tags {
+        textures.push((read(resource)?, wanted, kind));
     }
-    Ok(Guides { textures, normal_roughness_mode })
+    if let Some((inputs, _)) = found.decode {
+        let [n, r, s] = [read(inputs[0])?, read(inputs[1])?, read(inputs[2])?];
+        let out = rr_decode::record(&host.list, [&n, &r, &s], map, camera.render)?;
+        *decoded = true;
+        let state = rr_decode::READ.0 as u32;
+        textures.push((out.normal_roughness, state, abi::BUFFER_NORMAL_ROUGHNESS));
+        if let Some(specular) = out.specular {
+            textures.push((specular, state, abi::BUFFER_SPECULAR_ALBEDO));
+        }
+    }
+    Ok(Guides { textures, normal_roughness_mode: found.mode })
 }
 
 /// Why an upscaling fell back from ray reconstruction to super resolution:
