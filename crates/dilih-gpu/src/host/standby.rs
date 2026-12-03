@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+mod lanepress;
+
 /// How many windows of asking a lane looks back over.
 const WINDOWS: usize = 8;
 
@@ -159,6 +161,17 @@ impl<T> Lane<T> {
         self.want().saturating_sub(self.ready.len())
     }
 
+    /// How many more to make now when the lane may hold at most `limit` ([`lanepress::limit`]).
+    pub(super) fn short_within(&self, limit: usize) -> usize {
+        self.want().min(limit).saturating_sub(self.ready.len())
+    }
+
+    /// What is ready past `limit`, the oldest first, to be let go.
+    pub(super) fn trim_to(&mut self, limit: usize) -> Vec<T> {
+        let past = self.ready.len().saturating_sub(limit);
+        self.ready.drain(..past).collect()
+    }
+
     /// Keeps `made` unless the lane already holds what it wants (asking fell while it was
     /// made): then it comes back, to be let go.
     pub(super) fn keep(&mut self, made: T) -> Option<T> {
@@ -267,11 +280,13 @@ fn serve(kind: Kind, size: u64, make: impl FnOnce() -> Option<Made>) -> Option<M
     wake();
     if ready.is_some() {
         COUNTS[at::SERVED].fetch_add(1, Ordering::Relaxed);
+        lanepress::asked(i, true, 0);
         return ready;
     }
     let started = Instant::now();
     let made = make();
     let us = started.elapsed().as_micros() as u64;
+    lanepress::asked(i, false, us);
     COUNTS[at::MISSED].fetch_add(1, Ordering::Relaxed);
     COUNTS[at::MISSED_US].fetch_add(us, Ordering::Relaxed);
     COUNTS[at::MISSED_LONGEST].fetch_max(us, Ordering::Relaxed);
@@ -331,8 +346,12 @@ fn wake() {
 fn run() {
     {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        // SAFETY: this thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        // (`DILIH_LANES_PRESSED=1`) At normal priority: under load a thread below it is the
+        // last to run, and what it does not fill the askers make.
+        if !lanepress::on() {
+            // SAFETY: this thread's own priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        }
     }
     FILLING.set(true);
     // (The first ask may come while the host is still being set up.)
@@ -388,24 +407,63 @@ fn release_pc_lanes() {
     drop(gone);
 }
 
+/// Lets go of what the PC's lanes hold past their limit in `room` ([`lanepress::limit`]).
+fn trim_pc_lanes(room: lanepress::Room) {
+    let mut gone = Vec::new();
+    for (i, &(kind, _, _)) in LANES.iter().enumerate() {
+        if kind != Kind::Card {
+            let mut l = lane(i);
+            let limit = lanepress::limit(room, l.cap);
+            gone.extend(l.trim_to(limit));
+        }
+    }
+    COUNTS[at::RELEASED].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    drop(gone);
+}
+
 /// Makes one buffer for each lane that is short, outside the lanes' locks. Whether anything
 /// was made.
 fn fill(host: &Host, retry: &mut [Option<Instant>; LANES.len()]) -> bool {
     let critical = crate::residency::critical_commit();
-    if critical {
-        release_pc_lanes();
+    // (`DILIH_LANES_PRESSED=1`) Short commit empties the PC's lanes only under the floor; above
+    // it they keep a quarter of their caps. Off: emptied while commit is short, as before.
+    let pressed = lanepress::on();
+    let room = if critical && pressed {
+        lanepress::pc_room(true, true, crate::residency::upload_refused(), crate::residency::commit_left_now())
+    } else {
+        lanepress::pc_room(false, critical, false, 0)
+    };
+    lanepress::pc_held(room);
+    match room {
+        lanepress::Room::None => release_pc_lanes(),
+        lanepress::Room::Quarter => trim_pc_lanes(room),
+        lanepress::Room::All => {}
     }
     let mut made_any = false;
     for (i, &(kind, size, _)) in LANES.iter().enumerate() {
-        if retry[i].is_some_and(|until| Instant::now() < until) || lane(i).short() == 0 {
+        let short = {
+            let l = lane(i);
+            match kind {
+                Kind::Card => l.short(),
+                Kind::Upload | Kind::Shared => l.short_within(lanepress::limit(room, l.cap)),
+            }
+        };
+        if retry[i].is_some_and(|until| Instant::now() < until) || short == 0 {
             continue;
         }
         let allowed = match kind {
             // (Asked of the system only for a lane that is short.)
-            Kind::Card => host
-                .video_memory()
-                .is_none_or(|[budget, used, ..]| used + SMALL <= budget / 100 * CARD_HUNDREDTHS),
-            Kind::Upload | Kind::Shared => !critical,
+            Kind::Card => {
+                let ready = lane(i).bytes();
+                let room = host.video_memory().is_none_or(|[budget, used, ..]| {
+                    lanepress::card_room(pressed, [budget, used], ready, SMALL, CARD_HUNDREDTHS)
+                });
+                if !room {
+                    lanepress::card_held();
+                }
+                room
+            }
+            Kind::Upload | Kind::Shared => room != lanepress::Room::None,
         };
         if !allowed {
             continue;
@@ -422,6 +480,7 @@ fn fill(host: &Host, retry: &mut [Option<Instant>; LANES.len()]) -> bool {
         };
         retry[i] = None;
         let us = started.elapsed().as_micros() as u64;
+        lanepress::made(i, us);
         COUNTS[at::MADE].fetch_add(1, Ordering::Relaxed);
         COUNTS[at::MADE_US].fetch_add(us, Ordering::Relaxed);
         let back = lane(i).keep(made);
@@ -437,6 +496,16 @@ fn fill(host: &Host, retry: &mut [Option<Instant>; LANES.len()]) -> bool {
 /// The line of waits for new memory, at most every [`SAY_EVERY_MS`] and only when something
 /// happened since the last (called from the sweep, once a second).
 pub(super) fn say() {
+    // (`DILIH_LANES_PRESSED`, with it on or off) The lanes' 5 s line.
+    lanepress::say(
+        || {
+            (0..LANES.len()).fold((0usize, 0u64), |(n, b), i| {
+                let l = lane(i);
+                (n + l.ready.len(), b + l.bytes())
+            })
+        },
+        host().and_then(|h| h.video_memory()).map(|[budget, used, ..]| [budget, used]),
+    );
     static LAST: AtomicU64 = AtomicU64::new(0);
     static SAID: AtomicU64 = AtomicU64::new(0);
     let now = now_ms();
@@ -613,6 +682,26 @@ mod tests {
         let caps: Vec<usize> = LANES.iter().map(|&(_, s, b)| Lane::<()>::new(s, b).cap).collect();
         assert_eq!(caps, vec![16, 8, 512, 256]);
         assert!(LANES.iter().map(|&(_, _, b)| b).sum::<u64>() <= 84 << 20);
+    }
+
+    /// (`DILIH_LANES_PRESSED`) Held to a limit, a lane makes only up to it and lets go of the
+    /// oldest past it; the want it keeps for when the limit is lifted.
+    #[test]
+    fn a_lane_held_to_a_limit() {
+        let mut lane: Lane<u32> = Lane::new(1 << 16, 32 << 20);
+        for _ in 0..100 {
+            lane.take();
+        }
+        assert_eq!(lane.short_within(lane.cap), lane.short(), "the cap is no limit");
+        assert_eq!(lane.short_within(25), 25);
+        for made in 0..25 {
+            assert_eq!(lane.keep(made), None);
+        }
+        assert_eq!(lane.short_within(25), 0);
+        assert_eq!(lane.short(), 75, "the want stands");
+        assert_eq!(lane.trim_to(20), vec![0, 1, 2, 3, 4], "the oldest go");
+        assert_eq!(lane.take(), Some(24), "the newest is handed out");
+        assert!(lane.trim_to(0).len() == 19 && lane.bytes() == 0);
     }
 
     /// Off in unit tests: every ask is made by the asker, and nothing is counted.
