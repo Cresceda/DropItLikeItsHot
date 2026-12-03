@@ -635,6 +635,9 @@ pub(crate) struct State {
     copy_batch: crate::descriptor::host::CopyBatch,
     /// The run of dynamic slots small tables are made in (`DILIH_DYNAMIC_SLAB`).
     slab: slab::Slab,
+    /// (`crate::meshfall`) The half of the fallback's buffer the list's next mesh draw
+    /// without mesh shaders writes and reads: the other one than the one before it.
+    mesh_half: bool,
 }
 
 /// A table entry as [`readable`] takes it: the descriptor's address and its
@@ -2165,6 +2168,9 @@ macro_rules! once {
         ONCE.call_once(|| tracing::warn!($($arg)*));
     }};
 }
+
+// (`crate::meshfall`) Mesh draws on a card without mesh shaders.
+mod meshfall;
 
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
@@ -4412,7 +4418,8 @@ impl State {
         ) {
             return true;
         }
-        if p.stages.iter().any(|s| {
+        // (with the mesh fallback the mesh stage is the pipeline's compute pipeline's)
+        if p.title_stages().any(|s| {
             let h = s.shader.hash.as_str();
             BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
         }) {
@@ -6175,6 +6182,17 @@ impl State {
         list.prof_mark(self.pipeline, crate::host::psoprof::Class::Mesh);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // (`crate::meshfall`) On a card without mesh shaders: the mesh program's compute form,
+        // then the draw of what it wrote.
+        if let Some(ran) = self.fallback_dispatch_mesh(list, x) {
+            if !ran {
+                crate::meshfall::note(crate::meshfall::DROPPED);
+                note_dropped(self.pipeline, false);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -6206,6 +6224,11 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
+            // (`crate::meshfall`) Counted where the fallback is on: a mesh pipeline it has not
+            // made (yet), and so no draw.
+            if crate::meshfall::active() {
+                crate::meshfall::note(crate::meshfall::DROPPED);
+            }
             note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7723,13 +7746,15 @@ impl State {
 
     /// Where the clamped record of `kind` at `arguments` of the copy `args`
     /// is, from the open batch or a new one ([`batches`]). `None` if it
-    /// cannot be clamped in one.
+    /// cannot be clamped in one. `extra`: the job's last word (0 but for a mesh
+    /// record drawn without mesh shaders, `crate::indirect::batch::mesh_draw`).
     fn batched(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        extra: u32,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -7743,7 +7768,7 @@ impl State {
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some(at) = b.table.place_with(id, offset, kind, extra)
         {
             return Some((b.scratch.clone(), at));
         }
@@ -7756,7 +7781,7 @@ impl State {
         let (mut table, scratch) = opened?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let at = table.place_with(id, offset, kind, extra)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at))
     }
@@ -7777,8 +7802,14 @@ impl State {
         // (`DILIH_CULL_LINE`) An indirect dispatch of the culling chain, counted (draws are, in
         // `prepare_for`), and dropped if it does not run.
         const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
         if shape.0 != DISPATCH {
-            return self.execute_indirect_once(list, shape, arguments, count);
+            let ran = self.execute_indirect_once(list, shape, arguments, count);
+            // (`crate::meshfall`) A mesh record not drawn where the fallback is on.
+            if !ran && shape.0 == MESH && crate::meshfall::active() {
+                crate::meshfall::note(crate::meshfall::DROPPED);
+            }
+            return ran;
         }
         let role = crate::pipeline::cull_role(self.pipeline as This);
         let _cull = crate::cullwatch::recorded(role);
@@ -7891,6 +7922,14 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+        // (`crate::meshfall`) A mesh record of a pipeline made for a card without mesh shaders.
+        if kind == MESH && p.fallback.is_some() {
+            let ran = self.fallback_execute_indirect(list, (stride, max), arguments, count.is_some());
+            if !ran {
+                why("the mesh fallback did not draw it");
+            }
+            return ran;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -7926,7 +7965,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::host::refresh_kind(6);
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, 0)
         } else {
             None
         };
@@ -9025,7 +9064,8 @@ fn vrs_setup() -> Option<(VrsMode, usize)> {
             host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o).cast(), size_of_val(&o) as u32)
         }
         .is_ok();
-        let tier = if ok { o.VariableShadingRateTier.0 } else { 0 };
+        // (`DILIH_PRETEND_GPU=pascal`: as a card without it)
+        let tier = if ok && !crate::hostcaps::pretend_pascal() { o.VariableShadingRateTier.0 } else { 0 };
         let extra = ok && o.AdditionalShadingRatesSupported.as_bool();
         tracing::info!(
             ?mode,

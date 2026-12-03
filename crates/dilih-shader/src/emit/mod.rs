@@ -75,7 +75,10 @@
 //!   console numbers groups in x only: the draw path passes the title's
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
-//!   console never exports them).
+//!   console never exports them). For a card without mesh shaders the same
+//!   program is given as a compute program that stores its outputs to a
+//!   buffer, with a vertex program of ours that reads them back
+//!   ([`mesh_fallback`]).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
@@ -101,6 +104,9 @@ pub use hdr_max::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, huge_threshold};
 mod levers;
 mod link;
 mod lower;
+mod mesh_fallback;
+#[cfg(all(test, windows))]
+mod mesh_fallback_tests;
 pub(crate) use lower::half_permute::on as half_permute;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -190,6 +196,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use link::{link_mesh, link_stages, mesh_fits};
+pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, mesh_fallback};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
 pub use levers::{program_loop_limit, program_loop_limits, programs_named_by_hash, with_container};

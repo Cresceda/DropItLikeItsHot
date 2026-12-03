@@ -11,6 +11,7 @@ pub mod census;
 mod finite;
 pub mod opt;
 mod rows;
+pub(crate) mod unmesh;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

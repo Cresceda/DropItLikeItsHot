@@ -108,6 +108,12 @@ impl Shadows {
         if ok.is_err() || o5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
             return Err("no ray tracing tier 1.1".into());
         }
+        // (`crate::hostcaps`) The driver's emulation (a GeForce GTX), or DILIH_PRETEND_GPU=pascal.
+        if let Ok(device) = windows::core::Interface::cast::<ID3D12Device>(device)
+            && !crate::hostcaps::rt_hardware(&device)
+        {
+            return Err("no ray-tracing hardware (the driver's emulation, or DILIH_PRETEND_GPU=pascal)".into());
+        }
         let bytes = compile(SOURCE, w!("cs_6_5"))?;
         // SAFETY: the container holds the root signature too; both read during the calls.
         unsafe {

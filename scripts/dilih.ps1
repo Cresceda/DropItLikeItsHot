@@ -94,10 +94,23 @@ param(
     # given) and texture blocks packed. Not -ListIdle (#138).
     [switch]$LowRam,
     # (#48) The layer's low-VRAM / low-RAM profile (DILIH_LOW_VRAM): auto (the default) picks it from the card's
-    # budget at the start (under 10,240 MB low, under 8,704 MB tight: smaller texture pools, BLAS budget and spare
-    # blocks, no graphics heap mirror on tight, memory given back past the card's budget); 0 off; 1 at least low;
-    # tight to try the tight caps on a bigger card. Each cap is a DILIH_* switch of its own (the layer's log says which).
-    [ValidateSet('auto', '0', '1', 'tight')][string]$LowVram = 'auto',
+    # budget at the start (under 10,240 MB low, under 8,704 MB tight, under 6,656 MB minimal: smaller texture pools,
+    # BLAS budget and spare blocks, no graphics heap mirror on tight and minimal, memory given back past the card's
+    # budget; minimal, for 6 GB cards, also lets unshown textures go sooner and starts big ones a level further down);
+    # 0 off; 1 at least low; tight or min to try those caps on a bigger card. Each cap is a DILIH_* switch of its own
+    # (the layer's log says which).
+    [ValidateSet('auto', '0', '1', 'tight', 'min')][string]$LowVram = 'auto',
+    # Mesh draws on a card without mesh shaders (DILIH_MESH_FALLBACK; GTX 10 series, GTX 16 series on old drivers,
+    # RX 5000, Vega): auto (the default) runs each mesh program as a compute program that writes its vertices and
+    # primitives to a buffer, then draws that buffer, only where the card has no mesh shaders; 1 on any card (to
+    # try that path where mesh shaders work: slower, the picture should be the same); 0 never (such a card then
+    # draws no world).
+    [ValidateSet('auto', '0', '1')][string]$MeshFallback = 'auto',
+    # Take this PC's card for another (DILIH_PRETEND_GPU), to try that card's ways here: pascal, a GeForce GTX 1080 Ti
+    # (no mesh shaders: the mesh fallback; no ray-tracing hardware: -RayTracing and -Dxr are left out; no DLSS: the
+    # title's own FidelityFX; no variable-rate shading, no GPU upload heaps, legacy barriers; 11 GB: the card's
+    # budget held to 10,496 MB and this script's sizes for an 11 GB card). Not its speed.
+    [ValidateSet('', 'pascal')][string]$PretendGpu = '',
     # Shaders are translated before the start whenever this build, the game folder or the switches changed since
     # the last translation (a stamp in %LOCALAPPDATA%\dilih), and the pipelines earlier runs asked for are
     # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
@@ -151,6 +164,15 @@ try {
             if ($bytes -and [int64]($bytes / 1MB) -gt $cardMB) { $cardMB = [int64]($bytes / 1MB) }
         }
 } catch { $cardMB = 0 }
+# -PretendGpu pascal: an 11 GB card, without ray-tracing hardware.
+if ($PretendGpu -eq 'pascal') {
+    $cardMB = 11264
+    if ($RayTracing -or $Dxr) {
+        Write-Host "-PretendGpu pascal: a GTX 1080 Ti has no ray-tracing hardware; -RayTracing / -Dxr left out (RTX Off, the launcher's default on such a card)." -ForegroundColor Yellow
+        $RayTracing = $false
+        $Dxr = $false
+    }
+}
 # The PC's memory (MB; 0: not known), for the low-RAM side of the low-VRAM profile (#48).
 $ramMB = 0
 try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { $ramMB = 0 }
@@ -161,6 +183,10 @@ if ($cardMB -ge 12000) {
 # Cards under 12 GB: windows of title memory off the card leave ~1 GB to textures (distant buildings
 # no longer black, +3-4 fps in the city there).
 elseif ($cardMB -gt 0 -and -not $PSBoundParameters.ContainsKey('CardWindowsMB')) { $CardWindowsMB = 0 }
+# 6 GB cards (under 7 GB: the layer's minimal low-VRAM tier): 768 MB of card copies of title buffers where 8 GB
+# cards get 1024, the rest to textures, which are left one to two gigabytes of such a card (reckoned, not run).
+$tinyCard = $cardMB -gt 0 -and $cardMB -lt 7000
+if ($tinyCard -and -not $PSBoundParameters.ContainsKey('CardBuffersMB')) { $CardBuffersMB = 768 }
 $root = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Game)) {
     throw "Game not found: $Game"
@@ -341,9 +367,15 @@ $rtNative = $RayTracing -and -not $Dxr
 $rtRaycast = $Raycast -and -not $Dxr -and -not $RayTracing
 $rtAny = $Dxr -or $RayTracing -or $Raycast
 if ($LowVram -ne 'auto') { $set.DILIH_LOW_VRAM = $LowVram }
+if ($MeshFallback -ne 'auto') { $set.DILIH_MESH_FALLBACK = $MeshFallback }
+if ($PretendGpu) { $set.DILIH_PRETEND_GPU = $PretendGpu }
 # (#48) Ray tracing is asked for by hand here (it is off unless -RayTracing / -Dxr / -Raycast is given): on a card
 # under 10 GB it runs out of the card's memory and can fall to 2-3 fps. Said, not overruled.
-if ($rtAny -and $cardMB -gt 0 -and $cardMB -lt 10000 -and $LowVram -ne '0') {
+if ($rtAny -and $tinyCard -and $LowVram -ne '0') {
+    # A 6 GB card: said louder, still not overruled (the layer's log says it too).
+    Write-Host ("Ray tracing on a {0:0} GB card: this card has no room for it. Its structures take what the textures need and the game falls to a few fps once the card's memory runs out. Leave out -RayTracing / -Dxr / -Raycast (RTX Off, the launcher's default on this card)." -f ($cardMB / 1024)) -ForegroundColor Red
+}
+elseif ($rtAny -and $cardMB -gt 0 -and $cardMB -lt 10000 -and $LowVram -ne '0') {
     Write-Host ("Ray tracing on a {0:0} GB card: once the card's memory runs out it can fall to 2-3 fps. The layer's low-VRAM profile caps its structures; leave out -RayTracing / -Dxr / -Raycast if it still falls (the launcher's default under 10 GB)." -f ($cardMB / 1024)) -ForegroundColor Yellow
 }
 if ($rtNative) {
@@ -454,10 +486,10 @@ if (-not $NoWhip) {
     $set.DILIH_HELPER_PRIORITY = '0'
     $set.DILIH_TEXTURE_STAGE_MS = '16'
     # (#48) Staging blocks are the PC's memory: on a card under 10 GB or a PC of 16 GB or less the layer's
-    # low-VRAM profile picks fewer (4 / 2), as with -LowVram 1 or tight.
+    # low-VRAM profile picks fewer (4 / 2), as with -LowVram 1, tight or min.
     $smallCard = $cardMB -gt 0 -and $cardMB -lt 10000
     $smallPc = $ramMB -gt 0 -and $ramMB -le 16896
-    $profiled = ($smallCard -or $smallPc -or $LowVram -eq '1' -or $LowVram -eq 'tight') -and $LowVram -ne '0'
+    $profiled = ($smallCard -or $smallPc -or $LowVram -eq '1' -or $LowVram -eq 'tight' -or $LowVram -eq 'min') -and $LowVram -ne '0'
     if (-not $profiled) { $set.DILIH_STAGING_SPARE_BLOCKS = '8' }
 }
 if ($NoThin) {
@@ -535,7 +567,7 @@ if (-not $NoPrewarm) {
         'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FRAMEGEN_SLEEP', 'DILIH_FRAMEGEN_TEARING', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
-        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM',
+        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM', 'DILIH_MESH_FALLBACK', 'DILIH_MESH_FALLBACK_MB', 'DILIH_PRETEND_GPU',
         # (Picture options: our own passes and the samplers' descriptions. Pipelines whose static samplers
         # DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the warm-up below compiles them.)
         'DILIH_DISPLAY', 'DILIH_SHARPEN', 'DILIH_SHARPEN_STRENGTH', 'DILIH_SHARPEN_EARLY', 'DILIH_ANISO', 'DILIH_LOD_BIAS',

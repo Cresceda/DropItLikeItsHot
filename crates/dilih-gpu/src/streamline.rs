@@ -522,10 +522,11 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 pub fn init(asked: &Asked) -> Available {
     let available = if !asked.any() {
         Available::default()
-    } else if vendor::no_nvidia_card() {
+    } else if vendor::no_dlss_card() {
         tracing::warn!(
             vendors = ?vendor::vendors().iter().map(|v| format!("{v:#06x}")).collect::<Vec<_>>(),
-            "DLSS / DLSS Frame Generation asked for, but this PC has no NVIDIA card: Streamline is not loaded; the title's own              FidelityFX upscaling is used instead (at the DLSS mode's scale on the Series X profile unless DILIH_FSR_PATH=0),              and AMD FSR 3 frame generation can be asked for with DILIH_FSR_FRAMEGEN=1 (Series S profile)"
+            pretend = crate::hostcaps::pretend_pascal(),
+            "DLSS / DLSS Frame Generation asked for, but this PC has no card that runs DLSS (an NVIDIA RTX card; a GeForce GTX,              an AMD or Intel card, or DILIH_PRETEND_GPU=pascal, has none): Streamline is not loaded; the title's own              FidelityFX upscaling is used instead (at the DLSS mode's scale on the Series X profile unless DILIH_FSR_PATH=0),              and AMD FSR 3 frame generation can be asked for with DILIH_FSR_FRAMEGEN=1 (Series S profile)"
         );
         Available::default()
     } else {

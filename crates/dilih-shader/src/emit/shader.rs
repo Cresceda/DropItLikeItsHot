@@ -902,6 +902,8 @@ impl Shader {
                 }
             }
         }
+        // (`mesh_fallback`) A mesh program for a card without mesh shaders: its compute form.
+        let expanded = super::mesh_fallback::expand(&mut self);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1322,7 +1324,11 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let container = container::build(&parts);
+        if let Some(layout) = expanded {
+            super::mesh_fallback::note(&container, layout);
+        }
+        container
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

@@ -253,7 +253,9 @@ pub(crate) fn raytracing_tier(device: &ID3D12Device) -> D3D12_RAYTRACING_TIER {
         )
     }
     .is_ok();
-    if ok {
+    // (`crate::hostcaps`) A card whose ray tracing is the driver's emulation (a GeForce GTX), or
+    // `DILIH_PRETEND_GPU=pascal`: none, for native ray tracing.
+    if ok && crate::hostcaps::rt_hardware(device) {
         opts5.RaytracingTier
     } else {
         D3D12_RAYTRACING_TIER_NOT_SUPPORTED
@@ -4828,7 +4830,7 @@ fn manager() -> Option<&'static HwRtManager> {
         if !supported(&host.device) {
             tracing::warn!(
                 tier = raytracing_tier(&host.device).0,
-                "native RT (DILIH_RT_NATIVE=1) requested, but host GPU lacks DXR 1.1"
+                "native RT (DILIH_RT_NATIVE=1) requested, but this card has no DXR 1.1 on ray-tracing hardware (none, the driver's emulation on a GeForce GTX, or DILIH_PRETEND_GPU=pascal): native ray tracing is refused, no structures are built and the title's rays miss. Leave out -RayTracing (RTX Off, the default on such a card)"
             );
             return None;
         }
