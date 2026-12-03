@@ -898,6 +898,10 @@ impl Lanes {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
         }
+        // (`DILIH_STREAM_LINE`) For the streaming line: what it read from its
+        // file (nothing for a source in memory), what it wrote, how long.
+        let from_file = if job.request.options & MEMORY_SOURCE == 0 { u64::from(job.request.source_size) } else { 0 };
+        dilih_gpu::streamlog::disk_request(from_file, u64::from(job.request.destination_size), started.elapsed().as_nanos() as u64);
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {

@@ -299,6 +299,9 @@ pub(crate) extern "system" fn wait(
         crate::framelog::frame();
         #[cfg(windows)]
         crate::threadcpu::note_frame_thread();
+        // (`DILIH_STREAM_LINE`) The streaming line, once a second.
+        #[cfg(windows)]
+        crate::streamlog::frame();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

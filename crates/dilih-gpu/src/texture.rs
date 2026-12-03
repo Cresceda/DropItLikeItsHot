@@ -113,6 +113,11 @@ pub(crate) struct Staging {
     /// copies out of it with the same count between them copy the same
     /// bytes (`crate::thinonce`).
     fills: std::sync::atomic::AtomicU64,
+    /// (`DILIH_FILLED_LEVELS`, `crate::filled`) The title texture, if it is
+    /// one the title placed in memory (0: not, and its levels are not judged),
+    /// and whether the filling under way found its memory mapped in part.
+    placed: usize,
+    part: std::sync::atomic::AtomicBool,
 }
 
 /// A staging buffer's detiling on the card ([`crate::gpu_detile`]).
@@ -227,6 +232,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     ) else {
         return false;
     };
+    // (`DILIH_FILLED_LEVELS`) Its levels come from the card's copy from here.
+    crate::filled::card_writes(placed);
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
@@ -649,6 +656,9 @@ pub(crate) fn host_written(resource: This) {
         let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         set.get_or_insert_with(Default::default).insert(resource as usize)
     };
+    // (`DILIH_FILLED_LEVELS`) What an upload from title memory found lacking
+    // says nothing of what the card writes.
+    crate::filled::card_writes(resource);
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
     if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
@@ -965,6 +975,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         && staging.uploaded.load(Relaxed)
         && !staging.dirty.load(Relaxed)
         && !staging.on_demand
+        // (`DILIH_FILLED_LEVELS`) One whose last filling lacked a level is
+        // read again: what tells of a write does not tell of its bytes
+        // having come.
+        && crate::filled::shown_from(staging.serial) == 0
         && staging.unwritten_since_filled()
     {
         BAKE_SKIPPED[0].fetch_add(1, Relaxed);
@@ -1879,6 +1893,9 @@ impl Staging {
                 if !any || !fused && read.iter().all(|&b| b == 0) {
                     return false;
                 }
+                // (`DILIH_FILLED_LEVELS`) Its levels are asked whether their
+                // pages are all there.
+                self.part.store(true, std::sync::atomic::Ordering::Relaxed);
                 if unlock {
                     drop(mapped.take());
                 }
@@ -2001,6 +2018,8 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
+                // (`DILIH_FILLED_LEVELS`) Less than all of it was there.
+                self.part.store((got as usize) < size, std::sync::atomic::Ordering::Relaxed);
                 self.detile(read);
             }
             got
@@ -2017,10 +2036,43 @@ impl Staging {
         size
     }
 
+    /// (`DILIH_FILLED_LEVELS`, `crate::filled`) The staging buffer is about
+    /// to be filled from `tiled`: from which level on the bytes are there is
+    /// noted for its host copy, and its slots are made again, once this
+    /// upload has run, if that changed. A texture found mapped in part
+    /// (`part`, set by the filling) is asked level by level whether its pages
+    /// are all there; the answer is of now, a moment after the read: a page
+    /// that came or went between the two is told by the next filling.
+    fn note_filled(&self, tiled: &[u8]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.placed == 0 || self.on_demand || !crate::filled::on() {
+            return;
+        }
+        let part = self.part.swap(false, Relaxed);
+        if part {
+            crate::filled::N[4].fetch_add(1, Relaxed);
+        }
+        let fill = crate::filled::Fill {
+            serial: self.serial,
+            base: self.level0,
+            staged: self.first,
+            layout: &self.layout,
+            tiled,
+            start: self.memory as u64,
+            resource: self.placed,
+        };
+        // (Only a texture found mapped in part pays for the question.)
+        let changed = crate::filled::filled(&fill, |start, len| !part || committed(self.memory.wrapping_add(start), len));
+        if changed {
+            crate::descriptor::host::levels_changed_after(self.memory as u64);
+        }
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.fills.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.note_filled(tiled);
         self.filled_at.store(self.fill_began.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2237,6 +2289,22 @@ pub(crate) fn is_staged(resource: This) -> bool {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
+
+/// (`DILIH_TABLED_REMAP`, `crate::requeue`) Whether `resource` has a staging
+/// buffer that no list holds and none has recorded a use of for
+/// [`STAGING_IDLE_FRAMES`] frames: the draws that read the texture through a
+/// table, and checked it at their submissions, have stopped.
+pub(crate) fn staging_idle(resource: This) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|map| map.get(&(resource as usize))).is_some_and(|s| {
+        Arc::strong_count(s) == 1 && crate::host::long_ago(s.used.load(std::sync::atomic::Ordering::Relaxed), 0, STAGING_IDLE_FRAMES)
+    })
+}
+
+/// Frames without a use after which a staging buffer counts as left by its
+/// draws ([`staging_idle`]): half the frames a write of a table's slot waits
+/// for its draw (`crate::descriptor::host` `TABLED_GRACE`).
+const STAGING_IDLE_FRAMES: u64 = 4;
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
@@ -2611,6 +2679,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         filled_at: std::sync::atomic::AtomicU64::new(0),
         card,
         fills: std::sync::atomic::AtomicU64::new(0),
+        placed: if crate::resource::placed(resource) { resource as usize } else { 0 },
+        part: std::sync::atomic::AtomicBool::new(false),
     });
     map.insert(resource as usize, s.clone());
     Some(s)

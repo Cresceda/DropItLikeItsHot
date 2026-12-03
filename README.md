@@ -192,6 +192,47 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
   none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
 
+## Streaming
+
+What the title streams in while playing (textures, the memory they lie in, pipelines, audio) and what the layer does
+about the moments in between. None of the switches below has been through a game run yet; each names what turns it off.
+
+- A texture is shown from the first level that holds its bytes (`DILIH_FILLED_LEVELS`, on; `=0` as before). The title
+  writes a streamed texture's view before the pages of its new, larger level are mapped, and maps pages before their
+  bytes are written; such a level was uploaded as zeros and the texture read black until its bytes came, and for good
+  where a one-shot bake (a character's skin, a prop's decorations) sampled it meanwhile. Now the views of such a host
+  copy start at the first level that has bytes (lower detail, not black) and are made again from the title's own level
+  once an upload has found it. With `DILIH_FILLED_WATCH` (on; `=0`: left to the queue) a few bytes of the level each
+  such texture lacks are read every eight frames and ahead of every bake; when they change, the texture's slots are
+  uploaded at once, whether a draw read them through a table lately or not.
+- The texture slots are walked, about a thousand a pass; one that has not shown the title's view of a texture that is
+  there for 30 frames and a second, with nothing on its way, is made due again (`DILIH_SLOT_AUDIT`, on; `=0` off; not
+  with `DILIH_VRAM_GOVERNOR`, which lets slots go on purpose). A line says the first one and every power of two of
+  them, with the texture's size and format: a run with none had no slot stuck that way.
+- Before a bake's pass the title's view heap is read again (`DILIH_BAKE_SYNC`, on; `=0` as before; at most once in two
+  milliseconds): the slots written since the last round of the heaps' records are queued, and the pass uploads their
+  textures before the bake samples them. A line says how many slots such a round found: the first eight rounds, then
+  those that found any.
+- A first upload on the copy queue (`DILIH_UPLOAD_AHEAD`) never lands after a copy by which the card writes the same
+  texture (`DILIH_AHEAD_BEFORE_WRITE`, on; `=0` as before): the list that records the copy waits for the upload at its
+  submission, and an upload whose texture the card has written by then is left out. Run the other way round, a baked
+  texture was left as title memory has it: empty.
+- A slot whose texture got no host copy at the pass's look because there was no memory for one at that moment
+  (`DILIH_TEXTURE_RETRY`) is looked at again (`DILIH_NO_COPY_RETRY`, on; `=0` as before: it stayed null where shaders
+  pick it by index).
+- `DILIH_TABLED_REMAP=1` (off, to be measured): memory mapped or written under a slot a draw read through a table in
+  the last 240 frames makes the slot due eight frames on, as a write of it does, and the pass uploads a texture itself
+  whose staging buffer no list has used for four frames. Without it such a slot is left to its draw, which may have
+  stopped.
+- One line a second, `dilih_gpu::streamlog` (`DILIH_STREAM_LINE`, on; `=0` off): megabytes read from disk and written
+  by the storage workers, the title's own file reads, mapping calls with their time and the megabytes mapped and
+  unmapped, textures uploaded, left as the same and let go, stand-ins shown, the queue (slots, new and due with the
+  oldest one's age in frames and seconds, due again, waiting for memory, in part), passes stopped for want of memory to
+  commit or cut to a smaller budget and what is left, what the switches above repaired, pipelines made and loaded
+  while playing, and the audio rings.
+- Ahead of every bake a line names up to twelve of the slots that were not all there, with the texture's size, format
+  and levels and how much of its memory was mapped (`DILIH_BAKE_SOURCES`, on; `=0` off).
+
 ## What is different from earlier builds
 
 Code:

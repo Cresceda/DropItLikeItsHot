@@ -593,6 +593,8 @@ impl Reports {
         }
         self.last = Instant::now();
         let window = STATS.take();
+        // (`DILIH_STREAM_LINE`) For the streaming line.
+        dilih_gpu::streamlog::audio(window.takes, window.starved, window.dry, window.refilled_cold, window.late_passes);
         self.total.add(&window);
         self.count += 1;
         if window.takes > 0 || window.passes > 0 {
