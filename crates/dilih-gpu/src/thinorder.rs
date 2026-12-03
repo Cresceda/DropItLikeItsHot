@@ -208,70 +208,6 @@ impl<T> Gate<T> {
         let work = std::mem::take(&mut *held(&self.work));
         Drained { work, waited, late }
     }
-
-    /// The work handed over so far, with no round closed and nothing waited for
-    /// ([`heap_need_on`]: the wait is by the passes a submission's own lists named).
-    pub(crate) fn take(&self) -> Vec<T> {
-        std::mem::take(&mut *held(&self.work))
-    }
-}
-
-/// What is under way, by a key, for those that wait for some of it and not the rest
-/// ([`heap_need_on`]): counted in at [`UnderWay::enter`], out at [`UnderWay::leave`].
-pub(crate) struct UnderWay<K> {
-    inside: Mutex<Vec<(K, u32)>>,
-    left: Condvar,
-}
-
-impl<K: PartialEq + Copy> UnderWay<K> {
-    pub(crate) const fn new() -> Self {
-        Self { inside: Mutex::new(Vec::new()), left: Condvar::new() }
-    }
-
-    pub(crate) fn enter(&self, key: K) {
-        let mut inside = held(&self.inside);
-        match inside.iter_mut().find(|e| e.0 == key) {
-            Some(e) => e.1 += 1,
-            None => inside.push((key, 1)),
-        }
-    }
-
-    pub(crate) fn leave(&self, key: K) {
-        let mut inside = held(&self.inside);
-        if let Some(at) = inside.iter().position(|e| e.0 == key) {
-            inside[at].1 -= 1;
-            if inside[at].1 == 0 {
-                inside.swap_remove(at);
-                // (Under the lock: a waiter is either before its look or asleep.)
-                self.left.notify_all();
-            }
-        }
-    }
-
-    /// Waits until nothing of `keys` is under way, at most `limit`: how long that took, and
-    /// whether something of them still was at the limit. With no keys, or none of them under
-    /// way, not at all.
-    pub(crate) fn wait(&self, keys: &[K], limit: Duration) -> (Duration, bool) {
-        if keys.is_empty() {
-            return (Duration::ZERO, false);
-        }
-        let began = Instant::now();
-        let mut inside = held(&self.inside);
-        let busy = |inside: &Vec<(K, u32)>| inside.iter().any(|e| keys.contains(&e.0));
-        if !busy(&inside) {
-            return (Duration::ZERO, false);
-        }
-        loop {
-            let left = limit.saturating_sub(began.elapsed());
-            if left.is_zero() {
-                return (began.elapsed(), true);
-            }
-            inside = self.left.wait_timeout(inside, left).unwrap_or_else(|e| e.into_inner()).0;
-            if !busy(&inside) {
-                return (began.elapsed(), false);
-            }
-        }
-    }
 }
 
 impl<T> Drop for Entry<'_, T> {
@@ -373,82 +309,33 @@ pub(crate) type Refreshes = Vec<crate::host::aside::Refresh>;
 static REFRESHES: Gate<Refreshes> = Gate::new();
 
 /// Since the last line: passes that handed refreshes over, their ranges,
-/// ranges claimed by a submission, bytes of them, then the waits as above;
-/// then, with [`heap_need_on`], submissions one of whose lists named a heap,
-/// and submissions none of whose lists did (which waited for none).
-static HEAP_STATS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+/// ranges claimed by a submission, bytes of them, then the waits as above.
+static HEAP_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// What a heap buffer pass is of: the host heap, by address.
-pub(crate) type PassKey = usize;
-
-/// The lists inside `crate::draw::State::heap_buffers` for a pass, by the
-/// heap: the one that does a pass until its refreshes are handed over, one
-/// that leaves it to that one only for the moment it takes to find that out.
-static PASSES: UnderWay<PassKey> = UnderWay::new();
-
-/// Whether a submission waits for the heap buffer passes under way only if
-/// one of its own lists picks buffers from that heap by index, having done a
-/// pass over it or left one to the list that does (`DILIH_THIN_HEAP_NEED=1`;
-/// off by default: every submission waits for every pass under way, as
-/// before).
-///
-/// Why: the pass takes 11 to 18 ms beside the recording, once a frame, begun
-/// by the first list of the frame translated that picks buffers by index. The
-/// first submission prepared after that waited for it, whatever its lists
-/// were: 70 to 107 times in five seconds, 320 to 540 ms of them (runs AO15a,
-/// AO16: most of the frame line's "waiting for the submission lock", 3.7 to
-/// 5.5 ms a frame). How many of a frame's submissions hold a list that picks
-/// buffers by index, and so still wait, is not measured: the line says how
-/// many did and what they waited.
-///
-/// What holds as before: a submission with such a list (each names the heap,
-/// `HostList::need_heap_pass`) waits for every pass over that heap under way,
-/// the one a list of its left out among them, and finds what the passes
-/// handed over in front of itself or of a submission before it. A pass is
-/// counted under way from before the frame is marked as having one, so a
-/// list that finds the mark finds the pass counted or handed over already.
-///
-/// What differs, and why it is off until a run has shown the picture: a
-/// submission none of whose lists picks buffers by index goes to the card
-/// while a pass still makes the heap's buffer views and before the pass's
-/// refreshes are done (before, only what was sent before the pass began ran
-/// beside it). Such a list reads no slot by index. A slot of one of its
-/// tables would have to be written again by the title before the list has
-/// run for the pass to make it again under the list, with a host copy the
-/// pass's refreshes have not brought up to date yet; a title keeps what a
-/// list reads until the list has run (`crate::list::thin` relies on it), so
-/// none should be.
-pub(crate) fn heap_need_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_THIN_HEAP_NEED").is_some_and(|v| v == "1"))
-}
-
-/// The heap buffer pass's place in its gate and, with [`heap_need_on`], among
-/// the passes under way.
-pub(crate) struct HeapEntry {
-    _entry: Entry<'static, Refreshes>,
-    pass: Option<PassKey>,
-}
-
-impl Drop for HeapEntry {
-    fn drop(&mut self) {
-        if let Some(pass) = self.pass {
-            PASSES.leave(pass);
-        }
-    }
-}
-
-/// Taken by a heap buffer pass over the heap `pass` before it marks the
-/// frame's pass done, held until its refreshes are handed over
-/// ([`hand_refreshes`]), on whatever thread does the pass (None when off).
-pub(crate) fn heap_entry(pass: PassKey) -> Option<HeapEntry> {
+/// Taken by the heap buffer pass before it marks the frame's pass done,
+/// held until its refreshes are handed over ([`hand_refreshes`]), on
+/// whatever thread does the pass (None when off).
+/// `frame`: the frame whose pass this may be; `list`: the list it is done in
+/// (with `DILIH_THIN_HEAP_FRAMES`, `crate::thinframes`).
+pub(crate) fn heap_entry(frame: u64, list: usize) -> Option<HeapEntry> {
     heap_on().then(|| {
-        let pass = heap_need_on().then(|| {
-            PASSES.enter(pass);
-            pass
-        });
-        HeapEntry { _entry: REFRESHES.enter(false), pass }
+        match crate::thinframes::mode() {
+            crate::thinframes::Mode::On => HeapEntry::Frame(crate::thinframes::HEAP.enter(frame, list)),
+            crate::thinframes::Mode::Verify => {
+                HeapEntry::Both(REFRESHES.enter(false), crate::thinframes::HEAP.enter(frame, list))
+            }
+            crate::thinframes::Mode::Off => HeapEntry::Round(REFRESHES.enter(false)),
+        }
     })
+}
+
+/// A heap buffer pass inside the gate's round, or (`DILIH_THIN_HEAP_FRAMES`)
+/// at work by its frame.
+pub(crate) enum HeapEntry {
+    Round(Entry<'static, Refreshes>),
+    Frame(crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
+    /// (`DILIH_THIN_HEAP_FRAMES=verify`) In both: the gate's way is used.
+    Both(Entry<'static, Refreshes>, crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
 }
 
 /// What a heap buffer pass found, for the next submission too; its entry
@@ -457,24 +344,51 @@ pub(crate) fn hand_refreshes(entry: HeapEntry, found: &[crate::host::aside::Refr
     if !found.is_empty() {
         HEAP_STATS[0].fetch_add(1, Relaxed);
         HEAP_STATS[1].fetch_add(found.len() as u64, Relaxed);
-        REFRESHES.hand(found.to_vec());
     }
-    drop(entry);
+    match entry {
+        HeapEntry::Round(entry) => {
+            if !found.is_empty() {
+                REFRESHES.hand(found.to_vec());
+            }
+            drop(entry);
+        }
+        HeapEntry::Frame(pass) => pass.hand(found.to_vec()),
+        HeapEntry::Both(entry, pass) => {
+            if !found.is_empty() {
+                REFRESHES.hand(found.to_vec());
+            }
+            drop(entry);
+            pass.hand(found.to_vec());
+        }
+    }
 }
 
-/// At a submission, before anything looks at its steps: the refreshes the
-/// passes found, in the order found, empty ranges left out. `needs`: the
-/// heaps its lists named; with [`heap_need_on`] it waits for the passes over
-/// those (without it for every pass under way, as before).
-pub(crate) fn drain_refreshes(needs: &[PassKey]) -> Refreshes {
-    let drained = if heap_need_on() {
-        HEAP_STATS[if needs.is_empty() { 9 } else { 8 }].fetch_add(1, Relaxed);
-        let (waited, late) = PASSES.wait(needs, wait_limit());
-        Drained { work: REFRESHES.take(), waited, late }
-    } else {
-        REFRESHES.drain(wait_limit())
+/// At a submission of `runs`, before anything looks at its steps: the
+/// refreshes the passes found (waiting for those its lists may have left
+/// out), in the order found, empty ranges left out.
+pub(crate) fn drain_refreshes(runs: &[&crate::host::HostList]) -> Refreshes {
+    let drained = match crate::thinframes::mode() {
+        crate::thinframes::Mode::On => {
+            let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
+            let d = crate::thinframes::HEAP.drain(&marks, wait_limit(), crate::frame::current());
+            crate::thinframes::count(&d);
+            Drained { work: vec![d.work], waited: d.waited, late: d.late }
+        }
+        crate::thinframes::Mode::Verify => {
+            // The gate's way first (it waits for the round), then what the
+            // frame's way would have taken, without a wait of its own.
+            let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
+            let gate = REFRESHES.drain(wait_limit());
+            let now = crate::frame::current();
+            let d = crate::thinframes::HEAP.drain(&marks, Duration::ZERO, now);
+            crate::thinframes::count(&d);
+            let flat: Refreshes = gate.work.iter().flatten().cloned().collect();
+            crate::thinframes::verify(&flat, &d, &marks, now);
+            gate
+        }
+        crate::thinframes::Mode::Off => REFRESHES.drain(wait_limit()),
     };
-    count_wait(&drained, &HEAP_STATS[4..8]);
+    count_wait(&drained, &HEAP_STATS[4..]);
     let found: Refreshes = drained.work.into_iter().flatten().filter(|(_, from, to)| to > from).collect();
     HEAP_STATS[2].fetch_add(found.len() as u64, Relaxed);
     HEAP_STATS[3].fetch_add(found.iter().map(|(_, from, to)| to - from).sum(), Relaxed);
@@ -493,18 +407,13 @@ pub(crate) fn line() {
         );
     }
     if heap_on() {
-        let [passes, ranges, claimed, bytes, waits, wait_us, longest, late, named, free] = HEAP_STATS.each_ref().map(|s| s.swap(0, Relaxed));
-        // (As it was without the switch.)
-        let need = if heap_need_on() {
-            format!("; {named} submissions had a list that picks buffers by index, {free} had none and waited for none (DILIH_THIN_HEAP_NEED=1)")
-        } else {
-            String::new()
-        };
+        let [passes, ranges, claimed, bytes, waits, wait_us, longest, late] = HEAP_STATS.each_ref().map(|s| s.swap(0, Relaxed));
         tracing::info!(
             "thin heap order: {passes} heap buffer passes handed over {ranges} ranges, {claimed} refreshed ahead by a \
              submission ({:.1} MB); submissions waited for passes {waits} times, {wait_us} us in all, longest {longest} us, \
-             {late} late rounds{need}",
-            bytes as f64 / 1e6
+             {late} late rounds{}",
+            bytes as f64 / 1e6,
+            if crate::thinframes::on() { crate::thinframes::line_part() } else { String::new() }
         );
     }
 }
@@ -626,67 +535,6 @@ mod tests {
         assert!(!drained.late);
         assert_eq!(drained.work, vec![3]);
         pass.join().unwrap();
-    }
-
-    /// (`DILIH_THIN_HEAP_NEED`) What is waited for is what is named: not what
-    /// else is under way, and all of what is named, however often it came in.
-    #[test]
-    fn a_wait_is_for_what_is_named_of_what_is_under_way() {
-        let under = Arc::new(UnderWay::<(usize, u64)>::new());
-        under.enter((1, 7));
-        assert_eq!(under.wait(&[], Duration::from_secs(10)), (Duration::ZERO, false));
-        assert_eq!(under.wait(&[(2, 7), (1, 8)], Duration::from_secs(10)), (Duration::ZERO, false));
-        let (waited, late) = under.wait(&[(1, 7)], Duration::from_millis(15));
-        assert!(late && waited >= Duration::from_millis(15));
-        // In twice, out twice: over at the second.
-        under.enter((1, 7));
-        let other = {
-            let under = under.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                under.leave((1, 7));
-                std::thread::sleep(Duration::from_millis(20));
-                under.leave((1, 7));
-            })
-        };
-        let (waited, late) = under.wait(&[(9, 9), (1, 7)], Duration::from_secs(10));
-        assert!(!late && waited >= Duration::from_millis(30), "{waited:?}");
-        other.join().unwrap();
-        assert_eq!(under.wait(&[(1, 7)], Duration::from_secs(10)), (Duration::ZERO, false));
-        // (One that leaves and was never in changes nothing.)
-        under.leave((5, 5));
-        assert!(held(&under.inside).is_empty());
-    }
-
-    /// (`DILIH_THIN_HEAP_NEED`) A submission none of whose lists named the
-    /// pass's heap goes on with what is handed over; one with a list that
-    /// named it waits until the pass has handed its work over, and takes it.
-    #[test]
-    fn only_a_submission_that_named_the_pass_waits_for_it() {
-        let gate: &'static Gate<u8> = Box::leak(Box::new(Gate::new()));
-        let passes: &'static UnderWay<PassKey> = Box::leak(Box::new(UnderWay::new()));
-        let pass: PassKey = 0x1000;
-        // (As `heap_entry`: counted under way before anything says there is a pass.)
-        passes.enter(pass);
-        let entry = gate.enter(false);
-        let began = Instant::now();
-        assert_eq!(passes.wait(&[], Duration::from_secs(10)), (Duration::ZERO, false));
-        assert_eq!(passes.wait(&[0x2000], Duration::from_secs(10)), (Duration::ZERO, false));
-        assert!(gate.take().is_empty());
-        assert!(began.elapsed() < Duration::from_secs(5));
-        // (As `hand_refreshes`: the work first, then out.)
-        let doing = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
-            gate.hand(9);
-            drop(entry);
-            passes.leave(pass);
-        });
-        let (waited, late) = passes.wait(&[pass], Duration::from_secs(10));
-        assert!(!late && waited >= Duration::from_millis(20), "{waited:?}");
-        assert_eq!(gate.take(), vec![9]);
-        doing.join().unwrap();
-        // A list that names the heap when no pass over it is under way waits for nothing.
-        assert_eq!(passes.wait(&[pass], Duration::from_secs(10)), (Duration::ZERO, false));
     }
 
     #[test]

@@ -30,6 +30,9 @@ pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touc
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 mod copystep; // (coder W) DILIH_REFRESH_ACCOUNT=1 (per-copy refresh account)
+mod regionacct; // (plan step 0) DILIH_REFRESH_ACCOUNT=1: the per-region table
+mod askcut; // (plan step 1) DILIH_ASK_CUT: the submission's asking leaves out what the rules answer
+pub mod coherent; // (plan step 3) DILIH_COHERENT_SET: no copy-back outside the coherent set
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
@@ -46,6 +49,11 @@ pub mod fence;
 pub mod frame;
 pub mod chunks; // F21 arena chunk meter (DILIH_CHUNK_METER)
 #[cfg(windows)] pub mod framelog; // frame log, DILIH_FRAME_LOG
+#[cfg(windows)] pub mod streamlog; // DILIH_STREAM_LINE: one line a second of everything that streams
+#[cfg(windows)]
+mod smooth; // the smoothness line every 5 s (DILIH_SMOOTH_LINE): lows, bands, what held slow frames up
+#[cfg(windows)]
+mod drops; // big things dropped by a thread of ours (DILIH_DROP_ASIDE=1)
 pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
@@ -68,6 +76,8 @@ pub mod heap_hooks;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// The title's culling on the card and its level-of-detail inputs (DILIH_CULL_LINE, DILIH_CULL_FIRST).
+mod cullwatch;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
@@ -179,10 +189,17 @@ mod heatmap;
 // DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
+mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame line
 #[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
+// (mem step 2) The write-combined pool mirrored on the card, kept by region (`DILIH_POOL_MIRROR`).
+#[cfg(windows)]
+mod pool_mirror;
+// (mem step 2) Samples of the card's images of title memory against it (`DILIH_MIRROR_CHECK`).
+#[cfg(windows)]
+mod mirrorcheck;
 pub mod signature;
 // NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation
 #[cfg(windows)]
@@ -192,14 +209,48 @@ mod switch;
 mod ab;
 #[cfg(windows)]
 mod tdr;
+// DILIH_HOST_WRITTEN_WHOLE: a texture the host wrote by a copy keeps its host copy, with every level
+#[cfg(windows)]
+mod hostwhole;
+// DILIH_LETTERBOX_LINE: when the title's large viewports change shape (idle camera bars)
+#[cfg(windows)]
+mod letterbox;
+// DILIH_BAKE_MAPPED_CHECK / DILIH_BAKE_KEEP_AWAY: a bake's sources judged by the host, slots away kept
+#[cfg(windows)]
+mod bakemap;
 // DILIH_VT_BAKE: the terrain virtual texture's page writes baked like the decoration bake (#59)
 #[cfg(windows)]
 mod vtbake;
+// DILIH_FILLED_LEVELS / DILIH_FILLED_WATCH: a texture shown from the first level that holds bytes, looked at again when the rest come
+#[cfg(windows)]
+mod filled;
+// DILIH_NO_COPY_RETRY / DILIH_TABLED_REMAP: slots the texture pass let go of with their texture not up to date stay in its queue
+#[cfg(windows)]
+mod requeue;
+// DILIH_SLOT_AUDIT: texture slots that do not show the title's view, with nothing on its way, made due again
+#[cfg(windows)]
+mod slotaudit;
+// DILIH_BAKE_SOURCES: which slots a bake's pass found not all there
+#[cfg(windows)]
+mod bakesrc;
+// DILIH_BAKE_SYNC: the heaps' records brought up to date before a bake's pass
+#[cfg(windows)]
+mod bakesync;
+/// (`DILIH_BAKE_TRACE=1`, off) A bake's sources, and one frame's draws', against
+/// what the host holds and when their memory was mapped and unmapped.
+#[cfg(windows)]
+mod baketrace;
 #[cfg(windows)]
 mod texture;
 // DILIH_THIN_UPLOAD_ORDER / DILIH_THIN_HEAP_ORDER: thin lists' pass work claimed in submission order
 #[cfg(windows)]
 mod thinorder;
+// DILIH_THIN_HEAP_FRAMES: the heap pass's refreshes waited for and taken by the frame of the pass
+#[cfg(windows)]
+mod thinframes;
+// DILIH_THREAD_CPU: processor time by thread every 5 s
+#[cfg(windows)]
+mod threadcpu;
 // DILIH_THIN_UPLOAD_ONCE: a claimed upload's own copy left out when its prelude copied the same bytes
 #[cfg(windows)]
 mod thinonce;

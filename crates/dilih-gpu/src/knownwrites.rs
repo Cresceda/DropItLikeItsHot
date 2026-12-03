@@ -36,7 +36,12 @@
 //! `=verify`: the old tracking decides; the ledger counts beside it in
 //! `Shadow::copy_stale`. `=1`: the filter (`Shadow::update_filtered`):
 //! spared pages are not asked about; the rest go the usual way and are
-//! counted as in verify. Every refresh the filter does not filter is counted
+//! counted as in verify. (Plan step 1) The kernel's dirty bits win: a page
+//! the write watch reported written since its take is never spared, and is
+//! demoted, and one no standing asking holds is not spared either
+//! (`DILIH_KNOWN_WRITES_WATCH_WINS`, default on). `DILIH_ASK_CUT=1` (default
+//! off, `crate::askcut`) gives that up for fewer askings.
+//! Every refresh the filter does not filter is counted
 //! by its reason (line "known writes FILTER ON"); the mode and the gates are
 //! said once at the first line.
 
@@ -987,77 +992,13 @@ pub(crate) fn stale(copy: u64, kind: &'static str, start: u64, len: u64, page: u
 pub(crate) fn spared(pages: &[(usize, u64)], from: usize, to: usize) -> Vec<bool> {
     let began = std::time::Instant::now();
     resolve_aliases();
-    let now = frame_mark();
-    let probation = probation();
-    let ((c0, c1), (h0, h1)) = crate::lockmeter::heap_ranges();
-    let open_windows: Vec<(u64, u64)> = if OPEN.load(Relaxed) == 0 {
-        Vec::new()
-    } else {
-        let (a, b) = (from as u64, to as u64);
-        let w = windows();
-        w.open.range(a.saturating_sub(w.longest)..b).filter(|(_, v)| v.0 > a).map(|(&k, v)| (k, v.0)).collect()
-    };
+    let ctx = Look::new(from, to);
     let mut sums = [0u64; 33];
     let mut not = [0u64; 13];
-    let streaming = crate::pagekinds::streaming();
     let out: Vec<bool> = pages
         .iter()
         .map(|&(page, taken)| {
-            let why = (|| {
-                if taken == 0 {
-                    return Some(P_NOT_TAKEN);
-                }
-                let address = (page * PAGE) as u64;
-                if c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1 {
-                    return Some(P_HEAP);
-                }
-                match streaming {
-                    // (The unit tests have no runtime to tell the regions.)
-                    None if cfg!(test) => {}
-                    None => return Some(P_STREAMING),
-                    Some(((a0, a1), (b0, b1))) => {
-                        let at = page * PAGE;
-                        if (a0..a1).contains(&at) || (b0..b1).contains(&at) {
-                            return Some(P_STREAMING);
-                        }
-                    }
-                }
-                let Some(c) = chunk(page, true) else { return Some(P_TABLE_FULL) };
-                let i = page % CHUNK_PAGES;
-                let st = state_of(c, i, page, now, &mut sums);
-                if st & MULTI != 0 {
-                    return Some(P_MULTI);
-                }
-                if st & LOCKBUF != 0 {
-                    return Some(P_LOCKBUF);
-                }
-                if st & DEMOTED != 0 {
-                    return Some(P_DEMOTED);
-                }
-                if now.wrapping_sub(st as u32) < probation {
-                    return Some(P_PROBATION);
-                }
-                let stamp = c.stamp[i].load(Relaxed);
-                if stamp != 0 && stamp >= taken {
-                    return Some(P_MARKED);
-                }
-                if c.inflight[i].load(Relaxed) != 0 {
-                    return Some(P_INFLIGHT);
-                }
-                if stamp != 0 && matches!(c.src[i].load(Relaxed), SRC_LANDING | SRC_MAPPED) {
-                    return Some(P_MARK_KIND);
-                }
-                if c.src[i].load(Relaxed) == SRC_MAPPED {
-                    let f = c.frame[i].load(Relaxed);
-                    if f != 0 && now.wrapping_sub(f) <= RECENT {
-                        return Some(P_MAPPED_RECENT);
-                    }
-                }
-                if open_windows.iter().any(|&(x, y)| x < address + PAGE as u64 && y > address) {
-                    return Some(P_WINDOW);
-                }
-                None
-            })();
+            let why = ctx.why_not(page, taken, &mut sums);
             if let Some(why) = why {
                 not[why] += 1;
             }
@@ -1087,6 +1028,182 @@ pub(crate) fn spared(pages: &[(usize, u64)], from: usize, to: usize) -> Vec<bool
     }
     F[F_NS].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     out
+}
+
+/// What [`spared`] looks at once for a refresh of `[from, to)`: the frame,
+/// the heap's ranges, the streaming regions, the write windows open over it.
+struct Look {
+    now: u32,
+    probation: u32,
+    heap: ((u64, u64), (u64, u64)),
+    streaming: Option<((usize, usize), (usize, usize))>,
+    open_windows: Vec<(u64, u64)>,
+}
+
+impl Look {
+    fn new(from: usize, to: usize) -> Look {
+        let open_windows: Vec<(u64, u64)> = if OPEN.load(Relaxed) == 0 {
+            Vec::new()
+        } else {
+            let (a, b) = (from as u64, to as u64);
+            let w = windows();
+            w.open.range(a.saturating_sub(w.longest)..b).filter(|(_, v)| v.0 > a).map(|(&k, v)| (k, v.0)).collect()
+        };
+        Look {
+            now: frame_mark(),
+            probation: probation(),
+            heap: crate::lockmeter::heap_ranges(),
+            streaming: crate::pagekinds::streaming(),
+            open_windows,
+        }
+    }
+
+    /// Why `page`, taken at asking `taken`, may not be spared (a `P_*`
+    /// reason); `None`: event-covered and unmarked since the take.
+    fn why_not(&self, page: usize, taken: u64, sums: &mut [u64; 33]) -> Option<usize> {
+        let ((c0, c1), (h0, h1)) = self.heap;
+        if taken == 0 {
+            return Some(P_NOT_TAKEN);
+        }
+        let address = (page * PAGE) as u64;
+        if c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1 {
+            return Some(P_HEAP);
+        }
+        match self.streaming {
+            // (The unit tests have no runtime to tell the regions.)
+            None if cfg!(test) => {}
+            None => return Some(P_STREAMING),
+            Some(((a0, a1), (b0, b1))) => {
+                let at = page * PAGE;
+                if (a0..a1).contains(&at) || (b0..b1).contains(&at) {
+                    return Some(P_STREAMING);
+                }
+            }
+        }
+        let Some(c) = chunk(page, true) else { return Some(P_TABLE_FULL) };
+        let i = page % CHUNK_PAGES;
+        let st = state_of(c, i, page, self.now, sums);
+        if st & MULTI != 0 {
+            return Some(P_MULTI);
+        }
+        if st & LOCKBUF != 0 {
+            return Some(P_LOCKBUF);
+        }
+        if st & DEMOTED != 0 {
+            return Some(P_DEMOTED);
+        }
+        if self.now.wrapping_sub(st as u32) < self.probation {
+            return Some(P_PROBATION);
+        }
+        let stamp = c.stamp[i].load(Relaxed);
+        if stamp != 0 && stamp >= taken {
+            return Some(P_MARKED);
+        }
+        if c.inflight[i].load(Relaxed) != 0 {
+            return Some(P_INFLIGHT);
+        }
+        if stamp != 0 && matches!(c.src[i].load(Relaxed), SRC_LANDING | SRC_MAPPED) {
+            return Some(P_MARK_KIND);
+        }
+        if c.src[i].load(Relaxed) == SRC_MAPPED {
+            let f = c.frame[i].load(Relaxed);
+            if f != 0 && self.now.wrapping_sub(f) <= RECENT {
+                return Some(P_MAPPED_RECENT);
+            }
+        }
+        if self.open_windows.iter().any(|&(x, y)| x < address + PAGE as u64 && y > address) {
+            return Some(P_WINDOW);
+        }
+        None
+    }
+}
+
+/// Askings back from now that a page's mark must be older than for
+/// [`ask_free`] (a copy refreshed within them may have taken the page
+/// before the mark, and would not spare it).
+const ASK_FREE_LOOKBACK: u64 = 256;
+
+/// (`crate::askcut`, `=1`) Whether every page of `[first, last)` (64 KiB
+/// pages) is one the filter would spare for a copy that took it up to
+/// [`ASK_FREE_LOOKBACK`] askings ago: the submission's write-watch asking
+/// may leave them out. Not a promise: a refresh that does not spare a page
+/// asks the kernel itself (the asking that stands does not hold it).
+pub(crate) fn ask_free(first: usize, last: usize) -> bool {
+    if !filter_acting() || first >= last {
+        return false;
+    }
+    let taken = crate::watch::asking_now().saturating_sub(ASK_FREE_LOOKBACK).max(1);
+    let ctx = Look::new(first * PAGE, last * PAGE);
+    let mut sums = [0u64; 33];
+    (first..last).all(|page| ctx.why_not(page, taken, &mut sums).is_none())
+}
+
+/// `=1` and acting now (not standing aside for the cost limit, windows not
+/// overflowed); nothing counted ([`gate`] counts).
+pub(crate) fn filter_acting() -> bool {
+    mode() == 2 && !OVER.load(Relaxed) && !WIN_FULL.load(Relaxed)
+}
+
+/// Whether a page the ledger would spare may be, given what the write watch
+/// said of it: only one asked about and found clean; with `cut`
+/// (`DILIH_ASK_CUT=1`) also one nobody asked about.
+pub(crate) fn may_spare(said: crate::watch::Reported, cut: bool) -> bool {
+    use crate::watch::Reported;
+    match said {
+        Reported::Clean => true,
+        Reported::Written => false,
+        Reported::NotAsked => cut,
+    }
+}
+
+/// `DILIH_KNOWN_WRITES_WATCH_WINS` (default on; matters under `=1` only):
+/// the ledger spares a page only if [`may_spare`]. `=0`: as before, the
+/// ledger alone decides.
+pub(crate) fn watch_wins() -> bool {
+    #[cfg(test)]
+    if test_hooks::LEDGER_ALONE.load(Relaxed) {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_KNOWN_WRITES_WATCH_WINS"))
+}
+
+/// Since the start: pages the filter would have spared that the write watch
+/// had reported written ([`watch_wins`]): taken, demoted.
+static OVERRULED: AtomicU64 = AtomicU64::new(0);
+
+/// [`OVERRULED`], for the ask cut's line.
+pub(crate) fn overruled_total() -> u64 {
+    OVERRULED.load(Relaxed)
+}
+
+/// (`Shadow::update_filtered`, [`watch_wins`]) Page `page` of copy `copy`
+/// was reported written by the write watch since its take although the
+/// ledger had no mark: taken by the caller, demoted here (a writer the
+/// ledger does not know writes it), said for the first 16 and every power
+/// of two.
+pub(crate) fn overruled(copy: u64, page: usize) {
+    let n = OVERRULED.fetch_add(1, Relaxed) + 1;
+    let now = frame_mark();
+    if let Some(c) = chunk(page, true) {
+        let i = page % CHUNK_PAGES;
+        if c.state[i].fetch_or(DEMOTED, Relaxed) & DEMOTED == 0 {
+            c.demoted_at[i].store(now, Relaxed);
+            let _ = c.demotions[i].fetch_update(Relaxed, Relaxed, |n| n.checked_add(1));
+            TOTAL[2].fetch_add(1, Relaxed);
+        }
+    }
+    if n <= 16 || n.is_power_of_two() {
+        let (stamp, src) = chunk(page, false).map_or((0, 0), |c| (c.stamp[page % CHUNK_PAGES].load(Relaxed), c.src[page % CHUNK_PAGES].load(Relaxed)));
+        tracing::warn!(
+            copy,
+            page = format_args!("{:#x}", page * PAGE),
+            class = crate::lockmeter::region_of((page * PAGE) as u64).1,
+            mark = if stamp == 0 { "none ever".to_string() } else { format!("{} at asking {stamp}", source_name(src)) },
+            overruled = n,
+            "known writes: the write watch reported a page the ledger would have spared (DILIH_KNOWN_WRITES_WATCH_WINS): taken, the page demoted"
+        );
+    }
 }
 
 fn source_name(src: u8) -> &'static str {
@@ -1323,6 +1440,8 @@ pub(crate) mod test_hooks {
     use super::*;
 
     pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// As `DILIH_KNOWN_WRITES_WATCH_WINS=0`.
+    pub(crate) static LEDGER_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub(crate) fn set_mode(m: u8) {
         MODE.store(m, Relaxed);
@@ -1365,6 +1484,18 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The write watch has the last word; unasked pages are spared only
+    /// with the ask cut.
+    #[test]
+    fn the_write_watch_wins() {
+        use crate::watch::Reported;
+        for cut in [false, true] {
+            assert!(may_spare(Reported::Clean, cut));
+            assert!(!may_spare(Reported::Written, cut));
+            assert_eq!(may_spare(Reported::NotAsked, cut), cut);
+        }
+    }
 
     /// The switch's values: only `verify` and `1` turn it on.
     #[test]

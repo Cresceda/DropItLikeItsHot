@@ -137,6 +137,7 @@ pub const DLSSD_PACKED: u32 = 1;
 // `sl::DLSSGMode`, `sl::DLSSGFlags`.
 pub const DLSSG_OFF: u32 = 0;
 pub const DLSSG_ON: u32 = 1;
+pub const DLSSG_REQUEST_VRAM_ESTIMATE: u32 = 1 << 2;
 pub const DLSSG_RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
 // `sl::ReflexMode`.
@@ -642,6 +643,8 @@ pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
+/// `slReflexSleep(const sl::FrameToken&)`.
+pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {

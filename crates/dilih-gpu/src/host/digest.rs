@@ -1,6 +1,6 @@
-//! (`DILIH_STEP_DIGEST`) What a list's refresh steps come to, kept while they
-//! are recorded; and the heaps a list picks buffers from by index
-//! (`DILIH_THIN_HEAP_NEED`, `crate::thinorder`).
+//! (`DILIH_STEP_DIGEST=1`; off by default until a run in the game has shown
+//! the picture) What a list's refresh steps come to, kept while they are
+//! recorded.
 //!
 //! Why: the lists of a frame hold 30,000 to 50,000 refresh steps
 //! ([`Step::Refresh`]; 51,000 at the house with 12,000 draws) of some 4,500
@@ -28,9 +28,9 @@
 //!
 //! Nothing else changes: each of them comes to the same ranges, copies and
 //! order as from the steps ([`each_refresh`] gives either to the same code).
-//! `DILIH_STEP_DIGEST=0`: from the steps, as before; `=verify`: from the
-//! steps, with what the digest would have said compared at every look
-//! (differences are counted and must be none).
+//! Unset or `0`: from the steps, as before, in one pass over them each as
+//! before; `=verify`: from the steps, with what the digest would have said
+//! compared at every look (differences are counted and must be none).
 
 use super::*;
 use std::sync::Arc;
@@ -39,13 +39,29 @@ use std::sync::atomic::AtomicU64;
 /// A host copy, as the steps hold it.
 type CopyRef = Arc<crate::shadow::Shadow>;
 
-/// `DILIH_STEP_DIGEST`: 0 off, 1 on (unless set otherwise), 2 verify.
+/// `DILIH_STEP_DIGEST`: 0 off (unset, or anything else), 1 on (`1`), 2 verify
+/// (`verify`).
+fn mode_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("verify") => 2,
+        _ => 0,
+    }
+}
+
+/// The mode, read once.
 pub(super) fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("DILIH_STEP_DIGEST").as_deref().map(str::trim) {
-        Ok("0") => 0,
-        Ok("verify") => 2,
-        _ => 1,
+    *MODE.get_or_init(|| {
+        let mode = mode_of(std::env::var("DILIH_STEP_DIGEST").ok().as_deref());
+        if mode != 0 {
+            tracing::info!(
+                "refresh steps are kept per list and copy, and submissions read that in place of every step \
+                 (DILIH_STEP_DIGEST={}; =verify: the steps are read as before and what the digest says is compared)",
+                if mode == 2 { "verify" } else { "1" }
+            );
+        }
+        mode
     })
 }
 
@@ -117,9 +133,13 @@ impl Deferred {
     /// pass's refreshes: `HostList::take_coming`, `crate::thinorder`): the
     /// digest is made from the steps again, so that its order is theirs.
     pub(super) fn digest_again(&mut self) {
-        if mode() == 0 {
-            return;
+        if mode() != 0 {
+            self.digest_from_steps();
         }
+    }
+
+    /// The digest of the steps as they are.
+    fn digest_from_steps(&mut self) {
         let Deferred { copies, digest, .. } = self;
         digest.clear();
         for step in copies.iter() {
@@ -132,32 +152,6 @@ impl Deferred {
             }
         }
     }
-}
-
-impl HostList {
-    /// (`DILIH_THIN_HEAP_NEED`) The list's draws pick buffers by index from
-    /// the heap `pass`, which a heap buffer pass of this list or another
-    /// brings up to date: the list's submission waits until the passes over
-    /// that heap under way have handed their refreshes over.
-    pub(crate) fn need_heap_pass(&self, pass: crate::thinorder::PassKey) {
-        let mut deferred = self.deferred();
-        if !deferred.heap_needs.contains(&pass) {
-            deferred.heap_needs.push(pass);
-        }
-    }
-}
-
-/// (`DILIH_THIN_HEAP_NEED`) The heaps the lists of `runs` named.
-pub(super) fn heap_needs(runs: &[&HostList]) -> Vec<crate::thinorder::PassKey> {
-    let mut needs = Vec::new();
-    for list in runs {
-        for pass in &list.deferred().heap_needs {
-            if !needs.contains(pass) {
-                needs.push(*pass);
-            }
-        }
-    }
-    needs
 }
 
 /// Since the last line: lists whose steps were run, those of them [`covered`]
@@ -312,7 +306,12 @@ pub(super) fn no_writes(deferred: &Deferred) -> bool {
 /// A count of the digest for a look that asks whether the list has a step of
 /// a kind at all, which `scan` finds from the steps.
 fn any_by(what: &'static str, counted: u32, scan: impl Fn() -> bool) -> bool {
-    match mode() {
+    any_in(mode(), what, counted, scan)
+}
+
+/// [`any_by`] in `mode`.
+fn any_in(mode: u8, what: &'static str, counted: u32, scan: impl Fn() -> bool) -> bool {
+    match mode {
         0 => scan(),
         1 => counted != 0,
         _ => {
@@ -336,19 +335,33 @@ pub(super) fn any_placed(deferred: &Deferred) -> bool {
 }
 
 /// What a list's steps are to the copies' refreshes ([`front_spans`]), put
-/// behind `touches`, with the copies they name in `copies`. From the
-/// `digest`, for a list none of whose steps gives a copy to shaders: each
+/// behind `touches`, with the copies they name in `copies`; `texture` is
+/// called with each texture step's staging buffer, in the steps' order. From
+/// the `digest`, for a list none of whose steps gives a copy to shaders: each
 /// copy once, with the range that holds all its steps. Such a list changes
 /// nothing about which copies were given, so for [`front_spans`] every step
 /// of a copy counts or none does, and all of them come to that range.
-fn touches_of(deferred: &Deferred, digest: bool, touches: &mut Vec<Touch>, copies: &mut ByCopy<CopyRef>) {
+fn touches_of(
+    deferred: &Deferred,
+    digest: bool,
+    touches: &mut Vec<Touch>,
+    copies: &mut ByCopy<CopyRef>,
+    mut texture: impl FnMut(&Arc<crate::texture::Staging>),
+) {
     if digest && deferred.digest.writes == 0 {
         for (key, shadow, from, to) in deferred.digest.iter() {
             copies.entry(key).or_insert_with(|| shadow.clone());
             touches.push(Touch::Refresh(key, from, to));
         }
+        // (The textures are among the steps only.)
+        for step in &deferred.copies {
+            if let Step::Texture(staging) = step {
+                texture(staging);
+            }
+        }
         return;
     }
+    // (One pass over the steps, as before.)
     let mut last = 0;
     for step in &deferred.copies {
         match step {
@@ -361,6 +374,7 @@ fn touches_of(deferred: &Deferred, digest: bool, touches: &mut Vec<Touch>, copie
                 touches.push(Touch::Refresh(key, *at, *at + *len));
             }
             Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(Arc::as_ptr(shadow) as usize)),
+            Step::Texture(staging) => texture(staging),
             _ => {}
         }
     }
@@ -373,6 +387,7 @@ fn touches_of(deferred: &Deferred, digest: bool, touches: &mut Vec<Touch>, copie
 /// digest stands aside.
 pub(super) fn front_touches(batch: &mut Batch, runs: &[&HostList], parts: &[usize], ranges: bool) -> (Vec<Touch>, ByCopy<CopyRef>, Vec<Arc<crate::texture::Staging>>) {
     let digest = mode() == 1 && !ranges;
+    let wide = wide_textures();
     let mut copies: ByCopy<CopyRef> = ByCopy::default();
     let (mut touches, mut due) = (Vec::new(), Vec::new());
     // (`=verify`) The same from the digest, for the compare.
@@ -385,18 +400,13 @@ pub(super) fn front_touches(batch: &mut Batch, runs: &[&HostList], parts: &[usiz
             }
         }
         let deferred = list.deferred();
-        touches_of(&deferred, digest, &mut touches, &mut copies);
-        if let Some((touches, copies)) = &mut other {
-            touches_of(&deferred, true, touches, copies);
-        }
-        if wide_textures() {
-            for step in &deferred.copies {
-                if let Step::Texture(staging) = step
-                    && batch.texture_due(staging, staging.memory())
-                {
-                    due.push(staging.clone());
-                }
+        touches_of(&deferred, digest, &mut touches, &mut copies, |staging| {
+            if wide && batch.texture_due(staging, staging.memory()) {
+                due.push(staging.clone());
             }
+        });
+        if let Some((touches, copies)) = &mut other {
+            touches_of(&deferred, true, touches, copies, |_| {});
         }
     }
     if let Some((digest, _)) = other {
@@ -592,22 +602,40 @@ mod tests {
     /// were put in and taken out elsewhere than at the end.
     #[test]
     fn a_list_with_a_title_write_is_known_by_its_count() {
+        let scan = |d: &Deferred| d.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)));
+        // Off, on and verify say the same of the list.
+        let same = |d: &Deferred, there: bool| {
+            assert_eq!(scan(d), there);
+            for mode in 0..=2 {
+                assert_eq!(any_in(mode, "a test", d.digest.title_writes, || scan(d)), there, "mode {mode}");
+            }
+        };
         let mut deferred = Deferred::default();
         deferred.copies.push(Step::Host(Box::new(|| {}), (0, 0)));
         deferred.copies.push(Step::Fill(1, 2, 3, None));
-        deferred.digest_again();
-        assert!(!any_title_write(&deferred) && !any_placed(&deferred));
+        deferred.digest_from_steps();
+        same(&deferred, false);
         deferred.copies.insert(0, Step::Copy(0x1000, 0x2000, 16));
-        deferred.digest_again();
-        assert!(any_title_write(&deferred) && !any_placed(&deferred));
+        deferred.digest_from_steps();
+        same(&deferred, true);
+        assert_eq!((deferred.digest.title_writes, deferred.digest.placed, deferred.digest.writes), (1, 0, 0));
         deferred.copies.remove(0);
         deferred.copies.push(Step::Run(Box::new(|| {})));
-        deferred.digest_again();
-        assert!(any_title_write(&deferred));
-        deferred.copies.pop();
-        deferred.digest_again();
-        assert!(!any_title_write(&deferred) && !any_placed(&deferred));
-        assert_eq!(deferred.digest.writes, 0);
+        deferred.copies.push(Step::Copy(1, 2, 3));
+        deferred.digest_from_steps();
+        same(&deferred, true);
+        assert_eq!(deferred.digest.title_writes, 2);
+        deferred.copies.truncate(2);
+        deferred.digest_from_steps();
+        same(&deferred, false);
+        assert_eq!((deferred.digest.title_writes, deferred.digest.placed, deferred.digest.writes), (0, 0, 0));
+    }
+
+    /// The switch: on only when asked for.
+    #[test]
+    fn the_digest_is_off_unless_asked_for() {
+        assert_eq!([None, Some(""), Some("0"), Some("on"), Some("2")].map(mode_of), [0; 5]);
+        assert_eq!([Some("1"), Some(" 1 "), Some("verify"), Some("verify\n")].map(mode_of), [1, 1, 2, 2]);
     }
 
     /// A list whose every copy's range lies in what was refreshed in front

@@ -271,6 +271,20 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     SyncedHeaps(Some(mine))
 }
 
+/// (`DILIH_BAKE_SYNC`, `crate::bakesync`) A round of the heaps' records, made
+/// and waited for now: what the title wrote into its heaps up to this call is
+/// mirrored, and its texture slots are queued, when this returns true. False,
+/// and nothing done, where the rounds are not made by the thread of their own
+/// ([`sync_aside`]): one made here could run beside a submission's.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_now() -> bool {
+    if !sync_aside() {
+        return false;
+    }
+    drop(begin_sync_heaps());
+    true
+}
+
 /// [`begin_sync_heaps`] for a submission that needs round `mark` (one that
 /// began after what it reads was written, `crate::heap_marks`): asked for if
 /// it has not been. 0: as [`begin_sync_heaps`].
@@ -885,6 +899,35 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
+    }
+}
+
+/// Gives back the dynamic slots `ranges` (title heap, first, count) holds,
+/// of the heaps that still exist: with `DILIH_RELEASE_BATCH` (on) the heaps'
+/// lock taken once and each heap's slot lock once
+/// (`host::dyn_back`), else [`release_dynamic`] for each.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_all(ranges: &[(usize, u32, u32)]) {
+    if !host::dyn_back::release_batch() {
+        for &(heap, first, n) in ranges {
+            release_dynamic(heap, first, n);
+        }
+        return;
+    }
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // (A list's tables are in one or two heaps.)
+    let mut done: Vec<usize> = Vec::new();
+    for &(heap, _, _) in ranges {
+        if done.contains(&heap) {
+            continue;
+        }
+        done.push(heap);
+        if heaps.iter().any(|&(_, _, h)| h == heap)
+            // SAFETY: registered heaps are live (removed when dropped).
+            && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        {
+            host.release_all(ranges.iter().filter(|r| r.0 == heap).map(|r| (r.1, r.2)));
+        }
     }
 }
 
