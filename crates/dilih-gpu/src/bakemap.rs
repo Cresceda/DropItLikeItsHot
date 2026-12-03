@@ -75,10 +75,29 @@ pub(crate) const LATER_EVERY: u64 = 64;
 /// What one bake's pass met of the slots due to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Census {
-    /// Slots taken out of the queue for the pass.
+    /// Slots taken out of the queue for the pass: every slot of the heap due
+    /// now or in the next frames, not only the bake's sources (which a bake
+    /// picks by index from constants: not known here).
     pub due: u64,
-    /// Textures uploaded or found up to date for the bake.
-    pub ready: u64,
+    /// Textures uploaded for the bake (forced, its list run before the draw).
+    pub uploaded: u64,
+    /// Textures whose host copy held their memory's bytes already.
+    pub same: u64,
+    /// Slots looked at again whose memory had not changed since their upload.
+    pub unchanged: u64,
+    /// Textures the host renders to or writes (targets, the bake's own
+    /// outputs): nothing to upload.
+    pub own: u64,
+    /// Textures draws read through tables: uploaded by those draws.
+    pub tabled: u64,
+    /// Uploads handed to the copy queue ahead of the lists.
+    pub ahead: u64,
+    /// Slots whose view could not be made for the bake (left as they were).
+    pub no_view: u64,
+    /// Textures without a host copy (refused, or no memory for one).
+    pub no_copy: u64,
+    /// Slots refused for want of room on the card.
+    pub refused: u64,
     /// Sources whose memory was away (nothing mapped).
     pub away: u64,
     /// Of them, slots that kept what they showed ([`let_go`]).
@@ -91,12 +110,36 @@ pub(crate) struct Census {
     pub host_more: u64,
     /// The pass stopped short (its time or bytes, or memory refused).
     pub cut: bool,
+    /// How long the pass took, microseconds.
+    pub us: u64,
 }
 
 impl Census {
     /// Whether the bake may have sampled a source that was not all there.
     pub(crate) fn missing(&self) -> bool {
-        self.away > 0 || self.partly > 0 || self.later > 0 || self.cut
+        self.away > 0
+            || self.partly > 0
+            || self.later > 0
+            || self.no_view > 0
+            || self.no_copy > 0
+            || self.refused > 0
+            || self.cut
+    }
+
+    /// Due slots none of the counts took (the rest of a pass cut short).
+    pub(crate) fn unaccounted(&self) -> u64 {
+        let taken = self.uploaded
+            + self.same
+            + self.unchanged
+            + self.own
+            + self.tabled
+            + self.ahead
+            + self.no_view
+            + self.no_copy
+            + self.refused
+            + self.away
+            + self.later;
+        self.due.saturating_sub(taken)
     }
 }
 
@@ -109,8 +152,25 @@ pub(crate) fn worth_saying(n: u64, census: &Census, said: u64) -> bool {
 /// The line's fields after its programs and target.
 pub(crate) fn describe(c: &Census) -> String {
     format!(
-        "due {}, ready {}, away {} ({} kept what they showed), uploaded in part {}, in part and left for later {}, found whole by the host {}, cut short {}",
-        c.due, c.ready, c.away, c.kept, c.partly, c.later, c.host_more, c.cut
+        "due {} (the heap's, not only the bake's sources); uploaded (forced) {} of them in part {}, already up to date {}, looked at again unchanged {}, the host's own {}, read through tables {}, to the copy queue {}; NOT THERE: memory away {} ({} kept what they showed), in part and left for later {}, no view {}, no host copy {}, refused for room {}, cut short {} ({} not looked at); found whole by the host {}; {:.1} ms",
+        c.due,
+        c.uploaded,
+        c.partly,
+        c.same,
+        c.unchanged,
+        c.own,
+        c.tabled,
+        c.ahead,
+        c.away,
+        c.kept,
+        c.later,
+        c.no_view,
+        c.no_copy,
+        c.refused,
+        c.cut,
+        c.unaccounted(),
+        c.host_more,
+        c.us as f64 / 1000.0
     )
 }
 
@@ -210,12 +270,19 @@ mod tests {
 
     #[test]
     fn missing_is_any_source_not_all_there_or_a_cut_pass() {
-        let mut c = Census { due: 5, ready: 5, ..Census::default() };
+        let mut c = Census { due: 5, uploaded: 5, ..Census::default() };
         assert!(!c.missing());
         c.kept = 1;
         assert!(!c.missing(), "kept alone is counted with away");
-        let cases: [fn(&mut Census); 4] =
-            [|c| c.away = 1, |c| c.partly = 1, |c| c.later = 1, |c| c.cut = true];
+        let cases: [fn(&mut Census); 7] = [
+            |c| c.away = 1,
+            |c| c.partly = 1,
+            |c| c.later = 1,
+            |c| c.no_view = 1,
+            |c| c.no_copy = 1,
+            |c| c.refused = 1,
+            |c| c.cut = true,
+        ];
         for f in cases {
             let mut d = c;
             f(&mut d);
@@ -225,8 +292,8 @@ mod tests {
 
     #[test]
     fn the_first_passes_are_said_then_those_that_met_something_within_a_count() {
-        let clean = Census { due: 3, ready: 3, ..Census::default() };
-        let short = Census { due: 3, ready: 2, away: 1, ..Census::default() };
+        let clean = Census { due: 3, uploaded: 3, ..Census::default() };
+        let short = Census { due: 3, uploaded: 2, away: 1, ..Census::default() };
         assert!(worth_saying(1, &clean, 0));
         assert!(worth_saying(FIRST_SAID, &clean, 0));
         assert!(!worth_saying(FIRST_SAID + 1, &clean, 0));
@@ -238,11 +305,37 @@ mod tests {
 
     #[test]
     fn the_census_reads_in_the_line() {
-        let c = Census { due: 9, ready: 6, away: 2, kept: 2, partly: 1, later: 0, host_more: 3, cut: false };
+        let c = Census {
+            due: 20,
+            uploaded: 6,
+            same: 2,
+            unchanged: 3,
+            own: 1,
+            tabled: 1,
+            ahead: 0,
+            no_view: 1,
+            no_copy: 0,
+            refused: 0,
+            away: 2,
+            kept: 2,
+            partly: 1,
+            later: 1,
+            host_more: 3,
+            cut: true,
+            us: 2500,
+        };
+        assert_eq!(c.unaccounted(), 3);
         assert_eq!(
             describe(&c),
-            "due 9, ready 6, away 2 (2 kept what they showed), uploaded in part 1, in part and left for later 0, found whole by the host 3, cut short false"
+            "due 20 (the heap's, not only the bake's sources); uploaded (forced) 6 of them in part 1, already up to date 2, looked at again unchanged 3, the host's own 1, read through tables 1, to the copy queue 0; NOT THERE: memory away 2 (2 kept what they showed), in part and left for later 1, no view 1, no host copy 0, refused for room 0, cut short true (3 not looked at); found whole by the host 3; 2.5 ms"
         );
+    }
+
+    #[test]
+    fn a_full_count_leaves_nothing_unaccounted() {
+        let c = Census { due: 4, uploaded: 1, same: 1, unchanged: 1, own: 1, ..Census::default() };
+        assert_eq!(c.unaccounted(), 0);
+        assert!(!c.missing());
     }
 
     #[test]
