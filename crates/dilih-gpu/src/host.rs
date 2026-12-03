@@ -4751,6 +4751,7 @@ mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
+pub(crate) mod bench; // the submit bench (DILIH_SUBMIT_RECORD, `dilih replay-bench`)
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -7130,9 +7131,11 @@ impl Host {
             firsts.push(lists.len());
             // (`=verify`) A prelude's time is not time the steps were gone over.
             let timed = batch.front_task.is_some().then(std::time::Instant::now);
+            let recorded = crate::subrec::clock();
             if let Some(prelude) = list.prelude(this_submission, &claimed) {
                 lists.push(Some(prelude));
             }
+            crate::subrec::prelude_took(recorded);
             if let Some(timed) = timed {
                 batch.front_prelude(timed.elapsed());
             }
@@ -7182,6 +7185,9 @@ impl Host {
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
         split.part(3);
+        if crate::subrec::recording() {
+            bench::record(this_submission, runs, &parts, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+        }
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
@@ -11869,6 +11875,7 @@ impl Meter {
         tracing::debug!(target: "dilih_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        crate::subrec::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
@@ -12004,6 +12011,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         walk::line(frames);
         crate::shadow::back_line(frames);
+        if crate::subrec::recording() {
+            bench::live(frames, copy_ms, copy_mb, texture_ms);
+        }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         #[cfg(not(feature = "diagnostics"))]

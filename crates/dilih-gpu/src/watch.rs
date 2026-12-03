@@ -578,6 +578,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let started = std::time::Instant::now();
         // (`DILIH_ASK_COST`: every call that answers is timed for the fit.)
         let timed = crate::askfit::learning().then(std::time::Instant::now);
+        let bench = crate::subrec::clock();
         let zone = crate::timeline::span("write watch: an ask");
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -624,6 +625,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         // (Plan step 3, `DILIH_COHERENT_SET`) Written where shader writes were left on the card.
         crate::coherent::found_written(&pages);
+        // (`DILIH_SUBMIT_RECORD`, the submit bench) Counted; recorded with the pages' bytes.
+        if let Some(asked) = bench {
+            crate::subrec::answered(&pages, asked);
+        }
         Some(pages)
     })
 }
@@ -5402,6 +5407,12 @@ pub(crate) fn install() {
                         crate::coherent::fault_written(rec.ExceptionInformation[1]);
                     }
                 }
+            }
+            // (`DILIH_SUBMIT_RECORD`, the submit bench) The block written.
+            // SAFETY: the exception being dispatched.
+            let rec = unsafe { &*(*info).ExceptionRecord };
+            if rec.NumberParameters >= 2 {
+                crate::subrec::faulted(rec.ExceptionInformation[1]);
             }
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaultNs, ns);

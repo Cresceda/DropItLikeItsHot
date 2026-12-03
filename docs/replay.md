@@ -5,6 +5,10 @@ layer sends to the card, and the memory it reads) and run it again without
 the title, to see where the card's time goes and to try changes in seconds.
 Code: `crates/dilih-gpu/src/replay`.
 
+This replays the card's work. For the submitting thread's work with title memory (refreshes,
+copies, write-watch asks) without the title, see README "Submit bench" (`DILIH_SUBMIT_RECORD`,
+`dilih replay-bench`).
+
 ## Recording
 
 Off unless `DILIH_RECORD` is set. Build with

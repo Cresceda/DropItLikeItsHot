@@ -6485,8 +6485,7 @@ fn ask_runs(spared: &[bool], gap: usize) -> Vec<(usize, usize)> {
     runs
 }
 
-/// For tests: copies with no host buffer behind them.
-#[cfg(test)]
+/// For tests and the submit bench (`crate::subrec`): copies with no host buffer behind them.
 impl Shadow {
     /// A copy at `data` of title memory `[start, start + len)`, with a card
     /// side if `card`. It is never let go: there is no buffer to release.
@@ -6509,7 +6508,11 @@ impl Shadow {
         std::mem::forget(shadow.clone());
         shadow
     }
+}
 
+/// For tests.
+#[cfg(test)]
+impl Shadow {
     /// What shaders wrote goes into title memory ([`put_changed`]).
     pub(crate) fn put(at: usize, title: &[u8], merged: &[u8]) {
         put_changed(at, title, merged);

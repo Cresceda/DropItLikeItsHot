@@ -164,6 +164,8 @@ pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
+pub mod subrec; // DILIH_SUBMIT_RECORD and `dilih replay-bench`: the submitting thread's work recorded and run again
+#[cfg(windows)]
 mod residency;
 pub mod resource;
 pub mod root;
