@@ -47,6 +47,15 @@ What it does
   Scaling app you start yourself.
 - Texture loading (Auto: full detail from 12 GB of card memory), Water, Dark areas, Frame rate (the
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
+- Picture options (the button in the head of the settings): taste settings past the console's picture, in
+  a window of their own, all off until chosen and none set by the recommendations. Window
+  (DILIH_DISPLAY=borderless: no caption or borders, over the whole screen, so a picture of the monitor's
+  size is shown pixel for pixel instead of stretched into a smaller window), Sharpening
+  (DILIH_SHARPEN=cas:<strength>; on the Series X profile in front of the title's interface), Texture
+  filtering (DILIH_ANISO: 8x, 16x, or 16x with tiling textures too), Texture detail (DILIH_LOD_BIAS),
+  Shade (DILIH_AMBIENT_OCCLUSION, only with RTX Off) and Reflections (DILIH_RT_REFLECT_FILTER, only with
+  RTX On; experimental). Each takes effect at the next start; README.md, "Picture options", says what
+  each does and costs.
 - "Recommended settings" checks the card, monitor, RAM and processor and proposes values (rules from
   one test PC, not measurements on yours).
 - First start and new hardware: the recommendations are set by themselves, but only for settings nobody

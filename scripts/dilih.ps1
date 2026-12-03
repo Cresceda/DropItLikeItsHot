@@ -92,6 +92,26 @@ param(
     # compiled on every start (seconds once warm). -Prewarm translates again regardless; -NoPrewarm skips both.
     [switch]$Prewarm,
     [switch]$NoPrewarm,
+    # Picture options, taste settings that are all off unless given (README, "Picture options").
+    # The game's window without caption or borders over the whole main monitor (DILIH_DISPLAY=borderless): a
+    # picture of the monitor's size is then shown pixel for pixel, not stretched into a smaller window.
+    [switch]$Borderless,
+    # The picture sharpened where the title's temporal pass left it soft, also when the title presents one plane
+    # (Series X), in front of its interface (DILIH_SHARPEN=cas:<strength>; 0: off). -Cas above is the older
+    # switch, which only acts where two planes are composed (Series S).
+    [ValidateRange(0.0, 1.0)][double]$Sharpen = 0,
+    # The samples the title's anisotropic samplers take at least (DILIH_ANISO; 0: the title's own, 4 to 8); with
+    # -AnisoTiled its trilinear samplers of tiling textures become anisotropic too.
+    [ValidateRange(0, 16)][int]$Aniso = 0,
+    [switch]$AnisoTiled,
+    # Added to the LOD bias of the same samplers (DILIH_LOD_BIAS; under 0: a finer level, sharper surfaces).
+    [ValidateRange(-3.0, 3.0)][double]$LodBias = 0,
+    # Without ray tracing: what stands around a point shades it, out to 2 m, and its light comes from the open
+    # side (DILIH_AMBIENT_OCCLUSION=<strength>; 0: off).
+    [ValidateRange(0.0, 1.5)][double]$AmbientOcclusion = 0,
+    # With -RayTracing: the traced reflections smoothed right after the title's miss program
+    # (DILIH_RT_REFLECT_FILTER=<strength>; 0: off).
+    [ValidateRange(0.0, 1.0)][double]$ReflectFilter = 0,
     # Seconds after the start during which A is pressed by itself (0: off).
     [int]$AutoA = 0,
     # Print the settings this launcher would start the title with (KEY=VALUE lines, then CONSOLE=<mode>)
@@ -429,6 +449,27 @@ if ($ProbeRays -and -not $rtAny) {
     $set.DILIH_AMBIENT_SPECULAR = '1'    # reflections stand-in
 }
 if ($rtRaycast) { $set.DILIH_BVH_BUILDER = '1' }
+# Picture options (off unless given; none of them changes a shader's translation).
+$invariant = [System.Globalization.CultureInfo]::InvariantCulture
+if ($Borderless) { $set.DILIH_DISPLAY = 'borderless' }
+if ($Sharpen -gt 0) { $set.DILIH_SHARPEN = 'cas:' + $Sharpen.ToString($invariant) }
+if ($Aniso -gt 1) { $set.DILIH_ANISO = if ($AnisoTiled) { "$Aniso,tiled" } else { "$Aniso" } }
+elseif ($AnisoTiled -and $LodBias -ne 0) { $set.DILIH_ANISO = '1,tiled' }   # only who gets the bias changes
+if ($LodBias -ne 0) { $set.DILIH_LOD_BIAS = $LodBias.ToString($invariant) }
+if ($AmbientOcclusion -gt 0) {
+    if ($rtAny) { Write-Host "-AmbientOcclusion shades the lighting stand-in, which ray tracing leaves out: not set." -ForegroundColor Yellow }
+    else { $set.DILIH_AMBIENT_OCCLUSION = $AmbientOcclusion.ToString($invariant) }
+}
+if ($ReflectFilter -gt 0) {
+    if ($rtNative) { $set.DILIH_RT_REFLECT_FILTER = $ReflectFilter.ToString($invariant) }
+    else { Write-Host "-ReflectFilter smooths the reflections native ray tracing traces (-RayTracing): not set." -ForegroundColor Yellow }
+}
+# Their lines in the log (what was sharpened where, how many samplers changed), beside DILIH_LOG=error.
+$picture = 'DILIH_DISPLAY', 'DILIH_SHARPEN', 'DILIH_ANISO', 'DILIH_LOD_BIAS', 'DILIH_AMBIENT_OCCLUSION', 'DILIH_RT_REFLECT_FILTER' | Where-Object { $set.Contains($_) }
+if ($picture) {
+    $pictureLog = 'dilih_gpu::sharpen=info,dilih_gpu::texfilter=info,dilih_gpu::reflect=info,dilih_gpu::ambient=info,dilih_gpu::display=info'
+    $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$pictureLog" } else { $pictureLog }
+}
 if ($AutoA -gt 0) { $set.DILIH_AUTO_A = "$AutoA" }
 if ($VramGovernor) {
     $set.DILIH_VRAM_GOVERNOR = '1'
@@ -450,7 +491,11 @@ if (-not $NoPrewarm) {
         'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
-        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM'
+        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM',
+        # (Picture options: our own passes and the samplers' descriptions. Pipelines whose static samplers
+        # DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the warm-up below compiles them.)
+        'DILIH_DISPLAY', 'DILIH_SHARPEN', 'DILIH_SHARPEN_STRENGTH', 'DILIH_SHARPEN_EARLY', 'DILIH_ANISO', 'DILIH_LOD_BIAS',
+        'DILIH_AMBIENT_OCCLUSION', 'DILIH_AMBIENT_STEADY', 'DILIH_RT_REFLECT_FILTER'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
     $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"

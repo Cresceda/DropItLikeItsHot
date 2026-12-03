@@ -680,6 +680,48 @@ namespace Dilih
             };
         }
 
+        // The picture options: taste settings past the console's picture, all off until chosen, in a window of
+        // their own (the settings' "Picture options" button). Each is a switch of the layer (README, "Picture
+        // options"); none changes a shader's translation.
+        public static Opt[] PictureOptions()
+        {
+            return new Opt[] {
+                new Opt("screen", "Window", false, "window",
+                    new string[] { "window", "borderless" },
+                    new string[] { "With a caption (as before)", "Borderless, over the whole screen" },
+                    "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
+                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4, the taskbar or the F1 menu close the game."),
+                new Opt("sharpen", "Sharpening", false, "off",
+                    new string[] { "off", "0.3", "0.5", "0.8" },
+                    new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
+                    "Sharpens the finished picture, which the title's own anti-aliasing leaves soft: a contrast-adaptive sharpen (after AMD's FidelityFX CAS) run on the card, about 0.1 to 0.2 ms a frame at 1440p. " +
+                    "On the Series X profile it runs in front of the title's interface, so the map and the text keep their own edges; on the Series S profile, where the interface is put over the scene. " +
+                    "Too strong shows as grain in the sky and bright outlines on fine detail. Off: the picture as the title makes it."),
+                new Opt("aniso", "Texture filtering", false, "title",
+                    new string[] { "title", "8", "16", "16t" },
+                    new string[] { "The title's own (4x to 8x)", "8x", "16x", "16x, tiling textures too" },
+                    "How many samples a texture gets where its surface is seen at a slant (roads, floors, walls along the view). The title asks for 4 to 8 on the textures it filters that way; 16 keeps them sharp farther along the surface. " +
+                    "\"Tiling textures too\" also filters that way the repeating textures the title only blends between two levels of (detail and tint maps): a wider effect, less tested. The title's lookups of data (shadows, colour tables, screen buffers) are never touched. " +
+                    "Cost on the card: a few percent in scenes full of slanted surfaces. The pipelines whose samplers change are compiled again once, at the next start."),
+                new Opt("lodbias", "Texture detail", false, "0",
+                    new string[] { "0", "-0.5", "-1" },
+                    new string[] { "The title's own", "Finer (-0.5)", "Finest (-1.0, can shimmer)" },
+                    "Moves the same textures to a finer level than the title picks: sharper surfaces at this resolution. Finer is the usual choice with the title's own anti-aliasing or DLSS; " +
+                    "Finest can shimmer on fine patterns (grates, distant roofs) while moving. A little more work for the card."),
+                new Opt("shade", "Shade", false, "off",
+                    new string[] { "off", "0.6,2", "1,2.5" },
+                    new string[] { "Off (creases only)", "On", "Deep" },
+                    "Only with Ray tracing: RTX Off. The lighting estimate that stands in for traced light has no shape of its own. With this, what stands around a point (walls, furniture, cars; out to 2 m, Deep: 2.5 m and stronger) shades it, " +
+                    "and its light comes from the open side: the ground under things and the corners of rooms look less flat. Cost on the card: about 0.4 to 0.8 ms a frame at 1440p."),
+                new Opt("reflect", "Reflections", false, "title",
+                    new string[] { "title", "0.5", "1" },
+                    new string[] { "As traced", "Smoothed", "Smoothed more" },
+                    "Only with Ray tracing: RTX On (native ray tracing). The reflections the card traces come in at half the picture's size from the title's low-detail world: blocks in windows, sparks and streaks of sky on glossy wood. " +
+                    "With this they are evened out right after they are traced (a lone spark is held to its neighbours; texels on one surface are blended where they are about as bright, so edges in what is reflected stay), before the title's own filtering over time. " +
+                    "\"Smoothed more\" softens what a mirror shows too. Experimental: not yet checked in the game. Cost on the card: about 0.15 ms a frame."),
+            };
+        }
+
         // The base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so this window
         // starts the title as that script and the test harness do. Looked for beside this program and up to two
         // folders up (the repository's layout: target\launcher\ -> ..\..\scripts). Empty if not found (the
@@ -751,6 +793,10 @@ namespace Dilih
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM",
+            // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
+            // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
+            "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",
+            "DILIH_AMBIENT_OCCLUSION", "DILIH_AMBIENT_STEADY", "DILIH_RT_REFLECT_FILTER",
         };
 
         // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
@@ -944,6 +990,20 @@ namespace Dilih
                 // the card left to the app when the card's memory is set to automatic.
                 env["DILIH_HELPER_PRIORITY"] = "0";
             }
+            // Picture options (all off until chosen): sharpening, texture filtering and detail; shade from what
+            // stands around a point (the lighting stand-in: RTX Off); the traced reflections smoothed (RTX On).
+            if (s.Get("screen", "window") == "borderless") env["DILIH_DISPLAY"] = "borderless";
+            string sharpen = s.Get("sharpen", "off");
+            if (sharpen != "off") env["DILIH_SHARPEN"] = "cas:" + sharpen;
+            string aniso = s.Get("aniso", "title");
+            if (aniso == "16t") env["DILIH_ANISO"] = "16,tiled";
+            else if (aniso != "title") env["DILIH_ANISO"] = aniso;
+            string lodbias = s.Get("lodbias", "0");
+            if (lodbias != "0") env["DILIH_LOD_BIAS"] = lodbias;
+            string shade = s.Get("shade", "off");
+            if (shade != "off" && rt == "off") env["DILIH_AMBIENT_OCCLUSION"] = shade;
+            string reflect = s.Get("reflect", "title");
+            if (reflect != "title" && rt == "native") env["DILIH_RT_REFLECT_FILTER"] = reflect;
             if (CacheDir(s).Length > 0) env["DILIH_CACHE_DIR"] = CacheDir(s);
             string fps = s.Get("fps", "title");
             // (The repository launcher sets 60 fps; the title's own 30 is without the frame interval.)
@@ -980,6 +1040,10 @@ namespace Dilih
                 // dilih_gpu::streamline: without it a report cannot say whether DLSS ran.
                 if (env.ContainsKey("DILIH_DLSS") || env.ContainsKey("DILIH_FRAMEGEN") || env.ContainsKey("DILIH_FSR_FRAMEGEN"))
                     level += ",dilih_gpu::streamline=info";
+                // The picture options say what they did (where the frame was sharpened, how many samplers changed).
+                if (env.ContainsKey("DILIH_SHARPEN") || env.ContainsKey("DILIH_ANISO") || env.ContainsKey("DILIH_LOD_BIAS")
+                    || env.ContainsKey("DILIH_AMBIENT_OCCLUSION") || env.ContainsKey("DILIH_RT_REFLECT_FILTER") || env.ContainsKey("DILIH_DISPLAY"))
+                    level += ",dilih_gpu::sharpen=info,dilih_gpu::texfilter=info,dilih_gpu::reflect=info,dilih_gpu::ambient=info,dilih_gpu::display=info";
                 env["DILIH_LOG"] = level;
             }
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
@@ -1963,10 +2027,13 @@ namespace Dilih
         public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
-        public OptionsPanel(Store store, Card card, bool menu, int width)
+        public OptionsPanel(Store store, Card card, bool menu, int width) : this(store, card, menu, width, Settings.Options(card)) { }
+
+        // The rows of another list of options (the picture options' window).
+        public OptionsPanel(Store store, Card card, bool menu, int width, Opt[] list)
         {
             this.store = store; this.card = card;
-            options = Settings.Options(card);
+            options = list;
             BackColor = Theme.Surface;
             Width = width;
             int y = 0, tagWidth = menu ? 96 : 0;
@@ -2008,12 +2075,22 @@ namespace Dilih
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
-            bool dlss = Settings.DlssUsable(store, card);
-            boxes["dlss"].Enabled = dlss;
-            boxes["rr"].Enabled = Settings.RrUsable(store, card);
-            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
-            boxes["framegen"].Enabled = true;
-            boxes["build"].Enabled = Settings.DiagThere();
+            if (boxes.ContainsKey("dlss"))
+            {
+                bool dlss = Settings.DlssUsable(store, card);
+                boxes["dlss"].Enabled = dlss;
+                boxes["rr"].Enabled = Settings.RrUsable(store, card);
+                // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
+                boxes["framegen"].Enabled = true;
+                boxes["build"].Enabled = Settings.DiagThere();
+            }
+            // (The picture options: the shade is the lighting stand-in's, the smoothing native ray tracing's.)
+            if (boxes.ContainsKey("shade"))
+            {
+                string rt = Settings.RayTracing(store, card);
+                boxes["shade"].Enabled = rt == "off";
+                boxes["reflect"].Enabled = rt == "native";
+            }
             filling = false;
         }
 
@@ -2053,6 +2130,38 @@ namespace Dilih
             Fill();
             ShowHint(o);
             if (Changed != null) Changed(o);
+        }
+    }
+
+    // The picture options, in a window of their own: taste settings past the console's picture, all off until
+    // chosen (Settings.PictureOptions). Each takes effect at the next start of the game.
+    class PictureForm : ScaledForm
+    {
+        public PictureForm(Store store, Card card)
+        {
+            Text = "DILIH";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            const int m = 24, pad = 18, leftW = 500, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 76;
+            Theme.Header(this, m, 20, "Picture", "Past the console's picture, where the PC can afford it. All off until chosen.");
+            Section rows = new Section("Picture options");
+            OptionsPanel panel = new OptionsPanel(store, card, false, leftW - 2 * pad, Settings.PictureOptions());
+            panel.Location = new Point(pad, 38);
+            rows.Controls.Add(panel);
+            rows.SetBounds(m, top, leftW, Math.Max(38 + panel.Height + 18, 300));
+            panel.Help.Place(m + leftW + gap, top, helpW, rows.Height);
+            Label note = Theme.Label("Each takes effect at the next start of the game.", Theme.Small, Theme.Dim);
+            note.Location = new Point(m + 1, rows.Bottom + 24);
+            Button close = Theme.Button("Close", true);
+            close.SetBounds(m + full - 120, rows.Bottom + 14, 120, 36);
+            close.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { rows, panel.Help, note, close });
+            ClientSize = new Size(full + 2 * m, rows.Bottom + 14 + 36 + 18);
+            AcceptButton = close;
+            CancelButton = close;
         }
     }
 
@@ -2527,7 +2636,12 @@ namespace Dilih
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (DILIH_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
+            // The picture options (the window, sharpening, texture filtering and detail, shade, reflections) in a
+            // window of their own: the rows above fill a 1080p screen as they are.
+            Button picture = Theme.Button("Picture options", false);
+            picture.SetBounds(leftW - pad - 132, 5, 132, 28);
+            picture.Click += delegate { using (PictureForm f = new PictureForm(store, card)) f.ShowDialog(this); };
+            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, picture });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
             panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
             // Under the settings: what may hurt with them on this PC (never blocks Play), and RTX Off in one click.

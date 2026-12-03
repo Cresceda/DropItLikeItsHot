@@ -55,6 +55,7 @@ Add these to the start command.
 | `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
+| `-Borderless`, `-Sharpen 0.5`, `-Aniso 16` (`-AnisoTiled`), `-LodBias -0.5`, `-AmbientOcclusion 0.6`, `-ReflectFilter 0.5` | The picture options (below), each off unless given: `DILIH_DISPLAY=borderless`, `DILIH_SHARPEN=cas:0.5`, `DILIH_ANISO=16` (`16,tiled`), `DILIH_LOD_BIAS=-0.5`, `DILIH_AMBIENT_OCCLUSION=0.6` (without ray tracing), `DILIH_RT_REFLECT_FILTER=0.5` (with `-RayTracing`). |
 
 Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
 
@@ -92,6 +93,23 @@ or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is nat
 |---|---|
 | `DILIH_AMBIENT_RT=<least>,<most>` | With native ray tracing: the lighting estimate keeps running and the title's traced indirect (diffuse) light is held between `least` and `most` times it (e.g. `0.7,1.5`; `most` left out: 4), so rooms stop flickering or going black where the ray-tracing structures are partly wrong. Reflections and fog stay the title's. The estimate's share is `DILIH_AMBIENT` (0.8 when unset; off or `constant:` turns the band off). Wins over `DILIH_RT_DARK_LIFT` when both are set. |
 
+### Picture options (off unless set)
+
+Taste settings past the console's picture, for a card with time to spare. None of them changes a shader's
+translation. `DILIH_ANISO` and `DILIH_LOD_BIAS` change samplers inside pipelines: those pipelines are other
+pipelines to the library, and the pipeline warm-up compiles them once. Card time is an estimate for
+2560x1440 on an RTX 5080-class card, not yet measured in the game.
+
+| Variable | What it does | Card time |
+|---|---|---|
+| `DILIH_DISPLAY=borderless` | The game's window without caption or borders, over the whole main monitor. With a caption, a picture as big as the monitor does not fit the work area: the window is made smaller (2458x1353 inside for a 2560x1440 picture on a 2560x1440 screen) and the picture is stretched into it, every pixel resampled and the shape 2 % off. Borderless shows a picture of the monitor's size pixel for pixel. Alt+Tab works as with any window; Alt+F4 or the taskbar close it. | none |
+| `DILIH_SHARPEN=cas[:<0..1>]` | Sharpens the finished picture, which the title's anti-aliasing leaves soft: a contrast-adaptive sharpen of our own, after the method of AMD's FidelityFX CAS (`nis[:<0..1>]`: NVIDIA's NVSharpen). Strength 0.5 when not given (also `DILIH_SHARPEN_STRENGTH`). On the Series X profile it runs in front of the title's interface composite, so the map and the text keep their own edges, and at the present for frames without one (`DILIH_SHARPEN_EARLY=0`: always at the present); on the Series S profile where the two planes are composed. Before this, `DILIH_CAS` (which the start command sets) sharpened only the Series S profile's two planes: on Series X nothing was sharpened. `DILIH_CAS` alone still means only that. | 0.1 to 0.2 ms |
+| `DILIH_ANISO=<2..16>[,tiled]` | The samplers the title made anisotropic take at least that many samples (it asks for 4 to 8): surfaces seen at a slant stay sharp farther away. With `,tiled` its trilinear samplers of tiling textures (wrap or mirror on both axes) become anisotropic too. Samplers of data are never changed: comparisons, point and bilinear filters, and trilinear ones that clamp (tables, page atlases, screen buffers). | a few percent of the scene's passes |
+| `DILIH_LOD_BIAS=<-3..3>` | Added to the LOD bias of the same samplers. Under 0 a finer level is sampled: sharper surfaces, and shimmer when taken too far; `-0.5` is the usual choice with the title's anti-aliasing or DLSS. | small |
+| `DILIH_AMBIENT_OCCLUSION=<strength>[,<metres>]` | Without ray tracing (the lighting stand-in, `DILIH_AMBIENT`): what stands around a point, out to `metres` (2), shades it, and its light comes from the open side, e.g. `0.6`. The stand-in's light otherwise has no shape but the creases'. | 0.4 to 0.8 ms |
+| `DILIH_AMBIENT_STEADY=<share>` | Without ray tracing: each cell of the stand-in keeps that share of its light from frame to frame (e.g. `0.75`), so a lamp or a glint crossing the picture no longer switches a room's light. | none |
+| `DILIH_RT_REFLECT_FILTER=<strength>[,<spark>]` | With native ray tracing: the reflections the card traces (half the picture's size, from the title's low-detail world) are evened out right after the title's miss program: a lone spark is held to `spark` (2) times its brightest neighbour, and texels of one surface are blended where they are about as bright, so edges in what is reflected stay. Before the title's own filtering over time. Experimental: its line in the log says whether the title lights the rays' hits before the miss program (then all of it is smoothed) or after (then only the sky of the rays that missed). | 0.15 ms |
+
 ## Launcher
 
 A settings window that starts the game:
@@ -105,7 +123,9 @@ elease\DILIH-Launcher.exe
 It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
 choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
-in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`.
+in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`. The picture options above have a window of their own
+there (the "Picture options" button of the settings): Window, Sharpening, Texture filtering, Texture detail,
+Shade (RTX Off) and Reflections (RTX On), all off until chosen.
 
 A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
 
@@ -127,7 +147,8 @@ Nothing changes unless one of these is set:
 | Switch | What it does |
 |---|---|
 | `DILIH_DLSS=1` | NVIDIA DLSS Super Resolution in place of the title's FidelityFX upscaling (the title is patched onto its FidelityFX path; DLSS records the upscale at the same place in its command list). |
-| `DILIH_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. |
+| `DILIH_DLSS_MODE` | `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`: the scene's size. `dlaa`: the scene at full size, anti-aliased by DLSS in place of the title's own pass. |
+| `DILIH_DLSS_PRESET` | `default`, `e`, `f`, `j`, `k`, `l`, `m`: the Super Resolution model (NVIDIA's preset letters). |
 | `DILIH_DLSS_RR=1` | NVIDIA DLSS Ray Reconstruction (RTX) in place of Super Resolution. Needs `DILIH_DLSS=1` and ray tracing (`DILIH_RT_NATIVE=1` or `DILIH_DXR=1`; the start command's `-RayReconstruction` sets it with DLSS), and `sl.dlss_d.dll` and `nvngx_dlssd.dll` in the Streamline folder (both are in the SDK's `bin\x64`). Its guides (diffuse and specular albedo, normals, roughness) come from the title's G-buffer; the title's own denoisers still run. Experimental: falls back to Super Resolution, with a line in the log, when anything is missing. |
 | `DILIH_DLSS_RR_PRESET` | `default`, `d`, `e`, `f`: the ray reconstruction model. |
 | `DILIH_DLSS_RR_GBUFFER` | Which G-buffer target holds which guide, e.g. `albedo=0,specular=2,normals=1,roughness=a` (the default; `a`: roughness in the normals' alpha, a number: that target's red channel). Not yet confirmed against a capture of the title. |
