@@ -404,15 +404,36 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    // (`DILIH_SHADER_SCAN_MEMO`) Files an earlier pass read whole and found no
+    // shader in are not read again while their length and time stay.
+    let memo_dir = if crate::scanmemo::on() { cfg.cache_subdir("scan").ok() } else { None };
+    let mut memo = crate::scanmemo::Memo::open(memo_dir.as_deref());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            // (A file whose length the system does not give is read, as before.)
+            let meta = entry.metadata().ok();
+            if meta.as_ref().map_or(0, std::fs::Metadata::len) > MAX_FILE {
+                continue;
+            }
+            let path = entry.path().to_string_lossy();
+            let stamp = meta.as_ref().and_then(crate::scanmemo::stamp);
+            if let Some((len, changed)) = stamp
+                && memo.holds_none(&path, len, changed)
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
             let jobs = sources(&data);
+            if let Some((len, changed)) = stamp
+                && data.len() as u64 == len
+            {
+                memo.note(&path, len, changed, jobs.len());
+            }
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
@@ -441,6 +462,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             });
         }
     }
+    memo.save();
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -448,6 +470,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    let (files, bytes) = memo.left_out();
+    if files > 0 {
+        println!(
+            "{files} files known to hold no shader were not read again ({} MB; DILIH_SHADER_SCAN_MEMO=0 reads every file)",
+            bytes >> 20
+        );
+    }
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
