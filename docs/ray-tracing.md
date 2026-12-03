@@ -1,5 +1,16 @@
 # Ray tracing in DILIH: what the title does and what has been built
 
+> **Names (2026-12-02).** DILIH's main ray tracing is now **native ray tracing**
+> (`DILIH_RT_NATIVE=1`; earlier names `DILIH_RT_V2=1` and `DILIH_HW_RT=1` still
+> work as aliases, with the same translated shaders): the title's
+> `XboxBvhBuilder` calls become DXR 1.1 structures built from its real
+> geometry, and its traversal loops are lifted to ray queries. It was called
+> "RT v2" or "hardware RT". The older path that decodes the title's console
+> structures on the card (`DILIH_DXR_SPLICE`, `DILIH_DXR_STREAM`,
+> `DILIH_DXR_DECODE`, `DILIH_RT_INJECT`, ...), once "native DXR" or "RTX On",
+> is now **legacy DXR**. The status below predates both: it describes the
+> title's own builder and walk (`DILIH_BVH_BUILDER=1`, the script's `-Raycast`).
+
 Status, 2026-11-25, midday: **with `DILIH_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
 card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by

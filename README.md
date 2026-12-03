@@ -49,7 +49,9 @@ Add these to the start command.
 | `-Console series-x` | Runs the title as an Xbox Series X: better picture, more work for the card. The default is Series S. The optimisations work in both; on a higher-end GPU choose Series X. |
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
 | `-MipDrop N` | Top levels left out of large textures (0 to 3; `DILIH_TEXTURE_MIP_DROP`). Not given, the layer decides by the card's memory: full detail (`0`) with 12 GB or more, `1` on smaller cards. |
-| `-RayTracing` | The title's own ray tracing. Best light, much slower. |
+| `-RayTracing` | Native ray tracing, DILIH's main ray tracing (`DILIH_RT_NATIVE=1`, with `DILIH_HEAP_HOOKS=1` and `DILIH_BARRIER_MERGE=1`): the card's ray-tracing hardware traces the title's rays against structures built from its real geometry. Needs DirectX Raytracing 1.1. |
+| `-Dxr` | Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each frame (`DILIH_DXR`, `DILIH_BVH_BUILDER`, the `DILIH_DXR_SPLICE` / `DILIH_DXR_STREAM` / `DILIH_DXR_DECODE` / `DILIH_RT_INJECT` set). Wins over `-RayTracing`. |
+| `-Raycast` | The title's own ray casting (`DILIH_BVH_BUILDER=1`): its builder and software walk on the card, much slower. For a card without DirectX Raytracing 1.1. |
 | `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
 | `-AutoA 200` | Presses A through the start screens for that many seconds. |
@@ -70,9 +72,17 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-ThinThreads N` | Threads translating command lists (`DILIH_THIN_THREADS`; the start command's default is 4). |
 | `-SubmitFrames 2` | Lets one more frame queue to be sent (`DILIH_SUBMIT_FRAMES`): one frame more latency. |
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
-| `-Dxr` | Host ray tracing (DXR) groundwork: logs the tier, mirrors the title's structures, checks them with test rays (`DILIH_DXR`). Costs some card time. |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
+
+### Ray tracing names
+
+What was called "RT v2" (or "hardware RT") is now **native ray tracing**, DILIH's main ray tracing:
+`DILIH_RT_NATIVE=1`. Its earlier names `DILIH_RT_V2=1` and `DILIH_HW_RT=1` still work, with the same effect,
+and share its translated shaders. The older path that decodes the title's console structures
+(`DILIH_DXR_SPLICE`, `DILIH_DXR_STREAM`, `DILIH_DXR_DECODE`, `DILIH_RT_INJECT`, ...), once called "native DXR"
+or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is native ray tracing and
+"Legacy DXR" the older path; on a card without DirectX Raytracing 1.1 both are the title's own ray casting.
 
 ## Launcher
 
