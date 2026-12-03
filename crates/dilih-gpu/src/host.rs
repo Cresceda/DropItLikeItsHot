@@ -11911,6 +11911,7 @@ impl Meter {
         );
         crate::shadow::exact_line(frames);
         crate::shadow::unwatched_line(frames);
+        crate::shadow::range_memo_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);

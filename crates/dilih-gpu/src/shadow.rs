@@ -48,6 +48,9 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// (`DILIH_RANGE_MEMO`) More ranges taken whole, a slot each ([`rangememo`]); read with
+    /// `ranged`.
+    memo: rangememo::Memo,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// (#139) Why not, once it is not ([`not_watched_why`]).
@@ -4272,6 +4275,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            memo: rangememo::Memo::new(len),
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
@@ -5238,7 +5242,9 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let (slots, memo) = self.ranged_parts(from, to);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, rangememo::answer(slots, memo));
+        rangememo::looked(same, slots, memo, to - from, |note| crate::watch::nothing_new(from, to, start / PAGE, &copied, note));
         // (`DILIH_CLEAN_STAMP=verify`) A stamped answer the look did not confirm, by what the
         // look lacked (looked again for it: rare).
         if stamped && !same {
@@ -5311,8 +5317,18 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        let (slots, memo) = self.ranged_parts(from, to);
+        rangememo::answer(slots, memo)
+    }
+
+    /// [`Shadow::ranged`] as the two slots say it, and as the memo says it
+    /// (`DILIH_RANGE_MEMO`; 0 with it off).
+    fn ranged_parts(&self, from: usize, to: usize) -> (u64, u64) {
+        let slots = {
+            let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        };
+        (slots, self.memo.said(from, to))
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -5368,6 +5384,7 @@ impl Shadow {
                 let walked_at = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
                 crate::copystep::rsplit(crate::copystep::R_OLD_WALK, walked_at, 0);
+                rangememo::refreshed(asked_at);
                 self.refresh_check(from, to);
                 if let Some(at) = accounted {
                     crate::copystep::refreshed(self.start, self.len, (to - from) as u64, copied as u64, at.elapsed().as_nanos() as u64);
@@ -5622,7 +5639,9 @@ impl Shadow {
         // of the heap's buffer views alone two ends for each of 4,400
         // copies, every frame. A range that was taken whole, and not written
         // since, is as it was.
-        let ranged = if crate::watch::light() { self.ranged(from, to) } else { 0 };
+        let (slots, memo) = if crate::watch::light() { self.ranged_parts(from, to) } else { (0, 0) };
+        let ranged = rangememo::answer(slots, memo);
+        let mut kept = rangememo::Kept::new(slots, memo);
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
@@ -5640,6 +5659,7 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
+            kept.page(page, *at, write, from, to);
             if known_writes && taken != 0 {
                 seen.push((page, taken, write));
             }
@@ -5741,9 +5761,12 @@ impl Shadow {
                 }
             }
         }
+        // (`DILIH_RANGE_MEMO=verify`) What the memo would have left, against title memory.
+        kept.compare(self.start as usize, self.data, !self.bar_copy());
         let took = std::time::Instant::now();
         let bytes = self.take_all(runs);
         crate::copystep::rsplit(crate::copystep::R_OLD_TAKE, took, bytes);
+        kept.took(took, bytes);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -5751,7 +5774,10 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.memo.remember(from, to, now);
         }
+        drop(copied);
+        kept.explain(self.id, now, self.written());
         bytes
     }
 
@@ -6054,6 +6080,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.memo.remember(from, to, now);
         }
         drop(copied);
         self.stale_taken(from, to);
@@ -6838,6 +6865,10 @@ mod find_index;
 /// Copies in the card's memory send up only the 4 KiB blocks the title
 /// changed (`DILIH_TAKE_BLOCKS`).
 pub(crate) mod blocks;
+
+/// A copy's memo of ranges it took whole (`DILIH_RANGE_MEMO`, after Tidewalk's).
+mod rangememo;
+pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.
 ///
