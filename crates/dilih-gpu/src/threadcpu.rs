@@ -61,6 +61,8 @@ pub(crate) fn note_frame_thread() {
 /// present to the swap chain, with the submissions sent by a thread of ours (`queue::behind`) that
 /// thread: not the title's, which [`note_title_presenting`] knows.
 pub(crate) fn note_presenting_thread() {
+    // (`DILIH_CPU_SAMPLE`, a sampler of its own, begins here too.)
+    crate::cpusample::note_presenting_thread();
     start();
 }
 
@@ -119,6 +121,12 @@ fn group_of(name: &str, id: u32, presenting: u32, frame: u32) -> Group {
     } else {
         Group::Ours
     }
+}
+
+/// The name of the group a thread is counted in (`crate::cpusample` uses the same groups).
+pub(crate) fn group_label(name: &str, id: u32) -> &'static str {
+    let group = group_of(name, id, PRESENTING_THREAD.load(Relaxed), FRAME_THREAD.load(Relaxed));
+    GROUPS.iter().find(|(g, _)| *g == group).map_or("other of ours", |g| g.1)
 }
 
 /// One thread's processor time over the window, in microseconds.
