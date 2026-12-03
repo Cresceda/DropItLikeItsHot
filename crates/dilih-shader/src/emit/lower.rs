@@ -670,7 +670,7 @@ struct Lower<'a> {
     /// is left out (empty when not linking).
     drop_in: Vec<bool>,
     drop_out: Vec<bool>,
-    /// The lifted ray queries (`DILIH_HW_RT=1`, [`lift`]); empty otherwise.
+    /// The lifted ray queries (native RT, `DILIH_RT_NATIVE=1`, [`lift`]); empty otherwise.
     rq: lift::Plan,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,
@@ -1214,7 +1214,7 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_MESH_COUNTS` (on by default; `=0` turns it off): a mesh program tells the host the counts its own allocation request
+/// `DILIH_MESH_COUNTS` (on by default, `=0`: off): a mesh program tells the host the counts its own allocation request
 /// asks for (`s_sendmsg` GS_ALLOC_REQ, [`Lower::mesh_alloc`]) instead of its declared maxima,
 /// where those counts are scalar arithmetic on constants, user data and the group id; its
 /// writes past them are left out. Without it (and for any other program) the maxima, as
@@ -1240,7 +1240,7 @@ thread_local! {
     pub(super) static TEST_MESH_COUNTS_MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// `DILIH_LDS_WAVE_SUB` (on by default; `=0` turns it off): an LDS subtraction of a value that is no constant (`ds_sub_u32`,
+/// `DILIH_LDS_WAVE_SUB` (on by default, `=0`: off): an LDS subtraction of a value that is no constant (`ds_sub_u32`,
 /// `ds_add_u32` of a negation), which is a compare-exchange loop on the host, runs one loop a
 /// host wave instead of one a lane where the wave's active lanes all name one dword
 /// ([`Lower::lds_sub_by_wave`]): the same old values and end for the lanes, in lane order.
@@ -6528,7 +6528,7 @@ impl<'a> Lower<'a> {
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
                 //
-                // `DILIH_FLAT_FIRST_LANE` (on by default; `=0` turns it off):
+                // `DILIH_FLAT_FIRST_LANE` (on by default, `=0`: off):
                 // the same answer as one select on a joined condition (the upper value only
                 // where no lower lane is in EXEC and an upper one is) instead of a select
                 // whose operand is another select. Part of the translation: the shader cache

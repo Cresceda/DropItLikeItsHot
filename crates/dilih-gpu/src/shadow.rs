@@ -2346,7 +2346,7 @@ fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("DILIH_WC_NO_BACK").is_some_and(|v| v == "1");
-        // `DILIH_WC_NO_BACK_RT=1` keeps it on with hardware RT.
+        // `DILIH_WC_NO_BACK_RT=1` keeps it on with native RT.
         asked && (!crate::hwrt::requested() || std::env::var_os("DILIH_WC_NO_BACK_RT").is_some_and(|v| v == "1"))
     })
 }
@@ -6673,7 +6673,7 @@ fn window() -> u64 {
 pub(crate) fn rt_v2_whole_windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = dilih_shader::emit::rt_v2_set()
+        let on = dilih_shader::emit::rt_native_set()
             && std::env::var_os("DILIH_RT_V2_WHOLE_WINDOWS").is_some_and(|v| v == "1");
         let kb = std::env::var("DILIH_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         let asked_finer =

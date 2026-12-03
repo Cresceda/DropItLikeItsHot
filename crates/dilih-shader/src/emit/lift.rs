@@ -1,12 +1,12 @@
-//! Hardware DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal loops
-//! (`DILIH_HW_RT=1`).
+//! Native ray tracing: DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal
+//! loops (`DILIH_RT_NATIVE=1`; aliases `DILIH_RT_V2=1`, `DILIH_HW_RT=1`).
 //!
 //! Console ray-tracing compute shaders expand HLSL `RayQuery::TraceRayInline` /
 //! `Proceed` into explicit BVH traversal loops built around
 //! `image_bvh64_intersect_ray` (Template A: per-lane stack traversal) or
 //! `image_bvh_intersect_ray` (Template B: wave-shared TLAS + per-lane BLAS).
 //!
-//! When `DILIH_HW_RT=1` is active, this module recognizes those traversal
+//! When native RT is active, this module recognizes those traversal
 //! loops before lowering, extracts each query's TLAS table binding, ray
 //! parameters (`Origin`, `Direction`, `TMin`, `TMax`), `InstanceMask`,
 //! `RAY_FLAG_*`, optional inlined non-opaque candidate callback subgraph, and
@@ -878,7 +878,7 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     // `DILIH_HW_RT_LIFT=0` (`hw_rt_lift`): the loops found stay counted, none
     // is lifted, so every one keeps the software walk, whose node test misses
-    // with hardware ray tracing (`intersect::bvh_miss`).
+    // with native ray tracing (`intersect::bvh_miss`).
     if !super::super::hw_rt_lift() {
         plan.first_skip = Some("DILIH_HW_RT_LIFT=0: no loop lifted".to_owned());
         return plan;

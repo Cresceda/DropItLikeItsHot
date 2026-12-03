@@ -1,5 +1,5 @@
-//! HLE replacement for `XboxBvhBuilder.dll` when hardware RT-core raytracing
-//! is enabled (`DILIH_HW_RT=1`).
+//! HLE replacement for `XboxBvhBuilder.dll` when native ray tracing is
+//! enabled (`DILIH_RT_NATIVE=1`; aliases `DILIH_RT_V2=1`, `DILIH_HW_RT=1`).
 //!
 //! Instead of loading the Xbox software BVH compute builder DLL and dispatching
 //! its ~52 spilled compute shaders, this module intercepts all 12 C++ exports

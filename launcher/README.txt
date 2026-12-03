@@ -26,11 +26,12 @@ What it does
   minutes, once), and the pipelines earlier runs asked for are compiled (seconds; minutes after an
   update of DILIH or of the graphics driver; "Skip" starts at once). Without this the first scenes
   run slowly with objects missing while their pipelines compile.
-- Ray tracing: Auto by default (native DXR on a card with DirectX Raytracing 1.1 or later, else off),
-  off (a lighting stand-in, the lightest), the title's own (its ray casting as written for the
-  console: a software walk on the card, slow), or native DXR (the card's ray-tracing hardware, about 4-5x less
-  card time for global light and reflections). With native DXR the rows below it choose per element (global
-  light, reflections, sun shadows, irradiance shadows); each row's text says what it is and what it costs.
+- Ray tracing: RTX On by default: native ray tracing (DILIH_RT_NATIVE=1, once called "RT v2"), the
+  card's ray-tracing hardware tracing the title's rays against structures built from its real geometry.
+  Legacy DXR: the earlier path (once called "native DXR"), which decodes the title's console structures
+  on the card each frame (DILIH_DXR_SPLICE, DILIH_DXR_STREAM, DILIH_DXR_DECODE, DILIH_RT_INJECT, ...).
+  On a card without DirectX Raytracing 1.1 both are the title's own ray casting (a software walk on the
+  card, slow). RTX Off: a lighting stand-in, the lightest.
 - Resolution: 1080p class (Series S profile), 1440p (Series X profile with a native 2560x1440 output),
   4K (Series X profile's stock output).
 - DLSS (NVIDIA RTX): Off, DLAA, Quality, Balanced, Performance. Needs NVIDIA's Streamline SDK, which

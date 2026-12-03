@@ -1,4 +1,4 @@
-//! Native hardware ray tracing by candidate injection (design `native-rt.md` section 5, RT-2):
+//! Legacy DXR: hardware ray tracing by candidate injection (design `native-rt.md` section 5, RT-2):
 //! which loops of a program are the title's 64-bit BVH walks, and what the rewrite needs of
 //! each. The lowering (`emit/lower.rs`, `emit/lower/hwrt.rs`) does the rewrite.
 //!

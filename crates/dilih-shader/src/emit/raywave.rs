@@ -1,4 +1,4 @@
-//! Native ray tracing of the 32-bit form (EXP-0034, RT-3): the wave's TLAS walk with a lane's
+//! Legacy DXR: ray tracing of the 32-bit form (EXP-0034, RT-3): the wave's TLAS walk with a lane's
 //! BLAS walk inside it ([`crate::hwrt::WaveWalk`]), driven by a waterfall over instances.
 //!
 //! Every lane has its own ray query; the wave visits one instance at a time:

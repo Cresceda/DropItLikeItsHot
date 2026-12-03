@@ -1529,7 +1529,7 @@ fn changed_limit() -> usize {
         // wait their host slots show the views they held before. The hit shading of the title's
         // rays picks the vertices and materials of whatever a ray hit, on screen or not, from
         // those slots; a raster draw only those of what it draws.
-        if dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_ALL").is_some_and(|v| v == "1") {
+        if dilih_shader::emit::rt_native_set() && std::env::var_os("DILIH_RT_V2_HEAP_ALL").is_some_and(|v| v == "1") {
             tracing::info!("RT v2: every heap slot written since the last pass is looked at in the next (DILIH_RT_V2_HEAP_ALL=1; DILIH_HEAP_CHANGED_MAX stands aside)");
             return 0;
         }
@@ -1550,7 +1550,7 @@ fn changed_limit() -> usize {
 fn heap_fair() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        dilih_shader::emit::rt_v2_set() && std::env::var_os("DILIH_RT_V2_HEAP_FAIR").is_none_or(|v| v != "0")
+        dilih_shader::emit::rt_native_set() && std::env::var_os("DILIH_RT_V2_HEAP_FAIR").is_none_or(|v| v != "0")
     })
 }
 
@@ -3272,7 +3272,7 @@ impl State {
                             .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
                         let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
                         if gpu == 0 {
-                            once!(slot, "a lifted ray query without hardware ray tracing on: the dispatch is dropped");
+                            once!(slot, "a lifted ray query without native ray tracing on: the dispatch is dropped");
                             return false;
                         }
                         // (`tlas_gpu_va` keeps the host structure on the list.)
@@ -5677,7 +5677,7 @@ impl State {
         // walk does not resolve reach the miss program and take the sky's light. Without it the
         // house's floor is plain wood again.
         if !(p.stages.first().is_some_and(|s| s.shader.sky_miss)
-            // With RT v2 the rays hit real structures, so a miss is a real miss: run it there.
+            // With native RT the rays hit real structures, so a miss is a real miss: run it there.
             && !crate::hwrt::active()
             && !*KEEP.get_or_init(|| crate::switch::on("DILIH_RAYMISS_KEEP")))
         {

@@ -433,7 +433,7 @@ pub(crate) fn builder_rests(why: &'static str) {
 }
 
 /// Whether the title's rays find what is there this frame: its structure builder runs, or
-/// hardware ray tracing builds the structures. The stand-ins for traced light
+/// native ray tracing builds the structures. The stand-ins for traced light
 /// (`crate::ambient`, the sky-miss rule) stand aside then.
 #[cfg(windows)]
 pub(crate) fn rays_found() -> bool {
