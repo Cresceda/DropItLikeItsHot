@@ -232,6 +232,13 @@ pub(crate) struct HostHeap {
     /// another's view made stale stays, which says only "may"): a write of
     /// any other view needs nothing of `placed` ([`spans_quick`]).
     spanned: Slots,
+    /// (`DILIH_HW_RT_HEAP=1`, [`heap_tlas_on`]) The title slots whose view is a ray-tracing
+    /// structure's, each with the console address it names: when the host builds the
+    /// structure for that address again (elsewhere in memory), [`HostHeap::refresh_tlas`]
+    /// makes these slots views of the new one. `any_tlas` says whether there are any, read
+    /// without the lock.
+    tlas: Mutex<std::collections::HashMap<u32, u64>>,
+    any_tlas: std::sync::atomic::AtomicBool,
 }
 
 /// Since the last frame line: writes that left `placed` alone
@@ -2061,6 +2068,8 @@ impl HostHeap {
                 spans
             },
             spanned: Slots::new((count + extra) as usize),
+            tlas: Mutex::default(),
+            any_tlas: std::sync::atomic::AtomicBool::new(false),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -3484,8 +3493,13 @@ impl HostHeap {
                 let began = list_keep::began();
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                // (A constant buffer's bytes are copied for each draw; with the heap path on,
+                // a structure's view follows the host's builds of it, which a list's own copy
+                // would not.)
+                if at >= ListViews::SLOTS
+                    || matches!(view, View::Constant(..))
+                    || (structure_address(&view).is_some() && heap_tlas_on())
+                {
                     return None;
                 }
                 let twin = twinned(&view);
@@ -4085,6 +4099,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
+            self.track_tlas(index, if later { None } else { structure_address(&view) });
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4096,6 +4111,61 @@ impl HostHeap {
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
         self.made.get(index).unwrap_or(0) == 0
+    }
+
+    /// Slot `index` now holds a view of the console structure at `console_va` (`Some`, with
+    /// the heap path on), or something else (`None`): kept in [`HostHeap::tlas`] for
+    /// [`HostHeap::refresh_tlas`]. Under the slot's lock.
+    fn track_tlas(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        match console_va.filter(|_| heap_tlas_on()) {
+            Some(va) => {
+                let mut slots = self.tlas.lock().unwrap_or_else(|e| e.into_inner());
+                slots.insert(index, va);
+                self.any_tlas.store(true, Release);
+            }
+            None if self.any_tlas.load(Acquire) => {
+                let mut slots = self.tlas.lock().unwrap_or_else(|e| e.into_inner());
+                if slots.remove(&index).is_some() && slots.is_empty() {
+                    self.any_tlas.store(false, Release);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The host has (re)built the structure for console address `console_va` at `host_va`
+    /// (`kept`): every slot of this heap viewing that console structure is made a view of it.
+    /// A slot is made again only while the record it was made from still names that address
+    /// (a slot the title has written since is left alone, and forgotten here).
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.any_tlas.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let slots: Vec<u32> = {
+            let tlas = self.tlas.lock().unwrap_or_else(|e| e.into_inner());
+            tlas.iter().filter(|&(_, &va)| va == console_va).map(|(&index, _)| index).collect()
+        };
+        if slots.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = structure_srv(host_va);
+        for index in slots {
+            let _held = self.made.lock(index);
+            let key = self.made.get(index).unwrap_or(0);
+            let names = key != 0
+                && view_at(key as u32, (key >> 32) as u32)
+                    .is_some_and(|view| structure_address(&view) == Some(console_va));
+            if !names {
+                self.track_tlas(index, None);
+                continue;
+            }
+            // SAFETY: a slot of this heap, and a live host structure (kept by the slot below).
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+        }
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -4331,6 +4401,52 @@ pub(crate) fn view_address(view: &View) -> Option<u64> {
             Some(u64::from(desc[4]) | u64::from(desc[5]) << 32)
         }
         _ => buffer_range(view).map(|range| range.0),
+    }
+}
+
+/// (RT v2) The location a ray-tracing structure's view names (its description's words 4 and 5),
+/// for a view of placed memory too; `None` for any other view or a location of 0.
+/// [`view_address`] reads a placed one as a buffer view: from the placed address, moved by the
+/// location taken as a first element, or not at all when its resource is not described as a
+/// buffer, and the lifted ray query then binds the empty top level (every ray misses).
+pub(crate) fn structure_location(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    let words: &[u32] = match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => desc,
+        View::Placed(false, _, desc) if desc[1] == STRUCTURE => desc,
+        _ => return None,
+    };
+    Some(u64::from(words[4]) | u64::from(words[5]) << 32).filter(|&at| at != 0)
+}
+
+/// Whether views of ray-tracing structures in the shader-visible heaps are views of the host's
+/// structures (`DILIH_HW_RT_HEAP=1` with hardware ray tracing running): lifted ray queries
+/// that take their structure from `ResourceDescriptorHeap[]` read them there.
+pub(crate) fn heap_tlas_on() -> bool {
+    dilih_shader::emit::hw_rt_heap() && crate::hwrt::active()
+}
+
+/// The console address a ray-tracing structure's view names (a view of no resource whose
+/// description holds it); `None` for any other view, or one naming address 0.
+fn structure_address(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
+        _ => None,
+    }
+}
+
+/// A shader view of the host structure at `host_va`.
+fn structure_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+        },
     }
 }
 
@@ -5127,6 +5243,18 @@ fn make_twinned(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // (`DILIH_HW_RT_HEAP=1`) A ray-tracing structure's view: a view of the host
+            // structure built for the console one it names (the empty structure until that is
+            // built; [`HostHeap::refresh_tlas`] follows later builds). No raw twin: shaders
+            // take it from the heap as a structure only. Off: no view (made null), as before.
+            if let Some(console_va) = structure_address(view)
+                && heap_tlas_on()
+            {
+                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&structure_srv(host_va)), at) };
+                return Some(Some(kept));
+            }
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 // The title's views of textures with a stencil plane, as it
@@ -6017,6 +6145,21 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_structure_view_names_its_console_address() {
+        let structure = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        let words = |dimension: u32, lo: u32, hi: u32| Some([0, dimension, 5768, 0, lo, hi, 0, 0, 0, 0]);
+        assert_eq!(structure_address(&View::Shader(0, words(structure, 0x1000, 0x2))), Some(0x2_0000_1000));
+        // address 0: no structure; a buffer view (dimension 1) or no description: none either
+        assert_eq!(structure_address(&View::Shader(0, words(structure, 0, 0))), None);
+        assert_eq!(structure_address(&View::Shader(0, words(1, 0x1000, 0x2))), None);
+        assert_eq!(structure_address(&View::Shader(0, None)), None);
+        let srv = structure_srv(0x1234_5600);
+        assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE);
+        // SAFETY: the union member just written.
+        assert_eq!(unsafe { srv.Anonymous.RaytracingAccelerationStructure.Location }, 0x1234_5600);
+    }
 
     /// The queue's marks say which slots it holds, by the write of each entry;
     /// the slots due taken with the census and ordered after are the same.

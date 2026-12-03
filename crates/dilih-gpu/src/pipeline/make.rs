@@ -129,13 +129,20 @@ fn left_out(shaders: &[Arc<Shader>], family: Option<usize>) -> Option<&'static s
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("DILIH_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::requested();
+        // (RT v2, `DILIH_HW_RT`/`DILIH_RT_V2`: hardware ray tracing has real
+        // structures too, so the hit shading runs; it had been left out and the bounced light
+        // was black.) `DILIH_RT_V2_RESOLVE=0` (diagnostic, bisecting): under RT v2 the hit
+        // shading is left out again, as without structures (unset: made).
+        let rt_v2_resolve = !std::env::var_os("DILIH_RT_V2_RESOLVE").is_some_and(|v| v == "0");
+        let builder = std::env::var_os("DILIH_BVH_BUILDER").is_some_and(|v| v == "1")
+            || (crate::hwrt::requested() && rt_v2_resolve);
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
         // clogging the cold compiler queue; skip unless DILIH_RT_RESOLVE=1.
         let skip = !builder && std::env::var_os("DILIH_RT_RESOLVE").is_none_or(|v| v == "0");
         tracing::info!(
             left_out = skip,
             builder,
+            rt_v2_resolve,
             "programs left out by name: CS_RaytracingResolve (shades the hits of the title's rays, one per material) \
              is left out while the ray-tracing structure builder is off (DILIH_BVH_BUILDER=1 or DILIH_RT_RESOLVE=1: made); \
              its dispatches count as 'left out by name', not 'being made'"

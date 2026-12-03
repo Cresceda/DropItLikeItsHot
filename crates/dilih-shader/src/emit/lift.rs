@@ -23,8 +23,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_HW_TLAS_FIRST, SLOT_HW_TLAS_LAST, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::super::shader::{SLOT_HW_RT_VERTS, SLOT_HW_TLAS_FIRST, SLOT_HW_TLAS_LAST, hw_rt_records_slot, rq_op};
+use super::{Attr, Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -41,11 +41,70 @@ pub(super) mod ray_flag {
     pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
-/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`). (DILIH) Whether the
-/// descriptor heaps make views of host structures for queries that pick theirs from
-/// `ResourceDescriptorHeap[]`; not yet.
-const HEAP_TLAS_PORTED: bool = false;
+/// (DILIH) Whether the descriptor heaps make views of host structures for queries that pick
+/// theirs from `ResourceDescriptorHeap[]` (the heap path): with `DILIH_HW_RT_HEAP=1`
+/// ([`super::super::hw_rt_heap`]); off, such loops keep the software walk.
+fn heap_tlas_ported() -> bool {
+    super::super::hw_rt_heap()
+}
 
+/// `DILIH_HW_RT_LIFT_SKIP_FLAGS=<hex>` (diagnostic, bisecting; unset or 0: none): a query
+/// whose constant `RAY_FLAG_*` bits share one with this mask is not lifted (it keeps the
+/// software walk, which misses under hardware ray tracing). E.g. `4` leaves out the
+/// any-hit (shadow) queries, `80` the ones culling non-opaque geometry. A `0x` prefix is
+/// taken. Part of the translation (the shader cache keys every `DILIH_*` switch named here).
+fn lift_skip_flags() -> u32 {
+    static MASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("DILIH_HW_RT_LIFT_SKIP_FLAGS")
+            .ok()
+            .map_or(0, |v| parse_skip_flags(&v))
+    })
+}
+
+/// The mask of [`lift_skip_flags`] from its text: hexadecimal, `0x`/`0X` prefix optional;
+/// anything else is 0 (no query left out).
+fn parse_skip_flags(v: &str) -> u32 {
+    let v = v.trim();
+    let v = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")).unwrap_or(v);
+    u32::from_str_radix(v, 16).unwrap_or(0)
+}
+
+/// Why a candidate loop is left on the software walk before its verification: a heap-sourced
+/// structure (`heap`) while the heap path is off, or constant ray flags sharing a bit with
+/// `skip_mask` ([`lift_skip_flags`]).
+fn pre_skip_reason(heap: bool, heap_ported: bool, const_ray_flags: u32, skip_mask: u32) -> Option<&'static str> {
+    if heap && !heap_ported {
+        Some("heap-sourced structure (DILIH_HW_RT_HEAP=1 lifts it)")
+    } else if const_ray_flags & skip_mask != 0 {
+        Some("DILIH_HW_RT_LIFT_SKIP_FLAGS")
+    } else {
+        None
+    }
+}
+
+/// Why no loop of a program lowered in the paired form is lifted.
+const PAIRED_SKIP: &str = "paired form (wave64 on 32 lanes): RayQuery fills only the lower lane";
+
+/// `DILIH_HW_RT_PAIRED_SKIP=1` (off by default, for A/B against the chosen RT v2 picture): a
+/// program lowered in the paired form lifts none of its loops ([`PAIRED_SKIP`]). Unset: such
+/// programs are lifted as before. A translation switch (the shader cache keys it).
+fn paired_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_PAIRED_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// `DILIH_HW_RT_HEAP_EARLY_SKIP=1` (off by default, for A/B against the chosen RT v2 picture):
+/// loops with a heap-sourced structure, while the heap path is off, are left out before
+/// Phase 2's verification instead of only in Phase 3, so the other loops are verified with
+/// these keeping their software walk. Unset: dropped in Phase 3 as before (which loops are
+/// lifted stays as it was). A translation switch (the shader cache keys it).
+fn heap_early_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_HEAP_EARLY_SKIP").is_some_and(|v| v == "1"))
+}
+
+/// Whether diagnostic lifting logs are enabled (`DILIH_HW_RT_WHY=1`).
 fn why_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_WHY").is_some_and(|v| v != "0"))
@@ -243,10 +302,13 @@ pub(super) enum AttrKind {
     /// Constant 32-bit replacement (e.g. RDNA2 `triangle_id` = `0x04040404`,
     /// unquantized BLAS header word = `0x00ffffff`).
     ConstU32(u32),
-    /// Synthetic triangle vertex (`0` = origin, `1`/`2` = Duff orthonormal
-    /// basis vectors `(t1, t2)` whose cross product faces `-ObjectRayDir * ff`)
-    /// for shaders that fetch BLAS triangle vertices solely to compute a
-    /// geometric normal (e.g. `CS_RaytraceVBuffer_*` screen-space normal test).
+    /// Hit triangle vertex `0`, `1` or `2` (in the order the title's cross product takes them:
+    /// `cross(v1 - v0, v2 - v0)`), for shaders that fetch BLAS triangle vertices to compute a
+    /// geometric normal (e.g. `CS_RaytraceVBuffer_*`). With `DILIH_HW_RT_REAL_VERTS=1` (off by
+    /// default for now) the hit's real object-space vertex from the host's vertex store
+    /// (`Lower::real_tri_vertex`); else, or where the store has none, a stand-in triangle
+    /// (`0` = origin, `1`/`2` = an orthonormal basis `(t1, t2)` whose cross product faces
+    /// `-ObjectRayDir * ff`).
     SynthTriVertex(u8),
 }
 
@@ -364,7 +426,7 @@ impl Plan {
     /// a non-callback skipped loop block, or in `dead_sites`, or a replaced
     /// `attr_load`). Used by `Lower::new` so lifted software BVH loops don't
     /// poison wave64/LDS/barrier detection.
-    # [allow(dead_code)] //
+    /// (`lower.rs` `hw_rt_forms`, `DILIH_HW_RT_FORMS=1`)
     pub(super) fn is_eliminated(&self, b: usize, i: usize) -> bool {
         if self.dead_sites.contains_key(&(b, i)) || self.attr_loads.contains_key(&(b, i)) {
             return true;
@@ -822,6 +884,19 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         return plan;
     }
 
+    // (DILIH) The paired form (`with_paired_lanes`: a console wave64 program on a 32-lane host,
+    // each host lane running two console lanes) is not one `emit_ray_query` lowers: it traces
+    // and fills the lower lane only (no `swap_lanes` for the upper one). Such a program keeps
+    // the software walk, which misses, for every query, and says so. Only with
+    // `DILIH_HW_RT_PAIRED_SKIP=1` ([`paired_skip`]).
+    if paired_skip() && super::paired_form(parts) {
+        plan.first_skip = Some(PAIRED_SKIP.to_owned());
+        if why {
+            eprintln!("HWRT-SKIP all {} loop(s): {PAIRED_SKIP}", candidates.len());
+        }
+        return plan;
+    }
+
     // Phase 2: Fixed-point live-out & attribute verification (Steps 8..9) across
     // all active candidates simultaneously!
     // Analyzing sequentially when Q0 feeds into Q1's software loop caused Q1's
@@ -833,6 +908,20 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut active: Vec<bool> = vec![true; candidates.len()];
     let mut final_results: Vec<Option<FinalizedCandidate>> = (0..candidates.len()).map(|_| None).collect();
     let mut skip_reasons: Vec<Option<String>> = vec![None; candidates.len()];
+    // (DILIH) Loops that will not be lifted whatever Phase 2 finds are left out before it, so the
+    // other loops are verified with these keeping their software walk: a heap-sourced structure
+    // while the heap path is not there (with `DILIH_HW_RT_HEAP_EARLY_SKIP=1`, [`heap_early_skip`];
+    // otherwise Phase 3 drops these only after Phase 2 has taken them for lifted, as before),
+    // and the ray flags `DILIH_HW_RT_LIFT_SKIP_FLAGS` names (bisecting).
+    let skip_flags = lift_skip_flags();
+    let heap_ported = heap_tlas_ported();
+    for (idx, cand) in candidates.iter().enumerate() {
+        let heap = heap_early_skip() && matches!(cand.tlas_info.kind, TlasKind::Heap { .. });
+        if let Some(reason) = pre_skip_reason(heap, heap_ported, cand.const_ray_flags, skip_flags) {
+            active[idx] = false;
+            skip_reasons[idx] = Some(reason.to_owned());
+        }
+    }
 
     loop {
         let mut dropped_any = false;
@@ -1024,10 +1113,12 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
                 TlasSource::RootTable { tlas_slot }
             }
             TlasKind::Heap { const_off, dynamic } => {
-                // (DILIH) The heap path is not ported yet: such a loop keeps the software walk,
-                // which misses.
-                if !HEAP_TLAS_PORTED {
-                    plan.skipped(tag, "heap-sourced structure (not ported yet)");
+                // (DILIH) The heap path (the descriptor heaps' views of console structures made
+                // views of the host's, `dilih-gpu` `descriptor/host.rs` `refresh_tlas`) is off
+                // without `DILIH_HW_RT_HEAP=1`: such a loop keeps the software walk, which
+                // misses. (Left out before Phase 2 already with `DILIH_HW_RT_HEAP_EARLY_SKIP=1`.)
+                if !heap_ported {
+                    plan.skipped(tag, "heap-sourced structure (DILIH_HW_RT_HEAP=1 lifts it)");
                     continue;
                 }
                 fin.dead_sites.push((cand.tlas_info.load_site, 0));
@@ -7345,7 +7436,7 @@ impl<'a> Lower<'a> {
 
     /// Emits DXIL `RayQuery` state getter(s) for `kind` on `rq` in `self.cur`,
     /// returning the 1, 3, or 4 `i32` words to store into `dst..dst+N`.
-    fn emit_rq_attr_words(&mut self, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
+    fn emit_rq_attr_words(&mut self, qidx: usize, rq: V, candidate: bool, kind: AttrKind) -> Vec<V> {
         let c = self.cur;
         match kind {
             AttrKind::InstanceId => {
@@ -7404,68 +7495,218 @@ impl<'a> Lower<'a> {
                     .collect()
             }
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
-            AttrKind::SynthTriVertex(0) => {
-                let z = self.s.m.i32(0);
-                vec![z, z, z]
-            }
             AttrKind::SynthTriVertex(idx) => {
-                // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
-                // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
-                // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
-                let (dir_op, ff_op) = if candidate {
-                    (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
-                } else {
-                    (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
-                };
-                let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
-                let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
-                let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
-                let ff = self.s.ray_query_state_i1(c, rq, ff_op);
-
-                let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
-                let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
-                let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
-                let xy = self.s.m.bin(c, Bin::Add, xx, yy);
-                let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
-                let eps = self.s.m.f32(1e-12f32.to_bits());
-                let k_one = self.s.m.f32(1.0f32.to_bits());
-                let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
-                let k_zero = self.s.m.f32(0.0f32.to_bits());
-                let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
-                let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
-                let inv_len = self.unary(25, safe_len_sq);
-                let flip = self.s.m.select(c, ff, k_neg1, k_one);
-                let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
-                let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
-                let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
-                let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
-
-                let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
-                let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
-                let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
-                let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
-                let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
-                let b = self.s.m.bin(c, Bin::Mul, nxy, a);
-
-                let (vx, vy, vz) = if idx == 1 {
-                    let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
-                    let snx2 = self.s.m.bin(c, Bin::Mul, s, nx2);
-                    let snx2a = self.s.m.bin(c, Bin::Mul, snx2, a);
-                    let x = self.s.m.bin(c, Bin::Add, k_one, snx2a);
-                    let y = self.s.m.bin(c, Bin::Mul, s, b);
-                    let snx = self.s.m.bin(c, Bin::Mul, s, nx);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, snx);
-                    (x, y, z)
-                } else {
-                    let ny2 = self.s.m.bin(c, Bin::Mul, ny, ny);
-                    let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
-                    let y = self.s.m.bin(c, Bin::Add, s, ny2a);
-                    let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
-                    (b, y, z)
-                };
-                vec![self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+                let stand_in = self.stand_in_tri_vertex(rq, candidate, idx);
+                match self.real_verts_records(qidx) {
+                    Some(records) => self.real_tri_vertex(records, rq, candidate, idx, stand_in).to_vec(),
+                    None => stand_in.to_vec(),
+                }
             }
         }
+    }
+
+    /// The records slot ([`hw_rt_records_slot`]) of lifted query `qidx`'s structure when its hit
+    /// triangles get their real vertices (`DILIH_HW_RT_REAL_VERTS`, a root-table structure).
+    fn real_verts_records(&self, qidx: usize) -> Option<u8> {
+        if !super::super::hw_rt_real_verts() {
+            return None;
+        }
+        match self.rq.query_list.get(qidx)?.tlas {
+            TlasSource::RootTable { tlas_slot } => Some(hw_rt_records_slot(tlas_slot)),
+            TlasSource::Heap { .. } => None,
+        }
+    }
+
+    /// The stand-in hit triangle's vertex `idx` (`0`: the origin).
+    fn stand_in_tri_vertex(&mut self, rq: V, candidate: bool, idx: u8) -> [V; 3] {
+        let c = self.cur;
+        if idx == 0 {
+            let z = self.s.m.i32(0);
+            return [z, z, z];
+        }
+        // Build a branchless Duff orthonormal basis `(t1, t2)` whose cross product
+        // equals `n = -normalize(ObjectRayDir) * (FrontFace ? 1 : -1)` so downstream
+        // `ObjectToWorld3x3 * n * (FrontFace ? 1 : -1)` yields `-normalize(WorldRayDir)`.
+        let (dir_op, ff_op) = if candidate {
+            (rq_op::CANDIDATE_OBJECT_RAY_DIR, rq_op::CANDIDATE_TRIANGLE_FRONT_FACE)
+        } else {
+            (rq_op::COMMITTED_OBJECT_RAY_DIR, rq_op::COMMITTED_TRIANGLE_FRONT_FACE)
+        };
+        let dx = self.s.ray_query_state_vec_f32(c, rq, dir_op, 0);
+        let dy = self.s.ray_query_state_vec_f32(c, rq, dir_op, 1);
+        let dz = self.s.ray_query_state_vec_f32(c, rq, dir_op, 2);
+        let ff = self.s.ray_query_state_i1(c, rq, ff_op);
+
+        let xx = self.s.m.bin(c, Bin::Mul, dx, dx);
+        let yy = self.s.m.bin(c, Bin::Mul, dy, dy);
+        let zz = self.s.m.bin(c, Bin::Mul, dz, dz);
+        let xy = self.s.m.bin(c, Bin::Add, xx, yy);
+        let len_sq = self.s.m.bin(c, Bin::Add, xy, zz);
+        let eps = self.s.m.f32(1e-12f32.to_bits());
+        let k_one = self.s.m.f32(1.0f32.to_bits());
+        let k_neg1 = self.s.m.f32((-1.0f32).to_bits());
+        let k_zero = self.s.m.f32(0.0f32.to_bits());
+        let ok_len = self.s.m.cmp(c, pred::OGE, len_sq, eps);
+        let safe_len_sq = self.s.m.select(c, ok_len, len_sq, k_one);
+        let inv_len = self.unary(25, safe_len_sq);
+        let flip = self.s.m.select(c, ff, k_neg1, k_one);
+        let scale = self.s.m.bin(c, Bin::Mul, inv_len, flip);
+        let nx = self.s.m.bin(c, Bin::Mul, dx, scale);
+        let ny = self.s.m.bin(c, Bin::Mul, dy, scale);
+        let nz = self.s.m.bin(c, Bin::Mul, dz, scale);
+
+        let nz_ge0 = self.s.m.cmp(c, pred::OGE, nz, k_zero);
+        let s = self.s.m.select(c, nz_ge0, k_one, k_neg1);
+        let s_plus_nz = self.s.m.bin(c, Bin::Add, s, nz);
+        let a = self.s.m.bin(c, Bin::SDiv, k_neg1, s_plus_nz);
+        let nxy = self.s.m.bin(c, Bin::Mul, nx, ny);
+        let b = self.s.m.bin(c, Bin::Mul, nxy, a);
+
+        let (vx, vy, vz) = if idx == 1 {
+            let nx2 = self.s.m.bin(c, Bin::Mul, nx, nx);
+            let snx2 = self.s.m.bin(c, Bin::Mul, s, nx2);
+            let snx2a = self.s.m.bin(c, Bin::Mul, snx2, a);
+            let x = self.s.m.bin(c, Bin::Add, k_one, snx2a);
+            let y = self.s.m.bin(c, Bin::Mul, s, b);
+            let snx = self.s.m.bin(c, Bin::Mul, s, nx);
+            let z = self.s.m.bin(c, Bin::Sub, k_zero, snx);
+            (x, y, z)
+        } else {
+            let ny2 = self.s.m.bin(c, Bin::Mul, ny, ny);
+            let ny2a = self.s.m.bin(c, Bin::Mul, ny2, a);
+            let y = self.s.m.bin(c, Bin::Add, s, ny2a);
+            let z = self.s.m.bin(c, Bin::Sub, k_zero, ny);
+            (b, y, z)
+        };
+        [self.as_int(vx), self.as_int(vy), self.as_int(vz)]
+    }
+
+    /// `n` dwords (1 to 4) of the raw root SRV `h` at byte `at`.
+    fn raw_dwords(&mut self, h: V, at: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let iu = self.s.m.undef(i32t);
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let align = self.s.m.i32(4);
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+        (0..n)
+            .map(|k| {
+                let f = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(f)
+            })
+            .collect()
+    }
+
+    /// (`DILIH_HW_RT_REAL_VERTS`) Vertex `idx` of the hit triangle in object space, from the
+    /// host's vertex store ([`SLOT_HW_RT_VERTS`]) through the instance records of the query's
+    /// structure (root SRV `records`): the instance index names its bottom level's geometry
+    /// table, the geometry index its geometry, the primitive index its triangle. Every read is
+    /// kept inside the buffers whatever they hold (an address that fails a check reads byte 0
+    /// instead), and where any check fails (no hit, no records, an instance or geometry or
+    /// triangle past what the store holds) the result is `stand_in`. Straight-line: selects only.
+    fn real_tri_vertex(&mut self, records: u8, rq: V, candidate: bool, idx: u8, stand_in: [V; 3]) -> [V; 3] {
+        let c = self.cur;
+        let (inst_op, geom_op, prim_op) = if candidate {
+            (rq_op::CANDIDATE_INSTANCE_INDEX, rq_op::CANDIDATE_GEOMETRY_INDEX, rq_op::CANDIDATE_PRIMITIVE_INDEX)
+        } else {
+            (rq_op::COMMITTED_INSTANCE_INDEX, rq_op::COMMITTED_GEOMETRY_INDEX, rq_op::COMMITTED_PRIMITIVE_INDEX)
+        };
+        let inst = self.s.ray_query_state_i32(c, rq, inst_op);
+        let geom = self.s.ray_query_state_i32(c, rq, geom_op);
+        let prim = self.s.ray_query_state_i32(c, rq, prim_op);
+        let zero = self.s.m.i32(0);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        // A committed hit only (status 1: a triangle).
+        let mut ok = if candidate {
+            self.s.m.bool(true)
+        } else {
+            let status = self.s.ray_query_state_i32(c, rq, rq_op::COMMITTED_STATUS);
+            let one = k(self, 1);
+            self.s.m.cmp(c, pred::EQ, status, one)
+        };
+
+        // The records: instances held, the store's bytes, then the instance's table.
+        let rec_h = self.s.root_srv_handle(records);
+        let head = self.raw_dwords(rec_h, zero, 2);
+        let (count, store_bytes) = (head[0], head[1]);
+        let inst_ok = self.s.m.cmp(c, pred::ULT, inst, count);
+        ok = self.s.m.bin(c, Bin::And, ok, inst_ok);
+        let inst_c = self.s.m.select(c, ok, inst, zero);
+        let k2 = k(self, 2);
+        let k8 = k(self, 8);
+        let at = self.s.m.bin(c, Bin::Shl, inst_c, k2);
+        let at = self.s.m.bin(c, Bin::Add, at, k8);
+        let table = self.raw_dwords(rec_h, at, 1)[0];
+
+        // The store: a read of up to 16 bytes at `a` stays inside when `a <= bytes - 16`, the
+        // store being at least 256 bytes (a bound stand-in buffer says 0: nothing passes).
+        let k16 = k(self, 16);
+        let k256 = k(self, 256);
+        let last = self.s.m.bin(c, Bin::Sub, store_bytes, k16);
+        let big = self.s.m.cmp(c, pred::UGE, store_bytes, k256);
+        ok = self.s.m.bin(c, Bin::And, ok, big);
+        let named = self.s.m.cmp(c, pred::NE, table, zero);
+        ok = self.s.m.bin(c, Bin::And, ok, named);
+        let store = self.s.root_srv_handle(SLOT_HW_RT_VERTS);
+        let inside = |l: &mut Self, ok: V, a: V| -> (V, V) {
+            let within = l.s.m.cmp(c, pred::ULE, a, last);
+            let ok = l.s.m.bin(c, Bin::And, ok, within);
+            let a = l.s.m.select(c, ok, a, zero);
+            (ok, a)
+        };
+
+        // The table's header: its geometries.
+        let (ok1, table_c) = inside(self, ok, table);
+        ok = ok1;
+        let geoms = self.raw_dwords(store, table_c, 1)[0];
+        let geom_ok = self.s.m.cmp(c, pred::ULT, geom, geoms);
+        ok = self.s.m.bin(c, Bin::And, ok, geom_ok);
+        // The geometry's entry: positions, indices (0: none), triangles, vertices.
+        let k4 = k(self, 4);
+        let entry = self.s.m.bin(c, Bin::Shl, geom, k4);
+        let entry = self.s.m.bin(c, Bin::Add, entry, table);
+        let entry = self.s.m.bin(c, Bin::Add, entry, k16);
+        let (ok1, entry_c) = inside(self, ok, entry);
+        ok = ok1;
+        let e = self.raw_dwords(store, entry_c, 4);
+        // (Offsets from the table's start: the host writes a table without knowing where it lands.)
+        let (positions_rel, indices, tris, verts) = (e[0], e[1], e[2], e[3]);
+        let positions = self.s.m.bin(c, Bin::Add, positions_rel, table);
+        let prim_ok = self.s.m.cmp(c, pred::ULT, prim, tris);
+        ok = self.s.m.bin(c, Bin::And, ok, prim_ok);
+
+        // The triangle's three vertex indices.
+        let indexed = self.s.m.cmp(c, pred::NE, indices, zero);
+        let k12 = k(self, 12);
+        let tri_at = self.s.m.bin(c, Bin::Mul, prim, k12);
+        let tri_at = self.s.m.bin(c, Bin::Add, tri_at, indices);
+        let tri_at = self.s.m.bin(c, Bin::Add, tri_at, table);
+        let ok_indexed = self.s.m.bin(c, Bin::And, ok, indexed);
+        let (ok_tri, tri_c) = inside(self, ok_indexed, tri_at);
+        let read = self.raw_dwords(store, tri_c, 3);
+        // Not indexed: triangle `p` is vertices `3p`, `3p + 1`, `3p + 2`.
+        let k3 = k(self, 3);
+        let first = self.s.m.bin(c, Bin::Mul, prim, k3);
+        let mut index = [zero; 3];
+        for (n, slot) in index.iter_mut().enumerate() {
+            let kn = k(self, n as u32);
+            let plain = self.s.m.bin(c, Bin::Add, first, kn);
+            *slot = self.s.m.select(c, indexed, read[n], plain);
+        }
+        let tri_read_ok = self.s.m.select(c, indexed, ok_tri, ok);
+        ok = self.s.m.bin(c, Bin::And, ok, tri_read_ok);
+        for &i in &index {
+            let in_range = self.s.m.cmp(c, pred::ULT, i, verts);
+            ok = self.s.m.bin(c, Bin::And, ok, in_range);
+        }
+
+        // The vertex itself.
+        let v_at = self.s.m.bin(c, Bin::Mul, index[usize::from(idx.min(2))], k12);
+        let v_at = self.s.m.bin(c, Bin::Add, v_at, positions);
+        let (ok1, v_c) = inside(self, ok, v_at);
+        ok = ok1;
+        let p = self.raw_dwords(store, v_c, 3);
+        [0, 1, 2].map(|n| self.s.m.select(c, ok, p[n], stand_in[n]))
     }
 
     /// Emits a DXIL `RayQuery` attribute state getter in place of a
@@ -7485,7 +7726,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) => {
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_real_verts() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + comp), z, guard);
@@ -7501,7 +7742,7 @@ impl<'a> Lower<'a> {
                     .rq_handles
                     .get(&qidx)
                     .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
+                let words = self.emit_rq_attr_words(qidx, rq, al.candidate, al.kind);
                 for (comp, w) in words.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + comp as u8), w, guard);
                 }
@@ -7546,7 +7787,7 @@ impl<'a> Lower<'a> {
                         .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
                     let is_last = pos + 1 == queries.len() && !has_none;
                     if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(qidx, rq, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -7562,7 +7803,7 @@ impl<'a> Lower<'a> {
                             .m
                             .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
                         self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let words = self.emit_rq_attr_words(qidx, rq, false, al.kind);
                         let end_blk = self.cur;
                         self.s.m.terminate(end_blk, Term::Br(join_blk));
                         for (c, w) in words.into_iter().enumerate() {
@@ -7596,3 +7837,30 @@ impl<'a> Lower<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_skip_flags, pre_skip_reason, ray_flag};
+
+    #[test]
+    fn skip_flags_parse_hex_with_or_without_prefix() {
+        assert_eq!(parse_skip_flags("4"), 4);
+        assert_eq!(parse_skip_flags("0x80"), 0x80);
+        assert_eq!(parse_skip_flags(" 0X84 "), 0x84);
+        assert_eq!(parse_skip_flags("ff"), 0xff);
+        assert_eq!(parse_skip_flags(""), 0);
+        assert_eq!(parse_skip_flags("nope"), 0);
+    }
+
+    #[test]
+    fn pre_skip_heap_and_flags() {
+        // heap-sourced, heap path off: left out whatever the flags
+        assert!(pre_skip_reason(true, false, 0, 0).is_some_and(|r| r.starts_with("heap")));
+        // heap path on: lifted unless the mask says otherwise
+        assert_eq!(pre_skip_reason(true, true, ray_flag::FORCE_OPAQUE, 0), None);
+        let any_hit = ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH | ray_flag::FORCE_OPAQUE;
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x04), Some("DILIH_HW_RT_LIFT_SKIP_FLAGS"));
+        assert_eq!(pre_skip_reason(false, false, any_hit, 0x80), None);
+        assert_eq!(pre_skip_reason(false, false, 0, 0xffff_ffff), None);
+    }
+}

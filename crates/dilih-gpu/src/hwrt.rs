@@ -70,6 +70,11 @@ pub fn requested() -> bool {
                 "DILIH_BVH_MISS=0 overridden: with DILIH_HW_RT=1 the console structures are never written, so loops left on the software walk miss every node"
             );
         }
+        if on && dilih_shader::emit::hw_rt_heap() {
+            tracing::info!(
+                "DILIH_HW_RT_HEAP=1: queries taking their structure from the descriptor heap are lifted; heap slots viewing a console structure view the host's"
+            );
+        }
         if on && !dilih_shader::emit::hw_rt_lift() {
             tracing::warn!(
                 "DILIH_HW_RT_LIFT=0 (diagnostic): structures built as usual, no traversal loop lifted, every ray misses"
@@ -83,9 +88,143 @@ pub fn requested() -> bool {
 /// Off by default (2026-12-02): with refits the picture degraded during a run (drained-looking
 /// sea, blocky glass, dark characters: runs RV1b, LV1, HW8, HW9), while the same build with full
 /// rebuilds (RV4b) stayed right and ran ~2.9 fps faster (less waiting on the card).
+/// `DILIH_HW_RT_REFIT_MAX=0` keeps them off even then.
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_HW_RT_REFIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("DILIH_HW_RT_REFIT").is_some_and(|v| v == "1") && refit_rule().most != Some(0)
+    })
+}
+
+/// When a BLAS the title asks to update is refitted and when it is built whole instead
+/// (`DILIH_HW_RT_REFIT_MAX`, `DILIH_HW_RT_REFIT_FIRST`). They only matter with refits on
+/// (`DILIH_HW_RT_REFIT=1`; off by default, [`blas_refit_enabled`]): then, both unset, every
+/// update is a refit.
+///
+/// A refit keeps the tree the structure was first built with and only moves its boxes.
+/// For a mesh that moves far from the shape it was built in (a skinned character, a
+/// door, wind in foliage), or one whose first build read vertices the skinning had not
+/// written yet, the boxes swell and overlap and every ray walks much more of the tree.
+/// Measured at the house (same build, RV1b against RV4b): refits on 11.0 fps with the
+/// submitting thread waiting 41 ms a frame for the card, every update built whole
+/// (`DILIH_HW_RT_REFIT=0`) 13.9 fps and 22 ms; some 62 updates a frame, so building
+/// them whole costs little next to the slower rays.
+///
+/// - `DILIH_HW_RT_REFIT_MAX=n`: at most about `n` refits in a row (between `n - n/4`
+///   and `n`, spread by the structure's address so the structures made in one frame do
+///   not all build whole in the same later frame), then one whole build; `0`: none.
+/// - `DILIH_HW_RT_REFIT_FIRST=1`: the first update after a structure is made is a whole
+///   build (it then holds the shape the title is updating, not the one of its first frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct RefitRule {
+    most: Option<u32>,
+    first_whole: bool,
+}
+
+fn refit_rule() -> RefitRule {
+    static RULE: OnceLock<RefitRule> = OnceLock::new();
+    *RULE.get_or_init(|| {
+        let rule = RefitRule {
+            most: std::env::var("DILIH_HW_RT_REFIT_MAX").ok().and_then(|v| v.trim().parse().ok()),
+            first_whole: std::env::var_os("DILIH_HW_RT_REFIT_FIRST").is_some_and(|v| v == "1"),
+        };
+        if rule != RefitRule::default() {
+            tracing::info!(
+                most = ?rule.most,
+                first_whole = rule.first_whole,
+                "hardware RT: BLAS updates built whole now and then (DILIH_HW_RT_REFIT_MAX, DILIH_HW_RT_REFIT_FIRST)"
+            );
+        }
+        rule
+    })
+}
+
+/// [`HostAs::refit_state`]: set once an update request was built whole.
+const REFIT_SETTLED: u32 = 1 << 31;
+
+/// The state of a structure just built whole: no refits since; settled when the
+/// build was for an update request.
+fn refit_state_after_build(was_update_req: bool) -> u32 {
+    if was_update_req { REFIT_SETTLED } else { 0 }
+}
+
+/// The state of a structure refitted from one in `source` state.
+fn refit_state_after_refit(source: u32) -> u32 {
+    let count = (source & !REFIT_SETTLED).saturating_add(1).min(REFIT_SETTLED - 1);
+    (source & REFIT_SETTLED) | count
+}
+
+/// The refits in a row allowed by `most` for the structure at `key` (its console
+/// address): between `most - most / 4` and `most`.
+fn refit_limit(most: u32, key: u64) -> u32 {
+    if most == 0 {
+        return 0;
+    }
+    let mut h = key ^ (key >> 29);
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 32;
+    most - (h % (u64::from(most / 4) + 1)) as u32
+}
+
+/// Whether `rule` lets a structure in `state` at `key` be refitted ([`RefitRule`]);
+/// `Err(0)`: no, its refits in a row are used up, `Err(1)`: no, its first update.
+fn refit_allowed(rule: RefitRule, state: u32, key: u64) -> Result<(), usize> {
+    if rule.first_whole && state & REFIT_SETTLED == 0 {
+        return Err(1);
+    }
+    match rule.most {
+        Some(most) if state & !REFIT_SETTLED >= refit_limit(most, key) => Err(0),
+        _ => Ok(()),
+    }
+}
+
+/// Updates built whole by [`RefitRule`]: 0 refits in a row used up, 1 first update.
+static REFIT_RULED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// (`DILIH_HW_RT_FAST_TRACE=1`; off by default) Structures built for fast rays: every
+/// whole BLAS build and every TLAS build asks `PREFER_FAST_TRACE` in place of the title's
+/// `PREFER_FAST_BUILD`, and drops `ALLOW_UPDATE` where no update will come (the TLAS is
+/// always built whole here; a BLAS when refits are off). The console's builder chose its
+/// flags for its own hardware and for a builder that ran in shaders; here the builds take
+/// a small part of the frame (BLAS and TLAS work together under 6 ms of the card's time a
+/// frame, HW6) and the rays most of the rest. `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
+/// stay as asked.
+fn fast_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DILIH_HW_RT_FAST_TRACE").is_some_and(|v| v == "1");
+        if on && requested() {
+            tracing::info!("hardware RT: structures built for fast rays (DILIH_HW_RT_FAST_TRACE=1)");
+        }
+        on
+    })
+}
+
+/// [`fast_trace`]'s flags for a build asked with `flags` (without `PERFORM_UPDATE`);
+/// `updates`: whether the structure may be refitted later.
+fn fast_trace_flags(flags: i32, updates: bool) -> i32 {
+    let mut f = flags;
+    f &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
+    f |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
+    if !updates {
+        f &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
+    }
+    f
+}
+
+/// The title's build flags, as asked, by request kind (0 BLAS builds, 1 BLAS updates,
+/// 2 TLAS builds) and flag (0 all, 1 `PREFER_FAST_TRACE`, 2 `PREFER_FAST_BUILD`,
+/// 3 `ALLOW_UPDATE`, 4 `MINIMIZE_MEMORY`, 5 `ALLOW_COMPACTION`).
+static TITLE_FLAGS: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+fn count_title_flags(kind: usize, flags: u32) {
+    let row = &TITLE_FLAGS[kind];
+    row[0].fetch_add(1, Ordering::Relaxed);
+    for (i, bit) in [(1, 0x4u32), (2, 0x8), (3, 0x1), (4, 0x10), (5, 0x2)] {
+        if flags & bit != 0 {
+            row[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
@@ -1698,6 +1837,8 @@ struct HostAs {
     refs: Mutex<Option<Arc<BlasRefs>>>,
     /// A BLAS: its bytes in the budget's ledger ([`BlasMemory`]).
     memory: Option<Arc<BlasMemory>>,
+    /// A BLAS: refits since its last whole build, and [`REFIT_SETTLED`] ([`RefitRule`]).
+    refit_state: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2013,6 +2154,16 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+    );
+    let row = |k: usize| TITLE_FLAGS[k].each_ref().map(|c| c.load(Ordering::Relaxed));
+    let [bb, bu, tb] = [row(0), row(1), row(2)];
+    tracing::info!(
+        "hardware RT build flags as the title asked them (all / fast trace / fast build / allow update / minimize \
+         memory / allow compaction): BLAS builds {bb:?}, BLAS updates {bu:?}, TLAS builds {tb:?}; updates built whole \
+         by DILIH_HW_RT_REFIT_MAX {}, by DILIH_HW_RT_REFIT_FIRST {}; DILIH_HW_RT_FAST_TRACE {}",
+        REFIT_RULED[0].load(Ordering::Relaxed),
+        REFIT_RULED[1].load(Ordering::Relaxed),
+        if fast_trace() { "on" } else { "off" },
     );
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
@@ -2365,6 +2516,7 @@ impl HwRtManager {
             num_descs: 0,
             refs: Mutex::new(None),
             memory: None,
+            refit_state: std::sync::atomic::AtomicU32::new(0),
         }))
     }
 
@@ -2660,6 +2812,7 @@ impl HwRtManager {
             num_descs,
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            refit_state: std::sync::atomic::AtomicU32::new(0),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3067,7 +3220,7 @@ impl HwRtManager {
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
             // so even a first-time fallback rebuild is refittable on subsequent frames.
             let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
-            if pb.was_update_req {
+            if pb.was_update_req && (refit_on || !fast_trace()) {
                 cur_base_flags |= ALLOW_UPDATE;
             }
 
@@ -3092,6 +3245,9 @@ impl HwRtManager {
                         && (cur_base_flags & !ALLOW_COMPACT)
                             == (src_entry.base_flags & !ALLOW_COMPACT)
                         && src_entry.geom_keys == geom_keys
+                        && refit_allowed(refit_rule(), src_entry.refit_state.load(Ordering::Relaxed), pb.source_va)
+                            .map_err(|why| REFIT_RULED[why].fetch_add(1, Ordering::Relaxed))
+                            .is_ok()
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
@@ -3199,6 +3355,13 @@ impl HwRtManager {
                         false,
                     )
                 };
+
+            // What [`RefitRule`] looks at the next time the title updates it.
+            let state = match &src_as {
+                Some(src) if is_refit => refit_state_after_refit(src.refit_state.load(Ordering::Relaxed)),
+                _ => refit_state_after_build(pb.was_update_req),
+            };
+            dest_as.refit_state.store(state, Ordering::Relaxed);
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
             let dest_gpu = dest_as.gpu_va;
@@ -3423,6 +3586,10 @@ impl HwRtManager {
             // Clear PERFORM_UPDATE during geometry preparation; `flush_blas_batch`
             // re-enables it only when DXR 1.1 flag/topology parity is verified.
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+            count_title_flags(usize::from(was_update_req), b.flags);
+            if fast_trace() {
+                flags.0 = fast_trace_flags(flags.0, blas_refit_enabled());
+            }
 
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
@@ -3867,6 +4034,10 @@ impl HwRtManager {
             // Always perform full TLAS rebuild (fast on RT cores, avoids stale
             // instance-count / source-mismatch hazards).
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
+            count_title_flags(2, b.flags);
+            if fast_trace() {
+                flags.0 = fast_trace_flags(flags.0, false);
+            }
             let allow_update =
                 (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0;
 
@@ -4650,8 +4821,18 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
-/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV.
-#[allow(dead_code)] // (the heap path, not ported yet: `emit/lift.rs` `HEAP_TLAS_PORTED`)
+/// (DILIH) Whether a host top level was made for the console structure at `console_tlas_va`
+/// (one [`tlas_gpu_va`] would bind; it does not count as an ask).
+pub(crate) fn tlas_known(console_tlas_va: u64) -> bool {
+    console_tlas_va != 0
+        && manager().is_some_and(|mgr| {
+            let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+            map.get(&console_tlas_va).is_some_and(|entry| entry.kind == AsKind::Tlas)
+        })
+}
+
+/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV
+/// (`DILIH_HW_RT_HEAP=1`, `descriptor::host::heap_tlas_on`).
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
@@ -4723,6 +4904,64 @@ mod tests {
     use dilih_shader::emit::RayQueries;
 
     const SMALL: Caps = Caps { builds: 2, bytes: 100, refits: 3 };
+
+    /// Unset, every update is a refit; `REFIT_MAX=n` allows between n - n/4 and n refits
+    /// in a row, then one whole build starts the count again; `REFIT_MAX=0` none;
+    /// `REFIT_FIRST` builds the first update whole and refits after it.
+    #[test]
+    fn refits_in_a_row_are_bounded_and_a_whole_build_starts_again() {
+        use super::{
+            REFIT_SETTLED, RefitRule, refit_allowed, refit_limit, refit_state_after_build, refit_state_after_refit,
+        };
+        let key = 0x7_1234_5600u64;
+        let mut state = refit_state_after_build(false);
+        for _ in 0..1000 {
+            assert_eq!(refit_allowed(RefitRule::default(), state, key), Ok(()));
+            state = refit_state_after_refit(state);
+        }
+        for most in [1u32, 2, 7, 8, 30] {
+            for key in (0..64u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) {
+                let limit = refit_limit(most, key);
+                assert!(limit >= most - most / 4 && limit <= most && limit >= 1);
+                let rule = RefitRule { most: Some(most), first_whole: false };
+                let mut state = refit_state_after_build(true);
+                for _ in 0..limit {
+                    assert_eq!(refit_allowed(rule, state, key), Ok(()));
+                    state = refit_state_after_refit(state);
+                }
+                assert_eq!(refit_allowed(rule, state, key), Err(0));
+                assert_eq!(refit_allowed(rule, refit_state_after_build(true), key), Ok(()));
+            }
+        }
+        let none = RefitRule { most: Some(0), first_whole: false };
+        assert_eq!(refit_allowed(none, refit_state_after_build(true), key), Err(0));
+        let first = RefitRule { most: None, first_whole: true };
+        let fresh = refit_state_after_build(false);
+        assert_eq!(refit_allowed(first, fresh, key), Err(1));
+        let settled = refit_state_after_build(true);
+        assert_eq!(settled & REFIT_SETTLED, REFIT_SETTLED);
+        assert_eq!(refit_allowed(first, settled, key), Ok(()));
+        // The settled mark survives refits; the count never runs into it.
+        let mut s = settled;
+        for _ in 0..10 {
+            s = refit_state_after_refit(s);
+        }
+        assert_eq!(s, REFIT_SETTLED | 10);
+        assert_eq!(refit_state_after_refit(REFIT_SETTLED | (REFIT_SETTLED - 1)), REFIT_SETTLED | (REFIT_SETTLED - 1));
+    }
+
+    /// Fast-trace flags: never both preferences, `ALLOW_UPDATE` only when updates may
+    /// come, compaction and memory flags untouched.
+    #[test]
+    fn fast_trace_flags_prefer_trace_and_drop_updates_that_never_come() {
+        use super::fast_trace_flags;
+        let (update, compact, trace, build, small) = (0x1, 0x2, 0x4, 0x8, 0x10);
+        assert_eq!(fast_trace_flags(build | update, true), trace | update);
+        assert_eq!(fast_trace_flags(build | update, false), trace);
+        assert_eq!(fast_trace_flags(compact | small, false), trace | compact | small);
+        assert_eq!(fast_trace_flags(trace, true), trace);
+        assert_eq!(fast_trace_flags(0, true), trace);
+    }
 
     /// #3706: every size the title is told, at prebuild and after a build,
     /// is a multiple of 256, so what the title places after a structure
