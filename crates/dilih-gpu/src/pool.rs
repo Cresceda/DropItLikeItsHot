@@ -111,6 +111,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
+        pool.finished = crate::host::submissions().1;
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
@@ -188,12 +189,15 @@ const REST: u64 = 2500;
 /// some path drops a staging buffer before its copy ran (none known). Staging
 /// blocks are upload heaps in the PC's memory: no texture lies in them, so the
 /// device-loss guard of [`ahead`] is not about them.
+/// (#165) With pieces used again by fence (`DILIH_STAGING_FENCE`, on) the
+/// rest is 0 unless `DILIH_STAGING_REST_MS` is given: the fence is the guard.
 fn staging_rest() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        let ms = std::env::var("DILIH_STAGING_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(REST);
+        let default = if crate::memplan::staging_fence() { 0 } else { REST };
+        let ms = std::env::var("DILIH_STAGING_REST_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         if ms != REST {
-            tracing::info!(ms, "staging pieces rest {ms} ms before they are used again (DILIH_STAGING_REST_MS; default {REST})");
+            tracing::info!(ms, "staging pieces rest {ms} ms before they are used again (DILIH_STAGING_REST_MS; default {REST}, 0 while DILIH_STAGING_FENCE is on)");
         }
         ms
     })
@@ -358,13 +362,17 @@ struct Block<B> {
     /// (`DILIH_POOL_DRAIN`) New pieces go elsewhere while any other block
     /// can take them, so that it empties and goes ([`drain`]).
     draining: bool,
+    /// (#165, [`Pool::idle`]) Since when (ms) it has been wholly empty, as
+    /// a sweep saw it; `None` while a piece is in it or resting.
+    empty_since: Option<u64>,
 }
 
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back, when each may be used again (ms), and the
+    /// submission that must have finished first ([`Pool::finished`]; 0: none).
+    resting: VecDeque<(u64, Piece, u64)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -388,6 +396,15 @@ struct Pool<B> {
     /// (`DILIH_POOL_SIZES`) Pieces taken and not given back, by block and
     /// start: length and when (ms).
     live: Option<std::collections::HashMap<(usize, u64), (u64, u64)>>,
+    /// (#165, `DILIH_STAGING_FENCE`) The newest submission of which all
+    /// before it have finished, as last told: a resting piece is used again
+    /// only once this reaches its mark.
+    finished: u64,
+    /// (#165, `DILIH_STAGING_IDLE_MS`) Empty blocks past the first go once
+    /// they have been empty this long (ms), at a sweep.
+    idle: Option<u64>,
+    /// Of [`Pool::given_back`], those let go as idle.
+    idle_freed: u64,
 }
 
 impl<B: Clone> Pool<B> {
@@ -405,6 +422,9 @@ impl<B: Clone> Pool<B> {
             drain: None,
             capped: None,
             live: None,
+            finished: 0,
+            idle: None,
+            idle_freed: 0,
         }
     }
 
@@ -572,6 +592,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        block.empty_since = None;
         block.room = block.room.saturating_sub(len);
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
@@ -714,6 +735,7 @@ impl<B: Clone> Pool<B> {
         if self.drain.is_none() || block.class == NO_CLASS {
             block.class = class;
         }
+        block.empty_since = None;
         block.room = block.room.saturating_sub(len);
         let again = at < block.used_to;
         block.used_to = block.used_to.max(at + len);
@@ -749,15 +771,22 @@ impl<B: Clone> Pool<B> {
             since: crate::host::now_ms(),
             class: NO_CLASS,
             draining: false,
+            empty_since: None,
         });
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        self.give_after(piece, now, 0);
+    }
+
+    /// [`Pool::give`], the piece used again only once submission `mark`
+    /// has finished too ([`Pool::finished`]).
+    fn give_after(&mut self, piece: Piece, now: u64, mark: u64) {
         if let Some(live) = self.live.as_mut() {
             live.remove(&(piece.block, piece.start));
         }
-        self.resting.push_back((now + self.rest, piece));
+        self.resting.push_back((now + self.rest, piece, mark));
     }
 
     /// (`DILIH_POOL_DRAIN`) Marks the sparsest blocks that hold something
@@ -807,8 +836,9 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
+        while let Some(&(ready, piece, mark)) = self.resting.front()
             && ready <= now
+            && mark <= self.finished
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -838,6 +868,27 @@ impl<B: Clone> Pool<B> {
                 }
             }
             self.given_back += gone;
+        }
+        // (#165) Empty blocks past the first that stayed empty for the idle
+        // time go, at a sweep (once a second).
+        if let Some(idle) = self.idle
+            && sweep
+        {
+            let mut first = true;
+            let mut gone = 0;
+            for block in &mut self.blocks {
+                let Some(b) = block.as_mut().filter(|b| b.free.whole(BLOCK)) else { continue };
+                let since = *b.empty_since.get_or_insert(now);
+                if std::mem::take(&mut first) {
+                    continue;
+                }
+                if now.saturating_sub(since) >= idle {
+                    *block = None;
+                    gone += 1;
+                }
+            }
+            self.given_back += gone;
+            self.idle_freed += gone;
         }
     }
 
@@ -892,8 +943,27 @@ pub(crate) struct StagingPiece(Piece);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        // (#165, `DILIH_STAGING_FENCE`) Used again once every submission
+        // begun or queued now has finished, and the bury lag after it: the
+        // rule `crate::host::retire` drops any object let go by.
+        let mark = if crate::memplan::staging_fence() {
+            crate::host::submissions().0 + crate::queue::queued() + crate::host::bury_lag()
+        } else {
+            0
+        };
+        lock(&STAGING).give_after(self.0, now(), mark);
     }
+}
+
+/// (#165) Staging blocks the cap (`DILIH_STAGING_CAP_MB`) did not let be
+/// made, since the start (each upload then took a buffer of its own, as did
+/// those of the next 500 ms that found no room).
+static STAGING_CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// For the memory plan line: empty staging blocks let go as idle and
+/// blocks the cap held back, since the start.
+pub(crate) fn staging_plan() -> [u64; 2] {
+    [lock(&STAGING).idle_freed, STAGING_CAPPED.load(Ordering::Relaxed)]
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
@@ -910,7 +980,17 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         pool.pack = true;
         pool.most = STAGING_PACKED_KEPT;
     }
+    pool.idle = crate::memplan::staging_idle_ms();
+    pool.finished = crate::host::submissions().1;
+    let blocks = pool.blocks() as u64;
     let taken = pool.take(bytes, 512, now(), || {
+        // (#165, `DILIH_STAGING_CAP_MB`) At the cap no block is made: the
+        // upload takes a buffer of its own (the caller's way when none is
+        // pooled), freed with its last list.
+        if crate::memplan::staging_cap().is_some_and(|cap| (blocks + 1) * BLOCK > cap) {
+            STAGING_CAPPED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1465,7 +1545,7 @@ pub(crate) fn staging_blocks() -> [u64; 7] {
         }
         used += BLOCK - b.room;
     }
-    out[3] = pool.resting.iter().map(|(_, p)| p.len).sum();
+    out[3] = pool.resting.iter().map(|(_, p, _)| p.len).sum();
     out[2] = used.saturating_sub(out[3]);
     out[4] = pool.given_back;
     out[5] = pool.rest;
@@ -2239,6 +2319,78 @@ mod tests {
 
     /// A pool's own rest (`DILIH_STAGING_REST_MS`), and packing
     /// staging pieces into the fullest block so that the sparse one empties.
+    /// (#165) A piece given back by fence is used again once the submission
+    /// it waits for has finished, without a rest; before that another place.
+    #[test]
+    fn fenced_pieces_wait_for_their_submission_not_the_clock() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        pool.rest = 0;
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (a, _, _) = pool.take(BLOCK / 2, 512, 0, make).unwrap();
+        pool.give_after(a, 0, 40);
+        pool.finished = 39;
+        // Hours later, submission 40 not finished: not used again.
+        let (b, _, _) = pool.take(BLOCK / 2, 512, 10_000_000, make).unwrap();
+        assert_ne!((b.block, b.start), (a.block, a.start));
+        assert_eq!(pool.resting.len(), 1);
+        // Finished: at once.
+        pool.finished = 40;
+        let (c, _, again) = pool.take(BLOCK / 2, 512, 10_000_000, make).unwrap();
+        assert_eq!((c.block, c.start, again), (a.block, a.start, true));
+        assert!(pool.resting.is_empty());
+        // Unfenced pieces (mark 0) keep the clock's rest.
+        pool.rest = REST;
+        pool.give(b, 100);
+        pool.reclaim(100 + REST - 1, SPARE_KEPT, false);
+        assert_eq!(pool.resting.len(), 1);
+        pool.reclaim(100 + REST, SPARE_KEPT, false);
+        assert!(pool.resting.is_empty());
+    }
+
+    /// (#165) Empty blocks past the first go once empty for the idle time,
+    /// at a sweep; a block taken from again starts over.
+    #[test]
+    fn empty_staging_blocks_go_after_the_idle_time_but_one() {
+        let mut pool: Pool<u32> = Pool::new(STAGING_KEPT);
+        pool.rest = 0;
+        pool.idle = Some(1000);
+        for i in 0..4 {
+            pool.add(i, 0);
+        }
+        let (held, _, _) = pool.take(BLOCK / 2, 512, 0, || None).unwrap();
+        // Seen empty at 0 (three of them), not yet idle.
+        pool.reclaim(0, STAGING_KEPT, true);
+        assert_eq!(pool.blocks(), 4);
+        // Not at a sweep: nothing goes.
+        pool.reclaim(5000, STAGING_KEPT, false);
+        assert_eq!(pool.blocks(), 4);
+        pool.reclaim(999, STAGING_KEPT, true);
+        assert_eq!(pool.blocks(), 4);
+        pool.reclaim(1000, STAGING_KEPT, true);
+        assert_eq!(pool.blocks(), 2, "the held block and one empty one");
+        assert_eq!((pool.idle_freed, pool.given_back), (2, 2));
+        // The held block empties at 2000: it is the first empty one now and
+        // stays; the one kept until then has been empty long enough.
+        pool.give(held, 2000);
+        pool.reclaim(2000, STAGING_KEPT, true);
+        assert_eq!(pool.blocks(), 1);
+        assert!(pool.blocks[0].is_some());
+        assert_eq!(pool.idle_freed, 3);
+        pool.reclaim(10_000, STAGING_KEPT, true);
+        assert_eq!(pool.blocks(), 1);
+        // Without the idle time: as before (only past the spare count).
+        let mut before: Pool<u32> = Pool::new(STAGING_KEPT);
+        for i in 0..4 {
+            before.add(i, 0);
+        }
+        before.reclaim(1_000_000, STAGING_KEPT, true);
+        assert_eq!(before.blocks(), 4);
+    }
+
     #[test]
     fn a_shorter_rest_and_packing_let_a_staging_block_empty() {
         let mut pool: Pool<u32> = Pool::new(STAGING_PACKED_KEPT);

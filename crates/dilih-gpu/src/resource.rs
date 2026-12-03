@@ -4319,6 +4319,24 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// (#169) Whether [`PLACED_RAW`] is kept: in diagnostics builds (their log
+/// reads [`PLACED_TWINS`]), else only with `DILIH_PLACED_RAW=1`.
+#[cfg(windows)]
+fn placed_raw_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| placed_raw_kept_of(cfg!(feature = "diagnostics"), std::env::var("DILIH_PLACED_RAW").ok().as_deref()))
+}
+
+/// [`placed_raw_kept`] for a build (diagnostics or not) and the switch.
+#[cfg(windows)]
+fn placed_raw_kept_of(diagnostics: bool, given: Option<&str>) -> bool {
+    match given.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => diagnostics,
+    }
+}
+
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
@@ -4463,8 +4481,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
-    if raw != key {
+    // the log: `placed_filler_twins`). (#169) Only diagnostics builds read
+    // the count: elsewhere [`PLACED_RAW`], which only grows, stays empty
+    // unless `DILIH_PLACED_RAW=1`.
+    if raw != key && placed_raw_kept() {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
         if seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
@@ -4724,6 +4744,17 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (#169) The raw descriptions, which only grow, are kept where a log
+    /// reads them, or when asked.
+    #[test]
+    fn placed_raw_descriptions_are_kept_only_where_read() {
+        assert!(!placed_raw_kept_of(false, None));
+        assert!(placed_raw_kept_of(true, None));
+        assert!(placed_raw_kept_of(false, Some("1")));
+        assert!(!placed_raw_kept_of(true, Some("0")));
+        assert!(!placed_raw_kept_of(false, Some("yes")));
+    }
 
     #[test]
     fn the_idle_sweep_starts_again_from_the_first_texture_when_it_ran_off_the_end() {

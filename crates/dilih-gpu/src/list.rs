@@ -424,7 +424,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 fn idle_list_ms() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var("DILIH_LIST_POOL_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |s| s.min(3600))
+        // (#167) Unset: two minutes with `DILIH_MEM_PLAN=1` on a PC of 32 GB or less (`crate::memplan`).
+        std::env::var("DILIH_LIST_POOL_IDLE_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or_else(|| crate::memplan::list_idle_s(crate::memplan::plan_limited()), |s| s.min(3600))
     }) * 1000
 }
 

@@ -4214,7 +4214,7 @@ mod soft {
 /// a page shown by no view but a whole-section one is on that free list and
 /// its bytes are dead. Such a page, still so [`pool_discard::delay`] after it was
 /// last unmapped and while free RAM is under `DILIH_POOL_DISCARD_BELOW_MB`
-/// (4096; 0: always), is reset in the lasting view (`MEM_RESET`) and taken
+/// (4096, 8192 on a PC of 32 GB or less; 0: always), is reset in the lasting view (`MEM_RESET`) and taken
 /// out of the working set (`VirtualUnlock`), under the views' lock, so no
 /// map of it can come between the check and the reset. Pages of sections
 /// without a whole view are never touched. `DILIH_POOL_DISCARD_DELAY_S`:
@@ -4318,11 +4318,33 @@ mod pool_discard {
     fn below() -> u64 {
         static MB: OnceLock<u64> = OnceLock::new();
         let mb = *MB.get_or_init(|| {
-            let mb = std::env::var("DILIH_POOL_DISCARD_BELOW_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096);
+            let aware = std::env::var_os("DILIH_RAM_AWARE").is_none_or(|v| v != "0");
+            let mb = std::env::var("DILIH_POOL_DISCARD_BELOW_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or_else(|| below_default_mb(total_ram(), aware));
             tracing::info!(mb, "DILIH_POOL_DISCARD_BELOW_MB: pool pages are discarded only while free RAM is under this (0: always)");
             mb
         });
         if mb == 0 { u64::MAX } else { mb << 20 }
+    }
+
+    /// (#168) `DILIH_POOL_DISCARD_BELOW_MB` unset: 4096, or 8192 on a PC
+    /// of 32 GB or less (`DILIH_RAM_AWARE`, on unless `=0`): on the 31.6 GB
+    /// reference PC free RAM sits at 0.7-3.4 GB in play, so discarding began
+    /// only once little was left. Only pages the title gave back are
+    /// discarded (their bytes are dead).
+    pub(super) fn below_default_mb(total: Option<u64>, aware: bool) -> u64 {
+        if aware && total.is_some_and(|t| t <= 32 << 30) { 8192 } else { 4096 }
+    }
+
+    fn total_ram() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
     }
 
     fn free_ram() -> Option<u64> {
@@ -4463,7 +4485,16 @@ mod pool_discard {
 
     #[cfg(test)]
     mod tests {
-        use super::next_delay;
+        use super::{below_default_mb, next_delay};
+
+        #[test]
+        fn discarding_starts_earlier_on_a_pc_of_32_gb_or_less() {
+            assert_eq!(below_default_mb(Some(31_600 << 20), true), 8192);
+            assert_eq!(below_default_mb(Some(32 << 30), true), 8192);
+            assert_eq!(below_default_mb(Some(64 << 30), true), 4096);
+            assert_eq!(below_default_mb(Some(16 << 30), false), 4096);
+            assert_eq!(below_default_mb(None, true), 4096);
+        }
 
         #[test]
         fn the_discard_delay_adapts_to_pages_rewritten_soon() {

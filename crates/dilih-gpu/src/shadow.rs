@@ -1493,17 +1493,18 @@ fn snapshots_kept() -> usize {
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to the most
+/// bytes in all (#167: 512 MiB; 256 with `DILIH_MEM_PLAN=1` on a PC of 32 GB
+/// or less; `DILIH_SNAPSHOT_KEPT_MB`; `crate::memplan`).
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let kept_most = crate::memplan::snapshot_kept();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > kept_most {
             break;
         }
         kept += 1;
@@ -3584,9 +3585,13 @@ fn covered_windows(windows: impl Iterator<Item = (u64, u64)>) -> std::collection
 
 /// (from dilih-dev) Whether windows of title memory outside buffers go at
 /// the next sweep once the title unmapped all memory under them.
+/// (#166) Unset: on with `DILIH_MEM_PLAN=1` (`crate::memplan`).
 pub(crate) fn window_unmap() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_WINDOW_UNMAP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let given = std::env::var("DILIH_WINDOW_UNMAP").ok();
+        crate::memplan::window_unmap_of(given.as_deref(), crate::memplan::plan())
+    })
 }
 
 /// Title memory unmapped since the last sweep, kept as

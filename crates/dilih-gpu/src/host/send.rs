@@ -163,7 +163,8 @@ fn kept() -> u64 {
         }
         mb.map(|mb| mb << 20)
     });
-    most.unwrap_or(if on_card() { 256 << 20 } else { 768 << 20 })
+    // (#167) Unset: 256 MB on a PC of 32 GB or less (`crate::memplan`).
+    most.unwrap_or_else(|| crate::memplan::send_spare(if on_card() { 256 << 20 } else { 768 << 20 }, crate::memplan::ram_aware()))
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
