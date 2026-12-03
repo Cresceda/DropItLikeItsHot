@@ -533,6 +533,9 @@ pub fn builder_bounds() -> bool {
 ///   64 the dwords of one console load read by one call for every four
 ///   (added by `DILIH_WIDE_LOADS`, on by default, whatever this says;
 ///   `DILIH_WIDE_LOADS=0` leaves it out).
+///   512 a first-lane read of a value every lane computes alike gives the
+///   lane's own (added by `DILIH_FIRST_UNIFORM=1`, where pass 1 runs; off
+///   by default until a game run has tested it).
 ///
 /// Part of the translation: the shader cache keys on it (`dilih-gpu`'s
 /// does).
@@ -553,6 +556,12 @@ pub fn shader_opt() -> u32 {
         }
         if std::env::var_os("DILIH_WIDE_LOADS").is_none_or(|v| v != "0") {
             passes |= bitcode::opt::WIDE;
+        }
+        // `DILIH_FIRST_UNIFORM=1` (off by default): a first-lane read of a value every lane
+        // computes alike gives the lane's own (`bitcode::opt::UNIFORM`). With the pass that
+        // drops what nothing reads: the read left out is dropped by it.
+        if passes & bitcode::opt::DEAD != 0 && bitcode::opt::first_uniform() {
+            passes |= bitcode::opt::UNIFORM;
         }
         passes
     })
@@ -2270,9 +2279,12 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS);
-        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS);
-        assert_eq!(parse_shader_opt(Some("511")), all);
+        // (the first-lane reads of what every lane holds alike are pass 512)
+        let lanes = super::bitcode::opt::UNIFORM;
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS & !lanes);
+        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS & !lanes);
+        assert_eq!(parse_shader_opt(Some("511")), all & !lanes);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -2282,9 +2294,9 @@ mod tests {
     /// one is never masked away; every module pass is in the mask.
     #[test]
     fn the_lowering_choices_are_not_masked_as_module_passes() {
-        use super::bitcode::opt::{ALL, DEAD, FACTS, FIRST, FOLD, GUARDS, HOIST, LOADS, MODULE, REUSE, WIDE};
+        use super::bitcode::opt::{ALL, DEAD, FACTS, FIRST, FOLD, GUARDS, HOIST, LOADS, MODULE, REUSE, UNIFORM, WIDE};
         assert_eq!(MODULE & (FIRST | WIDE), 0);
-        assert_eq!(MODULE, DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS);
+        assert_eq!(MODULE, DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM);
         assert_eq!(ALL, MODULE | FIRST | WIDE);
         assert_eq!(parse_shader_opt(Some("127")) & WIDE, WIDE);
     }
