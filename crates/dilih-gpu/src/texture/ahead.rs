@@ -46,10 +46,71 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
 }
 
+/// `DILIH_AHEAD_BEFORE_WRITE` (on unless `0`): a first upload on its way
+/// here never lands after a copy or resolve by which the card writes the
+/// same texture.
+///
+/// The upload holds what title memory held when it was asked for. A texture
+/// the title fills by a copy on the card (its baked skin and decorations)
+/// has nothing there: title memory never holds those texels. A list that
+/// records such a copy while the upload was still on its way had no word of
+/// it, so the copy queue could run the upload after the list's copy and
+/// leave the texture as title memory has it: empty, for as long as the title
+/// does not bake again (nothing uploads a texture the host wrote, and
+/// nothing writes it again). An upload takes a millisecond most of the time
+/// and up to 384 ms in the runs looked at (AO19), a list's way to the card
+/// some milliseconds: rare, and for good when it happens.
+///
+/// With the switch a list that records such a write waits, at its
+/// submission, for an upload of that texture on its way
+/// ([`before_host_write`]), and a job whose texture the card has written by
+/// the time its copy is recorded leaves the copy out ([`left_out`]).
+fn before_write_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_AHEAD_BEFORE_WRITE"))
+}
+
+/// Whether a job's copy is left out: with the switch `on`, when the card
+/// wrote its texture (`host_wrote`) since the job was taken.
+fn left_out(on: bool, host_wrote: bool) -> bool {
+    on && host_wrote
+}
+
+/// Since the start: lists that recorded a card write of a texture whose
+/// first upload was on its way here; jobs whose copy was left out.
+static BEFORE_WRITE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `list` records a copy or resolve by which the card writes `resource`: a
+/// first upload of it on its way here runs before that list does
+/// ([`before_write_on`]).
+pub(crate) fn before_host_write(list: &crate::host::HostList, resource: This) {
+    if !on() || !before_write_on() {
+        return;
+    }
+    let Some(copy) = crate::resource::made_copy(resource) else {
+        return;
+    };
+    if copy.ahead.load(Relaxed) != PENDING {
+        return;
+    }
+    let n = BEFORE_WRITE[0].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            so_far = n,
+            copies_left_out_so_far = BEFORE_WRITE[1].load(Relaxed),
+            "the card writes a texture whose first upload from title memory is still on its way: the list waits for that upload at its submission (DILIH_AHEAD_BEFORE_WRITE)"
+        );
+    }
+    listed(&copy, list);
+}
+
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
+    /// The title texture, and whether its copy was left out ([`left_out`]).
+    resource: usize,
+    skipped: std::sync::atomic::AtomicBool,
     asked: std::time::Instant,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
@@ -135,7 +196,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        resource: resource as usize,
+        skipped: std::sync::atomic::AtomicBool::new(false),
+        asked: std::time::Instant::now(),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -321,6 +389,13 @@ impl Worker {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
             for job in jobs {
+                // (`DILIH_AHEAD_BEFORE_WRITE`) Not over what the card wrote
+                // since the job was taken.
+                if left_out(before_write_on(), super::host_wrote(job.resource)) {
+                    job.skipped.store(true, Relaxed);
+                    BEFORE_WRITE[1].fetch_add(1, Relaxed);
+                    continue;
+                }
                 job.record(&self.list);
             }
             self.list.Close()?;
@@ -365,9 +440,12 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        // (One whose copy was left out put nothing in the host copy.)
+        if !job.skipped.load(Relaxed) {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -417,6 +495,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_left_out_only_when_the_card_wrote_the_texture_and_the_switch_is_on() {
+        assert!(left_out(true, true));
+        assert!(!left_out(true, false));
+        assert!(!left_out(false, true), "as before");
+        assert!(!left_out(false, false));
+    }
 
     /// What `claim` looked at, for a test that expected a job and got none (#98).
     fn why_not(texture: This) -> String {

@@ -155,7 +155,8 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 /// `base` is the title's mapped image, and no title code runs yet.
 pub unsafe fn install(base: usize) {
     // (Coder J) `DILIH_KNOWN_WRITES` needs the lock windows too (ledger class (e)).
-    if !dilih_gpu::lockmeter::on() && !dilih_gpu::knownwrites::on() {
+    // (Plan step 3) `DILIH_COHERENT_SET`: engine locks of ranges left on the card are sightings.
+    if !dilih_gpu::lockmeter::on() && !dilih_gpu::knownwrites::on() && !dilih_gpu::coherent::on() {
         return;
     }
     BASE.store(base, Ordering::Relaxed);

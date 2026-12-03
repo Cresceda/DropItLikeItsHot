@@ -497,15 +497,21 @@ fn sweep() {
     {
         return;
     }
+    let _held = crate::smooth::Held::new(crate::smooth::Stall::Sweep);
+    // (Its time by part, a line every 10 s: `sparetrim::Parts`.)
+    let mut parts = sparetrim::Parts::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    parts.next();
     recycle::sweep();
+    parts.next();
     let memory = host().and_then(|h| h.video_memory());
     crate::pool::room(memory);
+    parts.next();
     vidbook::tick();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -517,10 +523,13 @@ fn sweep() {
     // (#70) The VRAM census line every 10 s, and while past the card's
     // budget the likely cause (testers' logs).
     crate::lowvram::census::tick(memory);
+    // The commit guard, idle ray-tracing spares, the memory-by-owner line.
+    crate::lowvram::tick(memory);
     // (`DILIH_LIST_POOL_IDLE_S`) Idle host lists and their allocators.
     crate::list::let_go_idle_lists();
     // The housekeeping line, every five seconds.
     crate::resource::housekeeping();
+    parts.end();
 }
 
 /// (`DILIH_PAGE_MIGRATE`) Runs `f` with the host's queue under the
@@ -596,6 +605,7 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
     drop(done);
 }
 
@@ -2508,17 +2518,21 @@ fn scratch_pool() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// How many at the front were there at the last look of [`sparetrim`]
+    /// and have not been taken since.
+    settled: usize,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, settled: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.settled -= usize::from(at < self.settled);
         Some(self.kept.remove(at).0)
     }
 
@@ -2602,23 +2616,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Drops spare scratch chunks kept idle when host memory is pressured
+/// ([`sparetrim`]: all of them, or with its switches the idle ones, aside).
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    sparetrim::trim();
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2984,6 +2985,11 @@ struct Deferred {
     /// (`crate::thinorder`): the next such claim into this list replaces
     /// them, so a list submitted again and again does not gather them.
     claimed_front: usize,
+    /// (`crate::thinframes`) Frames of the heap buffer passes the list ran
+    /// and left out (0: none); submitted since it was recorded.
+    heap_ran: u64,
+    heap_left: u64,
+    heap_seen: bool,
 }
 
 impl Deferred {
@@ -4665,6 +4671,7 @@ mod partial;
 mod panel;
 mod place;
 mod recycle;
+mod sparetrim;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
@@ -6492,6 +6499,8 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
+        // (mem step 2) The pool mirror's new tiles, mapped by the thread that sends, before the lists.
+        crate::pool_mirror::map_pending(&self.queue);
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
@@ -6810,7 +6819,7 @@ impl Host {
         if let Some(first) = runs.first()
             && crate::thinorder::heap_on()
         {
-            let found = crate::thinorder::drain_refreshes();
+            let found = crate::thinorder::drain_refreshes(runs);
             if !found.is_empty() {
                 let mut deferred = first.deferred();
                 let before = std::mem::replace(&mut deferred.claimed_front, found.len()).min(deferred.copies.len());
@@ -7111,9 +7120,17 @@ impl Host {
             lists.push(Some(check));
         }
         // (The first run's group keeps the list in front: `firsts[0]` stays.)
+        let images = crate::tiled::on() || crate::pool_mirror::on();
+        let (image_uses, image_writes) = if images { (tiled_uses(runs), tiled_writes(&declared, &picked)) } else { (Vec::new(), Vec::new()) };
+        // (mem step 2, `DILIH_POOL_MIRROR`) The pool mirror's one upload, first in the submission.
+        if let Some(up) = crate::pool_mirror::before_execute((&self.fence, *submitted), &image_uses, &image_writes) {
+            lists.insert(0, Some(up));
+            for first in firsts.iter_mut().skip(1) {
+                *first += 1;
+            }
+        }
         if crate::tiled::on()
-            && let Some((pre, check)) =
-                crate::tiled::before_execute(&self.queue, (&self.fence, *submitted), &tiled_uses(runs), &tiled_writes(&declared, &picked))
+            && let Some((pre, check)) = crate::tiled::before_execute(&self.queue, (&self.fence, *submitted), &image_uses, &image_writes)
         {
             lists.insert(0, Some(pre));
             for first in firsts.iter_mut().skip(1) {
@@ -7192,6 +7209,7 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
+            crate::pool_mirror::map_pending(&self.queue);
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
@@ -7248,6 +7266,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        crate::pool_mirror::map_pending(&self.queue);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -8430,6 +8449,23 @@ impl HostList {
         }
     }
 
+    /// Work of the layer's own named `name` is about to be recorded in a
+    /// title list (`DILIH_PSO_PROF=1`): a run of its own, until
+    /// [`HostList::prof_back`].
+    pub(crate) fn prof_ours(&self, name: &'static str) {
+        if psoprof::on() {
+            psoprof::mark(&self.prof, &self.list, name.as_ptr() as usize, psoprof::Class::Title, || std::sync::Arc::from(name));
+        }
+    }
+
+    /// The work of [`HostList::prof_ours`] is recorded: the run before it
+    /// goes on.
+    pub(crate) fn prof_back(&self, name: &'static str) {
+        if psoprof::on() {
+            psoprof::back(&self.prof, &self.list, name.as_ptr() as usize);
+        }
+    }
+
     /// The command of [`HostList::pass_begin`] is recorded: its stamp
     /// after.
     #[cfg(feature = "diagnostics")]
@@ -9009,6 +9045,20 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// The heap buffer pass of `frame`: run in this list, or left out (`crate::thinframes`).
+    pub(crate) fn note_heap_pass(&self, ran: bool, frame: u64) {
+        let mut d = self.deferred();
+        let at = if ran { &mut d.heap_ran } else { &mut d.heap_left };
+        *at = (*at).max(frame);
+    }
+
+    /// For a submission (`crate::thinframes`): what the list says of the heap buffer passes; noted as submitted.
+    pub(crate) fn heap_marks(&self) -> crate::thinframes::Marks {
+        let mut d = self.deferred();
+        let again = std::mem::replace(&mut d.heap_seen, true);
+        crate::thinframes::Marks { list: std::ptr::from_ref(self) as usize, ran: d.heap_ran, left: d.heap_left, again }
     }
 
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -11616,6 +11666,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         crate::ripsample::note_presenting_thread();
+        crate::threadcpu::note_presenting_thread();
         let [present_cpu, in_present, in_submit, paced, pipeline_wait, fence_ms, fence_n, faults_n, faults_ms] =
             outside_per_frame(&mut self.outside, outside_now(), frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
@@ -11640,6 +11691,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         passtimes::line(frames);
         psoprof::line(frames);
+        crate::cullwatch::line(frames);
         crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -11709,6 +11761,7 @@ impl Meter {
                 );
             }
         }
+        crate::passsize::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nanmeter::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -11847,6 +11900,7 @@ impl Meter {
                     crate::pipeline::variants_made(),
                     crate::tiles::KEPT_MIN_LOD.load(Ordering::Relaxed)
                 );
+                crate::texture::direct::line();
                 tracing::info!(
                     "since the start: {} table slots made with the unsigned twin of a 16-bit float buffer view, for shaders that move halves as integers (the face programs; DILIH_HALF_VIEWS=0: off)",
                     crate::draw::HALF_VIEWS_SHOWN.load(Ordering::Relaxed)
@@ -12476,10 +12530,13 @@ impl Host {
                 let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             }
             // With DLSS Frame Generation, through Streamline's factory proxy
-            // and on its queue proxy: the swap chain is its proxy.
+            // and on its queue proxy: the swap chain is its proxy (allowing
+            // tearing unless `DILIH_FRAMEGEN_TEARING=0`).
+            let fg_tears = may_tear && crate::streamline::framegen_tearing();
+            let fg_desc = if fg_tears { own } else { desc };
             let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {
                 proxy
-                    .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                    .CreateSwapChainForHwnd(&queue, hwnd, &fg_desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let (swap_chain, chain_tearing) = if let Some(swap_chain) = fsr {
@@ -12487,17 +12544,17 @@ impl Host {
             } else {
                 match proxied {
                     Some(Ok(swap_chain)) => {
-                        crate::streamline::swap_chain_made(true, None);
+                        crate::streamline::swap_chain_made(true, None, hwnd.0 as usize, fg_tears);
                         // Frame generation must be off across a change between
                         // windowed and full screen (Streamline's guide, 12.0):
                         // the system's own Alt+Enter is not taken for this window.
                         if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
                             let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
                         }
-                        (swap_chain, false)
+                        (swap_chain, fg_tears)
                     }
                     Some(Err(e)) => {
-                        crate::streamline::swap_chain_made(false, Some(&e));
+                        crate::streamline::swap_chain_made(false, Some(&e), hwnd.0 as usize, false);
                         (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &own, None, None)?.cast::<IDXGISwapChain3>()?, may_tear)
                     }
                     // (`DILIH_STREAMLINE_PRESENT=1`, DLSS without frame
@@ -12528,7 +12585,8 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 chain_tearing,
-                tearing: chain_tearing && !crate::streamline::swap_chain_is_proxy(),
+                tearing: chain_tearing
+                    && (!crate::streamline::swap_chain_is_proxy() || crate::streamline::framegen_presents_tear()),
                 even: evenness::Evenness::new(qpc_hz()),
                 pace: pace::Pacer::default(),
             })

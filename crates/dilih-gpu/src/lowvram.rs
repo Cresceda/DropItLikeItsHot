@@ -34,11 +34,34 @@
 //! launcher's recommendation; the script's `-RayTracing`/`-Dxr` must be
 //! given), and both say why. With ray tracing on in the low or tight tier
 //! the layer says so once, with the way back.
+//!
+//! On any card: what the layer does while the PC is short of commit
+//! ([`guard`], `DILIH_COMMIT_ROOM_MB`), what of the page files' room to grow
+//! counts as commit left ([`pagefile`], `DILIH_COMMIT_GROWABLE`), and the line
+//! that says who holds the PC's memory and the card's together ([`owners`],
+//! `DILIH_MEMORY_OWNERS`).
 
 use std::sync::OnceLock;
 
 pub(crate) mod census;
 pub(crate) mod evict;
+pub(crate) mod guard; // short of the PC's commit (DILIH_COMMIT_ROOM_MB)
+pub(crate) mod owners; // the memory-by-owner line (DILIH_MEMORY_OWNERS)
+pub(crate) mod pagefile; // what the page files can still grow by (DILIH_COMMIT_GROWABLE)
+
+/// Once a second, from the host's sweep (the thread that submits; `video`:
+/// `Host::video_memory`): the commit guard ([`guard`]), the spare ray-tracing
+/// build memory no build took for a while (`crate::hwrt::trim_spares`, which
+/// the guard asks for itself while it is on), and every 5 s the
+/// memory-by-owner line ([`owners`]).
+pub(crate) fn tick(video: Option<[u64; 4]>) {
+    pagefile::tick();
+    guard::tick();
+    if !guard::on() {
+        crate::hwrt::trim_spares(false);
+    }
+    owners::tick(video);
+}
 
 const MB: u64 = 1 << 20;
 

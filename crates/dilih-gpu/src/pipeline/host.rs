@@ -738,6 +738,8 @@ impl HostPipeline {
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
+                // (The bias the title's shader asked for: what `DILIH_LOD_BIAS` adds comes after.)
+                crate::cullwatch::immediate_sampler(s.mip_lod_bias);
                 // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.
                 // The root signature's bytes are in the pipeline's name in the library, so
                 // pipelines made with other settings are other pipelines there.)

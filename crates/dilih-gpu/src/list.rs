@@ -1134,6 +1134,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write.
+        crate::hostwhole::whole_first(dst);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1164,6 +1166,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
+            // (`DILIH_AHEAD_BEFORE_WRITE`) A first upload of it on its way
+            // on the copy queue runs before this list.
+            crate::texture::ahead::before_host_write(list, dst);
             crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1241,6 +1246,9 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write
+        // (a buffer destination is no placed texture: nothing happens).
+        crate::hostwhole::whole_first(dst.resource);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1375,6 +1383,9 @@ extern "system" fn copy_texture_region(
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        // (`DILIH_AHEAD_BEFORE_WRITE`) A first upload of it on its way on the
+        // copy queue runs before this list.
+        crate::texture::ahead::before_host_write(list, dst.resource);
         crate::texture::host_written(dst.resource);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1521,6 +1532,11 @@ extern "system" fn resolve(
     wrote_here(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
+        && {
+            // (`DILIH_HOST_WRITTEN_WHOLE`) Every level before the first host write.
+            crate::hostwhole::whole_first(dst);
+            true
+        }
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1544,6 +1560,8 @@ extern "system" fn resolve(
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
+        // (`DILIH_AHEAD_BEFORE_WRITE`) As for a copy.
+        crate::texture::ahead::before_host_write(list, dst);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

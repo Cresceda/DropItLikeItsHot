@@ -77,6 +77,10 @@ pub(crate) enum Pool {
     Textures,
     /// Other buffers in the card's memory.
     OtherLocal,
+    /// Heaps under the card's images of title memory kept by the write watch
+    /// (`crate::pool_mirror`, `crate::tiled`): shaders read them every frame,
+    /// and they are the card's only copy of what they hold.
+    Mirror,
     /// Copies of title buffers in the PC's memory that shaders read and
     /// write (`D3D12_HEAP_TYPE_CUSTOM`, `L0`).
     PcCopies,
@@ -91,7 +95,7 @@ pub(crate) enum Pool {
 }
 
 /// How many pools there are.
-const POOLS: usize = 15;
+const POOLS: usize = 16;
 
 const ALL: [Pool; POOLS] = [
     Pool::HeapMirror,
@@ -104,6 +108,7 @@ const ALL: [Pool; POOLS] = [
     Pool::TextureBlocks,
     Pool::Textures,
     Pool::OtherLocal,
+    Pool::Mirror,
     Pool::PcCopies,
     Pool::ParkedTextures,
     Pool::Upload,
@@ -129,6 +134,7 @@ impl Pool {
                 | Pool::RtScratch
                 | Pool::Targets
                 | Pool::OtherLocal
+                | Pool::Mirror
         )
     }
 
@@ -144,6 +150,7 @@ impl Pool {
             Pool::TextureBlocks => "texture blocks",
             Pool::Textures => "textures",
             Pool::OtherLocal => "other",
+            Pool::Mirror => "title-memory mirrors",
             Pool::PcCopies => "buffer copies",
             Pool::ParkedTextures => "parked textures",
             Pool::Upload => "upload",
@@ -256,6 +263,11 @@ fn add(pool: Pool, bytes: u64) {
 
 fn sub(pool: Pool, bytes: u64) {
     let _ = BYTES[pool as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
+}
+
+/// For the memory-by-owner line (`crate::lowvram::owners`): the bytes alive in `pool`.
+pub(crate) fn pool_bytes(pool: Pool) -> u64 {
+    BYTES[pool as usize].load(Ordering::Relaxed)
 }
 
 fn sub_raised(bytes: u64) {
@@ -635,7 +647,7 @@ mod tests {
             }
         }
         assert!(Pool::HeapMirror.hot() && Pool::RtStructures.hot() && Pool::RtScratch.hot() && Pool::Targets.hot());
-        assert!(Pool::CardBuffers.hot() && Pool::MappedCard.hot());
+        assert!(Pool::CardBuffers.hot() && Pool::MappedCard.hot() && Pool::Mirror.hot());
         // What the system may move first.
         assert!(!Pool::TextureBlocks.hot() && !Pool::Textures.hot() && !Pool::RtSpare.hot());
         assert!(!Pool::Upload.local() && !Pool::PcCopies.local() && !Pool::InPlace.local());

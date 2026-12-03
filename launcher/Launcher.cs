@@ -625,7 +625,7 @@ namespace Dilih
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
+                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on (choosing it with DLSS off sets DLSS to Balanced), hardware-accelerated GPU scheduling in Windows, and the game's window in front: DLSS Frame Generation shows no generated frame while another window has the focus. It works in a window as well as full screen. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation. With Log Full the log says every 5 s \"frame generation: base fps, presented fps, generated per present, status\", and why when no generated frame was shown. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside dilih.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
@@ -791,7 +791,7 @@ namespace Dilih
             "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_DLSS_RR", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
-            "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
+            "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_FRAMEGEN_SLEEP", "DILIH_FRAMEGEN_TEARING", "DILIH_FRAMEGEN_MARKERS", "DILIH_FRAMEGEN_HUDLESS", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM",
             // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
             // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
@@ -1135,7 +1135,7 @@ namespace Dilih
         }
 
         // Windows' hardware-accelerated GPU scheduling, which DLSS Frame Generation needs: 1 on, 0 off, -1 not known.
-        static int GpuScheduling()
+        public static int GpuScheduling()
         {
             try
             {
@@ -2126,6 +2126,8 @@ namespace Dilih
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
+            // DLSS Frame Generation runs only with DLSS on (Settings.Environment_ sets it inside DLSS): choosing it turns DLSS on.
+            if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off") store.Set("dlss", "balanced");
             store.Save();
             Fill();
             ShowHint(o);
@@ -2710,6 +2712,15 @@ namespace Dilih
             // (#48) RTX On on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
             if (rt && Settings.SmallCard(card))
                 lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: once the card's memory runs out, ray tracing falls to 2-3 fps. RTX Off is the default for cards under 10 GB.", card.Gb));
+            // DLSS Frame Generation chosen: what it needs that this PC or these settings lack.
+            string fg = store.Get("framegen", "0");
+            if (fg == "1" || fg == "3" || fg == "4")
+            {
+                if (Recommended.GpuScheduling() == 0)
+                    lines.Add("Frame Generation needs Windows' hardware-accelerated GPU scheduling, which is off: Settings, System, Display, Graphics, Change default graphics settings, turn it on and restart Windows.");
+                if (store.Get("dlss", "balanced") == "off" || !Settings.DlssUsable(store, card))
+                    lines.Add("Frame Generation needs DLSS on and the Streamline folder set; without them it stays off.");
+            }
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());

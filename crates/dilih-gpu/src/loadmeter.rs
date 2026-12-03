@@ -426,6 +426,10 @@ pub(crate) unsafe fn fault(info: *mut windows_sys::Win32::System::Diagnostics::D
     } else {
         What::Layer
     };
+    // (Plan step 3, `DILIH_COHERENT_SET`) A title read of a range whose shader writes were left on the card.
+    if what == What::TitleRead {
+        crate::coherent::title_read(at);
+    }
     let load_ms = s.loads[id as usize].ms;
     s.loads[id as usize].by[what as usize] += u32::from(bytes);
     if title {
