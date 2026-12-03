@@ -497,15 +497,21 @@ fn sweep() {
     {
         return;
     }
+    let _held = crate::smooth::Held::new(crate::smooth::Stall::Sweep);
+    // (Its time by part, a line every 10 s: `sparetrim::Parts`.)
+    let mut parts = sparetrim::Parts::begin();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
+    parts.next();
     recycle::sweep();
+    parts.next();
     let memory = host().and_then(|h| h.video_memory());
     crate::pool::room(memory);
+    parts.next();
     vidbook::tick();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -521,6 +527,7 @@ fn sweep() {
     crate::list::let_go_idle_lists();
     // The housekeeping line, every five seconds.
     crate::resource::housekeeping();
+    parts.end();
 }
 
 /// (`DILIH_PAGE_MIGRATE`) Runs `f` with the host's queue under the
@@ -596,6 +603,7 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
     drop(done);
 }
 
@@ -2508,17 +2516,21 @@ fn scratch_pool() -> bool {
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    /// How many at the front were there at the last look of [`sparetrim`]
+    /// and have not been taken since.
+    settled: usize,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, settled: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.settled -= usize::from(at < self.settled);
         Some(self.kept.remove(at).0)
     }
 
@@ -2602,23 +2614,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Drops spare scratch chunks kept idle when host memory is pressured
+/// ([`sparetrim`]: all of them, or with its switches the idle ones, aside).
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        if spare.kept.is_empty() {
-            return;
-        }
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
-    };
-    let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
-    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
-    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    drop(freed);
+    sparetrim::trim();
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -4665,6 +4664,7 @@ mod partial;
 mod panel;
 mod place;
 mod recycle;
+mod sparetrim;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;

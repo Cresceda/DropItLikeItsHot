@@ -48,6 +48,12 @@ pub(crate) struct Pending {
     /// with `DILIH_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]); with
     /// `DILIH_COLOUR_FIRST=1`, a colour draw over a depth pass ([`colour_first`]).
     screen: bool,
+    /// Waited for as a pass over the screen only because `DILIH_COMPUTE_FIRST` or
+    /// `DILIH_COLOUR_FIRST` says so: in play its wait is a play wait ([`super::playwait`]). A
+    /// true pass over the screen or a bake producer is not one of these.
+    promoted: bool,
+    /// A wait in play ended without it ([`super::playwait`]): not waited for again.
+    outlasted: AtomicBool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -203,9 +209,10 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_input(&shaders);
-        let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
+        let runs_once = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
-            || scene_input
+            || scene_input;
+        let screen = runs_once
             || (compute_first() && is_compute(&shaders))
             || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
         let family = family(&shaders);
@@ -223,6 +230,8 @@ impl Pending {
             formats: graphics.as_ref().map_or([0; 9], |g| g.formats()),
             variant: OnceLock::new(),
             screen,
+            promoted: screen && !runs_once,
+            outlasted: AtomicBool::new(false),
             scene_input,
             left_out,
             for_rays,
@@ -606,6 +615,16 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
+    // (`DILIH_PLAY_WAIT_MS=<ms>`, `DILIH_WAIT_ONCE=1`; both off unless given, and `play` is
+    // then never true) In play a frame does not stand still for a pipeline: a short budget,
+    // and no second wait for one that outlasted its first. A pass the title runs once (a
+    // true pass over the screen, a bake producer) keeps its budget.
+    let play = super::playwait::in_play(WAITING.load(Ordering::Relaxed));
+    let runs_once = screen && !p.promoted;
+    if super::playwait::skip(play, p.outlasted.load(Ordering::Relaxed), runs_once) {
+        return;
+    }
+    let budget = super::playwait::budget(budget, runs_once, play);
     if budget.is_zero() {
         return;
     }
@@ -629,6 +648,8 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
+    // (For the hang watch: a frame that stands here is waiting for a compile.)
+    let _site = crate::hangwatch::at(&"waiting for a host pipeline being made (pipeline::make::wait)");
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -640,6 +661,9 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if play && !runs_once && p.made.get().is_none() && !p.outlasted.swap(true, Ordering::Relaxed) {
+        super::playwait::outlasted();
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

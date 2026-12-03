@@ -275,6 +275,8 @@ fn serve(kind: Kind, size: u64, make: impl FnOnce() -> Option<Made>) -> Option<M
     COUNTS[at::MISSED].fetch_add(1, Ordering::Relaxed);
     COUNTS[at::MISSED_US].fetch_add(us, Ordering::Relaxed);
     COUNTS[at::MISSED_LONGEST].fetch_max(us, Ordering::Relaxed);
+    // (The smoothness line: a frame's thread made a buffer itself.)
+    crate::smooth::held(crate::smooth::Stall::Alloc, us);
     made
 }
 

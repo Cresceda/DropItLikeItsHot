@@ -134,6 +134,8 @@ fn hold_at_first_world_frame() {
     let first = crate::pipeline::making();
     tracing::info!(waiting = first, at_most_s = cap, "holding the title at its first world frame until the pipeline queue is empty (DILIH_HOLD_FOR_PIPELINES)");
     let mut empty_since: Option<std::time::Instant> = None;
+    // (For the hang watch: no frame begins meanwhile, by this switch's wish.)
+    let _site = crate::hangwatch::at(&"held at the first world frame until its pipelines are made (DILIH_HOLD_FOR_PIPELINES)");
     loop {
         let waiting = crate::pipeline::making();
         if waiting == 0 {
@@ -167,10 +169,21 @@ fn load_unpaced() -> bool {
 /// ([`gameplay_ms`]).
 static GAMEPLAY_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// The draws run on the host between the last two presents ([`gameplay_drew`]).
+static FRAME_DRAWS: AtomicU64 = AtomicU64::new(0);
+
+/// How many draws ran on the host between the last two presents: a few for a
+/// menu or a loading screen, hundreds and more for the world.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn last_frame_draws() -> u64 {
+    FRAME_DRAWS.load(Ordering::Relaxed)
+}
+
 /// At a present: the draws run on the host so far ([`gameplay_ms`]).
 pub(crate) fn gameplay_drew(drawn: u64) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let before = LAST.swap(drawn, Ordering::Relaxed);
+    FRAME_DRAWS.store(drawn.saturating_sub(before), Ordering::Relaxed);
     if GAMEPLAY_START.get().is_none() && drawn.saturating_sub(before) >= 500 {
         let _ = GAMEPLAY_START.set(std::time::Instant::now());
         tracing::info!(frame = current(), "gameplay clock started (the first frame of 500 draws or more)");
@@ -297,6 +310,11 @@ pub(crate) extern "system" fn wait(
         // never called: `DILIH_FRAME_LOG=1` printed nothing).
         #[cfg(windows)]
         crate::framelog::frame();
+        // The smoothness line counts the same frames (`DILIH_SMOOTH_LINE`).
+        #[cfg(windows)]
+        crate::smooth::frame();
+        // From the first frame on, a stall of the frames is reported (`DILIH_HANG_WATCH_S`).
+        crate::hangwatch::start();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
