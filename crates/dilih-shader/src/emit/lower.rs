@@ -39,7 +39,7 @@ pub(super) mod raywave;
 mod halves;
 /// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
 #[path = "colour_guard.rs"]
-mod colour_guard;
+pub(super) mod colour_guard;
 #[path = "hdr_watch.rs"]
 mod hdr_watch;
 /// Compares, `v_div_fixup_f32`, float-to-int conversions and scalar SCC as RDNA 2 gives them.
@@ -11978,7 +11978,7 @@ impl<'a> Lower<'a> {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
             // (`DILIH_NAN_GUARD_STORES=1` only)
-            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
+            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.hdr_max_of(v, fl); self.nan_guard(v, if fl { colour_guard::Guarded::FloatStore } else { colour_guard::Guarded::Store }) }).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13000,7 +13000,7 @@ impl<'a> Lower<'a> {
                         let f = self.as_float(x);
                         // (origin not followed here: counted as unknown)
                         self.nan_meter(f, guard, 1);
-                        args.push(self.nan_guard(f, false));
+                        args.push(self.nan_guard(f, colour_guard::Guarded::Store));
                     }
                 }
                 (69, if halves { "bufferStore.i32" } else { "bufferStore.f32" })
@@ -13410,7 +13410,7 @@ impl<'a> Lower<'a> {
             if target {
                 self.nan_meter(x, None, 2);
             }
-            let x = if target { let x = self.hdr_max_of(x, true); self.nan_guard(x, true) } else { x };
+            let x = if target { let x = self.hdr_max_of(x, true); self.nan_guard(x, colour_guard::Guarded::Colour) } else { x };
             let sig = if primitive { id as u32 } else { self.sig_id(false, id) };
             let mut args = vec![
                 self.s.m.i32(sig),

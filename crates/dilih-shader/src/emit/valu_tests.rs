@@ -2820,3 +2820,32 @@ fn v_mad_u64_u32_gives_the_whole_sum() {
 /// The exact ALU results (`lower/exact_alu.rs`), with this module's builders.
 #[path = "exact_alu_tests.rs"]
 mod exact_alu_tests;
+
+
+/// The NaN a float operation makes on the host card is one the store guard
+/// (`DILIH_NAN_GUARD_STORES=1`) takes for a NaN: NVIDIA's is `0x7FFFFFFF`
+/// (measured on the RTX card: `0 * inf`, `inf - inf`, `sqrt(-1)`, `fma(0, inf, 1)`),
+/// WARP's `0xFFC00000`; a test of the quiet NaN of IEEE alone (`0x7FC00000`)
+/// let every one of the card's pass.
+#[test]
+fn the_store_guard_knows_the_nans_the_card_makes() {
+    use super::lower::colour_guard::{Guarded, guarded_bits};
+    let (inf, one) = (f32::INFINITY.to_bits(), 1.0f32.to_bits());
+    let programs: [(&str, Vec<u32>, [u32; 4]); 4] = [
+        // v_mul_f32 v0, v1, v2
+        ("0 * inf", vop3(0x108, 0, vgpr(1), vgpr(2), 0).to_vec(), [0, inf, 0, 0]),
+        // v_sub_f32 v0, v1, v2
+        ("inf - inf", vop3(0x104, 0, vgpr(1), vgpr(2), 0).to_vec(), [inf, inf, 0, 0]),
+        // v_sqrt_f32 v0, v1
+        ("sqrt(-1)", vec![vop1(0x33, 0, vgpr(1))], [(-1.0f32).to_bits(), 0, 0, 0]),
+        // v_fma_f32 v0, v1, v2, v3
+        ("fma(0, inf, 1)", vop3(0x14B, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(), [0, inf, one, 0]),
+    ];
+    for (what, body, case) in programs {
+        let shader = build_valu_cs(&body);
+        run_cases(&shader, &[case], |backend, _, _, got| {
+            assert!(f32::from_bits(got).is_nan(), "{backend}: {what} = {got:#010x}");
+            assert_eq!(guarded_bits(got, Guarded::FloatStore, true), 0, "{backend}: {what} = {got:#010x}");
+        });
+    }
+}
