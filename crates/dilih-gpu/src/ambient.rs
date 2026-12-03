@@ -155,20 +155,19 @@ pub(crate) fn on() -> bool {
     ((set() != Set::Off || specular().is_some()) && !crate::pipeline::rays_found()) || lifting()
 }
 
-/// `DILIH_RT_DARK_LIFT=<share>` (with native RT; 0.35 when unset, `0` off): the title's traced
+/// `DILIH_RT_DARK_LIFT=<share>` (with native RT; off when unset or `0`): the title's traced
 /// diffuse light is kept as it is, and only raised where it is darker than `share` of the estimate
 /// made from the light the visible surfaces send out. Native RT's probes leave shade and rooms
-/// darker than the console's picture (runs AO3-AO9: house fronts and rooms near black); this lifts
-/// the darks without touching what the rays light.
+/// darker than the console's picture (runs AO3-AO9: house fronts and rooms near black). Off by
+/// default: at 0.35 (run AO10) the owner found the bright parts too bright.
 fn lift() -> f32 {
     static SHARE: OnceLock<f32> = OnceLock::new();
-    *SHARE.get_or_init(|| match std::env::var("DILIH_RT_DARK_LIFT") {
-        Ok(v) => v.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
-        Err(_) => 0.35,
+    *SHARE.get_or_init(|| {
+        std::env::var("DILIH_RT_DARK_LIFT").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
     })
 }
 
-/// Whether the dark lift runs: native RT on and `DILIH_RT_DARK_LIFT` not 0.
+/// Whether the dark lift runs: native RT on and `DILIH_RT_DARK_LIFT` set above 0.
 fn lifting() -> bool {
     lift() > 0.0 && crate::hwrt::active()
 }
