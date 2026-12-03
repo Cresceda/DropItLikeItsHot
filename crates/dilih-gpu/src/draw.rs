@@ -548,6 +548,9 @@ pub(crate) struct State {
     given: [Vec<GivenRoot>; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// (`DILIH_IA_FILTER`) The vertex buffer views and the index buffer view
+    /// the host list was last given (`crate::iafilter`).
+    ia: crate::iafilter::Given,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -2188,6 +2191,10 @@ impl State {
             }
             t => t,
         };
+        // (`DILIH_IA_FILTER`) Left out where the host list has this one.
+        if !self.ia.topology_changed(host) {
+            return;
+        }
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2417,8 +2424,9 @@ impl State {
     /// list has nothing set, so what the title set so far is set again.
     /// The pipeline, the root signatures and the heaps are set by the next
     /// draw or dispatch (`bind`, which is told here that the host list has
-    /// none); root arguments, vertex and index buffers are set by every
-    /// draw anyway. The dynamic descriptor slots and the tables made in
+    /// none); root arguments, vertex and index buffers are set by the next
+    /// draw (what they were last given is forgotten here: `DILIH_BIND_FILTER`,
+    /// `DILIH_IA_FILTER`). The dynamic descriptor slots and the tables made in
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list is reset.
     /// shortcut: the render target views are made again from the handles'
@@ -2430,6 +2438,8 @@ impl State {
         self.given = [Vec::new(), Vec::new()];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        // (`DILIH_IA_FILTER`) Another host list, or this one's state set anew.
+        self.ia.forget();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2760,6 +2770,8 @@ impl State {
         let step = LayerStep::begin(list, "vertex and index buffers brought up to date");
         // Vertex buffers the input layout reads.
         let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+        // (`DILIH_IA_FILTER`) The same views as numbers.
+        let mut given = [(0u64, 0u32, 0u32); crate::iafilter::SLOTS];
         let mut count = 0;
         for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
             if p.slots & 1 << slot == 0 {
@@ -2780,12 +2792,12 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 StrideInBytes: v.stride,
             };
+            given[slot] = (view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
+        // (`DILIH_IA_FILTER`) Left out where the list holds exactly these.
+        if count > 0 && self.ia.vertex_changed(&given[..count]) {
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
         }
         if indexed {
             let v = self.index;
@@ -2800,8 +2812,11 @@ impl State {
                 SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            // (`DILIH_IA_FILTER`) Left out where the list holds this view.
+            if self.ia.index_changed((view.BufferLocation, view.SizeInBytes, view.Format.0)) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
         }
         #[cfg(feature = "diagnostics")]
         drop(step);
@@ -6667,6 +6682,11 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        // (`DILIH_IA_FILTER`) The expansion sets slots on their own: they no
+        // longer hold what the draw's own call gave them.
+        if ready && rects {
+            self.ia.forget_vertex();
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -6781,6 +6801,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
+            // (`DILIH_IA_FILTER`: the caller forgets what the draw's own call gave the slots.)
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
         }
         true

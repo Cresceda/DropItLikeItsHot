@@ -11652,6 +11652,7 @@ impl Meter {
         crate::draw::bind_same_line(frames);
         crate::draw::table_memo_line(frames);
         crate::draw::quiet_waits_line(frames);
+        crate::iafilter::line(frames);
         crate::draw::table_named_only_line(frames);
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
