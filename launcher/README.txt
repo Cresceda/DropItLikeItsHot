@@ -33,7 +33,8 @@ What it does
   On a card without DirectX Raytracing 1.1 both are the title's own ray casting (a software walk on the
   card, slow). RTX Off: a lighting stand-in, the lightest.
 - Resolution: 1080p class (Series S profile), 1440p (Series X profile with a native 2560x1440 output),
-  4K (Series X profile's stock output).
+  1440p on the Series S profile (its output reservation grown from 82 to 94 MB for 1440p buffers; not
+  tested on the development PC), 4K (Series X profile's stock output).
 - DLSS (NVIDIA RTX): Off, DLAA, Quality, Balanced, Performance. Needs NVIDIA's Streamline SDK, which
   its licence does not let us ship: download streamline-sdk-v2.14.16.zip from
   https://github.com/NVIDIA-RTX/Streamline/releases, unpack it, and choose the folder in the launcher
