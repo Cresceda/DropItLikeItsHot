@@ -43,6 +43,7 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 mod given;
 mod late;
+mod keep;
 
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
@@ -97,7 +98,8 @@ pub fn requested() -> bool {
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("DILIH_HW_RT_REFIT").is_some_and(|v| v == "1") && refit_rule().most != Some(0)
+        (std::env::var_os("DILIH_HW_RT_REFIT").is_some_and(|v| v == "1") || keep::safe_refit())
+            && refit_rule().most != Some(0)
     })
 }
 
@@ -129,10 +131,12 @@ struct RefitRule {
 fn refit_rule() -> RefitRule {
     static RULE: OnceLock<RefitRule> = OnceLock::new();
     *RULE.get_or_init(|| {
-        let rule = RefitRule {
+        let given = RefitRule {
             most: std::env::var("DILIH_HW_RT_REFIT_MAX").ok().and_then(|v| v.trim().parse().ok()),
             first_whole: std::env::var_os("DILIH_HW_RT_REFIT_FIRST").is_some_and(|v| v == "1"),
         };
+        // (`DILIH_HW_RT_SAFE_REFIT`: first update whole, refits in a row bounded.)
+        let rule = keep::safe_rule(given, keep::safe_refit());
         if rule != RefitRule::default() {
             tracing::info!(
                 most = ?rule.most,
@@ -890,6 +894,30 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
     uint3 m = p & 0x7FFFFFFFu;
     if (m.x > 0x47C35000u || m.y > 0x47C35000u || m.z > 0x47C35000u) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    g_dst.Store3(v * 12, p);
+}
+
+// (`DILIH_HW_RT_SAFE_REFIT`, `hwrt::keep`) A refit's positions into the copy
+// its source was built from: a vertex NaN there stays NaN, one the title now
+// gives not finite or past 1e5 keeps its place, so no triangle changes from
+// active to inactive or back under the update.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void keep_vb(uint3 tid : SV_DispatchThreadID) {
+    uint v = tid.x;
+    if (v >= count) {
+        return;
+    }
+    uint old = g_dst.Load(v * 12);
+    if (old == 0x7FC00000u) {
+        return;
+    }
+    uint at = src_bias + v * limit;
+    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
+    uint3 m = p & 0x7FFFFFFFu;
+    if (m.x > 0x47C35000u || m.y > 0x47C35000u || m.z > 0x47C35000u) {
+        return;
     }
     g_dst.Store3(v * 12, p);
 }
@@ -1839,6 +1867,8 @@ struct PreparedBlas<'a> {
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
     postbuild: &'a [(u64, u32)],
+    /// (`DILIH_HW_RT_SAFE_REFIT`) The kept copies of an update request.
+    keeping: Option<keep::Keeping>,
 }
 
 struct ReadyBlas<'a> {
@@ -2232,12 +2262,17 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT build flags as the title asked them (all / fast trace / fast build / allow update / minimize \
          memory / allow compaction): BLAS builds {bb:?}, BLAS updates {bu:?}, TLAS builds {tb:?}; updates built whole \
-         by DILIH_HW_RT_REFIT_MAX {}, by DILIH_HW_RT_REFIT_FIRST {}; DILIH_HW_RT_FAST_TRACE {}",
+         by DILIH_HW_RT_REFIT_MAX {}, by DILIH_HW_RT_REFIT_FIRST {}; DILIH_HW_RT_FAST_TRACE {}; {}",
         REFIT_RULED[0].load(Ordering::Relaxed),
         REFIT_RULED[1].load(Ordering::Relaxed),
         if fast_trace() { "on" } else { "off" },
+        keep::report(),
     );
     crate::hwrt_tx::log_counts();
+    keep::prune(|va| {
+        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
+        map.get(&va).filter(|e| e.kind == AsKind::Blas).map(|e| e.gpu_va)
+    });
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.bytes)
@@ -3355,6 +3390,8 @@ impl HwRtManager {
                         && refit_allowed(refit_rule(), src_entry.refit_state.load(Ordering::Relaxed), pb.source_va)
                             .map_err(|why| REFIT_RULED[why].fetch_add(1, Ordering::Relaxed))
                             .is_ok()
+                        // (`DILIH_HW_RT_SAFE_REFIT`) Its inactive triangles as its source's.
+                        && (!keep::safe_refit() || pb.keeping.as_ref().is_some_and(|k| k.refittable(src_entry.gpu_va)))
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
@@ -3469,6 +3506,11 @@ impl HwRtManager {
                 _ => refit_state_after_build(pb.was_update_req),
             };
             dest_as.refit_state.store(state, Ordering::Relaxed);
+            // (`DILIH_HW_RT_SAFE_REFIT`) What its next update is refitted from.
+            match pb.keeping {
+                Some(k) => k.store(pb.dest_va, dest_as.gpu_va),
+                None => keep::forget(pb.dest_va),
+            }
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
             let dest_gpu = dest_as.gpu_va;
@@ -3719,6 +3761,13 @@ impl HwRtManager {
             return;
         };
         let started = std::time::Instant::now();
+        // (`DILIH_PSO_PROF`) The card's time of the builds, and of their copies, a run of its own.
+        let update_bit = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+        list.prof_title(if builds.iter().any(|b| b.flags & update_bit != 0) {
+            "native RT BLAS updates"
+        } else {
+            "native RT BLAS builds"
+        });
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
@@ -3736,9 +3785,13 @@ impl HwRtManager {
             // re-enables it only when DXR 1.1 flag/topology parity is verified.
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
             count_title_flags(usize::from(was_update_req), b.flags);
-            if fast_trace() {
+            keep::count_geometries(b, was_update_req);
+            if was_update_req && keep::dynamic_fast_build() {
+                flags.0 = keep::dynamic_build_flags(flags.0, blas_refit_enabled());
+            } else if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, blas_refit_enabled());
             }
+            let mut keeping = (was_update_req && keep::safe_refit()).then(|| keep::Keeping::begin(self, b));
 
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
@@ -3751,7 +3804,23 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
-                        match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
+                        let given = self.prepare_triangles(
+                            list,
+                            &list4,
+                            bound,
+                            b,
+                            g,
+                            &mut stage,
+                            &mut work,
+                            was_update_req,
+                            keeping.as_mut().map(|k| (k, gi)),
+                        );
+                        if given.is_some()
+                            && let Some(k) = keeping.as_mut()
+                        {
+                            k.not_kept(gi);
+                        }
+                        match given {
                             Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
@@ -3773,6 +3842,9 @@ impl HwRtManager {
                         let desc = self
                             .prepare_aabbs(list, gflags, count, start_address, stride)
                             .unwrap_or_else(|| self.inactive_geometry(false, gflags));
+                        if let Some(k) = keeping.as_mut() {
+                            k.not_kept(gi);
+                        }
                         host_geoms.push(desc);
                         topology.push(0);
                     }
@@ -3789,6 +3861,7 @@ impl HwRtManager {
                     topology,
                     patches,
                     postbuild: &b.postbuild,
+                    keeping,
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
@@ -3854,6 +3927,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         work: &mut Work,
         was_update_req: bool,
+        keeping: Option<(&mut keep::Keeping, usize)>,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -4134,11 +4208,22 @@ impl HwRtManager {
             if vcount_eff > SANITIZE_MOST {
                 return None;
             }
-            let dst = self.work(list, work, u64::from(vcount_eff) * 12)?;
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("native RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            // (`DILIH_HW_RT_SAFE_REFIT`) An update request's positions into a copy kept with
+            // its structure ([`keep::Keeping::vb`]); else into this list's work memory.
+            let kept = keeping.and_then(|(k, gi)| {
+                k.vb(self, list, list4, work, gi, host_vb, vcount_eff, vstride as u32, components)
+            });
+            let dst = match kept {
+                Some(dst) => dst,
+                None => {
+                    let dst = self.work(list, work, u64::from(vcount_eff) * 12)?;
+                    self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+                    dst
+                }
+            };
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -4221,6 +4306,8 @@ impl HwRtManager {
         if b.dest_va == 0 {
             return;
         }
+        // (`DILIH_PSO_PROF`) The instance remap and build, a run of their own.
+        list.prof_title("native RT TLAS builds");
         let started = std::time::Instant::now();
         let want_compaction = b.postbuild.iter().any(|&(_, kind)| kind == 0);
         let mut flags = pc_build_flags(b.flags, want_compaction);
@@ -4642,6 +4729,7 @@ impl HwRtManager {
                 // mutating `dest`!
                 if is_blas {
                     self.show_copy(list, dest, src);
+                    keep::forget(dest);
                 }
                 map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
