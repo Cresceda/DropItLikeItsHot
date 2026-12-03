@@ -13,8 +13,8 @@ param(
     # shown for a while are released. This switch only lets its ten-second log line through.
     [switch]$VramGovernor,
     # The stutter set, on by default: idle sweep wrap, out-of-memory texture retry, async
-    # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,
-    # a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
+    # pipeline-library saves, table re-reads, spare blocks by headroom, a 16 ms texture stage,
+    # 8 spare staging blocks. -NoWhip leaves them all out.
     [switch]$NoWhip,
     [switch]$NoWcBar,
     [switch]$NoTiled,
@@ -252,6 +252,11 @@ $set = [ordered]@{
     DILIH_VIEW_KNOWN           = '0'    # skip redundant kernel checks on known guarded view memory
     DILIH_ARM_SPAN             = '0'    # coalesce VirtualProtect TLB shootdowns across small clean gaps
     DILIH_CAS                  = $Cas.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+    # The threads the submitting thread waits for (its spreading pools, the heaps' records, the heap pass) above
+    # normal, ahead of the title's threads: the layer's default, set here so it shows (the stutter set had them
+    # at normal). Measured with them raised: 8.6 -> 9.6 fps on a six-core i5-12400F (run10), and elsewhere a
+    # cutscene's worst second 74.8 -> 63.8 ms. Lossless Scaling in the desktop launcher still sets 0.
+    DILIH_HELPER_PRIORITY      = '1'
 }
 if ($NoWcBar) {
     $set.Remove('DILIH_WC_BAR')
@@ -399,7 +404,6 @@ if (-not $NoWhip) {
     $set.DILIH_ASYNC_PSO_SAVE = '1'
     $set.DILIH_TABLED_REREAD = '1'
     $set.DILIH_SPARES_BY_HEADROOM = '1'
-    $set.DILIH_HELPER_PRIORITY = '0'
     $set.DILIH_TEXTURE_STAGE_MS = '16'
     # (#48) Staging blocks are the PC's memory: on a card under 10 GB or a PC of 16 GB or less the layer's
     # low-VRAM profile picks fewer (4 / 2), as with -LowVram 1 or tight.
@@ -450,7 +454,7 @@ if (-not $NoPrewarm) {
         'DILIH_DLSS_MODE', 'DILIH_DLSS_PRESET', 'DILIH_DLSS_RR', 'DILIH_DLSS_RR_PRESET', 'DILIH_DLSS_RR_GBUFFER', 'DILIH_FRAMEGEN', 'DILIH_FRAMEGEN_FRAMES', 'DILIH_FSR_FRAMEGEN',
         'DILIH_STREAMLINE_DIR', 'DILIH_AMBIENT', 'DILIH_AMBIENT_AIR', 'DILIH_AMBIENT_ALPHA', 'DILIH_VRS', 'DILIH_AMBIENT_SHADE', 'DILIH_AMBIENT_FLOOR',
         'DILIH_AMBIENT_SPECULAR', 'DILIH_LEVELS_ON_DEMAND', 'DILIH_DATA_DIR', 'DILIH_TEXTURE_MIP_DROP', 'DILIH_VRAM_GOVERNOR',
-        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM'
+        'DILIH_COMPILE_ADMIT', 'DILIH_LOW_VRAM', 'DILIH_HELPER_PRIORITY'
     $layer = Get-Item -LiteralPath $exe
     $parts = $set.Keys | Where-Object { $_ -notin $notOfShaders } | Sort-Object | ForEach-Object { "$_=$($set[$_])" }
     $stamp = "$($layer.Length) $($layer.LastWriteTimeUtc.Ticks) $gameDir $($parts -join ' ')"
