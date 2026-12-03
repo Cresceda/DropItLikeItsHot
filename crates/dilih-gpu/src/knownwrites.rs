@@ -279,6 +279,8 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// The landing's bytes are in (after `landing` of the same range): noted
 /// now, with the asking current now, and no longer in flight.
 pub(crate) fn landed(at: usize, len: usize) {
+    // (`DILIH_SUBMIT_RECORD`) The bytes landed, for the submit bench.
+    crate::subrec::landed(at, len);
     if !on() || len == 0 {
         return;
     }

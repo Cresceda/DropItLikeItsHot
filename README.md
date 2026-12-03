@@ -796,6 +796,61 @@ this one. That is one frame of overlap; the card runs each submission right behi
   another fence wait, a memory value. It ends with the fence waits that went before the fence was set (0 unless
   `DILIH_WAIT_SENT=1`).
 
+### Submit bench (record once, replay without the game)
+
+To judge a change to the submitting thread's work with title memory (copies, refreshes, write-watch asks,
+memos, take-blocks, the range memo) in a minute or two instead of a game run: record about 30 s of a game run
+once, then replay it as often as wanted. Code: `crates/dilih-gpu/src/subrec*` and `host/bench.rs`.
+
+**Recording.** Set `DILIH_SUBMIT_RECORD=1` for one game run (any build). From 120 s after the first present it
+writes 30 s to `%LOCALAPPDATA%\dilih\submit-rec\rec-<unix time>\`, then stops; the game runs on.
+
+| variable | meaning |
+|---|---|
+| `DILIH_SUBMIT_RECORD=1` or `=<folder>` | on; `1` is `%LOCALAPPDATA%\dilih\submit-rec`. Refused on drive D: and inside a repository |
+| `DILIH_SUBMIT_RECORD_AT=<s>` | seconds after the first present (120); a file `go` in the folder starts it at once |
+| `DILIH_SUBMIT_RECORD_SECONDS=<s>` | how long (30) |
+| `DILIH_SUBMIT_RECORD_GB=<n>` | stops when the recording is this big (10) |
+| `DILIH_SUBMIT_RECORD_KEEP_GB=<n>` | not started, or stopped, with less free on the drive (40) |
+
+The log says `submit recorder: recording` and `submit recorder: done (...)`; `info.txt` holds the run's
+switches, the sizes and `complete=1`. **The recording is game data** (title memory): never commit it, never copy
+it off this PC; delete it when done.
+
+What it writes: each submission's steps (refreshes of host copies, ranges shaders write, the title's buffer
+copies, fills, our steps), written after the submission is prepared; every 4 KiB page the write watch says was
+written and every block a guard took a write in, with its bytes (a page with the same bytes as last time is a
+one-byte "touch"); what shaders wrote that the host put into title memory; the presents; and the run's
+five-second line of the submitting thread (for the check below). Deflated in chunks on a thread of its own
+(`dilih-submit-rec`). The recorder's own time on the hooked threads is counted and shown by the bench.
+
+**Replaying.**
+
+```powershell
+dilih replay-bench "$env:LOCALAPPDATA\dilih\submit-rec" [--frames N] [--warm 30] [--env DILIH_X=1 ...] [--csv f.csv]
+```
+
+The folder or its newest recording. Title memory is made at the recorded addresses (moved if they are taken),
+write-watched, as guarded views or plain, as the copies found it; copies are made in the PC's memory, with a
+card side where the run had one. Each submission's recorded writes go in first (not counted), then the
+submission is prepared by the host's own code (`host/bench.rs`, which follows `Host::submit` from the asking to
+the snapshots), and nothing goes to the card. The first `--warm` frames are not counted. It prints, per frame,
+mean / p50 / p99 / max of: the submitting thread's preparing, asking the write watch (and finding what to ask),
+the lists' steps (refreshes, copies, flushes), snapshots, copy work on all threads and MB copied, write-watch
+calls, pages answered and their kernel time, guard faults. The `DILIH_*` switches of the bench's process apply
+(environment or `--env`), so an A/B is two runs; run it with the PC quiet (no game, no build).
+
+**Does it match the run?** The report ends with "against the recorded run": the run's own five-second lines over
+the counted frames beside the replay's figures for the same frames (asking, finding, the lists' steps less the
+run's preludes, snapshots, copies, write-watch calls and pages, faults, submissions). Rows that differ much say
+what the replay leaves out.
+
+**Not replayed (stage 1):** texture refreshes, movie planes, copies done at their place in the lists or on the
+card (counted and shown), copies in place or on tiled images (their refreshes cost nothing in the run either),
+preludes and the lists' recording, the graphics heap's mirror and hooks, sending changed bytes up to the card
+and the card's compares, the copy-back (shaders write nothing; declared ranges are let go after each
+submission), the title's own threads and the relay. Steps of our own run as empty steps.
+
 ## Known limits
 
 - About 1,100 pipelines are rebuilt at every start: loading them from

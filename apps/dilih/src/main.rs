@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod bench;
 mod census;
 mod inspect;
 // The counters of an instrumented build, written while the title runs (`scripts\build-fast.ps1 -Pgo`).
@@ -175,6 +177,10 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Run a submit recording (DILIH_SUBMIT_RECORD) again without the title
+    /// and time the submitting thread's work (README "Submit bench").
+    #[cfg(windows)]
+    ReplayBench(bench::ReplayBench),
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -264,6 +270,8 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        #[cfg(windows)]
+        Command::ReplayBench(options) => bench::run(options),
         Command::Config => show_config(),
     }
 }
