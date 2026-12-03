@@ -80,6 +80,14 @@ debug = "line-tables-only"
 [profile.diag]
 inherits = "release"
 
+# The fast build: the program optimised as one unit (the hot paths cross crates: the list calls
+# into the translator, the formats and the host side). `scripts\build-fast.ps1` builds it, for
+# processors with AVX2 (RUSTFLAGS -Ctarget-cpu=x86-64-v3: the title needs AVX2 itself, so no PC
+# that runs it is left out) and, with -Pgo, laid out by the counts of a run; `cargo build
+# --profile fast -p dilih` alone builds it for any x86-64. Slower to build (some minutes against
+# 1 to 2); the code does the same. Its gain a frame is not measured yet (#150): one bench of
+# target\fast\dilih.exe against target\release\dilih.exe of the same commit says.
+# Not `panic = "abort"`: threads of ours catch their panics (`catch_unwind`) to say what failed.
 [profile.fast]
 inherits = "release"
 lto = "fat"

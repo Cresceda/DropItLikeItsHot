@@ -12,6 +12,15 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let commit = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=DILIH_COMMIT={commit}");
+    // `--cfg dilih_pgo` (`scripts\build-fast.ps1 -Pgo instrument`): the instrumented build, whose
+    // counters `src/pgo.rs` writes while the title runs, into the folder the script names.
+    println!("cargo:rustc-check-cfg=cfg(dilih_pgo)");
+    println!("cargo:rerun-if-env-changed=DILIH_PGO_DIR");
+    if let Ok(dir) = std::env::var("DILIH_PGO_DIR")
+        && !dir.trim().is_empty()
+    {
+        println!("cargo:rustc-env=DILIH_PGO_DIR_BUILT={}", dir.trim());
+    }
     // Built again whenever HEAD moves: the worktree's own HEAD file (a branch switch), the branch
     // it names (a commit; a loose ref, or packed-refs once packed) and the reflog. Each path is the
     // worktree's (`--git-path`), so a build in a linked worktree does not keep the main checkout's

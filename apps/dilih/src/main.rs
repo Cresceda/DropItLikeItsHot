@@ -5,6 +5,9 @@
 
 mod census;
 mod inspect;
+// The counters of an instrumented build, written while the title runs (`scripts\build-fast.ps1 -Pgo`).
+#[cfg(any(dilih_pgo, test))]
+mod pgo;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -230,6 +233,13 @@ fn main() -> Result<()> {
             title_args,
         } => {
             dilih_hle::runtime::set_title_args(title_args);
+            // (An instrumented build only: its counters are written while the title runs.)
+            #[cfg(dilih_pgo)]
+            {
+                if execute {
+                    pgo::start();
+                }
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
