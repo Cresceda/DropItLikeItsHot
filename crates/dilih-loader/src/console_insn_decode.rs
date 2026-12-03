@@ -114,10 +114,7 @@ impl Prefixes {
             }
             at += 1;
         }
-        p.rex = match at.checked_sub(1).map(|last| code[last]) {
-            Some(rex @ 0x40..=0x4F) => rex,
-            _ => 0,
-        };
+        p.rex = at.checked_sub(1).map(|last| code[last]).filter(|b| (0x40..=0x4F).contains(b)).unwrap_or(0);
         (p, at)
     }
 

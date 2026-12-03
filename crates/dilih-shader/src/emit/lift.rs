@@ -7582,7 +7582,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `n` dwords (1 to 4) of the raw root SRV `h` at byte `at`.
-    fn raw_dwords(&mut self, h: V, at: V, n: u8) -> Vec<V> {
+    fn verts_raw_dwords(&mut self, h: V, at: V, n: u8) -> Vec<V> {
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let iu = self.s.m.undef(i32t);
@@ -7627,7 +7627,7 @@ impl<'a> Lower<'a> {
 
         // The records: instances held, the store's bytes, then the instance's table.
         let rec_h = self.s.root_srv_handle(records);
-        let head = self.raw_dwords(rec_h, zero, 2);
+        let head = self.verts_raw_dwords(rec_h, zero, 2);
         let (count, store_bytes) = (head[0], head[1]);
         let inst_ok = self.s.m.cmp(c, pred::ULT, inst, count);
         ok = self.s.m.bin(c, Bin::And, ok, inst_ok);
@@ -7636,7 +7636,7 @@ impl<'a> Lower<'a> {
         let k8 = k(self, 8);
         let at = self.s.m.bin(c, Bin::Shl, inst_c, k2);
         let at = self.s.m.bin(c, Bin::Add, at, k8);
-        let table = self.raw_dwords(rec_h, at, 1)[0];
+        let table = self.verts_raw_dwords(rec_h, at, 1)[0];
 
         // The store: a read of up to 16 bytes at `a` stays inside when `a <= bytes - 16`, the
         // store being at least 256 bytes (a bound stand-in buffer says 0: nothing passes).
@@ -7658,7 +7658,7 @@ impl<'a> Lower<'a> {
         // The table's header: its geometries.
         let (ok1, table_c) = inside(self, ok, table);
         ok = ok1;
-        let geoms = self.raw_dwords(store, table_c, 1)[0];
+        let geoms = self.verts_raw_dwords(store, table_c, 1)[0];
         let geom_ok = self.s.m.cmp(c, pred::ULT, geom, geoms);
         ok = self.s.m.bin(c, Bin::And, ok, geom_ok);
         // The geometry's entry: positions, indices (0: none), triangles, vertices.
@@ -7668,7 +7668,7 @@ impl<'a> Lower<'a> {
         let entry = self.s.m.bin(c, Bin::Add, entry, k16);
         let (ok1, entry_c) = inside(self, ok, entry);
         ok = ok1;
-        let e = self.raw_dwords(store, entry_c, 4);
+        let e = self.verts_raw_dwords(store, entry_c, 4);
         // (Offsets from the table's start: the host writes a table without knowing where it lands.)
         let (positions_rel, indices, tris, verts) = (e[0], e[1], e[2], e[3]);
         let positions = self.s.m.bin(c, Bin::Add, positions_rel, table);
@@ -7683,7 +7683,7 @@ impl<'a> Lower<'a> {
         let tri_at = self.s.m.bin(c, Bin::Add, tri_at, table);
         let ok_indexed = self.s.m.bin(c, Bin::And, ok, indexed);
         let (ok_tri, tri_c) = inside(self, ok_indexed, tri_at);
-        let read = self.raw_dwords(store, tri_c, 3);
+        let read = self.verts_raw_dwords(store, tri_c, 3);
         // Not indexed: triangle `p` is vertices `3p`, `3p + 1`, `3p + 2`.
         let k3 = k(self, 3);
         let first = self.s.m.bin(c, Bin::Mul, prim, k3);
@@ -7705,7 +7705,7 @@ impl<'a> Lower<'a> {
         let v_at = self.s.m.bin(c, Bin::Add, v_at, positions);
         let (ok1, v_c) = inside(self, ok, v_at);
         ok = ok1;
-        let p = self.raw_dwords(store, v_c, 3);
+        let p = self.verts_raw_dwords(store, v_c, 3);
         [0, 1, 2].map(|n| self.s.m.select(c, ok, p[n], stand_in[n]))
     }
 
