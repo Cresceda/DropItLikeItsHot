@@ -1224,6 +1224,7 @@ fn create() -> windows::core::Result<Host> {
             ),
             None => tracing::info!("host D3D12 device ready"),
         }
+        crate::loadphase::mark(crate::loadphase::Phase::Device);
         Ok(Host {
             device,
             queue,
@@ -4656,6 +4657,7 @@ mod place;
 mod recycle;
 mod sparetrim;
 mod send;
+mod sendcalls;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
 #[cfg(feature = "diagnostics")]
@@ -6489,13 +6491,14 @@ impl Host {
         }
         // (mem step 2) The pool mirror's new tiles, mapped by the thread that sends, before the lists.
         crate::pool_mirror::map_pending(&self.queue);
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = sendcalls::cuts(&h.parts, &h.firsts);
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                sendcalls::called(to - from);
                 from = to;
             }
             crate::tiled::after_execute(&self.queue);
@@ -7173,12 +7176,13 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             crate::pool_mirror::map_pending(&self.queue);
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts = sendcalls::cuts(&parts, &firsts);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    sendcalls::called(to - from);
                     from = to;
                 }
                 crate::tiled::after_execute(&self.queue);
@@ -11660,6 +11664,8 @@ impl Meter {
         crate::draw::bind_same_line(frames);
         crate::draw::table_memo_line(frames);
         crate::draw::quiet_waits_line(frames);
+        crate::iafilter::line(frames);
+        sendcalls::line(frames);
         crate::draw::table_named_only_line(frames);
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
@@ -12044,6 +12050,7 @@ impl Meter {
         // | D draws" (fields split at '|'; run-auto/input-check/run-compare).
         let _ = ms;
         crate::shell::note_draws(draws);
+        crate::loadphase::second(draws, crate::pipeline::making());
         let mut text = crate::shell::caption_for(caption, fps, draws);
         // Local: while host pipelines are still being made the caption says so, with how many
         // are queued: frame times and the picture are not to be judged until it is gone.

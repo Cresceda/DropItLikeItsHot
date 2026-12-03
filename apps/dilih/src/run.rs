@@ -53,6 +53,8 @@ pub fn run(
     use dilih_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     println!("dilih        {}", env!("DILIH_COMMIT"));
+    // The steps before the title runs, timed for the start line (`Laps`).
+    let mut laps = Laps::new();
     if execute {
         check_cpu_features()?;
     }
@@ -87,7 +89,9 @@ pub fn run(
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
     }
+    laps.lap("settings and upscaler");
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    laps.lap("executable read");
     let mut prepared = dilih_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match dilih_game::identify(&hash) {
@@ -149,7 +153,9 @@ pub fn run(
         cfg.cache_subdir("images")?
     };
     dilih_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    laps.lap("prepared and patched");
     let image = dilih_loader::load(&prepared, &images)?;
+    laps.lap("mapped");
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -193,6 +199,7 @@ pub fn run(
     });
     println!("console        {}", dilih_hle::console::current().name());
     let dlls = dilih_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    laps.lap("title DLLs mapped");
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         dilih_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -255,6 +262,7 @@ pub fn run(
     // through ours, which builds the host's bottom levels beside the builder's.
     let interposed = BuilderWatch(&interposed);
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    laps.lap("imports bound");
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -364,6 +372,8 @@ pub fn run(
     // SAFETY: as above.
     #[cfg(windows)]
     unsafe { dilih_hle::lockhook::install(image.base()) };
+    laps.lap("hooks and sites");
+    println!("start          {}", laps.line());
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -373,6 +383,42 @@ pub fn run(
     #[cfg(windows)]
     dilih_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// The front end's steps before the title's first instruction, each timed:
+/// the start line says where that time goes (the layer's own line, `load
+/// phases`, goes on from the title's device call: `DILIH_LOAD_PHASES`).
+#[cfg(any(windows, test))]
+struct Laps {
+    began: std::time::Instant,
+    last: std::time::Instant,
+    all: Vec<(&'static str, f64)>,
+}
+
+#[cfg(any(windows, test))]
+impl Laps {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self { began: now, last: now, all: Vec::new() }
+    }
+
+    /// The step `name` ends here.
+    fn lap(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.all.push((name, (now - self.last).as_secs_f64() * 1e3));
+        self.last = now;
+    }
+
+    fn line(&self) -> String {
+        laps_line(&self.all, (self.last - self.began).as_secs_f64() * 1e3)
+    }
+}
+
+/// The start line of `laps` (name, ms) that took `total` ms together.
+#[cfg(any(windows, test))]
+fn laps_line(laps: &[(&str, f64)], total: f64) -> String {
+    let each: Vec<String> = laps.iter().map(|(name, ms)| format!("{name} {ms:.0} ms")).collect();
+    format!("{}: {:.2} s before the title's first instruction", each.join(", "), total / 1e3)
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -627,6 +673,34 @@ impl LoaderLock {
             self.free.notify_one();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod laps_tests {
+    use super::{Laps, laps_line};
+
+    #[test]
+    fn the_start_line_names_each_step_and_the_whole() {
+        let line = laps_line(&[("executable read", 112.4), ("prepared and patched", 240.6), ("mapped", 80.0)], 433.0);
+        assert_eq!(
+            line,
+            "executable read 112 ms, prepared and patched 241 ms, mapped 80 ms: 0.43 s before the title's first instruction"
+        );
+    }
+
+    /// The laps are the times between calls, and add up to the whole.
+    #[test]
+    fn laps_add_up() {
+        let mut laps = Laps::new();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        laps.lap("first");
+        laps.lap("second");
+        assert_eq!(laps.all.len(), 2);
+        assert!(laps.all[0].1 >= 4.0, "{:?}", laps.all);
+        let whole = (laps.last - laps.began).as_secs_f64() * 1e3;
+        assert!((laps.all.iter().map(|l| l.1).sum::<f64>() - whole).abs() < 0.01);
+        assert!(laps.line().starts_with("first "));
     }
 }
 

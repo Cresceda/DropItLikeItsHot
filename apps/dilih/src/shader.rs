@@ -37,6 +37,10 @@ impl Source<'_> {
 
 /// The packed records of SGD5 data, and every container stored as is (the
 /// executable keeps some records uncompressed), found by its magic.
+///
+/// (A file this finds nothing in is not read again by `dilih shaders`,
+/// `crate::scanmemo`: when it comes to find containers it did not find
+/// before, `scanmemo::VERSION` is to be raised.)
 pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     let mut out: Vec<Source<'_>> = Vec::new();
     if sgd5::is_sgd5(data) {

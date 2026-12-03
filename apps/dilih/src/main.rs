@@ -8,6 +8,7 @@ mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod scanmemo;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -112,7 +113,9 @@ enum Command {
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `DILIH_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// of the translator or the driver. Goes on where it was stopped. With
+    /// `--library` they are also written into the host pipeline library a
+    /// run loads from.
     #[cfg(windows)]
     Warm {
         /// Processes at once (default: the logical cores less two).
@@ -127,9 +130,23 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
-        /// (What the processes it starts are given.)
+        /// Also write the pipelines made into the host pipeline library of
+        /// this translation, where the next run loads them instead of
+        /// making them: each process saves what it made as a piece, and the
+        /// pieces are put into one at the end. Meant with `--used` (the
+        /// library keeps 2 GB). Off without it: the driver's cache alone.
+        #[arg(long)]
+        library: bool,
+        /// (What the processes it starts are given: numbers, or `@` and a
+        /// file of them.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (The warm-up a started process writes the library for.)
+        #[arg(long, hide = true)]
+        library_tag: Option<String>,
+        /// (The started process that puts the pieces into one.)
+        #[arg(long, hide = true)]
+        merge: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -220,7 +237,10 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, library, these, library_tag, merge } => {
+            let started = these.map(|these| warm::Started { these, tag: library_tag, merge });
+            warm::run(jobs, limit, again, used, library, started)
+        }
         Command::Run {
             exe,
             unimplemented,

@@ -93,6 +93,33 @@ fn book() -> Option<&'static Mutex<Book>> {
     .as_ref()
 }
 
+/// Reads the book now, on a thread of its own (`DILIH_BOOK_AHEAD`, on by
+/// default; `=0`: read by the thread that creates the title's first pipeline,
+/// as before).
+///
+/// Called when the title asks for its device. Making the host's takes 0.6 to
+/// 1.9 s, and the title creates its first pipeline right after: the thread
+/// that does was the one that read the book's two files (255 MB), 1.0 and
+/// 1.4 s where the system no longer held them in memory (runs AO17 and AO3,
+/// 2026-12-02; 0.06 s where it did), all of it before the first frame. Read
+/// beside the device's making, the book is there when that pipeline comes;
+/// whoever wants it sooner waits for this read as it waited for its own.
+pub(crate) fn read_ahead() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // (Without the cache folder there is no book yet, and the first to ask would find none for good.)
+    if !on() || super::library::folder().is_none() || !crate::switch::default_on("DILIH_BOOK_AHEAD") {
+        return;
+    }
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("dilih-known-read".into()).spawn(|| {
+            let _ = book();
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "the known pipelines are read by the title's thread: no thread for it");
+        }
+    });
+}
+
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };
@@ -223,9 +250,69 @@ pub fn host_vendor() -> Option<u32> {
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// not used: what is made here is the driver's to keep, unless the warm-up
+/// was asked to write the library too, [`library_writer`]).
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// (`dilih warm --library`) This process is one of a warm-up's that also
+/// writes the host pipeline library of the pipeline cache folder `dir`: the
+/// pipelines it makes ([`make`]) are written as a piece of its own when it
+/// asks ([`write_library_piece`]). `tag` names the warm-up (hex digits).
+/// False, and nothing changed, where the library takes no pieces
+/// (`DILIH_PSO_SAVE_PLAY=1`) or the tag is none.
+pub fn library_writer(dir: PathBuf, tag: &str) -> bool {
+    super::library::warm::start(dir, super::library::warm::Role::Writer, tag)
+}
+
+/// As [`library_writer`], for the one process that comes after the others:
+/// it makes the same pipelines once more, which come out of their pieces,
+/// and puts them into one piece ([`merge_library`]).
+pub fn library_merger(dir: PathBuf, tag: &str) -> bool {
+    super::library::warm::start(dir, super::library::warm::Role::Merger, tag)
+}
+
+/// Writes the pipelines this process made as its piece of the library
+/// ([`library_writer`]): the file's name, the pipelines in it, its bytes;
+/// `None` if it made none the library takes.
+pub fn write_library_piece() -> Result<Option<(String, u64, u64)>, String> {
+    super::library::warm::write_piece().map(|written| written.map(|w| (w.file, w.pipelines, w.bytes))).map_err(|e| e.to_string())
+}
+
+/// What putting a warm-up's pieces into one gave ([`merge_library`]).
+#[derive(Debug)]
+pub struct LibraryMerge {
+    /// The translation's folder in the pipeline cache folder.
+    pub folder: PathBuf,
+    /// The pipelines in the new piece, and its bytes.
+    pub pipelines: u64,
+    pub bytes: u64,
+    /// The warm-up's pieces it takes the place of (removed).
+    pub pieces: usize,
+    /// Of the new piece's pipelines, those that came out of those pieces.
+    pub carried: u64,
+    /// Host pipelines this process had to make, and those it loaded (out of
+    /// the pieces, or out of what the library held already).
+    pub made: u64,
+    pub loaded: u64,
+}
+
+/// The end of the process that merges ([`library_merger`]): one piece, named
+/// as a run's, for the warm-up's pieces; `None` if this process is none.
+pub fn merge_library() -> Result<Option<LibraryMerge>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use super::library::{LOADED, MADE, warm};
+    let merged = warm::merge().map_err(|e| e.to_string())?;
+    Ok(merged.map(|m| LibraryMerge {
+        folder: m.folder,
+        pipelines: m.pipelines,
+        bytes: m.bytes,
+        pieces: m.pieces,
+        carried: warm::carried(),
+        made: MADE.load(Relaxed),
+        loaded: LOADED.load(Relaxed),
+    }))
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
