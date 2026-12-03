@@ -747,12 +747,12 @@ namespace Dilih
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
             "DILIH_DLSS", "DILIH_DLSS_MODE", "DILIH_DLSS_RR", "DILIH_FRAMEGEN", "DILIH_STREAMLINE_DIR", "DILIH_VRAM_BUDGET_MB",
+            // (The title's engine settings as a set, and our own allocator: neither is the shaders' business.)
+            "DILIH_ENGINE_PRESET", "DILIH_ALLOC",
             "DILIH_FRAME_INTERVAL_MS", "DILIH_RECORD", "DILIH_LOG", "DILIH_GAME_DIR", "DILIH_LEVELS_ON_DEMAND", "DILIH_RIPE_BLOCKS",
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM",
-            // The title's engine settings as a set, and our own allocator: neither is the shaders' business.
-            "DILIH_ENGINE_PRESET", "DILIH_ALLOC",
         };
 
         // The Series S profile: its 1080p class, or its 1440p output (the title's output reservation grown, see dilih's native_1440p).
