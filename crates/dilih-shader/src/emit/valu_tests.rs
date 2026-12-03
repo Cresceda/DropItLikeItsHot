@@ -2817,3 +2817,6 @@ fn v_mad_u64_u32_gives_the_whole_sum() {
     }
     assert!(wrong.is_empty(), "v_mad_u64_u32 wrong: {wrong:?}\n{}", shown.join("\n"));
 }
+/// The exact ALU results (`lower/exact_alu.rs`), with this module's builders.
+#[path = "exact_alu_tests.rs"]
+mod exact_alu_tests;
