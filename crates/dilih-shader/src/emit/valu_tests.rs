@@ -2705,3 +2705,115 @@ fn a_place_only_d16_accesses_reach_moves_its_halves_as_unsigned_integers() {
         assert_eq!(out[0][..8], bits[..], "{backend}: buffer_load_format_d16_xyzw through a halves place");
     }
 }
+
+/// `DILIH_INLINE_F64`: a float inline constant read through a 64-bit integer operand is the
+/// double, in the vector reader (`v_lshrrev_b64 v[5:6], 0, c`) and in the scalar one
+/// (`s_mov_b64 s[20:21], c`); and `v_cmp_eq_u64 s20, 1.0, v[1:2]` holds for the double 1.0
+/// alone. All cases run; the wrong ones are listed before the test fails.
+#[test]
+fn float_inline_constants_are_doubles_in_64_bit_operands() {
+    let mut wrong: Vec<String> = Vec::new();
+    // 0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi): LLVM's reading.
+    let doubles: [u64; 9] = [
+        0x3FE0_0000_0000_0000,
+        0xBFE0_0000_0000_0000,
+        0x3FF0_0000_0000_0000,
+        0xBFF0_0000_0000_0000,
+        0x4000_0000_0000_0000,
+        0xC000_0000_0000_0000,
+        0x4010_0000_0000_0000,
+        0xC010_0000_0000_0000,
+        0x3FC4_5F30_6DC9_C882,
+    ];
+    for (code, bits) in (240u8..=248).zip(doubles) {
+        for dword in 0..2u8 {
+            let mut vector = vop3(0x300, 5, 0x80, u16::from(code), 0x80).to_vec();
+            vector.push(vop1(0x001, 0, vgpr(5 + dword)));
+            // SOP1 s_mov_b64 (op 4) into s[20:21].
+            let scalar = [0xBE80_0000 | 20 << 16 | 0x04 << 8 | u32::from(code), vop1(0x001, 0, sgpr(20 + dword))];
+            let want = (bits >> (32 * u32::from(dword))) as u32;
+            for (form, body) in [("v_lshrrev_b64", &vector[..]), ("s_mov_b64", &scalar[..])] {
+                run_cases(&build_valu_cs(body), &[[0; 4]], |backend, _, _, got| {
+                    if got != want {
+                        wrong.push(format!("{backend} {form} code {code} dword {dword}: {got:#010x}, want {want:#010x}"));
+                    }
+                });
+            }
+        }
+    }
+    // v_cmp_eq_u64 (VOP3 0xe2) s20, 1.0, v[1:2]; v0 = s20 ? 1 : 0.
+    let mut body = vop3(0x0e2, 20, 242, vgpr(1), 0x80).to_vec();
+    body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20)));
+    let cases: [([u32; 4], u32); 3] =
+        [([0, 0x3FF0_0000, 0, 0], 1), ([0x3F80_0000, 0, 0, 0], 0), ([0x3F80_0000, 0x3FF0_0000, 0, 0], 0)];
+    let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+    run_cases(&build_valu_cs(&body), &inputs, |backend, i, inp, got| {
+        if got != cases[i].1 {
+            wrong.push(format!("{backend} v_cmp_eq_u64 1.0, {:#010x}_{:08x}: {got}", inp[1], inp[0]));
+        }
+    });
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// `DILIH_MAD64_CARRY_DWORDS`: `v_mad_u64_u32 v[5:6], s20, v1, v2, c` gives the 65-bit
+/// `a * b + c` (both result dwords and the carry), with `c` in a pair of its own (`v[3:4]`) and
+/// sharing `v2` with the second factor (`v[2:3]`, the form one AMD compiler got wrong).
+#[test]
+fn v_mad_u64_u32_gives_the_whole_sum() {
+    let factors: [u32; 6] = [0, 1, 2, 0xFFFF, 0x8000_0000, 0xFFFF_FFFF];
+    let addends: [u64; 9] = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x1_FFFF_FFFF,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0xFFFF_FFFE_0000_0002,
+        0xFFFF_FFFF_0000_0000,
+        u64::MAX,
+    ];
+    let mut inputs: Vec<[u32; 4]> = Vec::new();
+    for &a in &factors {
+        for &b in &factors {
+            for &c in &addends {
+                inputs.push([a, b, c as u32, (c >> 32) as u32]);
+            }
+        }
+    }
+    let mut wrong: std::collections::BTreeMap<(String, &str, &str), usize> = Default::default();
+    let mut shown: Vec<String> = Vec::new();
+    for (third, form) in [(3u8, "v[3:4]"), (2, "v[2:3]")] {
+        for output in ["carry", "low", "high"] {
+            // VOP3B v_mad_u64_u32 (0x176): vdst v5, sdst s20 (bits 14:8).
+            let mut body = vec![
+                0x35 << 26 | 0x176 << 16 | 20 << 8 | 5,
+                vgpr(1) as u32 | (vgpr(2) as u32) << 9 | (vgpr(third) as u32) << 18,
+            ];
+            match output {
+                "carry" => body.extend_from_slice(&vop3(0x101, 0, 0x80, 0x81, sgpr(20))),
+                "low" => body.push(vop1(0x001, 0, vgpr(5))),
+                _ => body.push(vop1(0x001, 0, vgpr(6))),
+            }
+            let at = usize::from(third) - 1;
+            run_cases(&build_valu_cs(&body), &inputs, |backend, _, inp, got| {
+                let c = u64::from(inp[at]) | u64::from(inp[at + 1]) << 32;
+                let sum = u128::from(inp[0]) * u128::from(inp[1]) + u128::from(c);
+                let want = match output {
+                    "carry" => (sum >> 64) as u32,
+                    "low" => sum as u32,
+                    _ => (sum >> 32) as u32,
+                };
+                if got != want {
+                    *wrong.entry((backend.to_owned(), form, output)).or_default() += 1;
+                    if shown.len() < 12 {
+                        shown.push(format!(
+                            "{backend} {form} {output}: {:#010x} * {:#010x} + {c:#018x}: {got:#010x}, want {want:#010x}",
+                            inp[0], inp[1]
+                        ));
+                    }
+                }
+            });
+        }
+    }
+    assert!(wrong.is_empty(), "v_mad_u64_u32 wrong: {wrong:?}\n{}", shown.join("\n"));
+}

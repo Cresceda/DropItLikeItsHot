@@ -88,6 +88,9 @@ pub static D16_BITS_ACCESSES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// module so it shares the emitter's state.
 #[path = "float64.rs"]
 mod float64;
+/// Float inline constants in 64-bit operands; the `v_mad_u64_u32` carry.
+#[path = "wide64.rs"]
+mod wide64;
 /// Child modules: wave64 backward permutes by halves; LDS accumulators started by all threads.
 #[path = "half_permute.rs"]
 pub(super) mod half_permute;
@@ -6682,6 +6685,9 @@ impl<'a> Lower<'a> {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
+                Some(&Operand::Const(k @ 240..=248)) if wide64::inline_f64_on() => {
+                    Ok(l.s.m.i32((wide64::double_bits(k) >> (32 * u32::from(h))) as u32))
+                }
                 Some(op) if h == 0 => l.operand(inst, op),
                 Some(Operand::Const(k)) => {
                     let x = crate::resource::inline(*k).ok_or("a special operand")?;
@@ -9203,11 +9209,11 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
                 let (lo, hi) = self.split64(r);
+                let carry = self.mad64_carry(r, x, lo, hi);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 if let Some(Operand::Scalar { code, .. }) = v.carry
@@ -10155,7 +10161,8 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// A 64-bit source (a register pair; integer inline constants sign-extend, float ones are
+    /// doubles: [`wide64`]).
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -10176,6 +10183,9 @@ impl<'a> Lower<'a> {
             Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
             Operand::Scalar { code, .. } if code != NULL => {
                 pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k @ 240..=248) if wide64::inline_f64_on() => {
+                Ok(self.s.m.int_const(i64t, wide64::double_bits(k) as i64))
             }
             Operand::Const(k @ 128..=208) => {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;

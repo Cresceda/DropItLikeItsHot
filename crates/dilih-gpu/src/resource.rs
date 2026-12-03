@@ -2541,8 +2541,16 @@ pub(crate) fn let_go_idle() {
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
+        // And held here alone (`DILIH_REPLACED_UNSHOWN`, on; `=0` as before): a descriptor slot
+        // still showing the copy holds it (`HostHeap::kept`), and a copy with tiles of ours
+        // (levels on demand, aliased targets) hands them on when it is dropped, not at the
+        // texture's last release, so a slot showing it would read tiles given to another.
+        static UNSHOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let unshown = *UNSHOWN.get_or_init(|| crate::switch::default_on("DILIH_REPLACED_UNSHOWN"));
+        let (gone, keep): (Vec<_>, Vec<_>) = replaced.drain(..).partition(|(at, (host, _))| {
+            crate::host::long_ago(*at, 1000, IDLE_FRAMES)
+                && (!unshown || crate::host::references(&host.texture) == 1)
+        });
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
@@ -3993,8 +4001,31 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
+    // A value no object can be at (a copy that named garbage: one worker read
+    // 0xc000000258a98ace as a resource and the process ended) is left out.
+    if !could_be_object(this as usize) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(resource = ?this, "a buffer copy names no object; left out"));
+        return None;
+    }
     let r = resource(this);
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+}
+
+/// Whether an object of ours can be at `at`: a user-mode address (below the
+/// 47-bit line) on a pointer boundary. Costs nothing, reads nothing.
+fn could_be_object(at: usize) -> bool {
+    at >> 47 == 0 && at.is_multiple_of(align_of::<usize>())
+}
+
+#[cfg(test)]
+mod object_address_tests {
+    #[test]
+    fn tagged_or_unaligned_values_are_no_objects() {
+        assert!(!super::could_be_object(0xc000_0002_58a9_8ace));
+        assert!(!super::could_be_object(0x0000_0258_aae7_2b04));
+        assert!(super::could_be_object(0x0000_0258_aae7_2b00));
+    }
 }
 
 impl Resource {

@@ -31,6 +31,8 @@ use crate::structure::{Atom, Bool, LaneExit};
 
 #[path = "lift_flags.rs"]
 pub(super) mod lift_flags;
+#[path = "lift_min_t.rs"]
+mod lift_min_t;
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
@@ -183,6 +185,9 @@ pub(super) struct Accumulator {
     /// Additional SSA values inside `L` (e.g. post-`tri_commit_merge` copies)
     /// that resolve to this accumulator outside `L`.
     pub out_vals: Vec<Value>,
+    /// A running minimum of candidate distances ([`lift_min_t::is_min_t`]): with
+    /// `DILIH_HW_RT_MIN_T=1` it leaves the loop only below `CommittedRayT`.
+    pub min_t: bool,
 }
 
 /// An inlined non-opaque candidate callback subgraph inside a lifted BVH loop.
@@ -4763,11 +4768,13 @@ fn classify_live_outs(
                     let in_loop_vals: Vec<Value> = expand_forward_in_loop(ir, hp, header, loop_blocks)
                         .into_iter()
                         .collect();
+                    let min_t = lift_min_t::is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                     accumulators.push(Accumulator {
                         header_phi: hp,
                         in_loop_vals,
                         next_val,
                         out_vals: vec![v],
+                        min_t,
                     });
                     idx
                 };
@@ -4857,11 +4864,13 @@ fn classify_live_outs(
                         let idx = accumulators.len();
                         acc_by_phi.insert(hp, idx);
                         let in_loop_vals: Vec<Value> = expanded.into_iter().collect();
+                        let min_t = lift_min_t::is_min_t(ir, hp, &in_loop_vals, next_val, cb, loop_blocks);
                         accumulators.push(Accumulator {
                             header_phi: hp,
                             in_loop_vals,
                             next_val,
                             out_vals: Vec::new(),
+                            min_t,
                         });
                         break;
                     }
@@ -7357,6 +7366,21 @@ impl<'a> Lower<'a> {
         let mut cached_v: Option<V> = None;
         let mut cached_ff: Option<V> = None;
 
+        // `DILIH_HW_RT_MIN_T=1` ([`lift_min_t`]): a running minimum of candidate distances
+        // leaves only if nearer than the committed hit, else with its value from before the loop.
+        let mut acc_outs = acc_phis.clone();
+        if lift_min_t::on() && q.accumulators.iter().any(|a| a.min_t) {
+            let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
+            cached_t = Some(self.as_int(t_f));
+            for (i, a) in q.accumulators.iter().enumerate() {
+                if a.min_t {
+                    let acc_f = self.as_float(acc_phis[i]);
+                    let nearer = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
+                }
+            }
+        }
+
         let mut rq_live_vals = Vec::with_capacity(q.live_outs.len());
         for &(_, kind, _) in &q.live_outs {
             let v = match kind {
@@ -7402,7 +7426,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_blk, ff, k_fe, k_ff)
                 }),
                 LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero => zero,
-                LiveOutKind::Accumulator(idx) => acc_phis[idx],
+                LiveOutKind::Accumulator(idx) => acc_outs[idx],
             };
             rq_live_vals.push(v);
         }

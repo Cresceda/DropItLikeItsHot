@@ -350,6 +350,9 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
+        /// The transform as the title left it when it asked for the build
+        /// (`crate::hwrt_tx`): a build given in a later frame takes it.
+        recorded_tx: Option<crate::hwrt_tx::RecordedTx>,
     },
     Aabbs {
         flags: u32,
@@ -407,6 +410,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                     index_buffer: 0,
                     vertex_buffer: 0,
                     vertex_stride: 0,
+                    recorded_tx: None,
                 });
                 continue;
             }
@@ -425,6 +429,13 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
+            let recorded_tx = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+                crate::hwrt_tx::RecordedTx {
+                    // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    words: unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() },
+                    frame: crate::frame::current(),
+                }
+            });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -435,6 +446,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer,
                 vertex_buffer,
                 vertex_stride,
+                recorded_tx,
             });
         } else {
             out.push(OwnedGeometry::Aabbs {
@@ -583,6 +595,11 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
 
 fn title_readable(addr: u64, len: u64) -> bool {
     len > 0 && readable_len(addr, len) >= len
+}
+
+/// [`title_readable`] for the modules beside this one.
+pub(crate) fn title_readable_pub(addr: u64, len: u64) -> bool {
+    title_readable(addr, len)
 }
 
 #[inline]
@@ -2195,6 +2212,7 @@ pub(crate) fn report_line(frames: f64) {
         REFIT_RULED[1].load(Ordering::Relaxed),
         if fast_trace() { "on" } else { "off" },
     );
+    crate::hwrt_tx::log_counts();
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.bytes)
@@ -3089,6 +3107,15 @@ impl HwRtManager {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             ..Default::default()
         };
+        if !crate::hwrt_isolate::blas_builds_on() {
+            // `DILIH_HW_RT_BLAS=0`: neither built nor shown; only the size
+            // answers the title waits for.
+            for r in wave.drain(..) {
+                let sizes = crate::hwrt_isolate::size_answers_only(r.postbuild);
+                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, &sizes);
+            }
+            return;
+        }
 
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
@@ -3761,6 +3788,7 @@ impl HwRtManager {
             index_buffer,
             vertex_buffer,
             vertex_stride,
+            recorded_tx,
         } = *g
         else {
             return None;
@@ -4006,7 +4034,19 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        let host_tx = if transform3x4 != 0 {
+        // A build given past the frame of its request takes the transform
+        // recorded with it (`crate::hwrt_tx`, `DILIH_HW_RT_DEFERRED_TRANSFORM`).
+        let recorded =
+            crate::hwrt_tx::for_build(recorded_tx, crate::frame::current(), crate::hwrt_tx::on());
+        let host_tx = if let Some(words) = recorded {
+            crate::hwrt_tx::count_given(&words, transform3x4);
+            let tx_off = align_stage(stage);
+            for w in words {
+                stage.extend_from_slice(&w.to_le_bytes());
+            }
+            staged |= 4;
+            tx_off
+        } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
@@ -4089,7 +4129,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
-            if n > 0 && b.instance_descs_va != 0 {
+            if n > 0 && b.instance_descs_va != 0 && crate::hwrt_isolate::tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
@@ -4765,6 +4805,12 @@ pub fn rehydrate_batched2(
         return E_INVALIDARG;
     }
     if num_descs == 0 {
+        return S_OK;
+    }
+    if !crate::hwrt_isolate::rehydrate_on() {
+        // `DILIH_HW_RT_REHYDRATE=0`: never built, so never in the map; the
+        // TLAS masks their instances.
+        STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
         return S_OK;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);

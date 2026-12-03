@@ -162,6 +162,10 @@ mod dxr_leaves;
 mod dxr_trace;
 /// Native BLAS/TLAS from the title's `XboxBvhBuilder` calls.
 pub mod hwrt;
+// DILIH_HW_RT_DEFERRED_TRANSFORM: a deferred BLAS build's transform as recorded with its request
+mod hwrt_tx;
+// DILIH_HW_RT_BLAS / _TLAS_INSTANCES / _REHYDRATE =0: native RT parts left out, to isolate a device loss
+mod hwrt_isolate;
 mod cardledger;
 mod pagemap;
 #[cfg(windows)]

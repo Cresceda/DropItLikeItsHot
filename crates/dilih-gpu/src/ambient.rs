@@ -264,14 +264,31 @@ fn source() -> String {
         // The dark lift: the title's light kept whole (no bound by the estimate, no hue test), raised
         // to the estimate's share where darker.
         let text = SOURCE.replace(HUE, "").replace("    was *= min(1.0, top / max(has, 1e-6));\n", "");
-        return format!("#define FLOOR {:?}\n{text}", floor());
+        return format!("#define FLOOR {:?}\n#define HOLD {:?}\n{text}", floor(), hold());
     }
     let text = match std::env::var("DILIH_AMBIENT_LEFTOVER").as_deref().map(str::trim) {
         Ok("0") => SOURCE.replace(HUE, "").replace("float3 was = unpack(light[p]);", "float3 was = float3(0.0, 0.0, 0.0);"),
         Ok("1") => SOURCE.replace(HUE, ""),
         _ => SOURCE.to_owned(),
     };
-    format!("#define FLOOR {:?}\n{text}", floor())
+    format!("#define FLOOR {:?}\n#define HOLD {:?}\n{text}", floor(), hold())
+}
+
+/// `DILIH_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off): the share of a
+/// point's light taken from the room's slow mean rather than from what is on
+/// the screen now (otherwise 0.2), with that mean falling a quarter as fast
+/// as it rises. A room lit by a lamp that leaves the view then darkens
+/// slowly instead of at once.
+fn hold() -> f32 {
+    static SHARE: OnceLock<f32> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        let share = std::env::var("DILIH_AMBIENT_HOLD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
+        let share = if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 };
+        if share > 0.0 {
+            tracing::info!(share, "ambient stand-in: the room's slow mean holds its light (DILIH_AMBIENT_HOLD)");
+        }
+        share
+    })
 }
 
 /// (Local) `DILIH_AMBIENT_FLOOR=<level>` (unset or 0: none): the least the estimate of the indirect light is,
@@ -308,6 +325,12 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// DILIH_AMBIENT_HOLD: the slow mean's share of a point's light (0: 0.2), the
+// mean falling a quarter as fast as it rises.
+#ifndef HOLD
+#define HOLD 0.0
+#endif
+static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -344,7 +367,8 @@ void mean() {
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    float rate = (HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA)) ? follow * 0.25 : follow;
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
 }
 #endif
 
@@ -459,7 +483,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -540,7 +564,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = max(found, float3(1.0, 0.98, 0.94) * FLOOR * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
@@ -948,5 +972,15 @@ mod tests {
             return;
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+    }
+
+    /// With `DILIH_AMBIENT_HOLD` set, the passes that read the slow mean
+    /// still compile.
+    #[test]
+    fn the_passes_compile_with_hold() {
+        for (part, entry) in [("KEEP", s!("mean")), ("RAISE", s!("raise")), ("REFLECT", s!("reflect_light"))] {
+            let text = format!("#define {part}\n#define FLOOR 0.0\n#define HOLD 0.5\n{SOURCE}");
+            crate::host::compile(&text, entry, s!("cs_5_1")).expect(part);
+        }
     }
 }
