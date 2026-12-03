@@ -642,6 +642,13 @@ Code:
   and searched the views again (163,000 a frame in run AO73). The read-back buffers of textures copied back
   are used again (`DILIH_TEXBACK_POOL`, was off): one committed buffer made per copy before. Unmapping title
   memory lets go of the ray-tracing structures there by address range, not by looking at every one (no switch).
+- NaN scrub (`DILIH_NAN_SCRUB`, on by default for two programs): the bent cones pass
+  (`CS_ScreenSpaceBentConesCheckerboard_d66945e6`, code tag `3649a39b3480b6a4`) and the trail decals' pixel program
+  (`PS_Trail_Static_Geo_1f38d2c5`) made NaNs where they normalise a zero vector (`0 * inf` in a multiply-add). In
+  those programs a NaN result becomes 0 where it is made, and a multiply-add that gives NaN keeps its addend, so a
+  `0 * inf` term adds nothing. Numbers are unchanged. A bent-cones store that is still NaN holds 0.5, the empty-pixel
+  value, not 0 (a dark cone) (`DILIH_NAN_SCRUB_NEUTRAL`, on with the scrub). `DILIH_NAN_SCRUB=<code tag or name>,...`
+  names other programs; `=0` turns it off. Only the named programs translate differently.
 - Heap hooks with the graphics heap as private memory (`DILIH_HEAP_TWIN`, on by default), both off unless set:
   the view heap then lies in no view, so its hooked stores never find "a way to our view" and go to the title's
   address, which is right, but each asked again through the stubs' slow call (123,000 a frame in run AO81).

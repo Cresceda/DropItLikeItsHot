@@ -40,6 +40,9 @@ mod halves;
 /// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
 #[path = "colour_guard.rs"]
 mod colour_guard;
+/// `DILIH_NAN_SCRUB`: NaN results stopped where they are made, in the programs it names.
+#[path = "nan_scrub.rs"]
+pub(super) mod nan_scrub;
 #[path = "hdr_watch.rs"]
 mod hdr_watch;
 /// Compares, `v_div_fixup_f32`, float-to-int conversions and scalar SCC as RDNA 2 gives them.
@@ -5213,6 +5216,7 @@ impl<'a> Lower<'a> {
         if v.clamp {
             f = self.unary(7, f);
         }
+        f = self.scrub_result(inst.name(), f);
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -9470,6 +9474,7 @@ impl<'a> Lower<'a> {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
+                let r = self.scrub_sum(r, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -9601,6 +9606,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                let r = self.scrub_sum(r, acc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -9611,6 +9617,7 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                let r = self.scrub_sum(r, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -11978,7 +11985,7 @@ impl<'a> Lower<'a> {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
             // (`DILIH_NAN_GUARD_STORES=1` only)
-            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
+            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.scrub_store(v, fl); let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
