@@ -4667,6 +4667,7 @@ mod panel;
 mod place;
 mod recycle;
 mod send;
+mod sendcalls;
 pub(crate) use send::{goes_as_words, words_under};
 pub(crate) use send::meter as send_meter;
 #[cfg(feature = "diagnostics")]
@@ -6493,13 +6494,14 @@ impl Host {
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
         }
-        let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
+        let cuts = sendcalls::cuts(&h.parts, &h.firsts);
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
                 self.queue.ExecuteCommandLists(&h.lists[from..to]);
+                sendcalls::called(to - from);
                 from = to;
             }
             crate::tiled::after_execute(&self.queue);
@@ -7193,12 +7195,13 @@ impl Host {
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            let cuts = sendcalls::cuts(&parts, &firsts);
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    sendcalls::called(to - from);
                     from = to;
                 }
                 crate::tiled::after_execute(&self.queue);
@@ -11653,6 +11656,7 @@ impl Meter {
         crate::draw::table_memo_line(frames);
         crate::draw::quiet_waits_line(frames);
         crate::iafilter::line(frames);
+        sendcalls::line(frames);
         crate::draw::table_named_only_line(frames);
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
