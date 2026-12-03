@@ -29,6 +29,9 @@ use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
+#[path = "lift_flags.rs"]
+pub(super) mod lift_flags;
+
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
     pub const NONE: u32 = 0x00;
@@ -389,6 +392,8 @@ pub(super) struct Plan {
     pub lifted: [u16; 2],
     /// Why the first loop left in software was.
     pub first_skip: Option<String>,
+    /// Per query, changes of its run-time flags ([`lift_flags::tune_plan`]).
+    pub dyn_rules: HashMap<usize, Vec<lift_flags::DynRule>>,
 }
 
 /// Why a program whose lifted form the lowering refused keeps its software
@@ -1215,6 +1220,9 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         }
         collect_dead_preloop_bvh32_sites(&ir, &preloop_regs, &all_lifted_blocks, &mut plan.dead_sites);
     }
+
+    // Flags beyond the title's (`DILIH_HW_RT_OCCLUSION` and the rest, [`lift_flags`]).
+    lift_flags::tune_plan(parts.p, &mut plan, super::paired_form(parts), why);
 
     plan.tlas_bindings = tlas_slot_map
         .into_iter()
@@ -6999,6 +7007,7 @@ impl<'a> Lower<'a> {
             Some(df) => self.i32_of(df).map_err(fail)?,
             None => self.s.m.i32(0),
         };
+        let dyn_flags = self.tuned_dyn_flags(qidx, trace_c, dyn_flags);
         self.s.ray_query_trace_inline(
             trace_c,
             rq,
