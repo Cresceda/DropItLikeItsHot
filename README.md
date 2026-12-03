@@ -403,6 +403,12 @@ Code:
 - The write-combined pool mirrored on the card and kept by region, one sweep and one upload per submission
   (`DILIH_POOL_MIRROR`, launcher `-PoolMirror`; off), and a check of the card's images against title memory
   (`DILIH_MIRROR_CHECK`, launcher `-MirrorCheck`; off).
+- Less CPU on the title's threads (on by default, the same results; `0` turns each off for a comparison):
+  with `DILIH_HEAP_HOOKS=1`, a block of the view heap found in no view of the title's is remembered as such
+  until a view there is told (`DILIH_HEAP_WAY_MEMO`): before, each hooked store into it took the mapping lock
+  and searched the views again (163,000 a frame in run AO73). The read-back buffers of textures copied back
+  are used again (`DILIH_TEXBACK_POOL`, was off): one committed buffer made per copy before. Unmapping title
+  memory lets go of the ray-tracing structures there by address range, not by looking at every one (no switch).
 
 Launcher defaults (`scripts\dilih.ps1`):
 - `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.

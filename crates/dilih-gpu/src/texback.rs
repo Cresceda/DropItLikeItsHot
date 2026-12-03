@@ -145,9 +145,17 @@ impl Back {
 /// A landed buffer goes back to a pool when its list is reset, and a later read-back of the same
 /// size takes it instead of making one: exact sizes only (footprints and the copy-destination
 /// state stay as made), at most [`POOL_BYTES`] idle, counted in 64 KiB units.
+///
+/// `DILIH_TEXBACK_POOL`, on unless `0` (off until 2026-12-03): without it every read-back made a
+/// committed buffer on the recording thread, the kernel's allocation most of it (run AO73: 2.7 ms
+/// a frame of the list threads in `Host::read_back_buffer`, 63 % `NtGdiDdDDICreateAllocation`),
+/// and released it at the list's reset. What lands is the same either way: the copy writes every
+/// row of every footprint before the list's end, and the tiling reads each row's texels only, not
+/// the bytes between a row's end and its pitch, the one part a buffer used before holds unlike a
+/// new one ([`tests::the_tiling_reads_no_byte_past_a_rows_texels`]).
 fn pool_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_TEXBACK_POOL"))
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_TEXBACK_POOL"))
 }
 
 const POOL_BYTES: u64 = 16 << 20;
@@ -175,7 +183,7 @@ fn take_idle(size: u64) -> Option<ID3D12Resource> {
     POOL_COUNTS[k].fetch_add(1, Ordering::Relaxed);
     if (POOL_COUNTS[0].load(Ordering::Relaxed) + POOL_COUNTS[1].load(Ordering::Relaxed)).is_multiple_of(4096) {
         let c = POOL_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
-        tracing::info!("texture read-back pool since the start: {} taken from it, {} made new, {} given back, {} turned away (full); {} idle, {} KiB (DILIH_TEXBACK_POOL=1)", c[0], c[1], c[2], c[3], idle.0.len(), idle.1 >> 10);
+        tracing::info!("texture read-back pool since the start: {} taken from it, {} made new, {} given back, {} turned away (full); {} idle, {} KiB (DILIH_TEXBACK_POOL)", c[0], c[1], c[2], c[3], idle.0.len(), idle.1 >> 10);
     }
     found
 }
@@ -443,5 +451,46 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    /// A read-back buffer taken from the pool holds what its last copy left
+    /// between a row's texels and its pitch, where a new one holds zeros: the
+    /// tiling into title memory reads none of those bytes. The kinds copied
+    /// back by default (and smaller ones, mips of them), as the card's
+    /// footprints lay them out (rows 256 bytes apart at least), in the
+    /// swizzles textures come in.
+    #[test]
+    fn the_tiling_reads_no_byte_past_a_rows_texels() {
+        use dilih_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let mut checked = 0;
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D, Swizzle::SW_64KB_R_X] {
+            for (w, h, bpe, mips) in [(256, 256, 4, 9), (256, 256, 8, 9), (64, 64, 8, 7), (128, 128, 4, 8), (37, 19, 4, 1)] {
+                let desc = Desc { dimension: Dimension::Tex2d, width: w, height: h, depth: 1, mips, element_bytes: bpe, block: 1, samples: 1, swizzle };
+                let Ok(layout) = Layout::new(&desc) else { continue };
+                for mip in 0..mips {
+                    let (mw, mh) = ((w >> mip).max(1) as usize, (h >> mip).max(1) as usize);
+                    let bytes = mw * bpe as usize;
+                    let pitch = bytes.next_multiple_of(256);
+                    let rows = |pad: u8| -> Vec<u8> {
+                        let mut linear = vec![pad; pitch * mh];
+                        for y in 0..mh {
+                            for (x, b) in linear[y * pitch..y * pitch + bytes].iter_mut().enumerate() {
+                                *b = (x * 7 + y * 13 + mip as usize) as u8;
+                            }
+                        }
+                        linear
+                    };
+                    let tiled = |linear: &[u8]| -> Option<Vec<u8>> {
+                        let mut tiled = vec![0x5a; layout.size as usize];
+                        layout.tile(&mut tiled, mip, 0, linear, pitch, pitch * mh).ok()?;
+                        Some(tiled)
+                    };
+                    let (new, used) = (tiled(&rows(0)), tiled(&rows(0xa7)));
+                    assert_eq!(new, used, "{swizzle:?} {w}x{h}x{bpe} mip {mip}");
+                    checked += usize::from(new.is_some());
+                }
+            }
+        }
+        assert!(checked > 40, "{checked}");
     }
 }

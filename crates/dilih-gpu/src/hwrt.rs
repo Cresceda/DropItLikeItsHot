@@ -46,6 +46,9 @@ mod late;
 mod keep;
 mod real;
 mod spare;
+mod vamap;
+
+use vamap::VaMap;
 
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
@@ -1188,9 +1191,9 @@ struct LiveBlas {
 /// each (what it is built again from), and those evicted.
 struct BlasLru {
     keep: u64,
-    last: HashMap<u64, u64>,
-    recipes: HashMap<u64, OwnedBuild>,
-    evicted: HashMap<u64, OwnedBuild>,
+    last: VaMap<u64>,
+    recipes: VaMap<OwnedBuild>,
+    evicted: VaMap<OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
     in_flight: std::collections::BTreeMap<u32, u64>,
     stamp: u32,
@@ -1204,9 +1207,9 @@ impl BlasLru {
     fn new(keep: u64) -> Self {
         BlasLru {
             keep,
-            last: HashMap::new(),
-            recipes: HashMap::new(),
-            evicted: HashMap::new(),
+            last: VaMap::new(),
+            recipes: VaMap::new(),
+            evicted: VaMap::new(),
             in_flight: std::collections::BTreeMap::new(),
             stamp: 0,
             wanted: Vec::new(),
@@ -1243,13 +1246,14 @@ impl BlasLru {
         self.last.insert(dest, frame);
     }
 
-    /// Forgets the BLASes `gone` names (the title freed their memory).
-    fn forget(&mut self, gone: impl Fn(u64) -> bool) {
-        self.last.retain(|&k, _| !gone(k));
-        self.recipes.retain(|&k, _| !gone(k));
-        self.evicted.retain(|&k, _| !gone(k));
-        self.rebuilding.retain(|&k| !gone(k));
-        self.wanted.retain(|&k| !gone(k));
+    /// Forgets the BLASes at `[lo, hi)` (the title freed that memory),
+    /// looking at the range alone in the maps (a `retain` over each before).
+    fn forget_range(&mut self, lo: u64, hi: u64) {
+        drop(self.last.take_range(lo, hi));
+        drop(self.recipes.take_range(lo, hi));
+        drop(self.evicted.take_range(lo, hi));
+        self.rebuilding.retain(|&k| !(lo <= k && k < hi));
+        self.wanted.retain(|&k| !(lo <= k && k < hi));
     }
 
     /// A TLAS built at `frame` whose marks will come back: its stamp
@@ -1272,7 +1276,7 @@ impl BlasLru {
             if key == 0 {
                 continue;
             }
-            let last = self.last.entry(key).or_insert(frame);
+            let last = self.last.or_insert(key, frame);
             *last = (*last).max(frame);
             if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
                 self.wanted.push(key);
@@ -2137,7 +2141,7 @@ struct HwRtManager {
     inactive: ID3D12Resource,
     leases: Mutex<LeasePool<ID3D12Resource>>,
     empty_tlas: Arc<HostAs>,
-    as_map: RwLock<HashMap<u64, Arc<HostAs>>>,
+    as_map: RwLock<VaMap<Arc<HostAs>>>,
     /// Monotonically incremented whenever a BLAS `console_va -> host_va`
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
@@ -2148,7 +2152,7 @@ struct HwRtManager {
     /// list is submitted: filled from `as_map` it named structures the card had not built yet,
     /// whose memory rays then walked (a lost card with no list of ours stopped; RTX 4080, 30 Nov 2026).
     /// Lock order: after `as_map`.
-    shown: RwLock<HashMap<u64, Shown>>,
+    shown: RwLock<VaMap<Shown>>,
     /// Cache of decoded title meshlet index buffers, bounded in committed upload bytes.
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
     decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
@@ -2594,9 +2598,9 @@ impl HwRtManager {
             inactive,
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
-            as_map: RwLock::new(HashMap::new()),
+            as_map: RwLock::new(VaMap::new()),
             as_map_version: AtomicU64::new(1),
-            shown: RwLock::new(HashMap::new()),
+            shown: RwLock::new(VaMap::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new(MESHLET_CACHE_BYTES)),
             validated_ibs: RwLock::new(HashMap::new()),
@@ -3118,6 +3122,15 @@ impl HwRtManager {
                 retire(old);
             }
         });
+    }
+
+    /// No top level names the addresses in `[lo, hi)` any more: as
+    /// [`Self::hide`] of the range, looking at the range alone.
+    fn hide_range(&self, lo: u64, hi: u64) {
+        let old = self.shown.write().unwrap_or_else(|e| e.into_inner()).take_range(lo, hi);
+        if !old.is_empty() {
+            retire(old);
+        }
     }
 
     /// No top level names these addresses any more.
@@ -5235,12 +5248,13 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if crate::pagemap::on() {
         crate::pagemap::undeclare(lo, len as u64);
     }
+    // (Each by its range: the maps' keys in order, not every entry looked at.)
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
-    let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
-    let mut removed = before - map.len();
+    let gone = map.take_range(lo, hi);
+    let mut removed = gone.len();
+    drop(gone);
     drop(map);
-    mgr.hide(|va| lo <= va && va < hi);
+    mgr.hide_range(lo, hi);
     // Requests waiting for a structure there go with it.
     {
         let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -5248,7 +5262,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
         q.given.retain(|va| !(lo <= va && va < hi));
     }
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget_range(lo, hi);
     let stale = {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.forget(lo, hi)
@@ -5742,7 +5756,7 @@ mod tests {
         assert!(lru.take_wanted().is_empty(), "the title's own build, nothing to build again");
         // Freed by the title: forgotten.
         lru.evict(0xA);
-        lru.forget(|k| k == 0xA);
+        lru.forget_range(0xA, 0xB);
         let s = lru.submit(70);
         lru.complete(s, [0xA]);
         assert!(lru.take_wanted().is_empty());
