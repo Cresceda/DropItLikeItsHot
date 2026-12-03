@@ -258,7 +258,7 @@ mod bakesync;
 #[cfg(windows)]
 mod thinstale;
 /// Placed texture views made stale by a neighbour's newer view: counted;
-/// `DILIH_STALE_TEXTURES=head` (off) spares neighbours shorter than 4 KiB.
+/// the rule spares neighbours shorter than 4 KiB (`DILIH_STALE_TEXTURES=start`: not).
 #[cfg(windows)]
 mod stalelog;
 /// (`DILIH_BAKE_TRACE=1`, off) A bake's sources, and one frame's draws', against

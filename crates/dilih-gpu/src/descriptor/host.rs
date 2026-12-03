@@ -567,6 +567,7 @@ pub(crate) enum Rule {
     /// bytes (or the older within its own). No two textures share the
     /// block of their smallest levels. A view that only reaches into the
     /// address range of an older texture's larger levels says nothing.
+    /// The rule until run AO52; `DILIH_STALE_TEXTURES=start`.
     #[default]
     Start,
     /// Whenever their spans at full size overlap (the rule until run
@@ -581,7 +582,7 @@ pub(crate) enum Rule {
     /// that starts past the end of a texture shorter than [`HEAD`] is its
     /// neighbour (`crate::stalelog::heads_clash`; run AO47: textures of 1 to
     /// 3.5 KiB in cells 1 KiB apart took one another off the card).
-    /// `DILIH_STALE_TEXTURES=head`.
+    /// The rule of a run ([`stale_rule`]) unless told otherwise.
     Head,
 }
 
@@ -857,8 +858,10 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 /// When a view the title writes makes older views of other memory stale
-/// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `DILIH_STALE_TEXTURES=0`: never, as before;
+/// ([`Rule`]): where it starts in the block of their smallest levels, which
+/// is no longer than the texture, by default; `DILIH_STALE_TEXTURES=start`:
+/// a block of 4 KiB whatever the texture's length, the rule until run AO52;
+/// `DILIH_STALE_TEXTURES=0`: never, as before;
 /// `DILIH_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
 /// until run 188.
 fn stale_rule() -> Rule {
@@ -866,8 +869,8 @@ fn stale_rule() -> Rule {
     *RULE.get_or_init(|| match std::env::var("DILIH_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
-        Ok("head") => Rule::Head,
-        _ => Rule::Start,
+        Ok("start") => Rule::Start,
+        _ => Rule::Head,
     })
 }
 
@@ -6988,8 +6991,8 @@ mod tests {
     }
 
     /// (Run AO47) Textures of 16 texels by 4 to 14 rows, 256 bytes a row,
-    /// in cells back to back: with `DILIH_STALE_TEXTURES=head` writing any
-    /// of them, in any order and again, leaves the others; under the default
+    /// in cells back to back: with the head rule writing any
+    /// of them, in any order and again, leaves the others; under the start
     /// rule each one written takes those that start within 4 KiB of it. What
     /// replaces a texture is stale under both, and run 188's packed
     /// neighbours stay under both.
@@ -7012,7 +7015,7 @@ mod tests {
             assert!(spans.note(slot, start, end, true).is_empty(), "slot {slot}");
         }
         assert_eq!(spans.slots_in(0, u64::MAX).len(), cells.len());
-        // The default rule: the second cell's view takes the first off, and so on.
+        // The start rule: the second cell's view takes the first off, and so on.
         let mut by_start = Spans::default();
         let dropped: usize = cells.iter().map(|&(slot, start, end)| by_start.note(slot, start, end, true).len()).sum();
         assert_eq!(dropped, cells.len() - 1);
@@ -7027,7 +7030,7 @@ mod tests {
         let long = 0xb_86bf_8000u64;
         assert!(spans.note(11, long, long + 0x2c000, true).is_empty());
         assert_eq!(spans.note(12, long + 0x800, long + 0x2c800, true), [11]);
-        // Run 188's three, 0x2000 and 0x4000 apart: neighbours, as under the default rule.
+        // Run 188's three, 0x2000 and 0x4000 apart: neighbours, as under the start rule.
         let mut spans = Spans { rule: Rule::Head, ..Default::default() };
         let (a, b, c) = (long, long + 0x2000, long + 0x6000);
         for (slot, start) in [(105_998, a), (106_004, b), (108_521, c), (7, a), (106_004, b)] {

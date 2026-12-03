@@ -1,11 +1,11 @@
 //! Placed texture views made stale by a neighbour's newer view
 //! (`crate::descriptor::host`, `Spans::note`): counted, and the rule that
-//! spares neighbours shorter than the head (`DILIH_STALE_TEXTURES=head`, off).
+//! spares neighbours shorter than the head (`DILIH_STALE_TEXTURES=start`: the older one, that did not).
 //!
 //! A console title need not clear a descriptor when it streams a texture
 //! out, so a newer view that cannot be there with an older one is what says
 //! the older one is stale: its slot is made null and leaves the queue of
-//! textures picked by index until it is written again. The default rule
+//! textures picked by index until it is written again. The start rule
 //! takes every view that starts within 4 KiB of the new one, before or
 //! after, for one that cannot be there with it: "no two textures share the
 //! block of their smallest levels". That holds for textures with levels.
@@ -103,7 +103,7 @@ fn kinds(still: impl Iterator<Item = (String, u64)>) -> Vec<(String, u64, usize)
 fn text(rule: &str, lately: u64, so_far: u64, kinds: &[(String, u64, usize)]) -> String {
     let still: usize = kinds.iter().map(|kind| kind.2).sum();
     let mut text = format!(
-        "placed views made stale by a neighbour's newer view (rule {rule}; DILIH_STALE_TEXTURES=head spares a neighbour that starts past the other's length): {lately} slots since the last line, {so_far} since the start; {still} are stale now and were not written again"
+        "placed views made stale by a neighbour's newer view (rule {rule}; DILIH_STALE_TEXTURES=start: not sparing a neighbour that starts past the other's length): {lately} slots since the last line, {so_far} since the start; {still} are stale now and were not written again"
     );
     if let Some(largest) = kinds.iter().max_by_key(|kind| kind.1) {
         let most: Vec<String> =
