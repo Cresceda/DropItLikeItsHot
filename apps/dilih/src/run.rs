@@ -257,8 +257,10 @@ pub fn run(
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
+        // (`DILIH_WRITE_SITES=auto`: the master build's flag stores, each compared byte for byte.)
+        let known = dilih_game::graphics::DRAWN_FLAG_STORES;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { dilih_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe { dilih_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
         // The title's engine settings asked for (DILIH_LOD_SCALE, DILIH_SMALL_CULL,
         // DILIH_VEHICLE_LOD_BIAS, DILIH_LOW_SHADOWS, DILIH_LOW_VOLUMETRIC; each off without it),
         // each site compared byte for byte first: another build of the title is left alone.

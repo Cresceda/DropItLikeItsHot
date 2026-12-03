@@ -1,6 +1,7 @@
 //! Places in the title's code that write what is nearly always there already, changed at load to
-//! look first (`DILIH_WRITE_SITES=<file>`; off without it): flags that are set, registers and
-//! constants moved to memory, 16 and 32 bytes of the vector registers.
+//! look first (`DILIH_WRITE_SITES=<file>`, or `auto` for the places known in the title's master
+//! build; off without it): flags that are set, registers and constants moved to memory, 16 and 32
+//! bytes of the vector registers.
 //!
 //! The title's threads raise flags in their objects at every use ("drawn this frame"): `or byte
 //! [object+n], bit`. The objects lie in memory that copies for the card are kept of, and each such
@@ -280,16 +281,48 @@ pub unsafe fn apply(name: &str, base: usize, size: usize, list: &str) -> usize {
     done
 }
 
-/// [`apply`] with the file `DILIH_WRITE_SITES` names.
+/// The list [`apply`] takes for the image `name`: a line for each place of `known` (its offset
+/// in the image, the bytes it must hold) that `holds` says holds those bytes. Another build of the
+/// title holds other bytes there and is left alone.
+fn known_list(name: &str, known: &[(u32, &[u8])], holds: impl Fn(usize, &[u8]) -> bool) -> String {
+    known
+        .iter()
+        .filter(|(offset, expect)| holds(*offset as usize, expect))
+        .map(|(offset, _)| format!("{name} {offset:x}\n"))
+        .collect()
+}
+
+/// [`apply`] with the file `DILIH_WRITE_SITES` names, or with `auto` the places of `known` (from
+/// `dilih-game`: the master build's two "drawn this frame" flag stores) whose bytes are as
+/// expected. Unset: nothing, as before.
+///
+/// Measured elsewhere with those two places (RTX 5080, i9-13900K): write faults above 4 GiB
+/// 53-63k -> 16-23k per 10 s, the submitting thread 33.8 -> 31.6 ms a frame. Not measured in
+/// DILIH yet.
 ///
 /// # Safety
 /// As [`apply`].
-pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
+pub unsafe fn apply_asked(name: &str, base: usize, size: usize, known: &[(u32, &[u8])]) {
     let Some(file) = std::env::var_os("DILIH_WRITE_SITES") else {
         return;
     };
-    let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
-        return;
+    let list = if file == "auto" {
+        let holds = |offset: usize, expect: &[u8]| {
+            offset + expect.len() <= size
+                // SAFETY: bytes inside the mapped image (checked above), read before any of it runs.
+                && unsafe { std::slice::from_raw_parts((base + offset) as *const u8, expect.len()) } == expect
+        };
+        let list = known_list(name, known, holds);
+        if list.is_empty() {
+            tracing::info!(image = name, "DILIH_WRITE_SITES=auto: none of the known places holds what it should (another build?)");
+            return;
+        }
+        list
+    } else {
+        let Ok(list) = std::fs::read_to_string(Path::new(&file)) else {
+            return;
+        };
+        list
     };
     // SAFETY: by the caller.
     let places = unsafe { apply(name, base, size, &list) };
@@ -299,6 +332,20 @@ pub unsafe fn apply_asked(name: &str, base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_places_become_lines_where_their_bytes_are() {
+        let image = [0u8, 0, 0x41, 0x80, 0x49, 0x31, 0x80, 0];
+        let known: [(u32, &[u8]); 3] = [(2, &[0x41, 0x80, 0x49, 0x31, 0x80]), (1, &[0x41, 0x80]), (6, &[0x80, 0, 0])];
+        let holds = |offset: usize, expect: &[u8]| image.get(offset..offset + expect.len()) == Some(expect);
+        let list = known_list("title.exe", &known, holds);
+        // Only the first: the second's bytes differ, the third runs past the image.
+        assert_eq!(list, "title.exe 2\n");
+        // Read back as `apply` reads its lines.
+        let line = list.lines().next().unwrap();
+        assert_eq!(line.split_whitespace().nth(1).map(|o| usize::from_str_radix(o, 16).unwrap()), Some(2));
+        assert!(known_list("title.exe", &[], holds).is_empty());
+    }
 
     #[test]
     fn what_can_be_looked_at_first() {

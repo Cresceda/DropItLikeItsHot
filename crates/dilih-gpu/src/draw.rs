@@ -1498,6 +1498,43 @@ fn full_sweep_ms() -> u64 {
 /// `u64::MAX`: never).
 static FULL_SWEEP_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The frame [`PASS_FRAME_NANOS`] counts for, and the nanoseconds the frame's
+/// runs of the pass over textures picked by index took ([`texspk_pass_ms`]).
+static PASS_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PASS_FRAME_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// take together at most (`DILIH_TEXSPK_PASS_MS=<n>`, 1 to 1000; unset or 0:
+/// each run within `DILIH_TEXTURE_STAGE_MS` alone, as before). The pass runs
+/// more than once a frame (its own and the early one, `DILIH_EARLY_TEXTURES_MS`),
+/// each with its own time; the slots left wait for the next frame's runs, as
+/// those past a run's time do now. A run before a bake keeps its own budget.
+/// During a catch-up (a backlog of 1,024 due slots or more) the cap is three
+/// times as long, as the run's own time is.
+///
+/// Measured elsewhere with 8 ms (RTX 4090, Ryzen 9 7950X3D, walking through
+/// the world): 39.4 -> 47.0 fps mean; the stretches with frames over 50 ms had
+/// spent 2.2-2.7 s of each 5 s in the pass. The picture: in a burst a texture
+/// picked by index may show a frame or more later. Not measured in DILIH yet.
+fn texspk_pass_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("DILIH_TEXSPK_PASS_MS").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let ms = ms.filter(|&ms| ms > 0).map(|ms| ms.min(1000));
+        if let Some(ms) = ms {
+            tracing::info!(ms, "a frame's passes over textures picked by index share this time (DILIH_TEXSPK_PASS_MS)");
+        }
+        ms
+    })
+}
+
+/// A run's time within the frame's cap of `cap_ms` milliseconds when the
+/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(cap_ms);
+    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
 /// Whether the full-card sweeps run at `now`: never run yet, or `every` ms
 /// or more after the last time (`every` 0: always). Of several threads
 /// asking at once one gets it.
@@ -4451,6 +4488,19 @@ impl State {
         } else {
             crate::residency::texture_pass_limit(bytes_at_most)
         };
+        // A frame's runs of the pass (its own and the early one, not one before
+        // a bake) within `DILIH_TEXSPK_PASS_MS` together ([`texspk_pass_ms`]).
+        let frame_pass = !required && !baking && sync.is_none();
+        let span = match texspk_pass_ms() {
+            Some(cap) if frame_pass => {
+                if PASS_FRAME.swap(frame, Ordering::Relaxed) != frame {
+                    PASS_FRAME_NANOS.store(0, Ordering::Relaxed);
+                }
+                let cap = if catchup && on_time >= 1024 { (cap * 3).min(1000) } else { cap };
+                pass_span_left(span, cap, PASS_FRAME_NANOS.load(Ordering::Relaxed))
+            }
+            _ => span,
+        };
 
         let began = std::time::Instant::now();
         if sync.is_none() {
@@ -4861,6 +4911,9 @@ impl State {
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
+        }
+        if frame_pass && texspk_pass_ms().is_some() {
+            PASS_FRAME_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         served
     }
@@ -7997,6 +8050,21 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// `DILIH_TEXSPK_PASS_MS`: a frame's runs of the pass share the cap.
+    #[test]
+    fn a_frames_pass_runs_share_the_cap() {
+        use super::pass_span_left;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        // The frame's first run: its own time, or the cap if that is less.
+        assert_eq!(pass_span_left(ms(16), 8, 0), ms(8));
+        assert_eq!(pass_span_left(ms(4), 8, 0), ms(4));
+        // Later runs: what the frame has left.
+        assert_eq!(pass_span_left(ms(16), 8, 5_000_000), ms(3));
+        // All spent: nothing (the run stops at its first slot).
+        assert_eq!(pass_span_left(ms(16), 8, 9_000_000), Duration::ZERO);
+    }
 
     /// The full-card sweeps run at the first ask, then not again until the
     /// interval has passed; with 0, at every ask.

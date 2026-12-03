@@ -64,9 +64,29 @@ pub const CBV_POOL_SITES: &[CodeSite] = &[
     pool_site("compute constants, copied (second form)", 0x4ee_ccd0),
 ];
 
+/// The Series master build's two "drawn this frame" flag stores, raised again at nearly every
+/// use in memory the card reads, that `DILIH_WRITE_SITES=auto` makes look first
+/// (`dilih_loader::write_sites`): the offset in the image and the instruction it must hold.
+pub const DRAWN_FLAG_STORES: &[(u32, &[u8])] = &[
+    // or byte [r9+9eh], 1
+    (0x4e9_d2ae, &[0x41, 0x80, 0x89, 0x9e, 0x00, 0x00, 0x00, 0x01]),
+    // or byte [r9+31h], 80h
+    (0x4e9_d821, &[0x41, 0x80, 0x49, 0x31, 0x80]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_stores_are_or_byte_at_distinct_places() {
+        for (rva, code) in DRAWN_FLAG_STORES {
+            // A prefix for r9, `or` of a byte (0x80 /1), then its address and constant.
+            assert_eq!((code[0], code[1], code[2] >> 3 & 7), (0x41, 0x80, 1), "{rva:#x}");
+        }
+        let [(a, x), (b, _)] = DRAWN_FLAG_STORES else { panic!("two places") };
+        assert!(a + x.len() as u32 <= *b, "no two places overlap");
+    }
 
     #[test]
     fn heap_shape_is_whole_pages_below_4_gib() {

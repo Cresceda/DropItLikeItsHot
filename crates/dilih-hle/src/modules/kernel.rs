@@ -425,11 +425,41 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// The highest priority a title thread is given (`DILIH_TITLE_PRIORITY_MAX=n`, -1 to 2; unset:
+/// no cap, as before), "time critical" (its audio) kept. Ten of the title's job threads ask
+/// for "highest" and spin while they wait: above the submitting thread and the helpers it waits
+/// for ("above normal", `DILIH_HELPER_PRIORITY`) they take processors from them, and the frame
+/// waits. Measured elsewhere with 0 (RTX 5070, Ryzen 5 7500X3D, a fixed Series S bench): the
+/// heavy part's frame 44.7 -> 40.8 ms, p99 55.6 -> 50.5 ms; on a six-core 7500X3D, 52.6 ->
+/// 48.1 ms. Not measured in DILIH yet.
+fn priority_max() -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let max = std::env::var("DILIH_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|n| n.clamp(-1, 2));
+        if let Some(n) = max {
+            tracing::info!(n, "title thread priorities held at most at this, time critical kept (DILIH_TITLE_PRIORITY_MAX)");
+        }
+        max
+    })
+}
+
+/// `given` held at `max` at most, "time critical" kept ([`priority_max`]).
+fn held_at(given: i32, max: Option<i32>) -> i32 {
+    const TIME_CRITICAL: i32 = 15;
+    match max {
+        Some(max) if given != TIME_CRITICAL => given.min(max),
+        _ => given,
+    }
+}
+
+/// [`title_priority`], then [`priority_max`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("DILIH_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = held_at(if as_set { priority } else { title_priority(priority) }, priority_max());
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -699,6 +729,18 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// `DILIH_TITLE_PRIORITY_MAX`: highest and above normal held at the cap, time critical
+    /// kept, the rest as before; unset, nothing changes.
+    #[test]
+    fn priority_cap_holds_all_but_time_critical() {
+        let asks = [-15, -2, -1, 0, 1, 2, 15];
+        let held = |max| -> Vec<i32> { asks.into_iter().map(|p| held_at(title_priority(p), max)).collect() };
+        assert_eq!(held(None), [-1, -1, -1, 0, 1, 2, 15]);
+        assert_eq!(held(Some(0)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(held(Some(1)), [-1, -1, -1, 0, 1, 1, 15]);
+        assert_eq!(held(Some(-1)), [-1, -1, -1, -1, -1, -1, 15]);
     }
 
     #[test]

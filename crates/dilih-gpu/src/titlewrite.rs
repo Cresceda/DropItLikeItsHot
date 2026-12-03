@@ -258,7 +258,8 @@ static LEARNED: [(AtomicUsize, AtomicU64); 1 << 9] = [const { (AtomicUsize::new(
 /// A store at `rip` would leave the memory as it is, or not. With
 /// `DILIH_WRITE_SITES=<file>`, a place that can be made to look first
 /// (`can_look`) and mostly left it is written into that file, for the next
-/// start (`dilih_loader::write_sites`).
+/// start (`dilih_loader::write_sites`). With `auto` (the known places, no
+/// file) nothing is written.
 fn learn(rip: usize, same: bool, can_look: bool) {
     let slot = &LEARNED[(rip as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize >> 55 & 511];
     let there = slot.0.compare_exchange(0, rip, Relaxed, Relaxed).unwrap_or_else(|there| there);
@@ -270,7 +271,7 @@ fn learn(rip: usize, same: bool, can_look: bool) {
     if !same || !can_look || stayed != 256 || changed * 4 > stayed {
         return;
     }
-    let Some(file) = std::env::var_os("DILIH_WRITE_SITES") else {
+    let Some(file) = std::env::var_os("DILIH_WRITE_SITES").filter(|f| f != "auto") else {
         return;
     };
     // (Not here, under a fault of the title's.)
