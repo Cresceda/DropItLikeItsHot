@@ -96,7 +96,16 @@ pub(crate) struct Why {
     /// (`crate::heap_twin::constants_why`).
     pub(crate) unaligned: u32,
     pub(crate) outside: u32,
+    /// The title slot the table begins at, and the title slots the host's
+    /// heap has in place (`HostHeap::count`).
+    pub(crate) index: u32,
+    pub(crate) in_place: u32,
 }
+
+/// Title slots a step of [`Tally::past`].
+const STEP: u32 = 1 << 16;
+/// Steps kept (the last holds every table further on): 2^21 title slots.
+const STEPS: usize = 32;
 
 /// What was counted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,6 +129,15 @@ struct Tally {
     span: u64,
     half: u64,
     no_reason: u64,
+    /// Of those past the heap's slots: with a constant buffer that does not
+    /// bind in the mirror either (rebuilt wherever the table lies); and by
+    /// the title slot they begin at, in steps of [`STEP`], all of them and
+    /// those without such a constant. The most title slots a host heap had
+    /// in place.
+    span_constants: u64,
+    past: [u64; STEPS],
+    past_alone: [u64; STEPS],
+    in_place: u64,
     /// Views new to their recording, by kind (resource, placed); and those
     /// whose record was in a table of this frame / 1 / 2 / up to 8 before.
     new: [u64; VIEWS],
@@ -148,6 +166,10 @@ impl Tally {
             span,
             half,
             no_reason,
+            span_constants,
+            past,
+            past_alone,
+            in_place,
             new,
             new_seen,
             found,
@@ -166,6 +188,10 @@ impl Tally {
         *span += o.span;
         *half += o.half;
         *no_reason += o.no_reason;
+        *span_constants += o.span_constants;
+        past.iter_mut().zip(o.past).for_each(|(a, b)| *a += b);
+        past_alone.iter_mut().zip(o.past_alone).for_each(|(a, b)| *a += b);
+        *in_place = (*in_place).max(o.in_place);
         new.iter_mut().zip(o.new).for_each(|(a, b)| *a += b);
         for (a, b) in new_seen.iter_mut().zip(o.new_seen) {
             a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
@@ -254,6 +280,16 @@ fn count(seen: &Seen, tally: &mut Tally, recording: u64, frame: u64, table: u64,
         }
     }
     tally.span += u64::from(why.span);
+    if why.span {
+        let step = ((why.index / STEP) as usize).min(STEPS - 1);
+        tally.past[step] += 1;
+        if why.constants {
+            tally.span_constants += 1;
+        } else {
+            tally.past_alone[step] += 1;
+        }
+        tally.in_place = tally.in_place.max(u64::from(why.in_place));
+    }
     tally.half += u64::from(why.half);
     tally.no_reason += u64::from(!why.constants && !why.span && !why.half);
     if views == 0 {
@@ -318,6 +354,15 @@ pub(crate) fn tables_counted() -> u64 {
     book().tables
 }
 
+/// Tables a draw was refused for want of dynamic slots (the draw is dropped),
+/// since the last line. Counted whatever the switch.
+static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A draw found no dynamic slots for a table of it (`State::tables`).
+pub(crate) fn refused() {
+    REFUSED.fetch_add(1, Relaxed);
+}
+
 fn share(part: u64, whole: u64) -> f64 {
     100.0 * part as f64 / whole.max(1) as f64
 }
@@ -376,6 +421,20 @@ fn lines(tally: &Tally, frames: f64) -> Vec<String> {
             row(2, new_views),
         ));
     }
+    if t.span != 0 {
+        // Up to the last step that holds a table.
+        let last = t.past.iter().rposition(|&n| n != 0).map_or(0, |i| i + 1);
+        let row = |steps: &[u64; STEPS]| steps[..last].iter().map(|&n| format!("{:.0}", per(n))).collect::<Vec<_>>().join(" ");
+        out.push(format!(
+            "tables rebuilt, past the host heap's slots (the title's first {} are in place): {:.0} a frame, {:.0} of them with a constant buffer that does not bind in the mirror either (rebuilt wherever they lie), {:.0} used in place in a heap that had their slots; by the title slot they begin at, in steps of {STEP} from 0: all {}; those used in place then {}",
+            t.in_place,
+            per(t.span),
+            per(t.span_constants),
+            per(t.span - t.span_constants),
+            row(&t.past),
+            row(&t.past_alone),
+        ));
+    }
     let mut at_handle = t.at_handle;
     for i in 1..at_handle.len() {
         at_handle[i] += at_handle[i - 1];
@@ -409,6 +468,14 @@ fn lines(tally: &Tally, frames: f64) -> Vec<String> {
 
 /// For the frame lines (beside `list::thin`'s).
 pub(crate) fn line(frames: f64) {
+    let refused = REFUSED.swap(0, Relaxed);
+    if refused != 0 {
+        tracing::warn!(
+            target: "dilih_gpu::list::thin",
+            "tables refused for want of dynamic slots: {:.1} a frame (their draws are dropped; DILIH_TITLE_IN_PLACE leaves fewer, DILIH_DYNAMIC_SLOTS asks for more)",
+            refused as f64 / frames.max(1.0)
+        );
+    }
     static EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let on = on();
     if !on && !EVER.load(Relaxed) {
@@ -447,7 +514,7 @@ mod tests {
         records.iter().enumerate().map(|(k, &words)| (k as u32, words, false)).collect()
     }
 
-    const CONSTANTS: Why = Why { constants: true, span: false, half: false, unaligned: 1, outside: 0 };
+    const CONSTANTS: Why = Why { constants: true, span: false, half: false, unaligned: 1, outside: 0, index: 0, in_place: 0 };
 
     fn one(seen: &Seen, recording: u64, frame: u64, handle: u64, slots: &[Slot], why: Why) -> Tally {
         let mut tally = Tally::default();
@@ -553,9 +620,25 @@ mod tests {
         add(&[constant(1)], CONSTANTS);
         add(&[constant(2), [0, 0, 0]], Why { unaligned: 0, outside: 2, ..CONSTANTS });
         add(&[constant(3), resource(1)], Why { unaligned: 0, ..CONSTANTS });
-        add(&[constant(4), resource(2)], Why { span: true, ..CONSTANTS });
+        add(&[constant(4), resource(2)], Why { span: true, index: 3 * STEP + 5, in_place: 500_000, ..CONSTANTS });
         add(&[resource(3)], Why { half: true, ..Why::default() });
         add(&[resource(4)], Why::default());
+        // Past the heap's slots with constants that bind: in place in a larger heap.
+        add(&[constant(5), resource(5)], Why { span: true, constants: false, unaligned: 0, index: 9 * STEP, in_place: 400_000, ..CONSTANTS });
+        add(&[resource(6)], Why { span: true, index: u32::MAX, ..Why::default() });
+        assert_eq!((tally.span, tally.span_constants, tally.in_place), (3, 1, 500_000));
+        assert_eq!((tally.past[3], tally.past[9], tally.past[STEPS - 1]), (1, 1, 1));
+        assert_eq!((tally.past_alone[3], tally.past_alone[9], tally.past_alone[STEPS - 1]), (0, 1, 1));
+        let text = lines(&tally, 1.0);
+        let past = text.iter().find(|l| l.contains("past the host heap's slots (the title's first 500000 are in place)")).unwrap();
+        assert!(past.contains("3 a frame, 1 of them with a constant buffer"), "{past}");
+        assert!(past.contains("2 used in place in a heap that had their slots"), "{past}");
+        assert!(past.contains("in steps of 65536 from 0: all 0 0 0 1 0 0 0 0 0 1"), "{past}");
+        assert!(past.contains("those used in place then 0 0 0 0 0 0 0 0 0 1"), "{past}");
+        (tally.span, tally.past, tally.past_alone, tally.span_constants, tally.in_place) = (1, [0; STEPS], [0; STEPS], 0, 0);
+        tally.tables -= 2;
+        tally.slots[CONSTANT] -= 1;
+        tally.with_constants -= 1;
         assert_eq!(tally.tables, 6);
         assert_eq!((tally.with_constants, tally.constants_alone, tally.without_views), (4, 2, 2));
         assert_eq!((tally.only_constants, tally.only_unaligned, tally.only_outside, tally.only_other), (3, 1, 1, 1));
@@ -579,7 +662,7 @@ mod tests {
         t.at_handle = [4, 12, 0, 16];
         t.ns = 3_000_000;
         let lines = lines(&t, 2.0);
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
         assert!(lines[0].contains("100 tables of 455 slots built: 150 constant buffers, 200 views of resources, 100 views of placed memory, 5 empty"), "{}", lines[0]);
         assert!(lines[0].contains("90 tables hold a constant buffer, 10 of them no view, 80 tables hold views; counting cost 1.50 ms"), "{}", lines[0]);
         assert!(lines[1].contains("why: 75 a frame (75.0 %) only for their constant buffers"), "{}", lines[1]);
@@ -590,9 +673,10 @@ mod tests {
         assert!(lines[2].contains("25.0 / 30.0 / 50.0 / 50.0 / 60.0 % of their view slots, 0.0 / 10.0 / 40.0 / 40.0 / 50.0 % of the views new"), "{}", lines[2]);
         assert!(lines[3].contains("but for the addresses of placed memory as a table built before"), "{}", lines[3]);
         assert!(lines[3].contains("40 / 40 / 60 / 60 / 60 tables a frame, 50.0 / 50.0 / 75.0 / 75.0 / 75.0 %"), "{}", lines[3]);
-        assert!(lines[4].contains("2 / 8 / 8 / 16 tables a frame, 2.5 / 10.0 / 10.0 / 20.0 % of the tables with views"), "{}", lines[4]);
-        assert!(lines[5].contains("100 a frame of 300 view slots (33.3 %): 50 of resources, 50 of placed memory"), "{}", lines[5]);
-        assert!(lines[5].contains("of resources 10.0 / 50.0 / 60.0 / 80.0 %, of placed memory 0.0 / 5.0 / 5.0 / 10.0 %"), "{}", lines[5]);
+        assert!(lines[4].contains("past the host heap's slots"), "{}", lines[4]);
+        assert!(lines[5].contains("2 / 8 / 8 / 16 tables a frame, 2.5 / 10.0 / 10.0 / 20.0 % of the tables with views"), "{}", lines[5]);
+        assert!(lines[6].contains("100 a frame of 300 view slots (33.3 %): 50 of resources, 50 of placed memory"), "{}", lines[6]);
+        assert!(lines[6].contains("of resources 10.0 / 50.0 / 60.0 / 80.0 %, of placed memory 0.0 / 5.0 / 5.0 / 10.0 %"), "{}", lines[6]);
     }
 
     /// What the count costs on one thread: a frame of 18,000 tables of five

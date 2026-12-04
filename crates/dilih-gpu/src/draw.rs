@@ -7077,6 +7077,7 @@ impl State {
             ) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
+                crate::tablerepeat::refused();
                 made.push((slot, u32::MAX));
                 continue;
             };

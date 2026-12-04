@@ -921,6 +921,21 @@ game run. Each names what turns it off.
     shared table a view slot and up to five a table (2.1 ms a frame on one thread for 18,000 tables of five slots in
     a synthetic frame; the first line says what it was), 8 MiB from the first use on. Tables a list finds again
     among its own, slots added later to such a table and tables used in place are not counted.
+    A seventh line, `tables rebuilt, past the host heap's slots`, says of the tables rebuilt because their title
+    slots lie past those the host's heap has in place: how many have a constant buffer that does not bind in the
+    mirror either (rebuilt wherever they lie), how many a larger heap would use in place, and where they begin, in
+    steps of 65,536 title slots.
+  - `DILIH_TITLE_IN_PLACE=<slots>` (unset: as before; read once, when the first view heap is made, so an A/B is two
+    runs; only on a host that caps shader-visible view heaps at 1,000,000 views, NVIDIA): so many of the title's view
+    slots have their host slot in place, and the dynamic slots (for tables made anew) are what is left of the heap,
+    at least 65,536; it takes the place of `DILIH_DYNAMIC_SLOTS` there. Why: the title's view heap has 1,245,184
+    slots, the RTX 5080's driver takes exactly 1,000,000 in a shader-visible heap (probed:
+    `in_place_tests::most_shader_visible_views`), and the launcher's `DILIH_DYNAMIC_SLOTS=524288` leaves 500,000 of
+    the title's in place: every table of a title slot past them is made anew for each draw, 9,900 of 10,700 new
+    tables a frame in AO191. `737856` leaves the 262,143 dynamic slots of the old default, `868928` 131,071, `934464`
+    the least. Watch `tables rebuilt, why` (`reach past the host heap's slots` should fall), the mirror line's `tables
+    with constants: .. rebuilt, .. in place`, and the warning `tables refused for want of dynamic slots` (printed in
+    every run when it happens: those draws are dropped, so the value was too high for the scene).
   - What a call costs, in every run: the `list::thin` line `a translated list call cost X us of the wall clock, Y us
     of it on a processor` (the threads' own cycles around each piece), with the frame's ms inside translation, on a
     processor, and blocked or pushed off it. The figure a cut in translation should move.
