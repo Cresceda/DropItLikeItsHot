@@ -468,6 +468,9 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
     let end = options.frames.map(|n| options.warm + n);
     let began = Instant::now();
     super::take_counts();
+    // (`DILIH_COPY_FANOUT`) Its counters over the counted frames.
+    let mut counted_from = (options.warm == 0).then(Instant::now);
+    crate::shadow::fanout::take_counts();
     'chunks: while chunks.next(&mut raw)? {
         let mut g = wire::Get::new(&raw);
         while let Some(event) = Event::next(&mut g) {
@@ -572,6 +575,10 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
                 Event::Present(_) => {
                     frame.counts = super::take_counts();
                     frames.push(std::mem::take(&mut frame));
+                    if frames.len() == options.warm {
+                        crate::shadow::fanout::take_counts();
+                        counted_from = Some(Instant::now());
+                    }
                     if end.is_some_and(|end| frames.len() >= end) {
                         break 'chunks;
                     }
@@ -581,6 +588,7 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
         }
     }
     let wall = began.elapsed();
+    let fanned = crate::shadow::fanout::take_counts();
     let counted = &frames[options.warm.min(frames.len())..];
     if counted.is_empty() {
         bail!("the recording has {} frames, no more than the {} warm-up frames", frames.len(), options.warm);
@@ -652,6 +660,8 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
     row(&mut out, "steps", of(|f| f.steps as f64));
     row(&mut out, "bench: putting the title's writes in (ms, not counted)", of(|f| ms(f.apply_ns as f64)));
     out.push_str("  the card: nothing sent (stage 1: no lists run, no card idle time)\n");
+    let secs = counted_from.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    out.push_str(&format!("  {}\n", crate::shadow::fanout::text(&fanned, counted.len() as f64, secs)));
     let s = &skipped;
     out.push_str(&format!(
         "not played: texture refreshes {}, movie planes {}, copies at their place {}, steps done on the card {}, \

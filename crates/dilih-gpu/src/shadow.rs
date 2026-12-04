@@ -5801,13 +5801,16 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // (`DILIH_COPY_FANOUT`) In pieces on threads of its own, which the
+        // `copied` held here cannot block ([`fanout`]).
+        if fanout::take_all(self, &runs, bytes) {
+            return bytes;
+        }
         // (`DILIH_FRONT_SPLIT`, [`alone`]) Not spread: this thread holds the
         // copy's `copied`, and waiting on the threads it would take another
         // slice of the same copy.
         if bytes < LONG || !crate::watch::light() || ALONE.get() {
-            for (from, to, known) in runs {
-                self.take(from, to, known);
-            }
+            fanout::take_alone(self, runs, bytes);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
@@ -6884,6 +6887,9 @@ pub(crate) mod blocks;
 
 /// A copy's memo of ranges it took whole (`DILIH_RANGE_MEMO`, after Tidewalk's).
 mod rangememo;
+
+/// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
+pub(crate) mod fanout;
 pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.
