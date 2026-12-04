@@ -149,6 +149,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
+| `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -710,6 +711,19 @@ game run. Each names what turns it off.
 - `DILIH_WIDE_READY=<microseconds>` (off, to be tried; `1` is 300, at most 2000): the kept threads are woken when a
   submission is about to refresh in front, and stay awake that long for the work, so they begin a burst at once and
   not 50 us or more into it. Costs processor time while they wait; the `refresh overlap` line says how much.
+- `DILIH_WIDE_SPIN=<microseconds>` (off; live; at most 2000; was read once, and undocumented): a refresh helper
+  that finishes a job stays awake (a pause loop that yields its processor every 20 us to a thread ready on it)
+  while a call of the helpers began or ended less than that long ago, so the next call's work is taken without a
+  wake-up; the thread that handed work out waits awake that long for the last job before it sleeps. Costs
+  processor time; the line below says how much. `DILIH_WIDE_SPIN_HELPERS=<n>` (unset: 1; live) is how many
+  helpers may stay awake so at once (one awake taker starts a call at once; each costs a processor). `DILIH_WIDE_INLINE_US=<microseconds>` (off; live; at most 2000):
+  a call's numbers are done by the calling thread alone until that time has passed, and only what is left then is
+  handed out, so short calls wake nobody. Both keep every job done exactly once and waited for (argued in
+  `shadow/handoff.rs`). A line every five seconds, `refresh helpers' hand-off` (also in the submit bench's report,
+  and while off): calls a frame, done alone, with no helper taking part, the caller's time in them (handing out,
+  after its own share, its own wake-up after the last job), how soon the first helper began (woken or found
+  awake), the waits awake and the helpers' time awake, the gaps between calls, an estimate of the ms saved;
+  `DILIH_WIDE_MEASURE=1` adds the calls by their work on all threads.
 - `DILIH_CLEAN_STAMP=verify` now says, in every build, what the look lacked each time it did not confirm a stamped
   answer (a range given to shaders, an asking over the range, a note of the copy's, a write noted since), and
   compares those copies' bytes with title memory: the last count and the bytes that differ must be 0 before
