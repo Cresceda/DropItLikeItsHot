@@ -1570,6 +1570,9 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
+        if options & MEMORY_SOURCE != 0 {
+            return copy_from_memory(request, size, zero_copy()).map(drop).map_err(|hr| fail(hr, "copying"));
+        }
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
@@ -1814,6 +1817,50 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// (`DILIH_DSTORAGE_ZERO_COPY=1`, off) A raw request from title memory into
+/// physical pages that are not one run is written from its source in place,
+/// not from a buffer the source was first copied into
+/// ([`copy_from_memory`]). (Compressed sources in memory are inflated and
+/// unpacked where they lie with or without it.)
+fn zero_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DILIH_DSTORAGE_ZERO_COPY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("dstorage: raw requests from title memory into scattered pages written from the source in place (DILIH_DSTORAGE_ZERO_COPY=1)");
+        }
+        on
+    })
+}
+
+/// A raw (uncompressed) request whose source is title memory: copied into
+/// the destination as [`read_into`] does. With `in_place`, physical pages
+/// that are not one run (which otherwise take the bytes through a buffer,
+/// [`into_pages`]) get them from the source itself: one copy instead of two.
+/// True if it did so (counted in the streaming line).
+///
+/// Said aloud: the buffer is not a snapshot anything relies on. The title
+/// must not change a source until its request completes (the console's
+/// engine reads it as asynchronously as our workers), compressed sources in
+/// memory have been read in place all along, and with or without the buffer
+/// a retry or a page list that changed reads the source again. Reading it
+/// in place reads the same bytes with the same plain loads as copying it
+/// (no system call reads it), so a guard on the source (the load-read meter's
+/// `PAGE_GUARD`, a GPU-side watch) is met as it was. The one thing the
+/// buffer did give, a correct result where the source is itself a view of
+/// the destination's pages, is kept: such a source goes through the buffer.
+fn copy_from_memory(request: &Request, size: usize, in_place: bool) -> Result<bool, HRESULT> {
+    // SAFETY: the title's source holds `source_size` bytes until completion.
+    let source = unsafe { std::slice::from_raw_parts(request.source.cast::<u8>(), size) };
+    let ready = (in_place && request.options & PAGE_DESTINATION != 0).then_some(source);
+    let read_in_place = into_destination_from(request, size, |out| read_into(request, out).map(|()| size), ready)?;
+    if read_in_place {
+        dilih_gpu::streamlog::add(dilih_gpu::streamlog::S::DiskInPlace, 1);
+        dilih_gpu::streamlog::add(dilih_gpu::streamlog::S::DiskInPlaceBytes, size as u64);
+    }
+    Ok(read_in_place)
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1822,8 +1869,21 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    into_destination_from(request, len, fill, None).map(drop)
+}
+
+/// [`into_destination`]; physical pages that are not one run are written
+/// from `ready` (the `len` bytes `fill` would copy) where it is given and is
+/// not itself a view of those pages, instead of through a buffer `fill`
+/// fills. True if `ready` was written so.
+fn into_destination_from(
+    request: &Request,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    ready: Option<&[u8]>,
+) -> Result<bool, HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
@@ -1832,7 +1892,7 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out).map(|_| false);
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1850,8 +1910,9 @@ fn into_destination(
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
+    let mut read_in_place = false;
     for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+        read_in_place |= into_pages(&pages, offset, len, &mut fill, ready)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1866,25 +1927,41 @@ fn into_destination(
         );
         pages = now;
     }
-    Ok(())
+    Ok(read_in_place)
 }
 
-/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
+/// Runs `fill` on `len` bytes of `pages`, from `offset` into the first; or
+/// where they are not one run, writes `ready` there if given (true then).
 fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
-) -> Result<(), HRESULT> {
+    ready: Option<&[u8]>,
+) -> Result<bool, HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes()).map(|_| false);
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    // (`DILIH_DSTORAGE_ZERO_COPY`) The bytes as they lie, unless they are
+    // where the title sees these very pages: written while read, they would
+    // come out mixed, where the buffer copies them whole first.
+    let ready = ready.filter(|bytes| {
+        let (at, end) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.len());
+        !super::xmem::shown_at(pages, offset, len).iter().any(|&(shown, n)| shown < end && at < shown + n)
+    });
+    let mut buffer;
+    let (data, n) = match ready {
+        Some(bytes) => (bytes, bytes.len()),
+        None => {
+            buffer = vec![0; len];
+            let n = fill(&mut buffer)?;
+            (&buffer[..], n)
+        }
+    };
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`DILIH_DSTORAGE_RETRIES`, default 12,
@@ -1905,7 +1982,7 @@ fn into_pages(
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
-        Ok(())
+        Ok(ready.is_some())
     } else {
         let known = super::xmem::pages_known(pages, offset, len);
         tracing::warn!(known, last_error = std::io::Error::last_os_error().raw_os_error(), "dstorage: retries used up");
@@ -2833,6 +2910,95 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    /// (`DILIH_DSTORAGE_ZERO_COPY`) A raw request from title memory leaves
+    /// the same bytes read in place as through a buffer: into an address,
+    /// into one run of pages, into pages of two allocations (the one case it
+    /// reads in place), and from a source that is itself a view of the
+    /// destination's pages (left to the buffer, which copies it whole first).
+    #[test]
+    fn raw_memory_reads_in_place_give_the_same_bytes() {
+        use crate::modules::xmem;
+        let allocate = |n: usize| {
+            let (mut pages, mut given) = (vec![0usize; n], n);
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()), 1);
+            pages
+        };
+        // Where the title would see `pages`: a reservation of 64 KiB pages.
+        let map = |pages: &[usize]| {
+            let mapped = xmem::XMemVirtualAlloc(std::ptr::null_mut(), pages.len() * PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+            assert!(!mapped.is_null());
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped, pages.len(), pages.as_ptr()), mapped);
+            mapped.cast::<u8>()
+        };
+        let unmap = |mapped: *mut u8, n: usize| {
+            assert_eq!(xmem::XMemMapPhysicalPages(mapped.cast(), n, std::ptr::null()), mapped.cast());
+        };
+        let plain = pattern(2 * PAGE + 100);
+        let mut outcomes = Vec::new();
+        for in_place in [false, true] {
+            let mut seen = Vec::new();
+            let mut read_in_place = Vec::new();
+            // Into an address.
+            let mut address = vec![0u8; plain.len()];
+            let r = request(MEMORY_SOURCE, address.as_mut_ptr().cast(), plain.len(), plain.as_ptr().cast(), 0, plain.len());
+            read_in_place.push(copy_from_memory(&r, plain.len(), in_place).unwrap());
+            seen.push(address);
+            // Into one run, then pages of two allocations, from 50 bytes into the first.
+            let (a, b, c) = (allocate(3), allocate(1), allocate(2));
+            for mut pages in [a.clone(), vec![c[0], c[1], b[0]]] {
+                let mut r = request(
+                    PAGE_DESTINATION | MEMORY_SOURCE,
+                    pages.as_mut_ptr().cast(),
+                    plain.len(),
+                    plain.as_ptr().cast(),
+                    0,
+                    plain.len(),
+                );
+                r.page_offset = 50;
+                read_in_place.push(copy_from_memory(&r, plain.len(), in_place).unwrap());
+                let mapped = map(&pages);
+                // SAFETY: all three pages are mapped read-write.
+                let bytes = unsafe { std::slice::from_raw_parts(mapped, 3 * PAGE) }.to_vec();
+                assert!(bytes[..50].iter().all(|&b| b == 0));
+                assert_eq!(bytes[50..50 + plain.len()], plain);
+                seen.push(bytes);
+                unmap(mapped, 3);
+            }
+            // From where the title sees the very pages written: what was at
+            // 1000 lands at 50, whole.
+            let mut pages = vec![c[0], c[1], b[0]];
+            let mapped = map(&pages);
+            // SAFETY: as above.
+            let view = unsafe { std::slice::from_raw_parts_mut(mapped, 3 * PAGE) };
+            view.copy_from_slice(&pattern(3 * PAGE).iter().map(|b| b ^ 0x5a).collect::<Vec<u8>>());
+            let was = view.to_vec();
+            let mut r = request(
+                PAGE_DESTINATION | MEMORY_SOURCE,
+                pages.as_mut_ptr().cast(),
+                PAGE,
+                mapped.wrapping_add(1000).cast_const().cast(),
+                0,
+                PAGE,
+            );
+            r.page_offset = 50;
+            read_in_place.push(copy_from_memory(&r, PAGE, in_place).unwrap());
+            // SAFETY: as above.
+            let bytes = unsafe { std::slice::from_raw_parts(mapped, 3 * PAGE) }.to_vec();
+            assert_eq!(bytes[50..50 + PAGE], was[1000..1000 + PAGE]);
+            assert_eq!(bytes[..50], was[..50]);
+            assert_eq!(bytes[50 + PAGE..], was[50 + PAGE..]);
+            seen.push(bytes);
+            unmap(mapped, 3);
+            for pages in [&a, &b, &c] {
+                assert_eq!(xmem::XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+            }
+            outcomes.push((seen, read_in_place));
+        }
+        assert_eq!(outcomes[0].0, outcomes[1].0, "the same bytes with and without");
+        assert_eq!(outcomes[0].1, [false; 4]);
+        assert_eq!(outcomes[1].1, [false, false, true, false]);
     }
 
     #[test]

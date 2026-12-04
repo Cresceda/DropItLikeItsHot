@@ -39,6 +39,7 @@ this list and the licence to stay with every copy of DILIH and its source.
 | KyleS98/VIctory-Neo | GPL-3.0 | `crates/dilih-gpu/src/ambient.rs` |
 | LloydNicholson/VIctory-Linux | GPL-3.0 | `crates/dilih-gpu/src/indirect.rs` |
 | Op-lite/victory-scarlett: scarlett renderer | GPL-3.0 | `README.md` |
+| the owner's dstorage.rs from another VIctory-based fork: reading memory-source requests in place instead of copying them first (the idea; DILIH's `DILIH_DSTORAGE_ZERO_COPY` applies it to raw requests into scattered pages) | GPL-3.0 | `crates/dilih-hle/src/modules/dstorage.rs` (idea only) |
 | Tidewalk: storage workers below normal priority (its default; the idea only: DILIH's `DILIH_DSTORAGE_PRIORITY` lowers just the decompression, not the reads, writes and locks) | GPL-3.0 | `crates/dilih-hle/src/modules/dstorage/cpu.rs` (idea only) |
 | PalmVIDev | GPL-3.0 | `crates/dilih-gpu/src/shadow.rs` |
 | ProjectLeonida/mandy | see project | `crates/dilih-gpu/src/ambient.rs` |
