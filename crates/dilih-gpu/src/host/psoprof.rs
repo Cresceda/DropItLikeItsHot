@@ -476,6 +476,10 @@ pub(crate) fn line(frames: f64) {
             .cmp(&a.1.0.ticks)
             .then_with(|| a.0.1.cmp(&b.0.1))
     });
+    if let Some(path) = whole_file() {
+        let rows: Vec<_> = families.iter().map(|((class, name), (t, pipelines))| (class.word(), name.as_str(), ms(t.ticks), t.runs as f64 / frames, *pipelines, once(t.longest))).collect();
+        append_whole(path, &whole_rows(secs, frames, &rows));
+    }
     for ((class, name), (t, pipelines)) in families.into_iter().take(TOP_FAMILIES) {
         tracing::info!(
             "  pipeline family: {:.2} ms a frame ({:.1} %) in {:.1} runs of {pipelines} pipelines, the longest run {:.2} ms: {} {}",
@@ -489,6 +493,33 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
+/// `DILIH_PSO_PROF_FILE=<path>` (with `DILIH_PSO_PROF=1`): every window's families, all of
+/// them, appended to that file as tab-separated rows ([`whole_rows`]): the log's lines name
+/// the 15 pipelines and 8 families that took longest, a quarter of a frame whose time is
+/// spread over hundreds. The file holds the title's program names: keep it on this PC.
+fn whole_file() -> Option<&'static std::path::Path> {
+    static FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| std::env::var_os("DILIH_PSO_PROF_FILE").filter(|v| !v.is_empty()).map(Into::into)).as_deref()
+}
+
+/// A window's rows for [`whole_file`]: a `window` row (seconds, frames, families), then one
+/// row per family, `kind`, ms a frame, runs a frame, pipelines, the longest run in ms, name.
+/// Pure, for testing.
+fn whole_rows(secs: f64, frames: f64, families: &[(&str, &str, f64, f64, u64, f64)]) -> String {
+    let mut out = format!("window\t{secs:.1}\t{frames:.0}\t{}\n", families.len());
+    for (kind, name, ms, runs, pipelines, longest) in families {
+        out.push_str(&format!("{kind}\t{ms:.4}\t{runs:.1}\t{pipelines}\t{longest:.3}\t{}\n", name.replace(['\t', '\n'], " ")));
+    }
+    out
+}
+
+fn append_whole(path: &std::path::Path, rows: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(rows.as_bytes());
+    }
+}
+
 /// A name cut for the log.
 fn clip(name: &str) -> String {
     name.chars().take(300).collect()
@@ -497,6 +528,12 @@ fn clip(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{durations, family, length};
+
+    #[test]
+    fn the_whole_file_has_a_row_for_every_family() {
+        let rows = super::whole_rows(5.04, 99.0, &[("compute", "CS_A", 1.5, 969.1, 277, 0.67), ("mesh", "MS\tB + PS_B", 0.25, 2.0, 1, 0.5)]);
+        assert_eq!(rows, "window\t5.0\t99\t2\ncompute\t1.5000\t969.1\t277\t0.670\tCS_A\nmesh\t0.2500\t2.0\t1\t0.500\tMS B + PS_B\n");
+    }
 
     #[test]
     fn runs_are_told_apart_by_their_length() {

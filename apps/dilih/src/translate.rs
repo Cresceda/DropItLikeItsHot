@@ -252,6 +252,9 @@ pub fn run(
     }
     // `DILIH_HOST_RDNA=1`: as for an AMD RDNA card (`DILIH_RDNA_FLOAT`).
     dilih_shader::emit::set_host_rdna(std::env::var_os("DILIH_HOST_RDNA").is_some_and(|v| v == "1"));
+    // `DILIH_HOST_NVIDIA=1`: as for an NVIDIA card (`DILIH_HOST_FLOAT`), so that a census
+    // counts the modules a run on one makes.
+    dilih_shader::emit::set_host_nvidia(std::env::var_os("DILIH_HOST_NVIDIA").is_some_and(|v| v == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -392,6 +395,18 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
+    }
+    // (`DILIH_ZERO_UNSEEN=1`) what the pass made of the legacy products it met.
+    let zeros = dilih_shader::emit::ZERO_UNSEEN_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if zeros.iter().any(|&n| n > 0) {
+        println!(
+            "zero unseen  {} legacy products: {} plain now, {} asked of one factor now, {} kept (zero seen), {} kept (neither factor finite)",
+            zeros.iter().sum::<u64>(),
+            zeros[3],
+            zeros[2],
+            zeros[0],
+            zeros[1]
+        );
     }
     Ok(())
 }
