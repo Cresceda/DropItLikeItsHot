@@ -208,6 +208,46 @@ fn a_reset_that_keeps_its_memory_does_the_same() {
     }
 }
 
+/// (`DILIH_VIEW_REUSE`) Views copied from those the thread made for earlier
+/// lists do the same draws the same way: the same changes of the list, the
+/// same steps queued, the same descriptors in the same tables, through a host
+/// copy replaced, an aliased texture's memory taken, descriptors written anew,
+/// the next list and two resets; views are found, and `verify` finds none
+/// that differs.
+#[test]
+fn views_copied_from_earlier_lists_are_the_ones_made() {
+    let set = |value: Option<&str>| crate::live::set_for_test("DILIH_VIEW_REUSE", value);
+    let counts = crate::descriptor::host::view_reuse::counts_here;
+    set(Some("0"));
+    let before = counts();
+    let Some((old, _)) = run([Mode::Off; 3]) else {
+        set(None);
+        return;
+    };
+    assert_eq!(counts(), before, "off: nothing asked");
+    let old_quick = run([Mode::On; 3]).unwrap().0;
+    set(Some("1"));
+    let before = counts();
+    let on = run([Mode::Off; 3]).unwrap().0;
+    let found = counts();
+    assert!(found.0 > before.0 && found.1 > before.1, "on: {before:?} to {found:?}");
+    let on_quick = run([Mode::On; 3]).unwrap().0;
+    set(Some("verify"));
+    let before = counts();
+    let verified = run([Mode::Off; 3]).unwrap().0;
+    let compared = counts();
+    assert!(compared.0 > before.0, "verify: {before:?} to {compared:?}");
+    assert_eq!(compared.2, 0, "verify: kept descriptors that were not the ones made anew");
+    set(None);
+    assert!(old.iter().any(|d| !d.3.is_empty()));
+    for (name, new, was) in [("on", &on, &old), ("on, quick", &on_quick, &old_quick), ("verify", &verified, &old)] {
+        assert_eq!(new.len(), was.len(), "{name}");
+        for (i, (n, o)) in new.iter().zip(was.iter()).enumerate() {
+            assert_eq!(n, o, "{name}, call {i}");
+        }
+    }
+}
+
 thread_local! {
     /// [`run`] turns `DILIH_LIST_REUSE` on between its two resets.
     static FLIP_AT_RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

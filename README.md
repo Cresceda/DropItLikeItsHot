@@ -164,6 +164,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_HEAP_SYNC_AT_SUBMIT` (`1`; off by default; live since 2026-12-04) | twice per submission: where the title submits it (on: a round of the heaps' records is asked for there, so it runs while the submission waits in the line) and where our thread prepares it (on: it waits for the round of its mark; off: it asks for a round there, as before). The marks are kept whatever it says (off: the number of the first round nobody asked for yet, and nobody is woken), a wait that goes raises its queue's floor either way, and a step of ours that writes a heap's title memory (a title buffer copy or a placed copy into a heap of descriptors, any step of ours whose writes are not known) raises the floor of every later submission. So a submission submitted under one value and prepared under the other has a mark that names a round begun after its records were written, or none and the old way. Line: `the heaps' records asked for at the title's submit` |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_LIST_REUSE` (on since AO188; `=0` off; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
+| `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
 | `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
@@ -869,6 +870,19 @@ game run. Each names what turns it off.
     about 3.7 ms a frame of the translating threads' 115.8 in that growth, and more in the frees. An emptied
     container answers as a new one does (none is walked in its own order), so the host lists get the same calls; one
     grown past 4,096 entries is let go of as before. Its line: `list containers kept over resets`.
+  - `DILIH_VIEW_REUSE` (`=1`, `=verify`; off, live; never run in the game: `=verify` first; `descriptor/host/view_reuse.rs`):
+    a translating thread keeps the host view descriptors it made for its lists' views (buffer shader and unordered
+    access views, texture shader views) in a heap of its own, 32,768 of them, and the next list that asks the driver
+    for a view of the same host resource with the same description gets a copy (`CopyDescriptorsSimple`) where it
+    called `CreateShaderResourceView` or `CreateUnorderedAccessView`. AO187: 11.6 ms a frame of the translating
+    threads' 115.8 in views made for a list, 4.4 of it inside the driver's `CreateShaderResourceView` for buffers
+    (19,000 or more a frame at about 220 ns). Every lookup before the driver's call is made as before (the host copy,
+    a copy of the view's own bytes, levels, stand-in formats), so only the call is left out. A kept descriptor is
+    found by all the driver was given (the call, the resource, each field of the description) and by its resource's
+    owner, which the entry holds weakly: a released or replaced host copy is another owner and is never found.
+    Constant buffer views, samplers, structures, raw twins and the title's own heap slots are made as before. Its
+    line: `view descriptors reused over lists` (hits, misses, mismatches, what each part costs, ms saved or, at
+    `verify`, that would be saved).
   - What a call costs, in every run: the `list::thin` line `a translated list call cost X us of the wall clock, Y us
     of it on a processor` (the threads' own cycles around each piece), with the frame's ms inside translation, on a
     processor, and blocked or pushed off it. The figure a cut in translation should move.

@@ -10,6 +10,8 @@ pub(crate) mod list_keep;
 mod keep_lean;
 /// The list views themselves ([`ListViews`]).
 mod list_made;
+/// A thread's view descriptors copied for its next lists (`DILIH_VIEW_REUSE`).
+pub(crate) mod view_reuse;
 
 use std::sync::Mutex;
 
@@ -3588,6 +3590,8 @@ impl HostHeap {
                 // Let go of, or with `DILIH_LIST_VIEWS_KEEP` kept and
                 // `recording`'s own brought back ([`list_keep`]).
                 list_keep::switch(views, recording);
+                // (`DILIH_VIEW_REUSE`, live: read here, for this recording's views.)
+                view_reuse::list_begins();
             }
             // (A constant buffer's record: never one of the list's, below.)
             if super::names_constant(words[2]) {
@@ -3611,7 +3615,10 @@ impl HostHeap {
                 let twin = twinned(&view);
                 // (rv47, `DILIH_MOVE_CACHED_TWINS`: its twin slot is this thread's own while it is made.)
                 let raw_slot = views.slot(at + 1);
-                let kept = with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), twins_shown().then_some(raw_slot)))?;
+                // (`DILIH_VIEW_REUSE`: the driver's call for it may be a copy of this thread's own.)
+                let kept = view_reuse::listed(|| {
+                    with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), twins_shown().then_some(raw_slot)))
+                })?;
                 let stride_word = view_stride_word(&view) | take_twin_shift();
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
@@ -5054,11 +5061,8 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    // (`DILIH_VIEW_REUSE`: made, or for a list's views copied from one made before.)
+    view_reuse::buffer_srv(&host.device, &shadow, &desc, at);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5176,11 +5180,8 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    // (`DILIH_VIEW_REUSE`: made, or for a list's views copied from one made before.)
+    view_reuse::buffer_uav(&host.device, &shadow, &desc, at);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5517,14 +5518,8 @@ fn make_twinned(
                         }
                     }
                 }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
+                // (`DILIH_VIEW_REUSE`: made, or for a list's views copied from one made before.)
+                view_reuse::texture_srv(device, &copy, desc.as_ref(), at);
                 Some(Some(texture.clone()))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
@@ -7783,6 +7778,65 @@ mod list_views_tests {
             crate::descriptor::record(record.as_mut_ptr() as u64, View::Constant(at, size));
             assert!(heap.make_listed(0xabcd, [record[0], record[1], record[2]], first).is_none());
         }
+        heap.release(first, 8);
+    }
+
+    /// (`DILIH_VIEW_REUSE`) A view a thread made for one list is copied for
+    /// its next ones: the slot holds the descriptor, the stride word and the
+    /// resource it has with the switch off, the first list makes the view
+    /// and the later ones find it, and `verify` finds no difference.
+    #[test]
+    fn a_view_copied_from_an_earlier_list_is_the_one_made() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let set = |value: Option<&str>| crate::live::set_for_test("DILIH_VIEW_REUSE", value);
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut of = [0u8; 32];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut of));
+            of
+        };
+        let memory = vec![0u64; 4096];
+        let at = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let first = heap.dynamic(8).unwrap();
+        let word = |slot: u32| {
+            let data = heap.strides.as_ref().unwrap().2;
+            // SAFETY: inside the mapping of the strides.
+            unsafe { *(data as *const u32).add(slot as usize) }
+        };
+        let mut recording = 0x7e00_0000u64;
+        for (unordered, format, stride) in [(false, 0, 16), (false, 0, 20), (false, 28, 0), (false, 57, 0), (true, 0, 16), (true, 42, 0), (true, 12, 0)] {
+            let view = placed(unordered, format, stride, at);
+            let mut record = [0u32; 8];
+            crate::descriptor::record(record.as_mut_ptr() as u64, view.clone());
+            let words = [record[0], record[1], record[2]];
+            // Each list is another recording: its views are made for it.
+            let mut listed = |slot: u32| {
+                recording += 1;
+                let before = view_reuse::counts_here();
+                assert!(heap.make_listed(recording, words, slot).is_some(), "{view:?}");
+                let after = view_reuse::counts_here();
+                (after.0 - before.0, after.1 - before.1, after.2 - before.2, after.3 - before.3)
+            };
+            set(Some("0"));
+            assert_eq!(listed(first), (0, 0, 0, 0), "{view:?}");
+            let made = (bytes(heap.cpu(first)), word(first), heap.kept_in(first));
+            // Made and kept by the first list, found by the next two.
+            set(Some("1"));
+            for (k, counts) in [(1, (0, 1, 0, 0)), (2, (1, 0, 0, 0)), (3, (1, 0, 0, 0))] {
+                assert_eq!(listed(first + k), counts, "{view:?}");
+                assert_eq!((bytes(heap.cpu(first + k)), word(first + k), heap.kept_in(first + k)), made, "{view:?}");
+            }
+            // Made anew and compared with the one kept: the same.
+            set(Some("verify"));
+            assert_eq!(listed(first + 4), (1, 0, 0, 0), "{view:?}");
+            assert_eq!((bytes(heap.cpu(first + 4)), word(first + 4), heap.kept_in(first + 4)), made, "{view:?}");
+            // Off again: nothing asked.
+            set(Some("0"));
+            assert_eq!(listed(first + 5), (0, 0, 0, 0), "{view:?}");
+            assert_eq!(bytes(heap.cpu(first + 5)), made.0, "{view:?}");
+        }
+        set(None);
         heap.release(first, 8);
     }
 }
