@@ -145,6 +145,23 @@ pub(crate) fn meter() -> [u64; 6] {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
+impl Memory {
+    pub(super) fn bytes(&self) -> u64 {
+        self.size
+    }
+}
+
+/// (`DILIH_SPARE_IDLE_S`, [`spareidle`]) Takes out of the spares those `which` names, given
+/// each one's bytes and the ms since it was given back.
+pub(super) fn take_idle(which: impl FnOnce(&[(u64, u64)]) -> Vec<usize>) -> Vec<Memory> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    let seen: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.given))).collect();
+    let mut go = which(&seen);
+    go.sort_unstable_by(|a, b| b.cmp(a));
+    go.into_iter().map(|i| spare.remove(i)).collect()
+}
+
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 

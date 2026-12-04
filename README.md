@@ -153,6 +153,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
+| `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
+| `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
@@ -429,6 +431,31 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 - The BLAS budget in card bytes (`DILIH_BLAS_REAL_BYTES=1`; off, until a game run has tested it): every
   structure is a buffer of its own and the host gives a buffer whole 64 KiB, so the budget's count, the
   eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
+- RAM: what is paged out, whose the private memory is, and three switches (all off by default, all live;
+  `crates/dilih-gpu/src/holders/who.rs`, `host/spareidle.rs`; research note 2026-12-04-ram-cut):
+  - Always, with the address-space walk (every 30 s, `DILIH_MEMORY_MAP`): the line `memory map, where committed
+    private memory lies` gives, for the title's heaps, the process heaps, the driver's and other private memory and
+    write-combined memory, the MB in the working set / trimmed but still in RAM (standby or modified: a touch is a
+    soft fault) / in a page file (a touch is a hard fault) / never touched, from `QueryWorkingSetEx` for one page in
+    sixteen; the whole PC's hard faults per frame since the walk before; the private working set (what Task
+    Manager's Memory column and most overlays show) and the shared commit. The memory-by-owner line ends with the
+    page-file and trimmed MB by owner (`out of the working set as last walked`).
+  - `DILIH_MEMORY_BREAKDOWN=1`: one more line per walk, `memory breakdown`: the private memory at host addresses
+    that is not video memory, by the module its pages point into (up to eight pages in memory of each allocation
+    are read and their words that point into a loaded program or library counted: the driver's memory points into
+    the driver, ours into `dilih.exe`; an estimate), plain data with no such pointers, heap segments by heap, and
+    the twelve biggest groups by size each with the modules they point into. No byte read is logged and the
+    title's own memory is not read. Tens of milliseconds on the walk's thread.
+  - `DILIH_PAGE_BACK=<MB>`: after each walk up to that many MB of private pages found in a page file are read back
+    in one batch (`PrefetchVirtualMemory`) and touched, on the walk's thread, so no frame waits for the disk for
+    them. Use it with `DILIH_WS_FLOOR=1`, which keeps Windows from trimming them again. It takes that much RAM
+    from the standby list and other programs; with none to spare Windows pages something else out and the next
+    walk reads it back (disk traffic every 30 s): turn it off if `in a page file` does not fall.
+  - `DILIH_SPARE_IDLE_S=<n>`: spare send buffers given back n seconds ago and not taken since go (64 MB stay
+    whatever their age), and as many spare list scratch chunks as were spare at every moment of the last n seconds
+    (8 stay); at most four of each per second. Unlike the caps (`DILIH_SEND_SPARE_MB`, `DILIH_LIST_SCRATCH_MB`;
+    run AO126: buffers made inside frames) nothing a frame takes goes. A line every 10 s, `idle spare upload
+    memory`. Run AO195 had 232 MB of send buffers, all spare.
 - Memory by owner (`DILIH_MEMORY_OWNERS`, on; `=0` off; `dilih_gpu::lowvram::owners`, info): every 5 s one line
   with the process's commit and what the PC has left, the commit by owner (video memory of ours; the title's
   heaps, the process heap and the driver's memory from the frame log's last walk), what of the video memory
