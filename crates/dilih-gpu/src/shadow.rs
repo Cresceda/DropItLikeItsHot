@@ -6964,11 +6964,11 @@ pub(crate) mod blocks;
 /// A copy's memo of ranges it took whole (`DILIH_RANGE_MEMO`, after Tidewalk's).
 mod rangememo;
 
-/// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
-pub(crate) mod fanout;
-
 /// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
 pub(crate) mod plain;
+
+/// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
+pub(crate) mod fanout;
 pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.
