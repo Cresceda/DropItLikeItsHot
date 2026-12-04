@@ -57,7 +57,9 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 static S: crate::live::Switch = crate::live::Switch::new("DILIH_TEXTURE_BLIND_SKIP", crate::live::one);
-static G: crate::live::Switch = crate::live::Switch::new("DILIH_TEXTURE_GUARD_SKIP", crate::live::one);
+/// On by default since run AO206 (2026-12-04, live 4-way): with HW_RT_IB_MEMO busy 47.6 -> 44.4 ms, preparing 41.9 -> 37.8,
+/// frames over 50 ms 325 -> 249, fps 18.0 -> 19.1; hashes that found a change 0 in 996 lines; picture clean. `=0` off.
+static G: crate::live::Switch = crate::live::Switch::new("DILIH_TEXTURE_GUARD_SKIP", crate::live::unless_zero);
 
 /// What could have written a texture the guards saw no write to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,7 +248,7 @@ mod tests {
     #[test]
     fn textures_held_together_are_left_out_only_with_their_switch() {
         crate::live::set_for_test("DILIH_TEXTURE_GUARD_SKIP", None);
-        assert!(!skip_together());
+        assert!(skip_together());
         crate::live::set_for_test("DILIH_TEXTURE_GUARD_SKIP", Some("0"));
         assert!(!skip_together());
         crate::live::set_for_test("DILIH_TEXTURE_GUARD_SKIP", Some("1"));
@@ -255,7 +257,7 @@ mod tests {
         crate::live::set_for_test("DILIH_TEXTURE_BLIND_SKIP", None);
         assert!(!skip(Class::Alone) && !skip(Class::Books));
         crate::live::set_for_test("DILIH_TEXTURE_GUARD_SKIP", None);
-        assert!(!skip_together());
+        assert!(skip_together());
     }
 
     /// Memory that is no view of the title's (nothing shows its pages elsewhere, nothing in the
