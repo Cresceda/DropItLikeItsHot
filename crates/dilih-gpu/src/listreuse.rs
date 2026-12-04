@@ -29,7 +29,10 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Read per reset of a list (see the module's text).
-static REUSE: crate::live::Switch = crate::live::Switch::new("DILIH_LIST_REUSE", crate::live::one);
+/// On by default since run AO188 (2026-12-04, 1440p, DLSS Quality, live A/B, 6 rounds): fps 17.2 -> 17.7,
+/// median frame -2.2 ms, frames over 100 ms 4 -> 2 (each better in 5 of 6 rounds); the CPU a call did not
+/// move measurably (2.79 / 2.83 us), so part of the gain may be the views. Output identical; picture clean.
+static REUSE: crate::live::Switch = crate::live::Switch::new("DILIH_LIST_REUSE", crate::live::unless_zero);
 
 /// Whether a reset keeps the list's containers.
 #[inline]
