@@ -671,6 +671,7 @@ pub(crate) fn line(frames: f64) {
         (wall - on_cpu) * s[0] / 1000.0,
     );
     crate::listreuse::line(frames);
+    crate::descriptor::host::view_reuse::line(frames);
     crate::descriptor::host::list_keep::line(frames);
 }
 
