@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// (`DILIH_VIEW_CACHE`) Views records name, kept by the thread that read them.
+mod view_cache;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1613,6 +1615,7 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        view_cache::forgot(i);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1622,7 +1625,21 @@ pub(crate) fn forget(resource: usize) {
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
-    match generation >> KIND_SHIFT {
+    let kind = generation >> KIND_SHIFT;
+    // (`DILIH_VIEW_CACHE`, live) What this thread read before, while no
+    // forget touched the entry since (`view_cache`).
+    let cached = (kind == 0 || kind == PLACED) && crate::listcpu::VIEW_CACHE.on();
+    let count = if cached {
+        if let Some(view) = view_cache::get(i, generation) {
+            crate::listcpu::count(crate::listcpu::c::VIEW_HIT);
+            return Some(view);
+        }
+        crate::listcpu::count(crate::listcpu::c::VIEW_MISS);
+        view_cache::count_before(i, kind == PLACED)
+    } else {
+        0
+    };
+    let view = match kind {
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
@@ -1631,7 +1648,11 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
+    };
+    if cached && let Some(view) = &view {
+        view_cache::put(i, generation, count, view);
     }
+    view
 }
 
 /// Whether a record whose third word is `generation` holds a constant buffer

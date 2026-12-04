@@ -23,6 +23,9 @@ mod commit;
 /// Host copies behind their locks, and when any last changed ([`changes`]).
 #[cfg(windows)]
 mod made;
+/// (`DILIH_HOSTED_LEAN`) Which host copy a texture has, kept by the thread that asked.
+#[cfg(windows)]
+mod hosted_cache;
 #[cfg(windows)]
 pub(crate) use made::changes;
 #[cfg(windows)]
@@ -3819,7 +3822,68 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    // (`DILIH_HOSTED_LEAN`) Kept by the thread for the next ask ([`copy_address`]).
+    let lean = crate::listcpu::HOSTED_LEAN.on();
+    let changes = if lean { changes() } else { 0 };
+    let copy = hosted(this, true).map(|made| made.0);
+    if lean && let Some(copy) = &copy {
+        hosted_cache::put(this as usize, changes, std::sync::Arc::as_ptr(copy) as usize);
+    }
+    copy
+}
+
+/// The address of title texture `this`'s host copy (`Arc::as_ptr`; 0: none),
+/// made now if `make` says so: [`host_copy`] or [`made_copy`] as a number.
+/// (`DILIH_HOSTED_LEAN`, live) From this thread's table while no host copy
+/// changed and the texture was used this moment already (`hosted_cache`):
+/// no lock, no reference count. A miss asks as before and keeps the answer.
+#[cfg(windows)]
+pub(crate) fn copy_address(this: This, make: bool) -> usize {
+    if this.is_null() {
+        return 0;
+    }
+    let address = |made: Option<Made>| made.map_or(0, |(host, _)| std::sync::Arc::as_ptr(&host) as usize);
+    if !crate::listcpu::HOSTED_LEAN.on() {
+        return address(hosted(this, make));
+    }
+    if let Some(copy) = copy_address_kept(this) {
+        return copy;
+    }
+    let changes = changes();
+    let copy = address(hosted(this, make));
+    if copy != 0 {
+        hosted_cache::put(this as usize, changes, copy);
+    }
+    copy
+}
+
+/// (`DILIH_HOSTED_LEAN`) [`copy_address`] from this thread's table only:
+/// `None` if it does not hold the answer now (counted as a miss).
+#[cfg(windows)]
+pub(crate) fn copy_address_kept(this: This) -> Option<usize> {
+    let r = resource(this);
+    if r.desc.dimension != BUFFER
+        && r.host.used.load(std::sync::atomic::Ordering::Acquire) == crate::host::moment()
+        && let Some(copy) = hosted_cache::get(this as usize)
+    {
+        crate::listcpu::count(crate::listcpu::c::HOSTED_HIT);
+        return Some(copy);
+    }
+    crate::listcpu::count(crate::listcpu::c::HOSTED_MISS);
+    None
+}
+
+/// Whether title texture `this` can have a colour twin at all: a depth
+/// texture with unordered access ([`twin_texture`] makes none for any
+/// other), asked without its lock.
+#[cfg(windows)]
+pub(crate) fn may_have_twin(this: This) -> bool {
+    const DEPTH_AND_UNORDERED: u32 = 6;
+    if this.is_null() {
+        return false;
+    }
+    let d = &resource(this).desc;
+    d.dimension != BUFFER && d.flags & DEPTH_AND_UNORDERED == DEPTH_AND_UNORDERED
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -4403,6 +4467,10 @@ pub(crate) extern "system" fn create_at_address(
     )
 }
 
+/// (`DILIH_PLACED_CACHE`) A thread's own table of [`PLACED_TEXTURES`]' entries.
+#[cfg(windows)]
+mod placed_cache;
+
 /// Textures the title placed in its own memory and views without a
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
@@ -4580,6 +4648,17 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
+    // (`DILIH_PLACED_CACHE`, live) The thread's own table first: an entry of
+    // the map never changes or goes once made, so one found stands. Not
+    // while the filler is counted (that needs the lock below).
+    let cached = crate::listcpu::PLACED_CACHE.on() && !(raw != key && placed_raw_kept());
+    if cached {
+        if let Some(r) = placed_cache::get(address, desc) {
+            crate::listcpu::count(crate::listcpu::c::PLACED_HIT);
+            return Some(r as This);
+        }
+        crate::listcpu::count(crate::listcpu::c::PLACED_MISS);
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). (#169) Only diagnostics builds read
@@ -4600,6 +4679,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        if cached {
+            placed_cache::put(address, desc, r);
+        }
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -4622,6 +4704,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     note_placed_overlap(&map, address, desc);
     map.insert((address, *desc), out as usize);
+    if cached {
+        placed_cache::put(address, desc, out as usize);
+    }
     // (F11) A description seen at another address: a level change moved it.
     #[cfg(feature = "diagnostics")]
     crate::texdetail::texture_made(address, desc);

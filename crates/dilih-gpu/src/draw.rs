@@ -706,7 +706,7 @@ struct Remembered {
 }
 
 fn copy_of(r: usize) -> usize {
-    crate::resource::made_copy(r as This).map_or(0, |c| std::sync::Arc::as_ptr(&c) as usize)
+    crate::resource::copy_address(r as This, false)
 }
 
 /// What an entry of `view` is remembered with ([`Seen`]); `None`: not at all.
@@ -923,13 +923,16 @@ struct BindKey {
 
 /// `DILIH_BIND_SAME`: 0 off (default), 1 on, 2 verify (the whole bind runs
 /// anyway; what it changed on a would-be hit is counted, which must be none).
+/// Live (2026-12-03), read once per bind: while off, a bind forgets the last
+/// one, so a bind after it is turned on again is never compared with one from
+/// before the binds made while off.
 fn bind_same() -> u8 {
-    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DILIH_BIND_SAME").as_deref() {
-        Ok("1") => 1,
-        Ok("verify") => 2,
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_BIND_SAME", |v| match v.map(str::trim) {
+        Some("1") => 1,
+        Some("verify") => 2,
         _ => 0,
-    })
+    });
+    ON.get() as u8
 }
 
 /// (`DILIH_BIND_SAME`) Binds looked at, hits; hits the whole bind changed
@@ -973,6 +976,7 @@ fn same_count(i: usize) {
 
 /// For the frame lines.
 pub(crate) fn bind_same_line(frames: f64) {
+    crate::listcpu::line(frames);
     if bind_same() == 0 {
         return;
     }
@@ -3269,14 +3273,18 @@ impl State {
         }
         // The same bind as the last one, with nothing changed in the
         // list since: nothing to record.
-        let key = if bind_same() != 0 { self.bind_key(list, p, compute) } else { None };
+        let same = bind_same();
+        if same == 0 {
+            self.last_bind = None;
+        }
+        let key = if same != 0 { self.bind_key(list, p, compute) } else { None };
         if let Some(k) = key {
             same_count(0);
             if let Some((last, tested)) = self.last_bind
                 && last == k
             {
                 same_count(1);
-                if bind_same() == 1 {
+                if same == 1 {
                     TESTED_DEPTH.set(tested);
                     STORES.set(true);
                     list.twins_written();
@@ -3306,7 +3314,7 @@ impl State {
                 self.remember_bind(list, p, compute, done);
                 return done;
             }
-        } else if bind_same() != 0 {
+        } else if same != 0 {
             same_count(0);
             same_count(6);
         }
@@ -3314,7 +3322,7 @@ impl State {
         let done = self.bind_rest(list, p, compute, &mut split);
         #[cfg(not(feature = "diagnostics"))]
         let done = self.bind_rest(list, p, compute);
-        if bind_same() != 0 {
+        if same != 0 {
             self.remember_bind(list, p, compute, done);
         }
         done

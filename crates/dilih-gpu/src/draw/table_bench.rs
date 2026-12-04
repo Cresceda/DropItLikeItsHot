@@ -204,3 +204,55 @@ fn synthetic_slots() {
     }
     host.release(first, 1024);
 }
+
+/// The list-translation switches (`crate::listcpu`) on SYNTHETIC draws: each
+/// alone and all together against none, rounds alternating, 1 and 4 threads.
+/// `cargo test --release -p dilih-gpu --lib list_cpu_switches -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "a synthetic bench, by hand"]
+fn list_cpu_switches() {
+    const SWITCHES: [&str; 5] = ["DILIH_KEEP_LEAN", "DILIH_PLACED_CACHE", "DILIH_VIEW_CACHE", "DILIH_HOSTED_LEAN", "DILIH_FOUND_LOOSE"];
+    let Some(scene) = Scene::new() else { return };
+    let scene = &scene;
+    struct Shared<'a>(&'a Scene);
+    // SAFETY: the plans and the heap are only read while the threads run.
+    unsafe impl Sync for Shared<'_> {}
+    let shared = &Shared(scene);
+    let set = |on: &[&str]| {
+        for name in SWITCHES {
+            crate::live::set_for_test(name, Some(if on.contains(&name) { "1" } else { "0" }));
+        }
+    };
+    let run = |threads: usize| -> f64 {
+        let sums: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let running: Vec<_> = (0..threads).map(|t| s.spawn(move || {
+                let shared = shared;
+                shared.0.record(t)
+            })).collect();
+            running.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        sums.iter().map(|s| s.0).sum::<u64>() as f64 / sums.iter().map(|s| s.1).sum::<u64>() as f64
+    };
+    let mut settings: Vec<(String, Vec<&str>)> = vec![("none".into(), vec![])];
+    settings.extend(SWITCHES.iter().map(|&n| (n.trim_start_matches("DILIH_").to_string(), vec![n])));
+    settings.push(("all five".into(), SWITCHES.to_vec()));
+    // (The first rounds make the host copies and fill the threads' tables: not counted.)
+    set(&SWITCHES);
+    scene.record(0);
+    run(THREADS);
+    for threads in [1, THREADS] {
+        let mut ns: Vec<Vec<f64>> = vec![Vec::new(); settings.len()];
+        for round in 0..9 {
+            let order: Vec<usize> = if round % 2 == 0 { (0..settings.len()).collect() } else { (0..settings.len()).rev().collect() };
+            for k in order {
+                set(&settings[k].1);
+                ns[k].push(run(threads));
+            }
+        }
+        for ((name, _), r) in settings.iter().zip(&mut ns) {
+            r.sort_by(f64::total_cmp);
+            println!("SYNTHETIC list cpu, {threads} thread(s), {name}: median {:.0} ns a call, least {:.0}, most {:.0} (9 rounds)", r[4], r[0], r[8]);
+        }
+    }
+    set(&[]);
+}
