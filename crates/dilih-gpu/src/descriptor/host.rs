@@ -140,6 +140,9 @@ impl Made {
 
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
+    /// Slots the texture pass beside the lists left to them
+    /// (`crate::host::aside::textures_switch`).
+    pub(crate) handed: Mutex<crate::host::aside::Handed>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -2015,6 +2018,7 @@ impl HostHeap {
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
+            handed: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
@@ -2256,6 +2260,12 @@ impl HostHeap {
         }
         let textures = self.queue();
         (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+    }
+
+    /// Whether title slot `index` is in the queue as `write` and due at
+    /// `frame`: nothing served it since it was handed out so.
+    pub(crate) fn texture_slot_due_as(&self, index: u32, write: u64, frame: u64) -> bool {
+        self.queue().slots.get(&index).is_some_and(|w| w.write == write && w.due <= frame)
     }
 
     /// (`DILIH_BAKE_SYNC`) See [`TextureQueue::new_by`].

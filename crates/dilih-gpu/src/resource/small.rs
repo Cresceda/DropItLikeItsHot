@@ -86,8 +86,12 @@ fn small_room(memory: Option<[u64; 4]>) -> bool {
 
 /// The texture pass found no room for the texture of a slot (`view`, asked
 /// only with the switch on): whether it goes on with a stand-in of the
-/// texture's small levels ([`make_small`]) rather than wait. At most
-/// [`PER_PASS`] a pass, and while the card is under 97 % ([`small_room`]).
+/// texture's small levels ([`make_small`]) rather than wait. New copies at
+/// most [`PER_PASS`] a frame, all threads' passes together, and while the card
+/// is under 97 % ([`small_room`]); a texture made small already, or with a
+/// copy, is shown at any count (a slot handed back by the pass beside the
+/// lists comes here again with a list). The slot then goes the pass's usual
+/// way: without a list, an upload is handed back to the lists.
 pub(crate) fn stand_in(view: impl FnOnce() -> Option<crate::descriptor::View>, memory: Option<[u64; 4]>) -> bool {
     use crate::descriptor::View;
     if small_when_full() == 0 {
@@ -98,9 +102,7 @@ pub(crate) fn stand_in(view: impl FnOnce() -> Option<crate::descriptor::View>, m
     if PASS[0].swap(frame, Relaxed) != frame {
         PASS[1].store(0, Relaxed);
     }
-    if PASS[1].load(Relaxed) >= PER_PASS || !small_room(memory) {
-        return false;
-    }
+    let new_ok = PASS[1].load(Relaxed) < PER_PASS && small_room(memory);
     let texture = match view() {
         Some(View::Shader(object, _)) => Some(object as This),
         Some(View::Placed(false, resource, desc)) if resource[0] != BUFFER => {
@@ -108,49 +110,52 @@ pub(crate) fn stand_in(view: impl FnOnce() -> Option<crate::descriptor::View>, m
         }
         _ => None,
     };
-    let made = texture.is_some_and(make_small);
-    PASS[1].fetch_add(u64::from(made), Relaxed);
-    made
+    let (shown, new) = texture.map_or((false, false), |t| make_small(t, new_ok));
+    PASS[1].fetch_add(u64::from(new), Relaxed);
+    shown
 }
 
 /// Title texture `this` gets a host copy of its small levels only, grown at
 /// room ([`grow_small`]). False if it cannot be (not a placed 2D texture the
-/// title fills with several levels, an alias, refused): it waits as before.
-fn make_small(this: This) -> bool {
+/// title fills with several levels, an alias, refused; or a new copy is
+/// needed and not `new_ok`): it waits as before. Whether its slot is shown,
+/// and whether that takes a new copy.
+fn make_small(this: This, new_ok: bool) -> (bool, bool) {
+    const NO: (bool, bool) = (false, false);
     let most = small_when_full() << 10;
     if this.is_null() || most == 0 {
-        return false;
+        return NO;
     }
     let r = super::resource(this);
     if r.desc.dimension == BUFFER || !super::fills(&r.desc) || !r.host.placed.load(Relaxed) || super::alias_of(this).is_some() {
-        return false;
+        return NO;
     }
     if r.host.small.load(Relaxed) != 0 {
-        return true;
+        return (true, false);
     }
     let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     // A copy already (another slot's view of it): the slot shows that one,
     // which takes no more of the card. One without all its levels is marked
     // small, so that this slot's view does not replace it now
     // (`super::want_level`).
-    let base = match made.as_ref() {
-        Some((host, _)) if host.base == 0 => return true,
-        Some((host, _)) => host.base,
-        None if super::refused(r) => return false,
-        None => small_base(&r.desc, most),
+    let (base, new) = match made.as_ref() {
+        Some((host, _)) if host.base == 0 => return (true, false),
+        Some((host, _)) => (host.base, false),
+        None if !new_ok || super::refused(r) => return NO,
+        None => (small_base(&r.desc, most), true),
     };
     if base == 0 {
         drop(made);
         // No smaller level to start at, but small whole: as cheap as a stand-in.
         let small_whole = super::footprint(&r.desc).is_some_and(|f| f.size <= most);
         COUNTS[3].fetch_add(u64::from(small_whole), Relaxed);
-        return small_whole;
+        return (small_whole, small_whole);
     }
     r.host.small.store(base, Relaxed);
     drop(made);
     small_list().push(this as usize);
     COUNTS[0].fetch_add(1, Relaxed);
-    true
+    (true, new)
 }
 
 /// With room again: textures made small get the levels their views ask for,
@@ -250,7 +255,7 @@ mod tests {
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let texture = texture_at(at as u64, &desc).unwrap();
         crate::live::set_for_test("DILIH_SMALL_WHEN_FULL", Some("1"));
-        let made = make_small(texture);
+        let made = make_small(texture, false) == (false, false) && make_small(texture, true) == (true, true) && make_small(texture, false) == (true, false);
         crate::live::set_for_test("DILIH_SMALL_WHEN_FULL", None);
         assert!(made);
         let small = host_copy(texture).unwrap();

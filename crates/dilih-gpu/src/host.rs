@@ -12208,6 +12208,8 @@ impl Meter {
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let picked_cut = crate::draw::HEAP_PART_CUT.swap(0, Ordering::Relaxed) as f64 / frames;
+        // (`DILIH_HEAP_TEXTURES_ASIDE`) Where the texture pass ran, what went aside.
+        crate::draw::texaside::line(frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
