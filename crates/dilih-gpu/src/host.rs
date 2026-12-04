@@ -11947,6 +11947,7 @@ impl Meter {
         crate::shadow::unwatched_line(frames);
         crate::shadow::range_memo_line(frames);
         crate::shadow::fanout::line(frames);
+        crate::shadow::handoff::line(frames);
         askahead::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);

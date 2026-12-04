@@ -472,6 +472,7 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
     let mut counted_from = (options.warm == 0).then(Instant::now);
     crate::shadow::fanout::take_counts();
     crate::shadow::fanout::take_where();
+    crate::shadow::handoff::take();
     'chunks: while chunks.next(&mut raw)? {
         let mut g = wire::Get::new(&raw);
         while let Some(event) = Event::next(&mut g) {
@@ -579,6 +580,7 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
                     if frames.len() == options.warm {
                         crate::shadow::fanout::take_counts();
                         crate::shadow::fanout::take_where();
+                        crate::shadow::handoff::take();
                         counted_from = Some(Instant::now());
                     }
                     if end.is_some_and(|end| frames.len() >= end) {
@@ -592,6 +594,7 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
     let wall = began.elapsed();
     let fanned = crate::shadow::fanout::take_counts();
     let fanned_where = crate::shadow::fanout::take_where();
+    let handoff = crate::shadow::handoff::take();
     let counted = &frames[options.warm.min(frames.len())..];
     if counted.is_empty() {
         bail!("the recording has {} frames, no more than the {} warm-up frames", frames.len(), options.warm);
@@ -668,6 +671,10 @@ pub(crate) fn run(folder: &Path, options: &Options) -> Result<Played> {
     let w = crate::shadow::fanout::where_text(&fanned_where, counted.len() as f64);
     if !w.is_empty() {
         out.push_str(&format!("  {w}\n"));
+    }
+    let h = crate::shadow::handoff::text(&handoff, counted.len() as f64);
+    if !h.is_empty() {
+        out.push_str(&format!("  {h}\n"));
     }
     let s = &skipped;
     out.push_str(&format!(

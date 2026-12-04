@@ -1724,23 +1724,6 @@ struct Workers {
     there: std::sync::atomic::AtomicUsize,
 }
 
-/// Waits awake until `there` says so, `DILIH_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
-fn spin(there: impl Fn() -> bool) {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("DILIH_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if most == 0 {
-        return;
-    }
-    let began = std::time::Instant::now();
-    while !there() && (began.elapsed().as_micros() as u64) < most {
-        for _ in 0..16 {
-            std::hint::spin_loop();
-        }
-    }
-}
-
 /// How many threads are kept for [`wide`]: `DILIH_WIDE_THREADS` (1 to 16) if set, else the PC's.
 fn wide_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -1765,14 +1748,16 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("dilih-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("dilih-wide");
+                handoff::i_am_helper();
                 let mut priority = crate::cores::Priority::new();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     priority.keep();
                     let job = {
-                        // A little while awake first: the next work comes
-                        // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        // (`DILIH_WIDE_SPIN`) A little while awake first: the next work
+                        // comes within microseconds more often than not.
+                        handoff::helper_stay(|| workers.there.load(Ordering::Acquire) > 0);
+                        handoff::woken(false);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = jobs.pop_front() {
@@ -1790,6 +1775,7 @@ fn workers() -> &'static Workers {
                                 }
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            handoff::woken(true);
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
@@ -1810,9 +1796,34 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    let call = handoff::begin(jobs.len());
+    // (`DILIH_WIDE_INLINE_US`) Alone first: what is left after the time is handed out.
+    let inline = handoff::inline_us();
+    let mut jobs = jobs;
+    if inline > 0 {
+        let began = std::time::Instant::now();
+        let mut rest = jobs.into_iter();
+        for job in rest.by_ref() {
+            job();
+            if began.elapsed().as_micros() as u64 >= inline {
+                break;
+            }
+        }
+        jobs = rest.collect();
+        if jobs.len() < 2 {
+            jobs.into_iter().for_each(|job| job());
+            return handoff::end_alone(call);
+        }
+    }
+    wide_handed(jobs, call);
+}
+
+/// [`wide`]'s jobs queued for the kept threads, this thread working with them.
+fn wide_handed(jobs: Vec<Job>, call: Option<Arc<handoff::Call>>) {
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     let counted = fanout::wide_begin();
+    let handing = handoff::Call::now();
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
@@ -1826,9 +1837,16 @@ fn wide(jobs: Vec<Job>) {
         for job in jobs {
             let left = left.clone();
             let done = done.clone();
+            let call = call.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
+                if let Some(call) = &call {
+                    call.started();
+                }
                 job();
+                if let Some(call) = &call {
+                    call.ended();
+                }
                 if left.fetch_sub(1, Ordering::AcqRel) == 1 {
                     *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                     done.1.notify_all();
@@ -1841,6 +1859,9 @@ fn wide(jobs: Vec<Job>) {
     } else {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
+    if let Some(call) = &call {
+        call.handed(handing);
+    }
     loop {
         let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
         match job {
@@ -1851,14 +1872,17 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.load(Ordering::Acquire) == 0);
-    if left.load(Ordering::Acquire) > 0 {
+    let own_done = handoff::Call::now();
+    // (`DILIH_WIDE_SPIN`) The last job waited for awake a while first.
+    let (finished, awake_ns) = handoff::caller_stay(|| left.load(Ordering::Acquire) == 0);
+    if !finished {
         let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*finished {
             finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
         }
     }
     fanout::wide_end(counted);
+    handoff::end(call, own_done, !finished, awake_ns);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1898,9 +1922,39 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // (`DILIH_COPY_FANOUT_WHERE`) Each number timed, for the longest against the sum.
     let items = fanout::items_begin(n);
-    let work = Arc::new(fanout::timed_items(items.clone(), work));
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
+    let call = if n > 1 { handoff::begin(n) } else { None };
+    // (`DILIH_WIDE_MEASURE`) Each number's work, into the call's.
+    let timed = call.as_ref().filter(|_| handoff::measure()).cloned();
+    let work = fanout::timed_items(items.clone(), work);
+    let work = Arc::new(move |i: usize| match &timed {
+        None => work(i),
+        Some(call) => {
+            let began = std::time::Instant::now();
+            work(i);
+            call.work.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    });
+    // (`DILIH_WIDE_INLINE_US`) Numbers taken here alone first, from the same counter: what is
+    // left after the time is handed out.
+    let inline = handoff::inline_us();
+    if inline > 0 && n > 1 {
+        let began = std::time::Instant::now();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                handoff::end_alone(call);
+                fanout::items_end(items);
+                return;
+            }
+            work(i);
+            if began.elapsed().as_micros() as u64 >= inline {
+                break;
+            }
+        }
+    }
+    let left = n.saturating_sub(next.load(Ordering::Relaxed));
+    let threads = (wide_threads() + 1).min(left);
+    let jobs: Vec<Job> = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
@@ -1914,7 +1968,17 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
             }) as Job
         })
         .collect();
-    wide(jobs);
+    if jobs.len() < 2 {
+        jobs.into_iter().for_each(|job| job());
+        if inline > 0 {
+            handoff::end_alone(call);
+        } else {
+            // (One number, or none: as `wide` did it, on this thread.)
+            drop(call);
+        }
+    } else {
+        wide_handed(jobs, call);
+    }
     fanout::items_end(items);
 }
 
@@ -1966,8 +2030,7 @@ impl BegunWork {
     }
 
     fn wait(&self) {
-        spin(|| self.left.load(Ordering::Acquire) == 0);
-        if self.left.load(Ordering::Acquire) > 0 {
+        if !handoff::caller_stay(|| self.left.load(Ordering::Acquire) == 0).0 {
             let mut finished = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
             while !*finished {
                 finished = self.done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
@@ -6969,6 +7032,8 @@ pub(crate) mod plain;
 
 /// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
 pub(crate) mod fanout;
+/// How work is handed to the refresh helpers and back (`DILIH_WIDE_SPIN`, `DILIH_WIDE_INLINE_US`).
+pub(crate) mod handoff;
 pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.
