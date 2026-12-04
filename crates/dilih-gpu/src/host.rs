@@ -12183,6 +12183,7 @@ impl Meter {
             );
             crate::tiles::status();
             crate::thinorder::line();
+            crate::compose::line();
             digest::line();
             overlap::line();
             {

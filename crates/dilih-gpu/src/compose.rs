@@ -11,11 +11,11 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=1, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=2, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-cbuffer CasParams : register(b0) { float cas_sharpness; };
+cbuffer CasParams : register(b0) { float cas_sharpness; uint nan_clean; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -23,6 +23,16 @@ V vs(uint id : SV_VertexID) {
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+// (DILIH_COMPOSE_NAN=1, after jaxe) A clamp to [0,1] that a NaN or an infinity cannot blow up:
+// saturate() makes a NaN 0 (black specks, a black sun where the upscaler or frame generation hands
+// one over); here a NaN or +infinity is 1, -infinity 0. The test is on the bits, which the
+// compiler cannot fold away as it may x != x or isnan(). Off: saturate, as before.
+float clean1(float x) {
+    return (nan_clean != 0 && (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u) ? 1.0 : saturate(x);
+}
+float3 clean(float3 x) {
+    return float3(clean1(x.r), clean1(x.g), clean1(x.b));
 }
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
@@ -41,10 +51,10 @@ float4 ps(V v) : SV_Target {
         float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));
         float peak = -1.0 / lerp(8.0, 5.0, saturate(cas_sharpness));
         float3 w = amp * peak;
-        s.rgb = saturate((e + (b + d + f + h) * w) / (1.0 + 4.0 * w));
+        s.rgb = clean((e + (b + d + f + h) * w) / (1.0 + 4.0 * w));
     }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+    return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 "#;
 
@@ -55,6 +65,32 @@ fn cas_strength() -> f32 {
     match crate::nis::choice() {
         crate::nis::Sharpen::Cas(v) => v,
         _ => 0.0,
+    }
+}
+
+/// (After jaxe, eikkapine/jaxe, GPL-3.0; rewritten here) `DILIH_COMPOSE_NAN=1`: the compose's
+/// clamps keep a NaN from coming out black (`clean1` in [`SOURCE`]); off by default. Live: a root
+/// constant of the pass, set at every compose, so the next frame shows the change.
+fn nan_clean() -> bool {
+    static ON: crate::live::Switch =
+        crate::live::Switch::new("DILIH_COMPOSE_NAN", crate::live::one);
+    ON.on()
+}
+
+/// Composes since the last line: 0 with the NaN-safe clamp, 1 without.
+static COMPOSED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The 5 s line, when frames were composed of two planes since the last one.
+pub(crate) fn line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [clean, plain] = COMPOSED.each_ref().map(|c| c.swap(0, Relaxed));
+    if clean + plain > 0 {
+        tracing::info!(
+            "two-plane composes: {} with the NaN-safe clamp, {plain} with saturate (DILIH_COMPOSE_NAN {})",
+            clean,
+            if nan_clean() { "on" } else { "off" }
+        );
     }
 }
 
@@ -294,6 +330,9 @@ impl Composer {
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.SetGraphicsRoot32BitConstant(1, cas_strength().to_bits(), 0);
+            let clean = nan_clean();
+            list.SetGraphicsRoot32BitConstant(1, u32::from(clean), 1);
+            COMPOSED[usize::from(!clean)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -340,6 +379,23 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
         _ => None,
+    }
+}
+
+/// No card needed: the compiler alone.
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    /// The pass compiles with the NaN-safe clamp in it, and its root signature holds the two
+    /// constants `record` sets (the sharpness and the clamp's switch).
+    #[test]
+    fn the_compose_compiles_with_the_nan_safe_clamp() {
+        compile(s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
+        compile(s!("ps"), s!("ps_5_1")).expect("the pixel program compiles");
+        assert!(SOURCE.contains("num32BitConstants=2, b0"));
+        assert!(SOURCE.contains("uint nan_clean;"));
+        assert!(SOURCE.contains("clean(o.rgb + s.rgb * (1 - clean1(o.a)))"));
     }
 }
 
