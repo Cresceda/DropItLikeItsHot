@@ -107,7 +107,7 @@ fn role() -> usize {
 }
 
 /// This thread's cycle count so far (0 if it cannot be read).
-fn thread_cycles() -> u64 {
+pub(crate) fn thread_cycles() -> u64 {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut n = 0u64;
@@ -124,7 +124,7 @@ fn tsc_start() -> (Instant, u64) {
 }
 
 /// Counter cycles a nanosecond (3 until a tenth of a second has gone by to measure them).
-fn cycles_per_ns() -> f64 {
+pub(crate) fn cycles_per_ns() -> f64 {
     let (at, tsc) = tsc_start();
     let ns = at.elapsed().as_nanos() as f64;
     // SAFETY: as in `tsc_start`.

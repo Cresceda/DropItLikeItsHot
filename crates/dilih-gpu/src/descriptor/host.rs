@@ -7569,6 +7569,15 @@ pub(crate) struct CopyBatch {
     ones: Vec<u32>,
 }
 
+impl CopyBatch {
+    /// Nothing waiting in it (`DILIH_LIST_REUSE`: a list's reset keeps its
+    /// memory).
+    pub(crate) fn empty(&mut self) {
+        self.copies.clear();
+        self.keep.clear();
+    }
+}
+
 /// `DILIH_LIST_HOLD=1` (default off): the half of [`list_batch`] that holds
 /// a view's resource once per list (`HostList::keep`) instead of in every slot
 /// (a Mutex, an AddRef and a Release per slot); the descriptors are copied one

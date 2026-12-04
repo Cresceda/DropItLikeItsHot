@@ -41,6 +41,8 @@ mod table_bench;
 mod quick_tests;
 /// (`DILIH_BAKE_TRACE`) The textures a draw may pick, and what is held of each.
 mod sources;
+/// (`DILIH_LIST_REUSE`) A reset that keeps the state's memory.
+mod reuse;
 use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -638,6 +640,9 @@ pub(crate) struct State {
     /// (`crate::meshfall`) The half of the fallback's buffer the list's next mesh draw
     /// without mesh shaders writes and reads: the other one than the one before it.
     mesh_half: bool,
+    /// (`DILIH_LIST_REUSE`) Emptied readers' lists of fresh tables gone, for
+    /// the next ones ([`FreshTable::ready`]).
+    spare_ready: Vec<Vec<(Reader, bool)>>,
 }
 
 /// A table entry as [`readable`] takes it: the descriptor's address and its
@@ -1538,6 +1543,9 @@ impl State {
         crate::descriptor::release_dynamic_all(&self.dynamic);
         self.dynamic.clear();
         self.slab = slab::Slab::default();
+        if crate::listreuse::on() {
+            self.spare_readers();
+        }
         self.fresh_tables.clear();
         self.entry_memo.clear();
         self.groups.clear();
@@ -2495,7 +2503,12 @@ mod covered_tests {
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        // (`DILIH_LIST_REUSE`, live: read here, between recordings.)
+        if crate::listreuse::on() {
+            self.reset_kept();
+        } else {
+            *self = State::default();
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -7034,6 +7047,7 @@ impl State {
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
+                        State::spare_for(&mut self.spare_ready, known);
                         known.ready.push((reader, depth));
                     }
                 }
@@ -8503,8 +8517,13 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Vec<(Reader, bool)>,
 }
+
+/// Who reads of a fresh table, and as what ([`State::tables`]): the stage's
+/// plan and how many entries it reads in place, whether it stores, and the
+/// tested depth target.
+type Reader = (usize, usize, bool, usize);
 
 /// Whether a table a list reads again, with nothing changed in the list
 /// since, is left as it is (`DILIH_READY_ONCE=0`: every entry is gone

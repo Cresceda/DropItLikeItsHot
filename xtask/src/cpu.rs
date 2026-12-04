@@ -159,6 +159,9 @@ struct Group {
     functions: HashMap<String, Entry>,
     called: HashMap<String, Entry>,
     system: HashMap<String, f64>,
+    /// Time with a function of ours anywhere on the stack: its own and
+    /// what it calls, in the executable or outside.
+    within: HashMap<String, f64>,
 }
 
 /// Whether a function is a library's built into the executable (its caller
@@ -232,9 +235,21 @@ fn groups(p: &Profile, names: &mut dyn Names) -> Vec<(String, Group)> {
             .iter()
             .find(|c| !library(&c.function))
             .or(callers.first());
-        if module.is_some_and(|m| m.kind == 'o') {
+        // Each function of the stack once (a function that calls itself counts once).
+        let mut stack: Vec<&str> = callers.iter().map(|c| c.function.as_str()).collect();
+        let leaf = module
+            .is_some_and(|m| m.kind == 'o')
+            .then(|| name(s.module, module, s.rva));
+        if let Some(leaf) = &leaf {
+            stack.push(&leaf.function);
+        }
+        stack.sort_unstable();
+        stack.dedup();
+        for f in stack.into_iter().filter(|f| !f.is_empty()) {
+            *g.within.entry(f.into()).or_default() += ms;
+        }
+        if let Some(here) = leaf {
             g.ours += ms;
-            let here = name(s.module, module, s.rva);
             let e = g.functions.entry(here.function).or_default();
             e.ms += ms;
             if let Some(inlined) = here.inlined {
@@ -395,6 +410,16 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
             }
             let _ = writeln!(o, "```");
         }
+        if !g.within.is_empty() {
+            let _ = writeln!(
+                o,
+                "\nOur functions with everything they call (a function is counted in each one above it, so these do not add up):\n\n```"
+            );
+            for (f, v) in sorted(&g.within).into_iter().take(top * 2) {
+                let _ = writeln!(o, "{} {}", ms(v), cut(f));
+            }
+            let _ = writeln!(o, "```");
+        }
         if !g.called.is_empty() {
             let _ = writeln!(
                 o,
@@ -462,12 +487,117 @@ fn written_to(log: &str) -> Option<PathBuf> {
     (!line.is_empty()).then(|| line.into())
 }
 
-pub fn report(arg: &str, exe: Option<&Path>, top: usize) -> Result<()> {
+/// Who calls the functions whose name holds `text`: per thread group, the
+/// time under each such function by the three functions above it on the
+/// stack (callers left to right), the largest first.
+fn who(p: &Profile, names: &mut dyn Names, text: &str, top: usize) -> String {
+    let frames = p.window.get("frames").copied().unwrap_or(0.0);
+    let per = if frames > 0.0 { frames } else { 1.0 };
+    let exe = p.modules.values().find(|m| m.kind == 'o');
+    let mut known: HashMap<u32, String> = HashMap::new();
+    let mut all: HashMap<(String, String), f64> = HashMap::new();
+    for s in &p.samples {
+        let (Some(t), Some(exe)) = (p.threads.get(&s.thread), exe) else {
+            continue;
+        };
+        let ms = t.ms / f64::from(t.samples.max(1)) * f64::from(s.count);
+        let module = s.module.and_then(|m| p.modules.get(&m));
+        // Innermost first: the sampled place if it is ours, then its callers.
+        let leaf = module.filter(|m| m.kind == 'o').map(|_| s.rva);
+        let stack: Vec<String> = leaf
+            .into_iter()
+            .chain(s.callers.iter().copied())
+            .map(|rva| {
+                known
+                    .entry(rva)
+                    .or_insert_with(|| names.at(exe, rva).function)
+                    .clone()
+            })
+            .collect();
+        let Some(at) = stack.iter().position(|f| f.contains(text)) else {
+            continue;
+        };
+        let short = |f: &String| f.chars().take(70).collect::<String>();
+        let chain: Vec<String> = stack[at..].iter().take(4).map(short).collect();
+        *all.entry((t.group.clone(), chain.join(" < "))).or_default() += ms;
+    }
+    let mut rows: Vec<_> = all.into_iter().collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut o = format!("
+## Who calls `{text}` (ms a frame; the function, then its callers)
+
+```
+");
+    for ((group, chain), ms) in rows.into_iter().take(top) {
+        let _ = writeln!(o, "{:7.2} [{group}] {chain}", ms / per);
+    }
+    o + "```"
+}
+
+/// Where in the functions whose name holds `text` the samples lie: by the
+/// function's own source line (what is inlined there counts at the line
+/// that calls it) and the innermost function inlined, the largest first.
+fn lines(p: &Profile, names: &mut symbols::Symbols, text: &str, top: usize) -> String {
+    let frames = p.window.get("frames").copied().unwrap_or(0.0);
+    let per = if frames > 0.0 { frames } else { 1.0 };
+    let mut all: HashMap<String, f64> = HashMap::new();
+    let mut known: HashMap<u32, Option<String>> = HashMap::new();
+    for s in &p.samples {
+        let (Some(t), Some(m)) = (
+            p.threads.get(&s.thread),
+            s.module.and_then(|m| p.modules.get(&m)),
+        ) else {
+            continue;
+        };
+        if m.kind != 'o' {
+            continue;
+        }
+        let place = known.entry(s.rva).or_insert_with(|| {
+            let here = names.at(m, s.rva);
+            here.function.contains(text).then(|| {
+                let line = names.line(m, s.rva).unwrap_or_else(|| "?".into());
+                let inlined = here.inlined.map_or(String::new(), |i| {
+                    format!("  [{}]", i.chars().take(90).collect::<String>())
+                });
+                format!("{line}{inlined}")
+            })
+        });
+        if let Some(place) = place {
+            *all.entry(place.clone()).or_default() +=
+                t.ms / f64::from(t.samples.max(1)) * f64::from(s.count);
+        }
+    }
+    let mut o = format!("
+## Lines of `{text}` (ms a frame, all threads)
+
+```
+");
+    for (place, ms) in sorted(&all).into_iter().take(top) {
+        let _ = writeln!(o, "{:7.2} {place}", ms / per);
+    }
+    o + "```"
+}
+
+pub fn report(
+    arg: &str,
+    exe: Option<&Path>,
+    top: usize,
+    asked: Option<&str>,
+    of: Option<&str>,
+) -> Result<()> {
     let file = find(arg)?;
     let text = std::fs::read_to_string(&file).with_context(|| file.display().to_string())?;
     let profile = parse(&text).with_context(|| file.display().to_string())?;
     let exe = exe.map_or_else(|| PathBuf::from(&profile.exe), Path::to_path_buf);
     let (mut names, notes) = symbols::Symbols::new(&exe, &profile.symbols);
+    if let Some(text) = of {
+        println!("{}", lines(&profile, &mut names, text, top));
+        return Ok(());
+    }
+    if let Some(text) = asked {
+        println!("{}", who(&profile, &mut names, text, top));
+        return Ok(());
+    }
     println!("{}", render(&profile, &mut names, top, &notes));
     println!("(from {})", file.display());
     Ok(())
@@ -534,6 +664,11 @@ mod tests {
             // The vector's growth is charged to the function that pushed.
             "   1.00 dilih_gpu::queue::execute\n          in: ntdll!RtlAllocateHeap 100 %",
             "   2.00 ntdll!RtlAllocateHeap",
+            // With what it calls: its own sample, the driver's under `send`, the heap's under the push.
+            "   4.00 dilih_gpu::queue::execute
+",
+            "   3.00 dilih_gpu::list::decode
+```",
             "Threads never caught running: 0.50",
         ] {
             assert!(text.contains(part), "{part:?} is not in\n{text}");
