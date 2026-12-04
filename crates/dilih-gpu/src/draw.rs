@@ -3638,16 +3638,14 @@ impl State {
                     if srv
                         && (dilih_shader::emit::SLOT_HW_TLAS_FIRST..=dilih_shader::emit::SLOT_HW_TLAS_LAST).contains(&slot)
                     {
-                        let console_va = t
-                            .host
-                            .ray_queries
-                            .tlas_srvs
-                            .iter()
-                            .find(|&&(s, _, _)| s == slot)
-                            .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
+                        let srvs = &t.host.ray_queries.tlas_srvs;
+                        let at = srvs.iter().position(|&(s, _, _)| s == slot);
+                        let console_va = at.map_or(0, |i| self.structure_address(compute, srvs[i].1, srvs[i].2));
                         // (`DILIH_RT_OFF_*`, live) The program's group of effects switched off:
                         // the empty structure, every ray misses.
-                        let gpu = if crate::rtmiss::misses(p) {
+                        let place = at.map_or(u8::MAX, |i| i.min(usize::from(u8::MAX)) as u8);
+                        let table = at.map_or((0, 0), |i| (srvs[i].1, srvs[i].2));
+                        let gpu = if crate::rtmiss::misses(p, place, console_va, table) {
                             crate::hwrt::empty_tlas_gpu_va(list)
                         } else {
                             crate::hwrt::tlas_gpu_va(list, console_va)

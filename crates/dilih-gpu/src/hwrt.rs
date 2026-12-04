@@ -41,6 +41,7 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod fresh;
 mod gather;
 mod given;
 mod late;
@@ -2317,6 +2318,7 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
+    fresh::line(frames);
     let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
     let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
     let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
@@ -2961,7 +2963,13 @@ impl HwRtManager {
             crate::pagemap::declare(console_va, size, crate::pagemap::ACCEL);
         }
         let need = size.max(256).next_multiple_of(256);
-        if !force_new {
+        // (`DILIH_HW_RT_TLAS_FRESH=1`, live) a top level is built into a buffer of its own, not
+        // in place in one a trace recorded before may still read ([`fresh`]).
+        let fresh_tlas = kind == AsKind::Tlas && fresh::on();
+        if fresh_tlas {
+            fresh::count(true);
+        }
+        if !force_new && !fresh_tlas {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.kind == kind
@@ -2974,6 +2982,9 @@ impl HwRtManager {
                         && existing.geom_keys == geom_keys))
                 && Arc::strong_count(existing) == 1
             {
+                if kind == AsKind::Tlas {
+                    fresh::count(false);
+                }
                 return Some(existing.clone());
             }
         }
