@@ -40,9 +40,30 @@ pub(crate) fn on() -> bool {
     REUSE.on()
 }
 
+/// `DILIH_LIST_REUSE_MOST=<entries>` (live; unset, 0 or under a container's own limit: that
+/// limit, 4,096, as before): the room past which a reset lets go of a container.
+/// Why: AO207's CPU sample still has 2.1 ms a frame of the translating threads' 122.4 in
+/// the table memo's growth (`reserve_rehash`, half of it in Windows' heap) with only 2.8
+/// containers a frame let go of: the few long recordings grow theirs from nothing every
+/// frame, past 4,096 entries of 112 bytes. Only memory is kept, as below 4,096.
+static MOST: crate::live::Switch = crate::live::Switch::new("DILIH_LIST_REUSE_MOST", crate::live::number);
+
+/// The limit a reset lets go of a container past, for one whose own is `own`.
+#[inline]
+pub(crate) fn most(own: usize) -> usize {
+    own.max(usize::try_from(MOST.get()).unwrap_or(usize::MAX))
+}
+
 /// Since the last line: resets that kept their containers, containers let go
-/// of as too large, and spare vectors handed to a fresh table.
-static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// of as too large, spare vectors handed to a fresh table, and KiB of table memo
+/// and fresh tables kept at those resets.
+static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) const KEPT_KIB: usize = 3;
+
+#[inline]
+pub(crate) fn kept_bytes(bytes: usize) {
+    COUNTS[KEPT_KIB].fetch_add(bytes as u64 >> 10, Relaxed);
+}
 pub(crate) const RESETS: usize = 0;
 pub(crate) const TOO_LARGE: usize = 1;
 pub(crate) const SPARES: usize = 2;
@@ -85,15 +106,18 @@ pub(crate) fn empty_vec<T>(vec: &mut Vec<T>, most: usize) {
 
 /// For the frame lines (beside `list::thin`'s).
 pub(crate) fn line(frames: f64) {
-    let [resets, large, spares] = [RESETS, TOO_LARGE, SPARES].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
+    let [resets, large, spares, kib] =
+        [RESETS, TOO_LARGE, SPARES, KEPT_KIB].map(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames.max(1.0));
     if !on() && resets == 0.0 {
         return;
     }
     tracing::info!(
         target: "dilih_gpu::list::thin",
         "list containers kept over resets, per frame (DILIH_LIST_REUSE={}: live): {resets:.1} resets kept their tables' memory, \
-         {large:.2} containers let go of as too large, {spares:.0} fresh tables took a spare readers' list",
+         {large:.2} containers let go of as too large (past {} entries, DILIH_LIST_REUSE_MOST: live),          {spares:.0} fresh tables took a spare readers' list; the lists reset held {:.1} MB of table memo and fresh tables",
         u8::from(on()),
+        most(4096),
+        kib / 1024.0,
     );
 }
 
@@ -128,5 +152,17 @@ mod tests {
         vec.extend(0..100);
         empty_vec(&mut vec, 50);
         assert!(vec.is_empty() && vec.capacity() == 0);
+    }
+
+    /// The live limit only ever raises a container's own.
+    #[test]
+    fn the_limit_is_the_containers_own_unless_set_higher() {
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", None);
+        assert_eq!(most(4096), 4096);
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", Some("100"));
+        assert_eq!(most(4096), 4096);
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", Some("32768"));
+        assert_eq!(most(4096), 32768);
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", None);
     }
 }

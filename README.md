@@ -168,6 +168,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_HEAP_SYNC_AT_SUBMIT` (`1`; off by default; live since 2026-12-04) | twice per submission: where the title submits it (on: a round of the heaps' records is asked for there, so it runs while the submission waits in the line) and where our thread prepares it (on: it waits for the round of its mark; off: it asks for a round there, as before). The marks are kept whatever it says (off: the number of the first round nobody asked for yet, and nobody is woken), a wait that goes raises its queue's floor either way, and a step of ours that writes a heap's title memory (a title buffer copy or a placed copy into a heap of descriptors, any step of ours whose writes are not known) raises the floor of every later submission. So a submission submitted under one value and prepared under the other has a mark that names a round begun after its records were written, or none and the old way. Line: `the heaps' records asked for at the title's submit` |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_LIST_REUSE` (on since AO188; `=0` off; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
+| `DILIH_LIST_REUSE_MOST` (`=<entries>`; unset: 4,096, as before; list translation, below) | once per reset of a list (only how much room an emptied container may keep) |
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
 | `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; only with `DILIH_PLACED_OFFSET=1` at the start, which is not live; list translation, below) | per view new to a list's views (a slot's view and its two placed words are written together by the thread that owns the slot, and a view a list keeps holds both, so slots made under either value are right; `verify` makes every view as before and checks the words it would give: `differences since the start` must be 0) |
@@ -905,6 +906,13 @@ game run. Each names what turns it off.
     about 3.7 ms a frame of the translating threads' 115.8 in that growth, and more in the frees. An emptied
     container answers as a new one does (none is walked in its own order), so the host lists get the same calls; one
     grown past 4,096 entries is let go of as before. Its line: `list containers kept over resets`.
+  - `DILIH_LIST_REUSE_MOST=<entries>` (live; unset, 0 or under 4,096: 4,096, as before; with `DILIH_LIST_REUSE`; never
+    run in the game): the room past which a reset lets go of a container. AO207 (CPU sample, 34,700 calls a frame):
+    the table memo's growth is still 2.1 ms a frame of the translating threads' 122.4, the fresh tables' 0.5, with
+    only 2.8 containers a frame let go of: the few long recordings grow theirs from nothing every frame (AO199, 73,800
+    calls: 10.5 a frame). `32768` keeps them; only memory is kept, so the host lists get the same calls. A table
+    memo entry is 112 bytes (`32768`: up to 3.7 MB a long list, `65536`: 7.4); the line gives the MB the lists reset in a frame
+    held, and the limit.
   - `DILIH_VIEW_REUSE` (`=1`, `=verify`; off, live; never run in the game: `=verify` first; `descriptor/host/view_reuse.rs`):
     a translating thread keeps the host view descriptors it made for its lists' views (buffer shader and unordered
     access views, texture shader views) in a heap of its own, 32,768 of them, and the next list that asks the driver
