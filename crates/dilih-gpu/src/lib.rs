@@ -77,6 +77,7 @@ mod loadphase; // DILIH_LOAD_PHASES: where a start's time goes, in a line
 mod holders; // DILIH_HOLDERS: which buffer of ours lies where in the PC's memory
 #[cfg(windows)]
 mod memline; // (#163) the -Diag memory line, in every build
+#[cfg(windows)] mod wsfloor; // DILIH_WS_FLOOR (live): a hard working-set minimum, so Windows trims others first
 pub mod keepawake; // DILIH_KEEP_AWAKE (on unless 0): the screen on and the PC awake while the title runs
 #[cfg(windows)]
 pub mod menu; // the in-game settings menu (F1), the frame-rate overlay and the stats panel (F3)

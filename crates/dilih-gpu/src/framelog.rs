@@ -449,15 +449,39 @@ fn page_faults() -> u64 {
 /// Hard page faults so far: disk reads to resolve page faults, of the
 /// whole PC (Windows counts no hard faults per process).
 pub(crate) fn hard_faults() -> u64 {
+    u64::from(pc_counts()[PC_PAGE_READS])
+}
+
+/// Of [`pc_counts`]: the PC's free and standby pages (`AvailablePages`).
+pub(crate) const PC_AVAILABLE_PAGES: usize = 11;
+/// Of [`pc_counts`]: page faults of the whole PC, every kind (for the
+/// layout test).
+#[cfg(test)]
+pub(crate) const PC_FAULTS: usize = 15;
+/// Of [`pc_counts`]: faults on pages in transition: back from the standby or
+/// modified lists (a page Windows took out of a working set, or one being
+/// read or written), resolved without a read.
+pub(crate) const PC_TRANSITION: usize = 17;
+/// Of [`pc_counts`]: pages of zeros given at faults (first touch; one
+/// fault may give several).
+pub(crate) const PC_DEMAND_ZERO: usize = 19;
+/// Of [`pc_counts`]: reads to resolve faults (hard faults).
+pub(crate) const PC_PAGE_READS: usize = 21;
+/// Of [`pc_counts`]: modified pages written to the page files.
+pub(crate) const PC_DIRTY_WRITTEN: usize = 24;
+
+/// The whole PC's memory counts (`SYSTEM_PERFORMANCE_INFORMATION` as u32s,
+/// all running totals that wrap but [`PC_AVAILABLE_PAGES`]; zeros if the
+/// call fails). The structure is undocumented: four 8-byte counts, then
+/// u32s (`PC_*` give the indices); the buffer is larger than any Windows'
+/// structure.
+pub(crate) fn pc_counts() -> [u32; 32] {
     use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemPerformanceInformation};
-    // SYSTEM_PERFORMANCE_INFORMATION is undocumented: four 8-byte counts,
-    // then u32s; PageReadIoCount ("Memory\Page Reads/sec") is the 22nd u32.
-    // The buffer is larger than any Windows' structure.
     let mut info = [0u32; 256];
     let mut len = 0u32;
     // SAFETY: a buffer of the size given and a valid out pointer.
     let status = unsafe { NtQuerySystemInformation(SystemPerformanceInformation, info.as_mut_ptr().cast(), size_of_val(&info) as u32, &mut len) };
-    if status < 0 { 0 } else { u64::from(info[21]) }
+    if status < 0 { [0; 32] } else { std::array::from_fn(|i| info[i]) }
 }
 
 /// The PC's free physical memory, in MiB.
@@ -472,7 +496,7 @@ fn free_mb() -> u64 {
 }
 
 /// Values read when a frame ends, all running totals but the last.
-const S: usize = 12;
+const S: usize = 14;
 const S_THREAD_USER: usize = 0;
 const S_THREAD_KERNEL: usize = 1;
 const S_PROCESS_USER: usize = 2;
@@ -487,10 +511,17 @@ const S_STAGING_MADE: usize = 9;
 const S_FREE_MB: usize = 10;
 /// Hard faults of the whole PC ([`hard_faults`]).
 const S_HARD_FAULTS: usize = 11;
+/// Transition faults of the whole PC ([`PC_TRANSITION`]).
+const S_TRANSITION: usize = 12;
+/// Demand-zero faults of the whole PC ([`PC_DEMAND_ZERO`]).
+const S_DEMAND_ZERO: usize = 13;
+/// Totals that are the PC's u32 counts (they wrap as u32s).
+const S_PC: [usize; 3] = [S_HARD_FAULTS, S_TRANSITION, S_DEMAND_ZERO];
 
 fn sample() -> [u64; S] {
     let (tu, tk) = thread_times();
     let (pu, pk) = process_times();
+    let pc = pc_counts();
     [
         tu,
         tk,
@@ -505,7 +536,9 @@ fn sample() -> [u64; S] {
         0,
         0,
         free_mb(),
-        hard_faults(),
+        u64::from(pc[PC_PAGE_READS]),
+        u64::from(pc[PC_TRANSITION]),
+        u64::from(pc[PC_DEMAND_ZERO]),
     ]
 }
 
@@ -623,7 +656,9 @@ fn text(f: &Frame, fia_max: f64) -> String {
         s(S_PAGE_FAULTS),
         s(S_HARD_FAULTS),
         t(T::GuardFaults),
-        String::new(),
+        // (perf/mem-pressure) Which soft faults: pages Windows took out of a
+        // working set coming back (transition) or fresh pages (demand-zero).
+        format!("; whole PC: {:.0} transition, {:.0} demand-zero", s(S_TRANSITION), s(S_DEMAND_ZERO)),
         s(S_PROCESS_USER) / 1e3,
         s(S_PROCESS_KERNEL) / 1e3,
         ms(T::PaceUs),
@@ -799,6 +834,9 @@ pub fn frame() {
             h: here.map(|v| v as f64),
         };
         f.s[S_FREE_MB] = sampled[S_FREE_MB] as f64;
+        for i in S_PC {
+            f.s[i] = f64::from((sampled[i] as u32).wrapping_sub(s0[i] as u32));
+        }
         if thread != thread0 {
             // Another thread presented: its processor time is not this frame's.
             (f.s[S_THREAD_USER], f.s[S_THREAD_KERNEL]) = (0.0, 0.0);
@@ -856,6 +894,30 @@ mod tests {
     #[test]
     fn the_pc_has_had_hard_faults_since_it_started() {
         assert!(hard_faults() > 0);
+    }
+
+    #[test]
+    fn the_pcs_counts_lie_where_their_indices_say() {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        // Touch fresh memory, so this process makes demand-zero faults.
+        let before = pc_counts();
+        let fresh = vec![1u8; 64 << 20];
+        assert_eq!(fresh.iter().step_by(4096).map(|&b| u64::from(b)).sum::<u64>(), (64 << 20) / 4096);
+        let after = pc_counts();
+        assert!(after[PC_DEMAND_ZERO].wrapping_sub(before[PC_DEMAND_ZERO]) >= 1000, "{before:?} {after:?}");
+        // (Windows zeroes several pages in one fault: 64 MB touched here made
+        // 19,834 demand-zero pages in 18,297 faults.)
+        assert!(after[PC_FAULTS].wrapping_sub(before[PC_FAULTS]) > 0);
+        assert!(after[PC_TRANSITION] > 0 && after[PC_PAGE_READS] > 0);
+        // Available pages agree with the free RAM Windows reports (in
+        // pages), to a quarter: both move while the test runs.
+        // SAFETY: plain data the call fills in.
+        let mut si: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer.
+        unsafe { GetSystemInfo(&mut si) };
+        let available_mb = (u64::from(after[PC_AVAILABLE_PAGES]) * u64::from(si.dwPageSize)) >> 20;
+        let free = free_mb();
+        assert!(available_mb * 4 >= free * 3 && available_mb * 3 <= free * 4, "{available_mb} MB available, {free} MB free");
     }
 
     #[test]

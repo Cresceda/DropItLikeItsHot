@@ -137,6 +137,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
+| `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -503,6 +504,20 @@ game run. Each names what turns it off.
   made it. A line every 5 s, with the switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks
   served ready and made by the asker (ms, the longest), what was made ahead and its cost, the ms the askers were
   spared, and how often pressure held a fill back.
+- `DILIH_WS_FLOOR` (off unless set, to be measured; a live switch, `DILIH_LIVE_FILE`): a hard minimum working set
+  (`SetProcessWorkingSetSizeEx`, `QUOTA_LIMITS_HARDWS_MIN_ENABLE`), so that while the PC is short of RAM Windows
+  trims other processes and the file cache's standby pages before ours. In the pan benches free RAM falls under 1 GB
+  and Windows trims our working set (AO116: 18.0 to 13.0 GB while our commit grew); the trimmed pages fault back,
+  thousands a frame, some from the page file. `=1` (or `follow`): the floor follows the working set up in 256 MB
+  steps, never down while on, up to `DILIH_WS_FLOOR_MOST_PCT` % of the PC's RAM (50 unless set, 10 to 80);
+  `=<MB>` (256 or more): that floor, held to the same most; `0`: the process's own limits again (the soft maximum
+  stays). Nothing is read in or locked; pages above the floor and memory we let go leave as before. A floor Windows
+  refuses is asked 1 GB lower (down to 1 GB), and not raised again for 30 s. A line every 5 s while the switch or a
+  live file is set (log target `dilih_gpu::wsfloor`): the floor, the working set and the MB it fell between frames,
+  the whole PC's transition (pages back from the standby or modified lists), demand-zero and hard faults and pages
+  written out, our faults, free RAM, and since the start per second with a floor and without, with the faults and MB
+  the floor kept (the difference of the rates, an estimate for stretches of the same scene). The frame log's
+  `faults:` field now also gives the whole PC's transition and demand-zero faults of each frame.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
