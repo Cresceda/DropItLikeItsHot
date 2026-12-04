@@ -39,10 +39,11 @@ pub(crate) const RUN: &str = "the layer's copies into aliased views (DILIH_PICKE
 /// Since the start: levels copied texture to texture, and through a buffer.
 pub(crate) static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `DILIH_ALIAS_DIRECT=1` (off by default: every copy through a buffer).
+/// `DILIH_ALIAS_DIRECT` (on by default since 2026-12-03; `=0`: every copy through a buffer). AO61: the
+/// copies into aliased views 0.59 ms of the card a frame with it, AO166 without it 1.59 ms; picture right.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_ALIAS_DIRECT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("DILIH_ALIAS_DIRECT").is_none_or(|v| v != "0"))
 }
 
 /// Whether the host copies a texture of format `written` into one of format
