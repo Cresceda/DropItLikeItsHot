@@ -2,7 +2,10 @@
 //! `DILIH_PLAY_WAIT_MS=<ms>` holds a wait to that long once the world plays
 //! (30 is the value meant), and `DILIH_WAIT_ONCE=1` does not wait a second
 //! time for a pipeline that outlasted a wait. Both are off unless given:
-//! unset, every wait is as it was. They have not run in the title yet.
+//! unset, every wait is as it was. Both are live (`DILIH_LIVE_FILE`). They
+//! have not run in the title yet. Run AO218 (owner driving): four frames of
+//! 1.9 to 4.2 s, each a compute pipeline no earlier run had used, its
+//! dispatch waiting its ten seconds while compiles waited for memory.
 //!
 //! A first use waits for its pipeline within a budget per frame
 //! ([`super::make`]): half a second, 20 ms as the launcher sets it, and ten
@@ -78,26 +81,39 @@ fn parse(set: Option<&str>) -> Option<Duration> {
     set?.trim().parse::<u64>().ok().map(Duration::from_millis)
 }
 
+/// `DILIH_PLAY_WAIT_MS` as its live value: the milliseconds, or `u64::MAX` for none.
+fn read_play(text: Option<&str>) -> u64 {
+    parse(text).map_or(u64::MAX, |b| b.as_millis() as u64)
+}
+
+/// Live (`DILIH_LIVE_FILE`), read at each wait: a frame half under the old
+/// budget and half under the new only waits one of them per pipeline.
+static PLAY: crate::live::Switch = crate::live::Switch::new("DILIH_PLAY_WAIT_MS", read_play);
+/// Live as [`PLAY`]: a pipeline marked outlasted under either value is only
+/// skipped while the switch is on.
+static ONCE: crate::live::Switch = crate::live::Switch::new("DILIH_WAIT_ONCE", crate::live::set_not_zero);
+
 /// The most a wait takes of a frame in play (`DILIH_PLAY_WAIT_MS`); `None`: as before.
 fn play_budget() -> Option<Duration> {
-    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let budget = parse(std::env::var("DILIH_PLAY_WAIT_MS").ok().as_deref());
+    static SAID: OnceLock<()> = OnceLock::new();
+    let budget = match PLAY.get() {
+        u64::MAX => None,
+        ms => Some(Duration::from_millis(ms)),
+    };
+    SAID.get_or_init(|| {
         tracing::info!(
             millis = ?budget.map(|b| b.as_millis()),
             once = once(),
-            "host pipeline waits in play: held to this long a frame (DILIH_PLAY_WAIT_MS=<ms>; unset: the budgets of loading), and a \
-             pipeline that outlasted a wait not waited for again (DILIH_WAIT_ONCE=1; unset: waited for in every frame)"
+            "host pipeline waits in play: held to this long a frame (DILIH_PLAY_WAIT_MS=<ms>; unset: the budgets of loading), and a              pipeline that outlasted a wait not waited for again (DILIH_WAIT_ONCE=1; unset: waited for in every frame); both live"
         );
-        budget
-    })
+    });
+    budget
 }
 
 /// Whether a pipeline that outlasted a wait in play is left alone after it
 /// (`DILIH_WAIT_ONCE=1`; off unless given).
 fn once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_WAIT_ONCE"))
+    ONCE.on()
 }
 
 /// Whether the world plays: its clock started `gameplay_ms` ago (`None`: it
@@ -207,6 +223,27 @@ mod tests {
         assert_eq!(parse(Some(" 0 ")), Some(Duration::ZERO), "no wait in play");
         assert_eq!(parse(Some("off")), None);
         assert_eq!(parse(Some("-1")), None);
+    }
+
+    #[test]
+    fn both_switches_change_while_the_title_runs() {
+        let set = |name, text| crate::live::set_for_test(name, text);
+        set("DILIH_PLAY_WAIT_MS", None);
+        set("DILIH_WAIT_ONCE", None);
+        assert_eq!(play_budget(), None, "unset: the budgets of loading");
+        assert!(!once());
+        set("DILIH_PLAY_WAIT_MS", Some("20"));
+        set("DILIH_WAIT_ONCE", Some("1"));
+        assert_eq!(play_budget(), Some(MS(20)));
+        assert!(once());
+        set("DILIH_PLAY_WAIT_MS", Some("0"));
+        assert_eq!(play_budget(), Some(Duration::ZERO), "no wait at all in play");
+        set("DILIH_PLAY_WAIT_MS", Some("off"));
+        set("DILIH_WAIT_ONCE", Some("0"));
+        assert_eq!(play_budget(), None);
+        assert!(!once());
+        set("DILIH_PLAY_WAIT_MS", None);
+        set("DILIH_WAIT_ONCE", None);
     }
 
     #[test]

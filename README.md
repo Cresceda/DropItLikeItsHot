@@ -182,6 +182,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
 | `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
+| `DILIH_PLAY_WAIT_MS` (`<ms>`; unset: off), `DILIH_WAIT_ONCE` (`1`; off by default; `pipeline::playwait`) | per wait for a host pipeline being made, as it begins (each wait takes the budget it read; a pipeline marked as having outlasted a wait is skipped only while `DILIH_WAIT_ONCE` is on) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.

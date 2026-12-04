@@ -230,6 +230,23 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The compute stage's number in the files ([`STAGES`]).
+const COMPUTE: u8 = 5;
+
+/// Whether each pipeline known in `dir` (numbered as [`keys`] numbers them)
+/// is a compute pipeline: one shader, a compute one, no graphics state.
+pub fn compute(dir: &Path) -> Vec<bool> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, e| all.push(is_compute(e)));
+    all
+}
+
+/// Whether a book entry (key, shader count, then stage and hash each) is a
+/// compute pipeline's.
+fn is_compute(entry: &[u8]) -> bool {
+    entry.get(16..18) == Some(&[1, COMPUTE][..])
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, and the driver.
 pub fn fingerprint() -> String {
@@ -521,6 +538,25 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compute_entry_is_told_from_the_others() {
+        let entry = |shaders: &[u8]| {
+            let mut e = vec![0u8; 16];
+            e.push(shaders.len() as u8);
+            for &stage in shaders {
+                e.push(stage);
+                e.extend([0u8; 32]);
+            }
+            e
+        };
+        assert_eq!(STAGES[COMPUTE as usize], "compute");
+        assert!(is_compute(&entry(&[5])));
+        assert!(!is_compute(&entry(&[0, 1])), "vertex and pixel");
+        assert!(!is_compute(&entry(&[7, 1])), "mesh and pixel");
+        assert!(!is_compute(&entry(&[1])), "one shader, not compute");
+        assert!(!is_compute(&[0u8; 16]), "cut short");
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

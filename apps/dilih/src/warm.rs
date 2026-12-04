@@ -101,11 +101,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    // (`DILIH_WARM_COMPUTE=1`, off unless given) With `--used`, every compute pipeline the title
+    // ever created too: run AO218 (owner driving) stood 2 to 4 s at each of four compute
+    // pipelines no earlier run had used (the launcher's DILIH_COMPUTE_FIRST waits up to 10 s).
+    let compute = if used && std::env::var_os("DILIH_WARM_COMPUTE").is_some_and(|v| v == "1") {
+        known::compute(&dir)
+    } else {
+        Vec::new()
+    };
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            let wanted = !used || early.contains(key) || compute.get(n) == Some(&true);
+            (again || !done.contains(key)) && !bad.contains(key) && wanted
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
