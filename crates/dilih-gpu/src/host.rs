@@ -2608,6 +2608,11 @@ fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+/// The most bytes of scratch chunks kept spare.
+fn spare_limit() -> u64 {
+    spare_scratch_most().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST })
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
@@ -2622,12 +2627,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = spare_scratch_most().unwrap_or(if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                });
-                spare.give(chunk, size, limit)
+                // (`DILIH_SCRATCH_HELD_KEEP`) Past the cap, kept anyway while a slot still holds it.
+                spare.give(chunk, size, spare_limit()).and_then(|chunk| heldscratch::keep(&mut spare, chunk, size))
             } else {
                 Some(chunk)
             };
@@ -4755,6 +4756,7 @@ mod recycle;
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
+mod heldscratch; // (`DILIH_SCRATCH_HELD_KEEP`) chunks past the spare cap that slots still hold kept for reuse
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
 mod send;

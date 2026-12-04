@@ -73,6 +73,10 @@ pub(crate) struct Figures {
     /// Of the upload memory: staging blocks, send buffers and their spare part, list scratch
     /// and its spare part, texture staging buffers.
     pub(crate) upload: [u64; 6],
+    /// Of the rest of the upload memory: list scratch the book counts outside the lists and
+    /// their spare pool (chunks let go that descriptor slots or retirements still hold, chunks
+    /// made ahead), and descriptor tables' bytes.
+    pub(crate) other: [u64; 2],
     /// Ours meant for the card: texture blocks and heaps, textures of their own, targets,
     /// buffers the CPU maps, card buffers, the heap's mirror, other, and the heaps under the
     /// card's images of title memory.
@@ -149,7 +153,8 @@ pub(crate) fn text(f: &Figures) -> String {
          {} ({} made at another's address and {} inside another, {} MB of title memory placed again since the start), {} host \
          lists; shared with the card, in the PC's RAM: buffer copies {} (windows of title memory, {} in {}, lie there and on \
          the card), upload {} (staging blocks {}, send buffers {} of them spare {}, list scratch {} of it spare {}, texture \
-         staging {}, other {}), parked textures {}, read-back {}, title memory in place {}; VRAM: the card {} of {} ({} %), \
+         staging {}, other {} (list scratch let go that descriptor slots or retirements still hold, or made ahead, {}; \
+         descriptors {})), parked textures {}, read-back {}, title memory in place {}; VRAM: the card {} of {} ({} %), \
          shared {} of {}; the card by owner: textures {} (blocks {}, page heaps {}, {} free inside, the title's copies {}, \
          textures of their own {}), targets {} ({} textures the host writes, {} MB, {} of it past the largest where several lie \
          at one title address), buffers the CPU maps {}, card buffers {}, {rt}, heap mirror {}, title-memory mirrors {}, other \
@@ -185,6 +190,8 @@ pub(crate) fn text(f: &Figures) -> String {
         mb(u[4]),
         mb(u[5]),
         mb(rest(f.pc[1], &[u[0], u[1], u[3], u[5]])),
+        mb(f.other[0]),
+        mb(f.other[1]),
         mb(f.pc[2]),
         mb(f.pc[3]),
         mb(f.pc[4]),
@@ -242,6 +249,10 @@ fn figures(video: [u64; 4]) -> Figures {
         pc: [pool(Pool::PcCopies), pool(Pool::Upload), pool(Pool::ParkedTextures), pool(Pool::Readback), pool(Pool::InPlace)],
         windows: [copies[3], copies[2]],
         upload: [staging, send[1], send[3], alive[2], alive[4], staged[1]],
+        other: {
+            let up = vidbook::kinds::now()[Pool::Upload as usize];
+            [up[vidbook::Kind::Scratch as usize].saturating_sub(alive[2]), up[vidbook::Kind::Descriptors as usize]]
+        },
         card: [
             pool(Pool::TextureBlocks),
             pool(Pool::Textures),
@@ -310,6 +321,7 @@ mod tests {
             pc: [2_268 * MB, 894 * MB, 0, 0, 0],
             windows: [3_901 * MB, 2_534],
             upload: [128 * MB, 120 * MB, 120 * MB, 180 * MB, 58 * MB, 70 * MB],
+            other: [350 * MB, 24 * MB],
             card: [5_376 * MB, 0, 2_756 * MB, 2_567 * MB, 1_497 * MB, 174 * MB, 0, 0],
             textures: [1_792 * MB, 3_584 * MB, 320 * MB, 5_030 * MB],
             written: [722, 2_439 * MB, 310 * MB],
@@ -329,7 +341,7 @@ mod tests {
         assert!(line.contains("shader containers 188, translations 223, the pipeline library's file 0, the records of 85247 placed textures 24 (44445 made at another's address and 21091 inside another, 14879 MB of title memory placed again since the start), 1447 host lists"), "{line}");
         assert!(line.contains("buffer copies 2268 (windows of title memory, 3901 in 2534, lie there and on the card)"), "{line}");
         // Upload memory no counter names: 894 less 128, 120, 180 and 70.
-        assert!(line.contains("upload 894 (staging blocks 128, send buffers 120 of them spare 120, list scratch 180 of it spare 58, texture staging 70, other 396)"), "{line}");
+        assert!(line.contains("upload 894 (staging blocks 128, send buffers 120 of them spare 120, list scratch 180 of it spare 58, texture staging 70, other 396 (list scratch let go that descriptor slots or retirements still hold, or made ahead, 350; descriptors 24))"), "{line}");
         assert!(line.contains("VRAM: the card 13954 of 14754 (94 %), shared 3978 of 15412"), "{line}");
         assert!(line.contains("textures 5376 (blocks 1792, page heaps 3584, 320 free inside, the title's copies 5030, textures of their own 0)"), "{line}");
         assert!(line.contains("targets 2756 (722 textures the host writes, 2439 MB, 310 of it past the largest where several lie at one title address)"), "{line}");
