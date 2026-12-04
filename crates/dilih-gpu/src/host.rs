@@ -2573,6 +2573,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// A new scratch chunk of `size` bytes, waited for on the calling thread.
 fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, data) = host.upload_buffer(size)?;
+    vidbook::kind(&buffer, vidbook::Kind::Scratch);
     name(&buffer, || "list scratch".into());
     Some(Chunk {
         buffer,
@@ -4750,6 +4751,10 @@ pub(crate) mod prepsplit;
 /// (`DILIH_ASK_AHEAD`) The next submission's asking made beside this one's steps.
 mod askahead;
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
+/// Whether sends to card sides go through send buffers (`DILIH_SEND_OWN`, on by default).
+pub(crate) fn sends_own() -> bool {
+    send::own()
+}
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
@@ -5476,7 +5481,10 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        // (A plain CPU side, `DILIH_CPU_SIDE_PLAIN`, never comes here: `send::take` waits for memory.)
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -8907,6 +8915,7 @@ impl HostList {
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
         let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        vidbook::kind(&buffer, vidbook::Kind::ListUpload);
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))
@@ -8937,6 +8946,7 @@ impl HostList {
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
+            vidbook::kind(&buffer, vidbook::Kind::Scratch);
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
             return Some((buffer, 0, data));
@@ -13012,7 +13022,7 @@ impl Host {
         fetchstep::make(
             bytes,
             crate::residency::pressured(),
-            |size| self.shared_buffer(size),
+            |size| self.shared_buffer(size).inspect(|(b, _)| vidbook::kind(b, vidbook::Kind::Fetch)),
             || std::thread::sleep(std::time::Duration::from_millis(5)),
         )
         .map(|((buffer, data), size)| (buffer, data as usize, size))

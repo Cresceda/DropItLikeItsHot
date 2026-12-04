@@ -391,7 +391,32 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   heaps, the process heap and the driver's memory from the frame log's last walk), what of the video memory
   lies in the PC's RAM (buffer copies, upload memory by use, parked textures), the card by owner (textures
   with what their blocks hold free, targets and how much of them lies several to one title address, buffers,
-  ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did.
+  ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did. At its end the
+  shared-memory switches' figures (below). The video memory line ends with each pool's bytes by maker
+  ("by maker"): buffer copies as windows, CPU sides, card sides in the PC, one-sided buffers, arenas, views and
+  fetch; upload as staging blocks, send, list scratch, texture staging, RT decode, descriptors, list uploads,
+  mirror ring, frame generation, menu; and the raw allocations of the RT builds, `hwrt`, page moves and the
+  tiled image, which stood in "not ours" before. "not named" in each pool is what still has no name. Then the
+  eight largest allocations of ours of 256 MB or more, each with its maker and pool.
+- Less memory shared with the card (Task Manager's "Shared GPU memory"; all off by default, read at the start):
+  - `DILIH_WINDOWS_BAR_RESERVE=1` (or `=<MB>` for a cap other than 4096): room on the card kept for windows of
+    title memory in card memory the CPU maps (`DILIH_WINDOWS_BAR_MB`). What of that cap no window has taken yet
+    counts as used for textures (the queue of textures picked by index, the room rule that lets idle copies
+    go, the governor's slot release; not the growth of texture blocks, so no texture is parked in the PC's
+    memory for it), and a window may be made up to 97 % of the card's budget instead of 80 %. Saves the windows
+    that otherwise went whole to the PC's memory once textures filled the card (about 0.9 GB in run AO116);
+    textures have that much less room. The owners line says the room kept and the windows turned down from the
+    BAR for room and for its cap.
+  - `DILIH_CPU_SIDE_PLAIN=1`: the CPU's sides of title copies with two sides (and of arenas found by address)
+    are plain memory of the process instead of buffers in the PC's memory the card could read. With
+    `DILIH_SEND_OWN` (on; plain sides stay off with it off) nothing on the card reads them: what changed goes
+    up through send buffers, and with plain sides a send never falls back to copying out of the CPU side (it
+    waits for memory of another kind, and stops the process with a message after 2 s). Same bytes and commit,
+    about 0.8 GB less counted as shared. The owners line counts them.
+  - `DILIH_SHARED_LEAN=1`: both where the switch of its own is not given (`DILIH_WINDOWS_BAR_RESERVE=1`,
+    `DILIH_CPU_SIDE_PLAIN=1`). The spare caps of step A (`DILIH_SEND_SPARE_MB=64`, `DILIH_STAGING_SPARE_BLOCKS=1`,
+    `DILIH_TRIM_IDLE=1`) and `DILIH_REBAR=scratch` are not part of it: run AO126 had them, shared memory stayed at
+    3.86 GB and the stutter grew (buffers made inside frames).
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect

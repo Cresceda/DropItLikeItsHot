@@ -136,8 +136,9 @@ pub(crate) struct Shadow {
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// the card's side before the next submission. A buffer shared with the
+    /// card, or plain memory (`DILIH_CPU_SIDE_PLAIN`, [`plain`]).
+    staging: plain::CpuSide,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -323,6 +324,14 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
 pub(crate) fn card_room_kept() -> u64 {
+    card_room_kept_for_blocks() + windows_room_kept()
+}
+
+/// [`card_room_kept`] without the windows' room ([`windows_room_kept`]): what the growth of
+/// texture blocks weighs (`crate::pool`). A block the windows' room turns down would park
+/// its textures in the PC's memory, which is what the windows' room is to spare; the queue
+/// of textures, the room rule and the governor's slot release weigh it instead.
+pub(crate) fn card_room_kept_for_blocks() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
@@ -472,6 +481,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::CardSideInPc);
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -639,6 +649,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::CardSideInPc);
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
     Some(buffer)
 }
@@ -664,6 +675,30 @@ fn window_mapped_most() -> u64 {
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Windows turned down from card memory the CPU maps since the start: for room on the card
+/// (how many, bytes), then for [`window_mapped_most`]'s cap (how many, bytes). Each went to
+/// the PC's memory, whole.
+static WINDOWS_BAR_REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// (`DILIH_WINDOWS_BAR_RESERVE`, `crate::sharedlean`) The room on the card kept for windows
+/// in card memory the CPU maps that are not made yet: what of [`window_mapped_most`]'s cap,
+/// at most the reserve's own cap, the windows alive have not taken. 0 with the switch off or
+/// without card memory the CPU maps.
+pub(crate) fn windows_room_kept() -> u64 {
+    let cap = crate::sharedlean::reserve_cap();
+    if cap == 0 || !crate::host::made_host().is_some_and(|h| h.mapped_card_memory()) {
+        return 0;
+    }
+    crate::sharedlean::windows_kept(window_mapped_most(), WINDOW_MAPPED_BYTES.load(Ordering::Relaxed), cap)
+}
+
+/// For the owners line: the windows' room kept now and its cap; windows turned down from the
+/// BAR ([`WINDOWS_BAR_REFUSED`]).
+pub(crate) fn windows_bar_figures() -> ([u64; 2], [u64; 4]) {
+    let kept = [windows_room_kept(), crate::sharedlean::reserve_cap().min(window_mapped_most())];
+    (kept, std::array::from_fn(|i| WINDOWS_BAR_REFUSED[i].load(Ordering::Relaxed)))
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -672,13 +707,19 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    // (`DILIH_WINDOWS_BAR_RESERVE`) Up to 97 % of the budget when the windows' room was kept.
+    let hundredths = crate::sharedlean::windows_bar_hundredths(crate::sharedlean::reserve_cap() > 0);
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * hundredths
     {
+        WINDOWS_BAR_REFUSED[0].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_BAR_REFUSED[1].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOWS_BAR_REFUSED[2].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_BAR_REFUSED[3].fetch_add(size, Ordering::Relaxed);
         return None;
     }
     let made = host.mapped_card_buffer(size, true);
@@ -6263,12 +6304,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory) if it is a
+    /// buffer (none: plain memory, which nothing of the card reads, [`plain`]),
+    /// the card side's bytes from before if made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.resource(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -6525,6 +6567,28 @@ fn ask_runs(spared: &[bool], gap: usize) -> Vec<(usize, usize)> {
     runs
 }
 
+/// (`DILIH_CPU_SIDE_PLAIN`) For the send's test (`crate::host::send`): a copy of `len` bytes of
+/// title memory nobody watches, with its card side `card` and a plain CPU side; and where the
+/// CPU writes that side.
+#[cfg(test)]
+pub(crate) fn plain_card_copy_for_tests(card: ID3D12Resource, len: u64) -> Option<(Arc<Shadow>, *mut u8)> {
+    let side = plain::Plain::new(len)?;
+    let data = side.data();
+    // SAFETY: a live buffer.
+    let gpu = unsafe { card.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(card, data, gpu, 0x7f00_0000_0000, len);
+    shadow.card = Some(Card {
+        staging: plain::CpuSide::Plain(side),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+    });
+    Some((Arc::new(shadow), data))
+}
+
 /// For tests and the submit bench (`crate::subrec`): copies with no host buffer behind them.
 impl Shadow {
     /// A copy at `data` of title memory `[start, start + len)`, with a card
@@ -6535,7 +6599,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: plain::CpuSide::Buffer(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -6696,7 +6760,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: super::plain::CpuSide::Buffer(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -6884,6 +6948,9 @@ pub(crate) mod blocks;
 
 /// A copy's memo of ranges it took whole (`DILIH_RANGE_MEMO`, after Tidewalk's).
 mod rangememo;
+
+/// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
+pub(crate) mod plain;
 pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -7189,12 +7256,41 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        // (`DILIH_CPU_SIDE_PLAIN`) Plain CPU sides: the card's side is decided first, so
+        // that a copy with two sides gets no buffer shared with the card for its CPU's side.
+        let plain_first = plain::usable();
+        let first = if plain_first { card_for(size) } else { None };
+        let sides = match first {
+            Some(on_card) => match plain::cpu_side(size) {
+                Some((side, data)) => Some((on_card, side, data)),
+                None => {
+                    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                    return None;
+                }
+            },
+            None => None,
+        };
+        let (buffer, data, early) = match sides {
+            Some((on_card, side, data)) => (on_card.clone(), data, Some((on_card, side))),
+            None => {
+                let (buffer, data) = host()?.shared_buffer(size)?;
+                (buffer, data, None)
+            }
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+        let decided = match (early, plain_first) {
+            (Some((on_card, side)), _) => Some((on_card, side)),
+            // Decided already: one side.
+            (None, true) => None,
+            (None, false) => card_for(size).map(|on_card| (on_card, plain::CpuSide::Buffer(buffer.clone()))),
+        };
+        let (buffer, card) = match decided {
+            Some((on_card, staging)) => {
+                if let Some(cpu) = staging.resource() {
+                    crate::host::vidbook::kind(cpu, crate::host::vidbook::Kind::CpuSide);
+                }
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -7202,7 +7298,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging,
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -7212,7 +7308,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 };
                 (on_card, Some(card))
             }
-            None => (buffer, None),
+            None => {
+                crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::OneSided);
+                (buffer, None)
+            }
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7451,7 +7550,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
+    let (staging, data) = plain::cpu_side(len)?;
+    if let Some(cpu) = staging.resource() {
+        crate::host::vidbook::kind(cpu, crate::host::vidbook::Kind::Arena);
+    }
     // Only what really went on the card is counted: an arena that did not
     // fit, or whose card buffer was refused (a full card), counted for good
     // before, so a few misses early on kept every later arena (the rays'
@@ -7470,9 +7572,15 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     let buffer = match on_card {
         Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+        None => {
+            let buffer = host.shared_buffer(len)?.0;
+            crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::CardSideInPc);
+            buffer
+        }
     };
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    if let Some(cpu) = staging.resource() {
+        crate::host::name(cpu, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    }
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -7600,9 +7708,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // buffer there, and the one just made is the CPU's side.
     let (buffer, card) = match window_card_for(len) {
         Some(on_card) => {
+            crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::CpuSide);
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: plain::CpuSide::Buffer(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -7612,7 +7721,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             };
             (on_card, Some(card))
         }
-        None => (buffer, None),
+        None => {
+            crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::Window);
+            (buffer, None)
+        }
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -7684,6 +7796,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         });
     }
     let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::ExactView);
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };

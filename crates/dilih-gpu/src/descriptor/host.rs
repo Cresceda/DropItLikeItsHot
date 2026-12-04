@@ -1974,6 +1974,7 @@ impl HostHeap {
             .then(|| {
                 let bytes = u64::from(dilih_shader::emit::SLOT_STRIDES_COUNT) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
+                crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::Descriptors);
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
                     std::ptr::write_bytes(data, 0, bytes as usize);

@@ -49,6 +49,9 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+pub(crate) mod kinds;
+pub(crate) use kinds::Kind;
+
 const MB: u64 = 1 << 20;
 
 /// What an allocation of ours is for.
@@ -281,6 +284,8 @@ struct Noted {
     references: AtomicU32,
     pool: AtomicU8,
     raised: AtomicU8,
+    /// Who made it ([`Kind`]).
+    kind: AtomicU8,
     bytes: u64,
     raw: usize,
 }
@@ -330,7 +335,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             with(|m| {
                 if m.get(&noted.raw) == Some(&(this as usize)) {
                     m.remove(&noted.raw);
-                    sub(Pool::from_index(noted.pool.load(Ordering::Relaxed)), noted.bytes);
+                    let pool = Pool::from_index(noted.pool.load(Ordering::Relaxed));
+                    kinds::sub(pool, Kind::from_index(noted.kind.load(Ordering::Relaxed)), noted.bytes);
+                    sub(pool, noted.bytes);
                     if noted.raised.load(Ordering::Relaxed) != 0 {
                         sub_raised(noted.bytes);
                     }
@@ -404,15 +411,42 @@ fn prioritise(device: &ID3D12Device, pageable: &ID3D12Pageable, pool: Pool) -> b
 /// Notes `object`, just made on `device`, in the pool its shape says, and
 /// raises it if that pool is hot. Noting an object twice does nothing.
 pub(crate) fn made(device: &ID3D12Device, object: &impl Interface) {
-    note(device, object, None);
+    note(device, object, None, Kind::Unnamed, true);
 }
 
 /// [`made`], in `pool` whatever its shape says.
 pub(crate) fn made_as(device: &ID3D12Device, object: &impl Interface, pool: Pool) {
-    note(device, object, Some(pool));
+    note(device, object, Some(pool), Kind::Unnamed, true);
 }
 
-fn note(device: &ID3D12Device, object: &impl Interface, pool: Option<Pool>) {
+/// Books `object`, made outside `crate::host::resident` (a raw allocation of ours), as
+/// `kind` in the pool its shape says: counted only, its residency priority left as it is.
+/// Booked already: only its kind is set.
+pub(crate) fn book<D: Interface>(device: &D, object: &impl Interface, kind: Kind) {
+    let Ok(device) = device.cast::<ID3D12Device>() else { return };
+    note(&device, object, None, kind, false);
+    self::kind(object, kind);
+}
+
+/// `object`, noted before, was made by `kind` ([`kinds`]): its bytes count there from now
+/// on. Not noted: nothing.
+pub(crate) fn kind(object: &impl Interface, kind: Kind) {
+    let Ok(pageable) = object.cast::<ID3D12Pageable>() else { return };
+    let raw = pageable.as_raw() as usize;
+    with(|m| {
+        let Some(&at) = m.get(&raw) else { return };
+        // SAFETY: in the map, so alive (its release takes it out under this lock).
+        let noted = unsafe { &*(at as *const Noted) };
+        let was = Kind::from_index(noted.kind.swap(kind as u8, Ordering::Relaxed));
+        if was != kind {
+            let pool = Pool::from_index(noted.pool.load(Ordering::Relaxed));
+            kinds::sub(pool, was, noted.bytes);
+            kinds::add(pool, kind, noted.bytes);
+        }
+    });
+}
+
+fn note(device: &ID3D12Device, object: &impl Interface, pool: Option<Pool>, kind: Kind, raise: bool) {
     let Ok(pageable) = object.cast::<ID3D12Pageable>() else { return };
     let raw = pageable.as_raw() as usize;
     if with(|m| m.contains_key(&raw)) {
@@ -420,12 +454,13 @@ fn note(device: &ID3D12Device, object: &impl Interface, pool: Option<Pool>) {
     }
     let Some((shape, bytes)) = shape_of(device, &pageable) else { return };
     let pool = pool.unwrap_or_else(|| classify(shape));
-    let raised = prioritise(device, &pageable, pool);
+    let raised = raise && prioritise(device, &pageable, pool);
     let made = Box::into_raw(Box::new(Noted {
         methods: &METHODS.0,
         references: AtomicU32::new(1),
         pool: AtomicU8::new(pool as u8),
         raised: AtomicU8::new(raised as u8),
+        kind: AtomicU8::new(kind as u8),
         bytes,
         raw,
     }));
@@ -435,6 +470,7 @@ fn note(device: &ID3D12Device, object: &impl Interface, pool: Option<Pool>) {
         }
         m.insert(raw, made as usize);
         add(pool, bytes);
+        kinds::add(pool, kind, bytes);
         if raised {
             RAISED.fetch_add(bytes, Ordering::Relaxed);
         }
@@ -452,6 +488,27 @@ fn note(device: &ID3D12Device, object: &impl Interface, pool: Option<Pool>) {
     }
 }
 
+/// The `n` largest allocations of ours alive of `least` bytes or more, largest first: their
+/// pool, maker and bytes (`kinds::largest_text`: what single allocations of 1 GB in the
+/// process's private memory are, if ours).
+fn largest(n: usize, least: u64) -> Vec<(Pool, Kind, u64)> {
+    let mut found: Vec<(Pool, Kind, u64)> = with(|m| {
+        m.values()
+            .filter_map(|&at| {
+                // SAFETY: in the map, so alive (its release takes it out under this lock).
+                let noted = unsafe { &*(at as *const Noted) };
+                (noted.bytes >= least).then(|| {
+                    let pool = Pool::from_index(noted.pool.load(Ordering::Relaxed));
+                    (pool, Kind::from_index(noted.kind.load(Ordering::Relaxed)), noted.bytes)
+                })
+            })
+            .collect()
+    });
+    found.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
+    found.truncate(n);
+    found
+}
+
 /// `resource`, noted before, is in `pool` from now on (raised if `pool` is
 /// hot and it was not).
 pub(crate) fn retag(resource: &ID3D12Resource, pool: Pool) {
@@ -467,6 +524,9 @@ pub(crate) fn retag(resource: &ID3D12Resource, pool: Pool) {
         }
         sub(was, noted.bytes);
         add(pool, noted.bytes);
+        let kind = Kind::from_index(noted.kind.load(Ordering::Relaxed));
+        kinds::sub(was, kind, noted.bytes);
+        kinds::add(pool, kind, noted.bytes);
         Some((at, noted.bytes, noted.raised.load(Ordering::Relaxed) != 0))
     });
     let Some((at, bytes, false)) = moved else { return };
@@ -552,7 +612,12 @@ pub(crate) fn tick() {
     };
     let raised = RAISED.load(Ordering::Relaxed);
     let events = EVENTS.load(Ordering::Relaxed);
-    tracing::info!("{}", line_text([own[0], own[1]], [shared[0], shared[1]], &bytes, raised, events, priority));
+    tracing::info!(
+        "{}; {}; {}",
+        line_text([own[0], own[1]], [shared[0], shared[1]], &bytes, raised, events, priority),
+        kinds::text(&kinds::now()),
+        kinds::largest_text(&largest(8, kinds::LARGE))
+    );
     let ours = |local: bool| ALL.iter().zip(&bytes).filter(|(p, _)| p.local() == local).map(|(_, b)| *b).sum::<u64>();
     let (least, _) = moved(ours(true), ours(false), own[1], shared[1]);
     if least >= 64 * MB && due(LAST[1].load(Ordering::Relaxed), now, 60_000) {
