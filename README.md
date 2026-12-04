@@ -299,6 +299,16 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 - Texture detail: without `DILIH_TEXTURE_MIP_DROP` (the start command no longer sets it unless `-MipDrop` is
   given) host copies keep every level on cards with 12 GB or more and leave the top level of textures of
   1024 texels and more out on smaller cards. `DILIH_TEXTURE_MIP_DROP=0..3` overrides it.
+- Small textures (`DILIH_POOL_SMALL=auto|0|1|mixed`, from Darner's PR #151): textures whose most detailed level
+  is 64 KiB or less lie in the texture blocks at 4 KiB steps instead of 64 KiB steps. `auto` (the default): on
+  a discrete NVIDIA card at 4 KiB steps in blocks of their own, where no texture at 64 KiB steps lies; other
+  cards at 64 KiB steps (not yet tested there: an AMD fork's two device losses faulted in such a texture).
+  `1`: 4 KiB steps in blocks of their own on any card; `0`: 64 KiB steps everywhere; `mixed`: 4 KiB steps in
+  any block, as every build before this switch. Darner measured on an RTX 5070 Ti at its VRAM limit 1.5 GB
+  less on the card than with 64 KiB steps, the same fps, p99 frame 371 -> 280 ms; mixed with others in one
+  block (VIctory-SandBar, RTX 4070 Ti SUPER) the prologue house's walls came out black. Read at the start.
+  The 5 s housekeeping line ends with "small textures at 4 KiB steps N (MB, at least MB saved against 64 KiB
+  steps), blocks of their own N"; the start says the mode once.
 - The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, off until measured): the card's line is the live budget
   the system gives (read once a second) less `DILIH_VRAM_KEEP_FREE_MB` (512), and at most 80 % of the budget
   with frame generation (`DILIH_VRAM_CEILING_PERCENT` sets that share for every run). New texture blocks and

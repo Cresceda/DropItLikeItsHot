@@ -1127,6 +1127,10 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // (`DILIH_POOL_SMALL=auto`) The card small textures' placement follows, before any is placed.
+        crate::pool::note_small_card(
+            crate::indirect::vendor(&device) == Some(0x10DE) && device_traits(&device).is_some_and(|(_, integrated)| !integrated),
+        );
         // Before anything is made with it (`DILIH_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);

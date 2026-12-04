@@ -29,6 +29,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 mod pages;
 pub(crate) use pages::ready_on as pages_ready;
 pub(crate) use pages::adopt as pages_adopt;
+/// (`DILIH_POOL_SMALL`) Small textures at 4 KiB steps, in blocks of their own.
+mod small;
+pub(crate) use small::note_card as note_small_card;
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
@@ -365,6 +368,10 @@ struct Block<B> {
     /// (#165, [`Pool::idle`]) Since when (ms) it has been wholly empty, as
     /// a sweep saw it; `None` while a piece is in it or resting.
     empty_since: Option<u64>,
+    /// (`DILIH_POOL_SMALL`, kept apart) Whether its pieces are small
+    /// textures' at 4 KiB steps or others'; `None` while it is empty or
+    /// kinds are not kept ([`Pool::kind`]).
+    small: Option<bool>,
 }
 
 struct Pool<B> {
@@ -405,6 +412,10 @@ struct Pool<B> {
     idle: Option<u64>,
     /// Of [`Pool::given_back`], those let go as idle.
     idle_freed: u64,
+    /// (`DILIH_POOL_SMALL`, kept apart) The kind of the piece being taken
+    /// ([`Block::small`]): it goes only to an empty block or one of its kind.
+    /// `None`: any block.
+    kind: Option<bool>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -425,17 +436,23 @@ impl<B: Clone> Pool<B> {
             finished: 0,
             idle: None,
             idle_freed: 0,
+            kind: None,
         }
     }
 
     /// (`DILIH_HEAP_PACK`) Of the blocks `ripe` takes, the fullest one
     /// `len` fits in (lowest place in it), and that place.
     fn take_fullest(&mut self, len: u64, align: u64, ripe: Ripe, skip: bool) -> Option<(usize, u64)> {
+        let kind = self.kind;
         let mut order: Vec<(u64, usize)> = self
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(i, b)| b.as_ref().filter(|b| b.room >= len && ripe.is(b) && !(skip && b.draining)).map(|b| (b.room, i)))
+            .filter_map(|(i, b)| {
+                b.as_ref()
+                    .filter(|b| b.room >= len && ripe.is(b) && !(skip && b.draining) && small::fits(kind, b.small))
+                    .map(|b| (b.room, i))
+            })
             .collect();
         order.sort_unstable();
         order.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))
@@ -445,7 +462,8 @@ impl<B: Clone> Pool<B> {
     /// block with room among ripe ones, then the oldest unripe one; `skip`:
     /// none of the blocks being drained ([`drain`]).
     fn find(&mut self, len: u64, align: u64, ripe: Ripe, skip: bool) -> Option<(usize, u64)> {
-        let open = |b: &Block<B>| !(skip && b.draining);
+        let kind = self.kind;
+        let open = |b: &Block<B>| !(skip && b.draining) && small::fits(kind, b.small);
         let mut found = None;
         if self.pack {
             found = self.take_fullest(len, align, ripe, skip);
@@ -487,7 +505,7 @@ impl<B: Clone> Pool<B> {
         let mut best: [Option<(u64, usize)>; 4] = [None; 4];
         for (i, b) in self.blocks.iter().enumerate() {
             let Some(b) = b else { continue };
-            if b.room < len || b.free.best(len, align).is_none() {
+            if b.room < len || !small::fits(self.kind, b.small) || b.free.best(len, align).is_none() {
                 continue;
             }
             let (tier, key) = if !ripe.is(b) {
@@ -593,6 +611,9 @@ impl<B: Clone> Pool<B> {
         }
         let block = self.blocks[i].as_mut()?;
         block.empty_since = None;
+        if self.kind.is_some() {
+            block.small = self.kind;
+        }
         block.room = block.room.saturating_sub(len);
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
@@ -622,7 +643,7 @@ impl<B: Clone> Pool<B> {
         let mut best: [Best; 10] = [None; 10];
         for (i, b) in self.blocks.iter().enumerate() {
             let Some(b) = b else { continue };
-            if b.room < len {
+            if b.room < len || !small::fits(self.kind, b.small) {
                 continue;
             }
             let Some((size, start, at)) = b.free.best(len, align) else { continue };
@@ -735,6 +756,9 @@ impl<B: Clone> Pool<B> {
         if self.drain.is_none() || block.class == NO_CLASS {
             block.class = class;
         }
+        if self.kind.is_some() {
+            block.small = self.kind;
+        }
         block.empty_since = None;
         block.room = block.room.saturating_sub(len);
         let again = at < block.used_to;
@@ -772,6 +796,7 @@ impl<B: Clone> Pool<B> {
             class: NO_CLASS,
             draining: false,
             empty_since: None,
+            small: None,
         });
         i
     }
@@ -846,6 +871,7 @@ impl<B: Clone> Pool<B> {
                 block.room = block.room.saturating_add(piece.len).min(BLOCK);
                 if block.free.whole(BLOCK) {
                     block.class = NO_CLASS;
+                    block.small = None;
                     if std::mem::take(&mut block.draining) {
                         DRAIN[DRAIN_EMPTIED].fetch_add(1, Ordering::Relaxed);
                     }
@@ -1028,6 +1054,8 @@ struct Reclaim {
     texture: usize,
     /// The piece is one of a parked block ([`PARKED`]), not the card's.
     parked: bool,
+    /// (`DILIH_POOL_SMALL`) A card piece at 4 KiB steps ([`small::counted`]).
+    small: bool,
 }
 
 /// Texture blocks are packed so that sparse ones empty and go back (fragmentation:
@@ -1531,6 +1559,14 @@ pub(crate) fn texture_blocks() -> [u64; 8] {
     out
 }
 
+/// (`DILIH_POOL_SMALL`) For the housekeeping line: the textures at 4 KiB
+/// steps on the card, what they save, and the card blocks of small
+/// textures' own.
+pub(crate) fn small_line() -> String {
+    let blocks = lock(&TEXTURES).blocks.iter().flatten().filter(|b| b.small == Some(true)).count();
+    small::line(blocks as u64)
+}
+
 /// For the memory line: staging blocks alive, of them empty; bytes of
 /// pieces taken and not yet given back (live), bytes of pieces given back and
 /// resting; empty staging blocks let go since the start; the rest (ms) and
@@ -1595,6 +1631,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 return left;
             }
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            if gone.small {
+                small::counted(gone.piece.len, false);
+            }
             if heap_pack().1
                 && let Some(of) = lock(&BLOCK_OF).as_mut()
             {
@@ -1657,11 +1696,17 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
-/// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece, parked: bool) {
+/// Makes `texture` give `piece` back when the last reference to it goes;
+/// `at_small_step`: a piece at 4 KiB steps, counted until then on the card.
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, parked: bool, at_small_step: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let raw = texture.as_raw() as usize;
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: raw, parked }));
+    let counted = at_small_step && !parked;
+    if counted {
+        small::counted(piece.len, true);
+    }
+    let made =
+        Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, texture: raw, parked, small: counted }));
     if heap_pack().1 && !parked {
         lock(&BLOCK_OF).get_or_insert_with(Default::default).insert(raw, piece.block);
     }
@@ -1690,20 +1735,25 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
+    // (`DILIH_POOL_SMALL`) Small textures lie at multiples of 4 KiB where
+    // the host allows it (the top mip is 64 KiB at most) and the mode says
+    // so, kept apart from the others' blocks by default: 64 KiB each
+    // otherwise.
+    let placement = small::mode();
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    d.Alignment = small::first_alignment(placement);
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
         return None;
     }
+    let at_small_step = info.Alignment == small::STEP;
+    let kind = small::kind(placement, info.Alignment.max(1));
     // (`DILIH_PAGE_POOL`) A copy of 64 KiB or more on pages; else (or
     // verifying) a piece as before. Before the blocks' lock is taken.
     if pages::mode() != pages::Mode::Off {
@@ -1721,6 +1771,7 @@ pub(crate) unsafe fn texture(
         PLACING[3].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     pool.pack = heap_pack().0;
+    pool.kind = kind;
     pool.classes = classes();
     pool.drain = drain();
     pool.capped = cap();
@@ -1775,7 +1826,7 @@ pub(crate) unsafe fn texture(
         Some((piece, heap, again)) => (piece, heap, again, false),
         // (`DILIH_VRAM_GOVERNOR`) No room on the card: whole, in the PC's memory.
         None if governed => {
-            let (piece, heap) = park_take(device, info.SizeInBytes, info.Alignment.max(1))?;
+            let (piece, heap) = park_take(device, info.SizeInBytes, info.Alignment.max(1), kind)?;
             (piece, heap, false, true)
         }
         None => return None,
@@ -1790,7 +1841,7 @@ pub(crate) unsafe fn texture(
             PARK_NOW[1].fetch_add(piece.len, Ordering::Relaxed);
             PARK_MADE[0].fetch_add(1, Ordering::Relaxed);
             PARK_MADE[1].fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece, true);
+            give_back_with(&made, piece, true, false);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             crate::book::made(&made, || "a texture parked in the PC's memory".into());
@@ -1798,7 +1849,7 @@ pub(crate) unsafe fn texture(
         }
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece, false);
+            give_back_with(&made, piece, false, at_small_step);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1959,12 +2010,14 @@ pub(crate) fn park_has_room() -> bool {
     PARKED.try_lock().is_ok_and(|p| p.blocks.iter().flatten().any(|b| b.room >= 1 << 20))
 }
 
-/// A piece of a parked block for a texture of `len` bytes.
-fn park_take(device: &ID3D12Device, len: u64, align: u64) -> Option<(Piece, ID3D12Heap)> {
+/// A piece of a parked block for a texture of `len` bytes, kept apart by
+/// `kind` as on the card ([`Pool::kind`]).
+fn park_take(device: &ID3D12Device, len: u64, align: u64, kind: Option<bool>) -> Option<(Piece, ID3D12Heap)> {
     let now_ripe = Ripe::now();
     // One block made ahead at most: it is the PC's memory.
     let ripe = Ripe { ahead: now_ripe.ahead.min(1), ..now_ripe };
     let mut pool = lock(&PARKED);
+    pool.kind = kind;
     pool.take_ripe(len, align, now(), ripe, || parked_block(device)).map(|(piece, heap, _)| (piece, heap))
 }
 
@@ -2247,6 +2300,73 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// (`DILIH_POOL_SMALL`, kept apart) Small textures' pieces at 4 KiB
+    /// steps never share a block with pieces at 64 KiB steps, whichever way
+    /// the pool looks for room (first fit, packed, capped, by class); an
+    /// emptied block takes either kind again. Without kinds both share one.
+    #[test]
+    fn small_pieces_keep_to_blocks_of_their_own() {
+        let _card = CARD_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let ways: [fn(&mut Pool<u32>); 4] = [
+            |_| {},
+            |p| p.pack = true,
+            |p| p.capped = Some(Cap { pct: 95 }),
+            |p| p.classes = Some(Cap { pct: 95 }),
+        ];
+        for (way, set) in ways.into_iter().enumerate() {
+            let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+            set(&mut pool);
+            let made = std::cell::Cell::new(0);
+            let make = || {
+                made.set(made.get() + 1);
+                Some(made.get())
+            };
+            let take = |pool: &mut Pool<u32>, small: bool, at| {
+                pool.kind = small::kind(small::Mode::Apart, if small { 4096 } else { 65536 });
+                let len = if small { 20 << 10 } else { 192 << 10 };
+                pool.take(len, if small { 4096 } else { 65536 }, at, make).unwrap().0
+            };
+            let mut pieces: Vec<(Piece, bool)> = Vec::new();
+            for i in 0..600 {
+                let small = i % 3 != 0;
+                pieces.push((take(&mut pool, small, 0), small));
+            }
+            for (p, small) in &pieces {
+                let b = pool.blocks[p.block].as_ref().unwrap();
+                assert_eq!(b.small, Some(*small), "way {way}: block {} holds one kind", p.block);
+                assert!(pieces.iter().all(|(q, s)| q.block != p.block || s == small), "way {way}");
+            }
+            // The large pieces back: their blocks empty and take small ones.
+            let large: Vec<Piece> = pieces.iter().filter(|(_, s)| !s).map(|(p, _)| *p).collect();
+            let large_blocks: std::collections::BTreeSet<usize> = large.iter().map(|p| p.block).collect();
+            for p in large {
+                pool.give(p, 0);
+            }
+            pool.rested(REST);
+            for &i in &large_blocks {
+                if let Some(b) = pool.blocks[i].as_ref() {
+                    assert_eq!(b.small, None, "way {way}: emptied block {i} has no kind");
+                }
+            }
+            // Small pieces fill the small blocks' holes first, then an emptied one.
+            let more: Vec<Piece> = (0..3_000).map(|_| take(&mut pool, true, REST)).collect();
+            assert!(more.iter().any(|p| large_blocks.contains(&p.block)), "way {way}: an emptied block takes small pieces");
+        }
+        // Not kept apart: one block takes both.
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let mut n = 0;
+        let mut make = || {
+            n += 1;
+            Some(n)
+        };
+        pool.kind = small::kind(small::Mode::Mixed, 4096);
+        let a = pool.take(20 << 10, 4096, 0, &mut make).unwrap().0;
+        pool.kind = small::kind(small::Mode::Mixed, 65536);
+        let b = pool.take(192 << 10, 65536, 0, &mut make).unwrap().0;
+        assert_eq!(a.block, b.block);
+        assert_eq!(pool.blocks[a.block].as_ref().unwrap().small, None);
     }
 
     /// (`DILIH_POOL_CLASSES`) Pieces stay in blocks of their class,
