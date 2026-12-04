@@ -262,6 +262,17 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Since the last line: processor cycles the translating threads used inside
+/// translation (`QueryThreadCycleTime` around each piece).
+static ON_CPU: AtomicU64 = AtomicU64::new(0);
+
+/// What a translated call cost: microseconds of the wall clock and of a
+/// processor, from a frame's calls, the microseconds all threads were inside
+/// translation and the cycles they used there.
+fn call_cost(calls: f64, inside_us: f64, cycles: f64, cycles_per_ns: f64) -> (f64, f64) {
+    let on_cpu_us = cycles / cycles_per_ns.max(1e-9) / 1000.0;
+    (inside_us / calls.max(1.0), on_cpu_us.min(inside_us) / calls.max(1.0))
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -377,12 +388,15 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
-            let began = std::time::Instant::now();
+            // (The thread's own cycles beside the clock: what of a piece's time it was
+            // on a processor. Two reads a piece, some 460 pieces a frame.)
+            let (began, cycles) = (std::time::Instant::now(), crate::checklean::thread_cycles());
             TRANSLATING.set(self.serial);
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             TRANSLATING.set(0);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            ON_CPU.fetch_add(crate::checklean::thread_cycles().wrapping_sub(cycles), Relaxed);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -450,6 +464,8 @@ fn start() {
         }
     }
     THREADS.store(threads, Relaxed);
+    // (The cycle counter's rate is measured from here on, for the line.)
+    let _ = crate::checklean::cycles_per_ns();
     tracing::info!(threads, "list calls are written down and translated by threads of ours (DILIH_THIN=1)");
 }
 
@@ -644,6 +660,17 @@ pub(crate) fn line(frames: f64) {
             s[1] / 1000.0 * frames / wall_ms / (threads + more).max(1) as f64 * 100.0,
         );
     }
+    // What one call costs: the figure a cut in translation should move.
+    let cycles = ON_CPU.swap(0, Relaxed) as f64 / frames;
+    let (wall, on_cpu) = call_cost(s[0], s[1], cycles, crate::checklean::cycles_per_ns());
+    tracing::info!(
+        "a translated list call cost {wall:.2} us of the wall clock, {on_cpu:.2} us of it on a processor ({:.0} calls a frame: {:.1} ms inside          translation on all threads, {:.1} ms of them on a processor, {:.1} ms blocked or pushed off it)",
+        s[0],
+        s[1] / 1000.0,
+        on_cpu * s[0] / 1000.0,
+        (wall - on_cpu) * s[0] / 1000.0,
+    );
+    crate::listreuse::line(frames);
     crate::descriptor::host::list_keep::line(frames);
 }
 
@@ -1172,6 +1199,18 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     /// Without urgent items the line is first come, first served; urgent
     /// items go ahead of the others, in their own order (from the fork's test).
+    /// A call's cost is the frame's time inside translation over its calls,
+    /// and its processor part never more than that.
+    #[test]
+    fn a_calls_cost_is_the_frames_over_its_calls() {
+        // 60,000 calls in 210 ms, 150 ms of them on a processor at 3 cycles a nanosecond.
+        let (wall, on_cpu) = call_cost(60_000.0, 210_000.0, 150e6 * 3.0, 3.0);
+        assert!((wall - 3.5).abs() < 1e-9 && (on_cpu - 2.5).abs() < 1e-9, "{wall} {on_cpu}");
+        // (A counter a little fast does not give more processor than clock.)
+        assert_eq!(call_cost(1000.0, 2000.0, 9e9, 3.0), (2.0, 2.0));
+        assert_eq!(call_cost(0.0, 0.0, 0.0, 3.0), (0.0, 0.0));
+    }
+
     #[test]
     fn more_is_two_unless_given() {
         assert_eq!(super::more_of(None), 2);

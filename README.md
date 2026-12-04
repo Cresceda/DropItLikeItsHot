@@ -163,6 +163,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_TEXTURE_BLIND_SKIP` (`1`; off by default) | once per texture refresh, by the thread that makes it (a frame half under each value hashes some unwritten textures and not others, which either value alone may do: the staging buffer keeps what it holds, as in the seven frames of eight between two hashes today). With `1` a guarded texture no write was noted in is not read and hashed when all of it is mapped, no page of it lies in a view kept in the books alone, no page of it is shown at another address, and no hash ever found it changed unseen. The line `texture reads per frame by cause` (every 5 s, whatever the switch says) counts the hashes by class and how many found a change: its "hashes of textures alone in their pages that found a change, since the start" must be 0 for `=1` to leave the picture as it is |
 | `DILIH_HEAP_SYNC_AT_SUBMIT` (`1`; off by default; live since 2026-12-04) | twice per submission: where the title submits it (on: a round of the heaps' records is asked for there, so it runs while the submission waits in the line) and where our thread prepares it (on: it waits for the round of its mark; off: it asks for a round there, as before). The marks are kept whatever it says (off: the number of the first round nobody asked for yet, and nobody is woken), a wait that goes raises its queue's floor either way, and a step of ours that writes a heap's title memory (a title buffer copy or a placed copy into a heap of descriptors, any step of ours whose writes are not known) raises the floor of every later submission. So a submission submitted under one value and prepared under the other has a mark that names a round begun after its records were written, or none and the old way. Line: `the heaps' records asked for at the title's submit` |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
+| `DILIH_LIST_REUSE` (`1`; off by default; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
 | `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
@@ -861,6 +862,16 @@ game run. Each names what turns it off.
     (above; verified 0 differences in AO77/AO78) and `DILIH_BIND_SAME` (`=1`, off, never run in the game: `=verify`
     first; a bind with the same pipeline, heaps, depth, root arguments and descriptor bytes as the last one, with
     nothing changed in the list since, records nothing; its line `same binds` gives hits and the counts that must be 0).
+  - `DILIH_LIST_REUSE` (`=1`, off, live; `listreuse.rs`, `draw/reuse.rs`, `host/renew.rs`): a list's reset empties
+    the maps and vectors of its draw state and of its submission-time steps and keeps their memory, where it dropped
+    them and every recording grew them again from nothing (the table memo, the fresh tables and their readers' lists,
+    the root views, the refreshed ranges, the steps). AO187 (CPU sample, six `dilih-list` threads, 215 lists a frame):
+    about 3.7 ms a frame of the translating threads' 115.8 in that growth, and more in the frees. An emptied
+    container answers as a new one does (none is walked in its own order), so the host lists get the same calls; one
+    grown past 4,096 entries is let go of as before. Its line: `list containers kept over resets`.
+  - What a call costs, in every run: the `list::thin` line `a translated list call cost X us of the wall clock, Y us
+    of it on a processor` (the threads' own cycles around each piece), with the frame's ms inside translation, on a
+    processor, and blocked or pushed off it. The figure a cut in translation should move.
   Synthetic bench: `cargo test --release -p dilih-gpu --lib list_cpu_switches -- --ignored --nocapture
   --test-threads=1` (with the launcher's `DILIH_TABLE_MEMO=1 DILIH_LIST_ALIAS_EXACT=1 DILIH_LIST_HOLD=1` set).
 - `DILIH_RANGE_MEMO=1` (off, to be tried; `=verify` first; after Tidewalk's `TIDEWALK_RANGE_MEMO`): each host copy
@@ -1037,7 +1048,7 @@ Nothing here runs the game.
 cargo xtask perf-report AO16 [--from-secs 120] [--md|--json] [--all]
 cargo xtask perf-diff RO2-house AO16 [--from-secs 120] [--md|--json] [--all] [--repo <path>]
 cargo xtask perf-trend '*AO1*' '*RO*' [--json]
-cargo xtask cpu-report AO16 [--exe <dilih.exe>] [--top 25]
+cargo xtask cpu-report AO16 [--exe <dilih.exe>] [--top 25] [--who <text> | --lines <text>]
 ```
 
 - `perf-report`: medians, p10 and p90 over the warm part (from `--from-secs`, 120 s by default, measured from
@@ -1060,6 +1071,10 @@ cargo xtask cpu-report AO16 [--exe <dilih.exe>] [--top 25]
   last path component; a bare `'*AO1*'` looks in the runs folder. Quote globs in shells that expand them.
 - `cpu-report`: which functions the CPU time went to, per thread group. It needs a run made with
   `DILIH_CPU_SAMPLE` (see "CPU sampling" under Profiling).
+  Per group it also lists our functions with everything they call (a function counts in each one above it on the
+  stack, as far as the stack was kept). `--who <text>`: only the functions whose name holds the text, by their
+  three callers. `--lines <text>`: only where in those functions the samples lie, by source line (the innermost
+  line of ours).
 
 Fields are found by shape, not by a fixed list: each periodic log line is cut at `; , ( ) : |` and each number
 is named by its piece with that number as `_` (`copies _ ms # MB`; a bare `_ MB` gets the piece before it), so

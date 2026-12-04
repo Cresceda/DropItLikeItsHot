@@ -4748,6 +4748,7 @@ pub(crate) mod indirects;
 mod partial;
 mod place;
 mod recycle;
+mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
@@ -8066,7 +8067,12 @@ impl HostList {
         if let Some((_, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() {
             coming.wait();
         }
-        *self.deferred() = Deferred::default();
+        // (`DILIH_LIST_REUSE`, live: read here, between recordings.)
+        if crate::listreuse::on() {
+            self.deferred().renew();
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         crate::heap_twin::list_reset(&self.twin_seq);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -59,6 +59,13 @@ enum Cmd {
         /// Functions listed per group.
         #[arg(long, default_value_t = 25)]
         top: usize,
+        /// Only: who calls the functions whose name holds this text.
+        #[arg(long)]
+        who: Option<String>,
+        /// Only: the source lines the samples in the functions whose name
+        /// holds this text lie at.
+        #[arg(long)]
+        lines: Option<String>,
     },
     /// Compare two runs: every metric side by side, sorted by the size of the
     /// change, plus the switch and commit differences.
@@ -104,7 +111,13 @@ fn main() -> Result<()> {
             json,
             all,
         } => perf::report(&run, from_secs, perf::Format::pick(md, json), all, &root),
-        Cmd::CpuReport { run, exe, top } => cpu::report(&run, exe.as_deref(), top),
+        Cmd::CpuReport {
+            run,
+            exe,
+            top,
+            who,
+            lines,
+        } => cpu::report(&run, exe.as_deref(), top, who.as_deref(), lines.as_deref()),
         Cmd::PerfDiff {
             a,
             b,

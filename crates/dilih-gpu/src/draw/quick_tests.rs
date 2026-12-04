@@ -131,6 +131,24 @@ fn run(modes: [Mode; 3]) -> Option<(Vec<Did>, [u64; c::COUNTS])> {
     round(&mut state);
     list.borrow().close();
     state.tables_done();
+    // The title resets the list and records into it again, twice (`DILIH_LIST_REUSE`: the
+    // state's and the host list's containers are emptied ones then, not new ones), once
+    // with its tables given back before the reset and once not.
+    for done in [true, false] {
+        list.borrow().reset();
+        state.reset(std::ptr::null());
+        state.set_heaps(&[heap]);
+        round(&mut state);
+        round(&mut state);
+        list.borrow().close();
+        if done {
+            state.tables_done();
+        }
+        if FLIP_AT_RESET.get() {
+            crate::live::set_for_test("DILIH_LIST_REUSE", Some("1"));
+        }
+    }
+    state.tables_done();
     IN_TEST.set(None);
     MEMO_IN_TEST.set(None);
     let now = SEEN.with_borrow(|s| *s);
@@ -159,6 +177,40 @@ fn the_quick_ways_do_what_the_old_way_does() {
             assert!(counts[hits] > 0 || !asked, "{modes:?}: no hits of {i}");
         }
     }
+}
+
+/// (`DILIH_LIST_REUSE`) Lists reset with their containers kept do the same
+/// draws the same way: the same changes of the list, the same steps queued,
+/// the same descriptors in the same tables, with the quick ways off and on.
+#[test]
+fn a_reset_that_keeps_its_memory_does_the_same() {
+    crate::live::set_for_test("DILIH_LIST_REUSE", Some("0"));
+    let Some((old, _)) = run([Mode::Off; 3]) else {
+        crate::live::set_for_test("DILIH_LIST_REUSE", None);
+        return;
+    };
+    let old_quick = run([Mode::On; 3]).unwrap().0;
+    crate::live::set_for_test("DILIH_LIST_REUSE", Some("1"));
+    let kept = run([Mode::Off; 3]).unwrap().0;
+    let kept_quick = run([Mode::On; 3]).unwrap().0;
+    // Changed in the middle: the first resets the old way, the later ones kept.
+    crate::live::set_for_test("DILIH_LIST_REUSE", Some("0"));
+    FLIP_AT_RESET.set(true);
+    let flipped = run([Mode::Off; 3]).unwrap().0;
+    FLIP_AT_RESET.set(false);
+    crate::live::set_for_test("DILIH_LIST_REUSE", None);
+    assert!(old.iter().any(|d| d.1 > 0) && old.iter().any(|d| !d.3.is_empty()));
+    for (name, new, was) in [("kept", &kept, &old), ("kept, quick", &kept_quick, &old_quick), ("flipped", &flipped, &old)] {
+        assert_eq!(new.len(), was.len(), "{name}");
+        for (i, (n, o)) in new.iter().zip(was.iter()).enumerate() {
+            assert_eq!(n, o, "{name}, call {i}");
+        }
+    }
+}
+
+thread_local! {
+    /// [`run`] turns `DILIH_LIST_REUSE` on between its two resets.
+    static FLIP_AT_RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A remembered entry is redone when its texture's host copy is another,

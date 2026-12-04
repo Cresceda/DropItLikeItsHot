@@ -100,7 +100,12 @@ mod imp {
             // SAFETY: a path that ends with 0. (A path given: the symbol
             // servers of the environment are not asked.)
             unsafe {
-                SymSetOptions(SYMOPT_UNDNAME | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
+                SymSetOptions(
+                    SYMOPT_UNDNAME
+                        | SYMOPT_LOAD_LINES
+                        | SYMOPT_FAIL_CRITICAL_ERRORS
+                        | SYMOPT_NO_PROMPTS,
+                );
                 SymInitializeW(session, folder.as_ptr(), 0);
             }
             let mut notes = Vec::new();
@@ -208,6 +213,65 @@ mod imp {
         }
     }
 
+    impl Symbols {
+        /// The source line of the function at `rva` (its own line: where
+        /// what is inlined there was called), as `file:line`.
+        pub fn line(&mut self, module: &Module, rva: u32) -> Option<String> {
+            let base = self.base(module);
+            if base == 0 {
+                return None;
+            }
+            let (session, at) = (self.session, base + u64::from(rva));
+            let text = |line: &IMAGEHLP_LINEW64| {
+                // SAFETY: a name the session returned, ended by a zero.
+                let file = unsafe {
+                    let n = (0..1024).take_while(|&i| *line.FileName.add(i) != 0).count();
+                    String::from_utf16_lossy(std::slice::from_raw_parts(line.FileName, n))
+                };
+                // (The standard library's and other crates' sources say less.)
+                let ours = file.contains(r"crates\dilih") || file.contains("crates/dilih");
+                let name = file.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+                (ours, format!("{name}:{}", line.LineNumber))
+            };
+            // SAFETY: a session of ours; the structures are sized as asked.
+            unsafe {
+                let mut line: IMAGEHLP_LINEW64 = std::mem::zeroed();
+                line.SizeOfStruct = size_of::<IMAGEHLP_LINEW64>() as u32;
+                let mut by = 0u32;
+                // The innermost inlined function of ours first, then outwards.
+                let frames = SymAddrIncludeInlineTrace(session, at);
+                let (mut context, mut index) = (0, 0);
+                if frames > 0
+                    && SymQueryInlineTrace(session, at, 0, at, at, &mut context, &mut index) != 0
+                {
+                    for k in 0..frames {
+                        if SymGetLineFromInlineContextW(
+                            session,
+                            at,
+                            context + k,
+                            0,
+                            &mut by,
+                            &mut line,
+                        ) != 0
+                            && !line.FileName.is_null()
+                        {
+                            let (ours, place) = text(&line);
+                            if ours {
+                                return Some(place);
+                            }
+                        }
+                    }
+                }
+                if SymGetLineFromAddrW64(session, at, &mut by, &mut line) == 0
+                    || line.FileName.is_null()
+                {
+                    return None;
+                }
+                Some(text(&line).1)
+            }
+        }
+    }
+
     impl Names for Symbols {
         fn at(&mut self, module: &Module, rva: u32) -> Named {
             let base = self.base(module);
@@ -271,6 +335,10 @@ mod imp {
         pub fn new(exe: &std::path::Path, recorded: &str) -> (Symbols, Vec<String>) {
             let note = mismatch(exe, recorded);
             (Symbols, note.into_iter().collect())
+        }
+
+        pub fn line(&mut self, _: &Module, _: u32) -> Option<String> {
+            None
         }
     }
 
