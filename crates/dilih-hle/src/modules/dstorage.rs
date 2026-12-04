@@ -1939,6 +1939,9 @@ fn into_pages(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
     ready: Option<&[u8]>,
 ) -> Result<bool, HRESULT> {
+    // (`DILIH_GPU_ONLY_CARD`) From before the first byte until the write is noted: no host copy over
+    // these pages is taken card-only meanwhile.
+    let _card = dilih_gpu::cardonly::pool_writing();
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

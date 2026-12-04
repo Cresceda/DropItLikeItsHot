@@ -2750,6 +2750,10 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        // (`DILIH_GPU_ONLY_CARD=1`) The master of its bytes (title memory given back): kept.
+        if crate::cardonly::pinned(r.data() as usize) {
+            continue;
+        }
         // Under the rule (asked only where it decides something: holding, or counting the room rule's).
         let ruled = (hold || by_room)
             && crate::pagekinds::lifetime_on()
@@ -2837,7 +2841,12 @@ pub(crate) fn released_candidates(idle_ms: u64, frames: u64) -> std::collections
         // lock held here.
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, frames) || crate::texture::host_wrote(at) {
+        if used == 0
+            || !fills(&r.desc)
+            || !crate::host::long_ago(used, idle_ms, frames)
+            || crate::texture::host_wrote(at)
+            || crate::cardonly::pinned(r.data() as usize)
+        {
             continue;
         }
         let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -3084,6 +3093,20 @@ pub(crate) fn rule_copies(from: u64, most: u64) -> Vec<(u64, u64, u64, Option<cr
         out.push((start, len, serial, Some(digest), this));
     }
     out
+}
+
+/// (`DILIH_GPU_ONLY_CARD`) Whether the host copy of placed texture `this`, which holds `held` bytes of title
+/// memory from the texture's first on, holds the whole texture as one plain copy: no tiles of ours (levels on
+/// demand), nothing the host wrote.
+#[cfg(windows)]
+pub(crate) fn card_whole(this: usize, held: u64) -> bool {
+    // SAFETY: placed textures are kept for the run.
+    let r = unsafe { &*(this as *const Resource) };
+    r.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        && fills(&r.desc)
+        && !crate::texture::host_wrote(this)
+        && footprint(&r.desc).is_some_and(|f| f.size == held)
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(h, _)| h.filled && h.tiled.is_none())
 }
 
 /// (coder K, `DILIH_PAGE_KINDS` touch sampling) Whether a host copy of a placed texture covers address `at`.

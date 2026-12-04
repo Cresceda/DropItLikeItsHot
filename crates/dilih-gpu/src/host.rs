@@ -11328,6 +11328,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
 /// cache the query across copies: the title may remap the same address.
 fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
     crate::pagekinds::our_read(src as usize, len);
+    crate::cardonly::our_read(src as usize, len);
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery,
     };
@@ -11465,6 +11466,7 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let _kinds = crate::pagekinds::Timed::new(crate::pagekinds::Work::CopyFromTitle, src as usize, len);
     crate::pagekinds::our_read(src as usize, len);
+    crate::cardonly::our_read(src as usize, len);
     // (V2, `DILIH_SOFT_VIEWS`) Views the runtime keeps in its books alone
     // are read from their pages and stay as they are; what lies between them
     // as before.

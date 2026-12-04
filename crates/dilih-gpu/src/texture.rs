@@ -1995,6 +1995,13 @@ impl Staging {
         if alone && !exact && !again && last.hash.is_some() {
             return 0;
         }
+        // (`DILIH_GPU_ONLY_CARD=1`) The copy is the master of these bytes (title memory was given back and
+        // no known write came since): nothing to read. The gate keeps a copy from being taken while this
+        // one reads.
+        let _card = crate::cardonly::reading(start, size);
+        if !alone && crate::cardonly::spared(start, size) {
+            return 0;
+        }
         self.fill_began.store(crate::watch::asking_now(), std::sync::atomic::Ordering::Relaxed);
         // (coder K, `DILIH_GPU_ONLY=1`) All on pages the title keeps GPU-only: the journal answers.
         let untracked = !alone && crate::pagekinds::exempt(start, start + size);
@@ -2590,6 +2597,11 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let size = layout.bytes_from(from) as usize;
     // (coder K, `DILIH_GPU_ONLY=1`) All on pages the title keeps GPU-only, and no known write since the held
     // bytes were read: unchanged, nothing read.
+    // (`DILIH_GPU_ONLY_CARD=1`) The copy is the master: what it holds is the texture.
+    let _card = crate::cardonly::reading(memory as usize, size);
+    if crate::cardonly::spared(memory as usize, size) {
+        return true;
+    }
     if let Some(same) = crate::pagekinds::unchanged_by_rule(memory as usize, size, copy.serial) {
         return same;
     }
