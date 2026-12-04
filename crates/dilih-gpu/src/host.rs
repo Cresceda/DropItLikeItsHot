@@ -10581,6 +10581,7 @@ impl Batch {
         let started = std::time::Instant::now();
         // (Coder W) Timed by what the refresh came to (`crate::copystep::flushed`).
         let timed = std::time::Instant::now();
+        crate::checklean::at(crate::checklean::AT_FLUSH_ONE);
         let kind = if !runs.is_empty() {
             Self::update_runs(&shadow, &runs, (from, to));
             2
@@ -10842,6 +10843,7 @@ impl Batch {
         if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
+            crate::checklean::at(crate::checklean::AT_FRONT_FEW);
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
@@ -10863,6 +10865,7 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
+            crate::checklean::at(crate::checklean::AT_FRONT_MANY);
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
@@ -10958,6 +10961,7 @@ impl Batch {
         let before = PREPARING[0].load(Ordering::Relaxed);
         crate::shadow::wide_each(due.len(), move |i| {
             let (shadow, from, to) = &due[i];
+            crate::checklean::at(crate::checklean::AT_AHEAD);
             if !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
             }
@@ -11047,6 +11051,7 @@ impl Batch {
         use std::sync::atomic::Ordering::Relaxed;
         let light = crate::watch::light();
         let mut took = 0u64;
+        crate::checklean::at(crate::checklean::AT_RUNS);
         for &(a, b) in runs {
             if light && shadow.nothing_new(a, b - a) || crate::chunks::known(shadow.id(), a, b) {
                 continue;
@@ -11136,6 +11141,7 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
+            crate::checklean::at(crate::checklean::AT_FLUSH_FEW);
             self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             preparing(0, started.elapsed().as_micros() as u64);
             #[cfg(feature = "diagnostics")]
@@ -11186,6 +11192,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
+                    crate::checklean::at(crate::checklean::AT_FLUSH_MANY);
                     if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);

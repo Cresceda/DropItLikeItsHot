@@ -22,6 +22,14 @@
 //!   card's fetches, the merge (wall and all threads), its guards and lock, the bytes compared
 //!   and the bytes put into title memory.
 //!
+//! **Who** (a second line, `check split, who`): the looks by the place that made them (in front
+//! of a submission's steps or at a flush, by the submitting thread alone or handed to all the
+//! refreshing threads, one copy before shaders get it) and by the kind of thread, with the
+//! share that found nothing; how many looks were of a copy looked at before (the same range
+//! earlier in the frame, the same range as its last look in an earlier frame, clean both
+//! times: what a note of "clean since" could answer); and the waits for the watch's locks by
+//! the kind of thread that stood.
+//!
 //! **Cost.** Off: one atomic load at each place. On: two clock reads at each, and two
 //! `QueryThreadCycleTime` calls (well under a microsecond) per kernel write-watch call.
 //! Nothing is moved, skipped or reordered.
@@ -174,18 +182,31 @@ pub(crate) fn add(i: usize, ns: u64, bytes: u64) {
     PIECES[i][2].fetch_add(bytes, Relaxed);
 }
 
-/// A look (`Shadow::nothing_new`), timed until dropped.
-pub(crate) struct Look(Option<Instant>);
+/// A look (`Shadow::nothing_new`), timed until dropped; [`Look::says`] tells what it found.
+pub(crate) struct Look(Option<Instant>, bool);
 
 #[inline]
 pub(crate) fn look() -> Look {
-    Look(begin())
+    Look(begin(), false)
+}
+
+impl Look {
+    /// What the look answers: `true` if nothing is new.
+    #[inline]
+    pub(crate) fn says(&mut self, clean: bool) -> bool {
+        self.1 = clean;
+        clean
+    }
 }
 
 impl Drop for Look {
     #[inline]
     fn drop(&mut self) {
-        spent(LOOK, self.0, 0);
+        if let Some(at) = self.0 {
+            let ns = at.elapsed().as_nanos() as u64;
+            add(LOOK, ns, 0);
+            who::looked(ns, self.1);
+        }
     }
 }
 
@@ -194,7 +215,11 @@ impl Drop for Look {
 pub(crate) fn lock_wait<T>(what: usize, f: impl FnOnce() -> T) -> T {
     let at = begin();
     let got = f();
-    spent(what.min(GUARDS), at, 0);
+    if let Some(at) = at {
+        let ns = at.elapsed().as_nanos() as u64;
+        add(what.min(GUARDS), ns, 0);
+        who::waited(what.min(GUARDS), ns);
+    }
     got
 }
 
@@ -229,10 +254,12 @@ fn line_if_due() {
     if due == 0 || frames == 0 {
         // (The first window is not a whole one.)
         take();
+        who::take();
         return;
     }
     let (asks, pieces, land) = take();
     tracing::info!("{}", text(&asks, &pieces, &land, frames as f64, cycles_per_ns()));
+    tracing::info!("{}", who::text(&who::take(), frames as f64));
 }
 
 type Taken = ([[u64; A_N]; ROLES], [[u64; 3]; P_N], Vec<u64>);
@@ -301,6 +328,9 @@ fn text(asks: &[[u64; A_N]; ROLES], pieces: &[[u64; 3]; P_N], land: &[u64], fram
         us_ms(land[stat::REST]),
     )
 }
+
+mod who;
+pub(crate) use who::{AT_AHEAD, AT_FLUSH_FEW, AT_FLUSH_MANY, AT_FLUSH_ONE, AT_FRONT_FEW, AT_FRONT_MANY, AT_RUNS, at, repeat};
 
 #[cfg(test)]
 mod tests {

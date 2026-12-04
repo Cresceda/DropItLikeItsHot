@@ -246,6 +246,9 @@ mod aheadsnap;
 /// (`DILIH_ASK_HOLD_RUNS`) A submission's asking holds only the runs it asks about.
 mod holdruns;
 
+/// (`DILIH_ASK_HOLD_OWN`) The same in both parts of the asking, live, with a verify.
+mod holdown;
+
 /// (`DILIH_ASK_AHEAD`) A submission's asking made while the one before it is prepared.
 pub(crate) mod askahead;
 
@@ -274,7 +277,10 @@ impl Ahead {
             }));
         }
         self.ranges = ranges;
-        self.snap = ((aheadsnap::on() || cfg!(test)) && !self.ranges.is_empty()).then(|| std::sync::Arc::new(aheadsnap::Sorted::new(self.ranges.clone())));
+        // (`DILIH_LOOK_GEN`: its stamps read them the same way. Turned on while an asking stands,
+        // there are none until the next: its stamps then answer nothing, and the looks are made.)
+        self.snap = ((aheadsnap::on() || crate::lookgen::mode() != crate::lookgen::OFF || cfg!(test)) && !self.ranges.is_empty())
+            .then(|| std::sync::Arc::new(aheadsnap::Sorted::new(self.ranges.clone())));
         aheadsnap::changed();
     }
 
@@ -531,6 +537,15 @@ fn journal_still_clean_snap(start: usize, end: usize, n: u64) -> bool {
     known && blocks_unchanged_since(start, end, n)
 }
 
+/// (`DILIH_LOOK_GEN`, [`crate::lookgen`]) Whether a range a look found clean when the block
+/// counter was `n` (read before the look) would be found clean now, as far as the watch goes:
+/// its blocks are known by their bits or the asking that stands holds it (the ranges as this
+/// thread last read them, read again under the journal's lock when they changed), and no block
+/// of it changed since `n`. No lock unless the asking's ranges changed.
+pub(crate) fn clean_since(start: usize, end: usize, n: u64) -> bool {
+    journal_still_clean_snap(start, end, n)
+}
+
 /// Whether every block of `[start, end)` is known clean by its bits ([`published`]).
 pub(crate) fn known_by_bits(start: usize, end: usize) -> bool {
     published(start, end)
@@ -584,6 +599,9 @@ impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
         if held.iter().any(|&(a, b)| a < last && first < b) {
+            // (`DILIH_ASK_HOLD_OWN=verify`) Behind a submission's asking that holds everything:
+            // for pages it asks about, or for other memory.
+            let behind = holdown::waits_behind(first, last).map(|same| (same, std::time::Instant::now()));
             held = waited(0, || {
                 let mut held = held;
                 while held.iter().any(|&(a, b)| a < last && first < b) {
@@ -591,6 +609,9 @@ impl Asking {
                 }
                 held
             });
+            if let Some((same, at)) = behind {
+                holdown::waited_behind(same, at);
+            }
         }
         held.push((first, last));
         Asking(first, last)
@@ -753,7 +774,10 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // (`DILIH_ASK_HOLD_RUNS=1`) Only the runs asked about are held, not all memory:
     // the other threads' askings of other memory (the graphics heap mirror's, textures') go on
     // beside this one, and this one does not wait for theirs to end.
-    let hold_runs = holdruns::on();
+    // (`DILIH_ASK_HOLD_OWN=1`, live: the same; `=verify`: everything held, and what it would
+    // have held kept for the waits behind it to be told apart.)
+    let own = holdown::mode();
+    let hold_runs = holdruns::on() || own == holdown::ON;
     let _all = (!hold_runs).then(Asking::hold_all);
     // (`DILIH_COLD_WW`) Cold blocks are left out of the askings, and held as
     // asked: the journal answers for them.
@@ -764,8 +788,17 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // (`DILIH_ASK_COST=1`: the gap the calls' measured cost gives, once fitted.)
     let gap = crate::askfit::gap(ahead_gap());
     let groups = holdruns::groups(&pieces, gap, AHEAD_MAX);
-    let _runs = hold_runs.then(|| Asking::hold_many(holdruns::asked_extents(&groups, cold_on)));
+    let extents = if hold_runs || own != holdown::OFF { holdruns::asked_extents(&groups, cold_on) } else { Vec::new() };
+    let _would = (own == holdown::VERIFY && !hold_runs).then(|| holdown::would(extents.clone()));
+    if own == holdown::ON {
+        holdown::held(extents.len());
+    }
+    let _runs = hold_runs.then(|| Asking::hold_many(extents.clone()));
     for (i, k, first, last) in groups {
+        // (`DILIH_ASK_HOLD_OWN=1`) No other thread holds pages of a run asked about.
+        if own == holdown::ON && (k - i >= 2 || cold_on) {
+            holdown::alone(&ASKING.0.lock().unwrap_or_else(|e| e.into_inner()), &extents, first, last);
+        }
         if cold_on && k == i + 1 {
             // (`DILIH_COLD_WW`) A piece alone is asked about here: what is
             // left of a range beside its cold blocks is held with them only
@@ -1309,13 +1342,29 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
 pub(crate) static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn ask_rest(ranges: &[(usize, usize)]) {
-    let _all = Asking::hold_all();
+    // (`DILIH_ASK_HOLD_OWN=1`) Not everything: the ranges it asks about, listed below.
+    let own = holdown::mode();
+    let _all = (own != holdown::ON).then(Asking::hold_all);
     let ahead = {
         let mut j = journal_mut();
         j.ahead.take()
     };
     // (`DILIH_AHEAD_SEARCH=1`: searched by halving.)
     let mut ahead = aheadsnap::Held::new(ahead, ahead_search());
+    // (`DILIH_ASK_HOLD_OWN`) The ranges it may ask about, listed once (those not known by
+    // their bits now), and of them the ones the first part does not hold: held together until
+    // what is found is noted (`1`), or kept for the waits behind this asking (`verify`).
+    let listed: Vec<(usize, usize)> = if own == holdown::OFF {
+        Vec::new()
+    } else {
+        ranges.iter().filter(|r| r.0 < r.1 && !published(r.0, r.1)).map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE))).collect()
+    };
+    let need: Vec<(usize, usize)> = listed.iter().copied().filter(|&(first, last)| !ahead.holds(first, last)).collect();
+    let _would = (own == holdown::VERIFY).then(|| holdown::would(need.clone()));
+    let _held = (own == holdown::ON).then(|| {
+        holdown::held(need.len());
+        Asking::hold_many(need.clone())
+    });
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -1324,12 +1373,14 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut written = Vec::new();
     // (Coder W, `DILIH_ASK_ONCE_GUARDS`) View memory the kernel will not answer for.
     let mut guarded: Vec<(usize, usize)> = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
-        }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut ask = |first: usize, last: usize| {
         if !ahead.holds(first, last) {
+            // (`DILIH_ASK_HOLD_OWN=1`) A range asked about is one of those held (it was not
+            // held by the first part when they were listed, and what is held only grows), and
+            // no other thread holds pages of it.
+            if own == holdown::ON {
+                holdown::alone(&ASKING.0.lock().unwrap_or_else(|e| e.into_inner()), &need, first, last);
+            }
             match kernel_written(first, last) {
                 Some(pages) => {
                     written.extend(pages);
@@ -1337,6 +1388,19 @@ fn ask_rest(ranges: &[(usize, usize)]) {
                 }
                 None => guarded.push((first, last)),
             }
+        }
+    };
+    if own == holdown::ON {
+        // Only what was listed, so only what is held.
+        for &(first, last) in &listed {
+            ask(first, last);
+        }
+    } else {
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            ask(start / PAGE, end.div_ceil(PAGE));
         }
     }
     let mut ahead = ahead.into_vec();

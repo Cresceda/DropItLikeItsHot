@@ -325,6 +325,7 @@ mod upload;
 #[cfg(windows)]
 mod askfit; // DILIH_ASK_COST: write-watch calls joined by their fitted cost
 mod checklean; // DILIH_CHECK_SPLIT: where checking the copies of title memory goes (5 s line)
+mod lookgen; // DILIH_LOOK_GEN: a copy found clean stays clean until a block of its range changes
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
