@@ -1662,6 +1662,37 @@ fn names_constant(generation: u32) -> bool {
     generation >> KIND_SHIFT == CONSTANT
 }
 
+/// What a record's words say of its view without a look at any table
+/// (`crate::tablerepeat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordClass {
+    /// No view's record.
+    Empty,
+    /// A constant buffer view named whole: an address and a size.
+    Constant,
+    /// An entry of the views' table: a view of a resource object (or a
+    /// sampler, or one of the few constant buffer and placed views that do
+    /// not fit a record). The same view has the same record while its
+    /// resource lives.
+    Entry,
+    /// A view of placed memory named whole: the number of its shape (its
+    /// descriptions without the address); the address is the rest.
+    Placed(u32),
+}
+
+/// [`RecordClass`] of the record `words`.
+pub(crate) fn record_class(words: [u32; 3]) -> RecordClass {
+    if words[0] != VIEW_TAG {
+        return RecordClass::Empty;
+    }
+    match words[2] >> KIND_SHIFT {
+        0 => RecordClass::Entry,
+        CONSTANT => RecordClass::Constant,
+        PLACED => RecordClass::Placed((payload(words[1], words[2]) >> PLACED_ADDRESS_BITS) as u32),
+        _ => RecordClass::Empty,
+    }
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {

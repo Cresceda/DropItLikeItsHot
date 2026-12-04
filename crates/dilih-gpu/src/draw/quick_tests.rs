@@ -248,6 +248,36 @@ fn views_copied_from_earlier_lists_are_the_ones_made() {
     }
 }
 
+/// (`DILIH_TABLE_REPEAT_COUNT`) The count of rebuilt tables changes nothing:
+/// the same changes of the list, the same steps queued, the same descriptors
+/// in the same tables, with the quick ways off and on; and tables are counted.
+#[test]
+fn counting_rebuilt_tables_changes_nothing() {
+    let set = |value: Option<&str>| crate::live::set_for_test("DILIH_TABLE_REPEAT_COUNT", value);
+    set(Some("0"));
+    let Some((old, _)) = run([Mode::Off; 3]) else {
+        set(None);
+        return;
+    };
+    let old_quick = run([Mode::On; 3]).unwrap().0;
+    crate::tablerepeat::settle();
+    let before = crate::tablerepeat::tables_counted();
+    set(Some("1"));
+    let counted = run([Mode::Off; 3]).unwrap().0;
+    let counted_quick = run([Mode::On; 3]).unwrap().0;
+    set(None);
+    crate::tablerepeat::settle();
+    // (At least three tables made afresh in each recording of the script, in two runs.)
+    assert!(crate::tablerepeat::tables_counted() >= before + 12, "{before} to {}", crate::tablerepeat::tables_counted());
+    assert!(old.iter().any(|d| !d.3.is_empty()));
+    for (name, new, was) in [("counted", &counted, &old), ("counted, quick", &counted_quick, &old_quick)] {
+        assert_eq!(new.len(), was.len(), "{name}");
+        for (i, (n, o)) in new.iter().zip(was.iter()).enumerate() {
+            assert_eq!(n, o, "{name}, call {i}");
+        }
+    }
+}
+
 thread_local! {
     /// [`run`] turns `DILIH_LIST_REUSE` on between its two resets.
     static FLIP_AT_RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

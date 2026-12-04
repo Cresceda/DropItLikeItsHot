@@ -165,6 +165,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_LIST_REUSE` (on since AO188; `=0` off; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
+| `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -903,6 +904,23 @@ game run. Each names what turns it off.
     says what it was), 8 MiB for the draw groups' table from the first use on. The same words do not make the same
     translation: tables read in place, the host copies behind addresses and memory values are read when a call is
     translated or when its list is submitted, and are not in the count.
+  - `DILIH_TABLE_REPEAT_COUNT=1` (off, live; a count, it changes no table; `tablerepeat.rs`, `draw/tablecount.rs`):
+    how much of a descriptor table made anew for a draw (`State::build_slots`, about 28 ms a frame) an earlier table
+    held already, to judge whether its view slots could be copied in one batch and only its constant buffers made.
+    For each such table, over the slots built: the slots by what their records say (constant buffers, views of
+    resources, views of placed memory, whose record holds the address, empty); why it is rebuilt (only for its
+    constant buffers, and whether one is not 256-byte placed or lies outside the graphics heap's mirror; past the
+    host heap's slots; a view of halves); whether all its slots but the constant buffers hold the records an
+    earlier table held in the same places (and the same but for the addresses of placed memory), looked up earlier
+    in its own recording, in its own frame and in the last 1 / 2 / 8 frames, and at the same title handle; and the
+    views new to their recording (the ones a view is made for) by kind, with whether their record was in a table of
+    the frames before. Lines, per frame, with the other `list::thin` lines, all beginning `tables rebuilt,`: `per
+    frame` (tables, slots by kind, what the counting cost), `why`, `the same views in the same slots (any constant
+    buffers)`, `the same views but for the addresses of placed memory`, `the same views at the same title handle`,
+    `views new to their recording`. Shares are cumulative from the nearest place on. Cost: two to three probes of a
+    shared table a view slot and up to five a table (2.1 ms a frame on one thread for 18,000 tables of five slots in
+    a synthetic frame; the first line says what it was), 8 MiB from the first use on. Tables a list finds again
+    among its own, slots added later to such a table and tables used in place are not counted.
   - What a call costs, in every run: the `list::thin` line `a translated list call cost X us of the wall clock, Y us
     of it on a processor` (the threads' own cycles around each piece), with the frame's ms inside translation, on a
     processor, and blocked or pushed off it. The figure a cut in translation should move.

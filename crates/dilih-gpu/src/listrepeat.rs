@@ -106,7 +106,7 @@ const LEVELS: usize = 4;
 const BACK: [u64; 4] = [0, 1, 2, 8];
 
 #[inline]
-fn mix(h: u64, w: u64) -> u64 {
+pub(crate) fn mix(h: u64, w: u64) -> u64 {
     let m = u128::from(h ^ w) * 0x9E37_79B9_7F4A_7C15_u128;
     (m as u64) ^ (m >> 64) as u64
 }
@@ -191,24 +191,24 @@ impl Tally {
 }
 
 /// Slots of the draw groups' table (two a bucket).
-const SLOTS: usize = 1 << 20;
+pub(crate) const SLOTS: usize = 1 << 20;
 
 /// The draw groups seen lately: a table of fixed size that the translating
 /// threads share without a lock. A slot holds 48 bits of a hash and 16 of
 /// the frame it was last seen in; a full bucket gives up the older of its
 /// two. So a group may be forgotten early (counted as new: the shares are a
 /// little low, never high, but for one hash in 2^48 taken for another).
-struct Seen(Box<[AtomicU64]>);
+pub(crate) struct Seen(Box<[AtomicU64]>);
 
 impl Seen {
-    fn new(slots: usize) -> Seen {
+    pub(crate) fn new(slots: usize) -> Seen {
         Seen((0..slots.next_power_of_two().max(2)).map(|_| AtomicU64::new(0)).collect())
     }
 
     /// Notes `hash` as seen in `frame`: how many frames before it was last
     /// seen (`None`: not in the table).
     #[inline]
-    fn seen(&self, hash: u64, frame: u64) -> Option<u64> {
+    pub(crate) fn seen(&self, hash: u64, frame: u64) -> Option<u64> {
         let at = hash as usize & (self.0.len() - 1) & !1;
         let tag = hash >> 16 | 1;
         let now = frame & 0xffff;

@@ -687,6 +687,7 @@ pub(crate) fn line(frames: f64) {
     );
     crate::listreuse::line(frames);
     crate::listrepeat::line(frames);
+    crate::tablerepeat::line(frames);
     crate::descriptor::host::view_reuse::line(frames);
     crate::descriptor::host::list_keep::line(frames);
 }
