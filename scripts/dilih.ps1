@@ -225,6 +225,10 @@ $set = [ordered]@{
     # Run AO192 (2026-12-04): 737,856 title slots in place (was 500,000) left 262,143 dynamic slots, 0 tables refused,
     # tables rebuilt 10,347 -> 8,893 a frame. 934,464 (AO193) ran out of dynamic slots: draws dropped. Keep 737856.
     DILIH_TITLE_IN_PLACE       = '737856'
+    # Run AO194 (2026-12-04): placed-buffer views as one whole-copy view plus offset words: ~8,000 views a frame not
+    # made, CPU a translated call 2.87 -> 2.74 us, frames over 100 ms 3.5 -> 0.5, verify 0 differences; card +2.4 ms (AO195).
+    # Changes the translation: precompile with it. =0 (or unset) for the old shaders.
+    DILIH_PLACED_OFFSET        = '1'
     DILIH_MAX_PRELUDES         = '32'
     DILIH_CARD_BUFFERS_MB      = "$CardBuffersMB"
     DILIH_CARD_WINDOWS_MB      = "$CardWindowsMB"

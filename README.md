@@ -886,7 +886,7 @@ game run. Each names what turns it off.
     Constant buffer views, samplers, structures, raw twins and the title's own heap slots are made as before. Its
     line: `view descriptors reused over lists` (hits, misses, mismatches, what each part costs, ms saved or, at
     `verify`, that would be saved).
-  - `DILIH_PLACED_OFFSET=1` (off; read once at the start: it changes translations, so it is part of the shader
+  - `DILIH_PLACED_OFFSET=1` (the start command sets it since AO194: CPU a translated call 2.87 -> 2.74 us, frames over 100 ms 3.5 -> 0.5, card +2.4 ms; off unset; read once at the start: it changes translations, so it is part of the shader
     cache's key; never run in the game; `descriptor/host/placed_offset.rs`, `dilih-shader`'s `emit::placed_offset`)
     with `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; live; only with the first): the title places its
     per-draw buffers at addresses that move every frame, so each is another view record every frame and a list makes
