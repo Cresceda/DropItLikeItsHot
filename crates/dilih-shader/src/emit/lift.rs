@@ -6949,7 +6949,7 @@ impl<'a> Lower<'a> {
                 self.as_float(tv)
             }
         };
-        // `DILIH_HW_RT_TMIN_BIAS` ([`lift_tmin`]): off unless set.
+        // `DILIH_HW_RT_TMIN_BIAS` ([`lift_tmin`]): `1e-6,0.002` unless set; `0` turns it off.
         let tmin = self.biased_tmin(tmin, origin, dir, tmax);
         let entry_blk = self.cur;
         let instance_mask = match q.instance_mask {
