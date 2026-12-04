@@ -167,6 +167,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
 | `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; only with `DILIH_PLACED_OFFSET=1` at the start, which is not live; list translation, below) | per view new to a list's views (a slot's view and its two placed words are written together by the thread that owns the slot, and a view a list keeps holds both, so slots made under either value are right; `verify` makes every view as before and checks the words it would give: `differences since the start` must be 0) |
+| `DILIH_FIND_SPAN` (`1`, `verify`; off unset; list translation, below) | per ask for a host copy (each ask stands alone: a remembered span is checked against both maps' counts of changes at every use; `verify` also looks every such ask up as before and compares: `differences since the start` must be 0) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -914,6 +915,30 @@ game run. Each names what turns it off.
     format), and finding the host copy for the address, which every new view still does (2.8 ms in AO187). An A/B is
     two runs (unset against `=1`), each after `dilih shaders` and `dilih warm --used --library` with the same value;
     the three values of `DILIH_PLACED_OFFSET_VIEWS` are segments of the second.
+  - `DILIH_PLACED_LEAN=1` (off; read once at the start, part of the shader cache's key: it changes translations, so
+    it needs its own `dilih shaders` and `dilih warm --used --library`; only with `DILIH_PLACED_OFFSET=1`; never run
+    in the game; `dilih-shader`'s `emit/placed.rs`, `emit::placed_lean`): the same reads through the placed words
+    with less work for the card (AO194 against AO195: the words cost the card 2.4 ms a frame, most of it in the mesh
+    pipelines, whose runs went from 4.1 to 4.6 us). Three things, one switch: (1) a slot's two words are read once a
+    program, in its first block, wherever the slot's index is known there (a descriptor at a fixed place of a table
+    whose pointer is user data), not once in every block that reads the buffer; (2) a dword is kept by one compare
+    of the address with a limit made once beside the words (`max(bytes, 4k + 3) - (4k + 3)` for dword k of a load:
+    the same dwords for any length and address), where each read computed the bytes left first; (3) a handle of
+    an unordered view reads no words: the host serves shader views only from whole copies (`unordered` in the line),
+    so those words are always zero, and stores and atomics are one call again, as without `DILIH_PLACED_OFFSET`.
+    The host side and the words are unchanged. With the switch unset the translation is byte for byte that of before.
+  - `DILIH_FIND_SPAN=1` (off, live; `verify`; `shadow/span_memo.rs`): the host copy of a range of title memory is
+    remembered by the thread that found it for every ask the lookup must answer the same way, not only for the
+    same ask again (`DILIH_QUICK_FIND`, `DILIH_FOUND_LOOSE`): the views of the title's per-draw buffers are asks
+    nobody made before, every frame, and each went through the buffers' lock and index and, outside buffer objects,
+    the windows' lock and tree (2.8 ms a frame in AO187). A remembered answer holds for asks that begin between
+    the start of the last title buffer at or below the first ask and the start of the next one above it (the same
+    buffers lie at or below all of them), and that end inside the answer's buffer and past every buffer that comes
+    after it there; outside buffers, for asks of the same kind in the window's cell that end at or after an ask no
+    buffer held. It is void once a buffer or a window comes or goes (the maps' counts of changes, as the two memos
+    above). Windows picked among several (tails, `find_any` on a finer grid) are not remembered. `verify` looks
+    every such ask up as before as well and compares the copies (`differences since the start` must be 0). Its
+    line: `host copies found by span` (answered from a buffer's span, from a window's, looked up, remembered).
   - `DILIH_LIST_REPEAT_COUNT=1` (off, live; a count, it changes nothing that is translated; `listrepeat.rs`): how
     much of the title's list recording is the same as in the frames before, to judge whether a recording translated
     once could be used again. Each piece of a recording's words is hashed before it is translated, at four levels:

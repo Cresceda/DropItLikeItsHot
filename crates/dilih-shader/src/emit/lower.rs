@@ -570,6 +570,7 @@ struct Lower<'a> {
     /// (`DILIH_PLACED_OFFSET`) Inside code that adds the placed words to what it reads
     /// through the handles it asks for (not 0).
     placed_scope: u32,
+    lean: placed::Lean,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -2015,6 +2016,7 @@ impl<'a> Lower<'a> {
             placed_index: HashMap::new(),
             placed_words: HashMap::new(),
             placed_scope: 0,
+            lean: Default::default(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],

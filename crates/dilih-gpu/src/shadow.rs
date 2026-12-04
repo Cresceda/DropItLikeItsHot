@@ -7436,6 +7436,28 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
+    // (`DILIH_FIND_SPAN`, live) The copy this thread found for an ask that must have the
+    // same answer; `verify`: looked up as well, and the two compared.
+    let span = span_memo::mode();
+    if span == span_memo::OFF {
+        return lookup_in_maps(address, len, any, quick, false);
+    }
+    let end = address.checked_add(len.max(1))?;
+    match span_memo::found(address, end, (len <= 1, any), span == span_memo::VERIFY) {
+        Some(shadow) if span != span_memo::VERIFY => Some(shadow),
+        memo => {
+            let real = lookup_in_maps(address, len, any, quick, true);
+            if let Some(memo) = &memo {
+                span_memo::verified(address, end, memo, real.as_ref());
+            }
+            real
+        }
+    }
+}
+
+/// [`lookup`] in the maps, for an ask this thread does not remember; `span`: the answer is
+/// remembered with the asks that share it ([`span_memo`]).
+fn lookup_in_maps(address: u64, len: u64, any: bool, quick: bool, span: bool) -> Option<Arc<Shadow>> {
     // (`DILIH_FOUND_LOOSE`, live) A window this thread found for the same ask.
     let windows = crate::listcpu::FOUND_LOOSE.on();
     if windows && let Some(shadow) = loose_found::found(address, len, any) {
@@ -7443,24 +7465,32 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     }
     let end = address.checked_add(len.max(1))?;
     // (Read before the map: nobody changes it while its lock is held.)
-    let counts = if windows { loose_found::counts() } else { (0, 0) };
+    let counts = if windows || span { loose_found::counts() } else { (0, 0) };
     {
         let map = buffers_read();
-        match find_index::holder(&map, address, end).and_then(|key| map.get(&key)) {
+        match find_index::holder(&map, address, end).and_then(|key| map.get(&key).map(|entry| (key, entry))) {
             // The copy is made already (nearly always).
-            Some(Entry { shadow: Some(shadow), .. }) => {
+            Some((key, Entry { shadow: Some(shadow), end: buffer_end, .. })) => {
+                // (Nobody changes the map while this lock is held.)
+                let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
                 if quick {
-                    // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, changed, shadow);
+                }
+                if span {
+                    span_memo::remember_buffer(&map, key, *buffer_end, address, changed, shadow);
                 }
                 return Some(shadow.clone());
             }
             Some(_) => {}
             None => {
+                let between = span.then(|| span_memo::between(&map, address));
                 drop(map);
                 let shadow = loose(address, end, len <= 1, any);
                 if windows && let Some(shadow) = &shadow {
                     loose_found::remember(address, len, any, counts, shadow);
+                }
+                if let (Some(between), Some(shadow)) = (between, &shadow) {
+                    span_memo::remember_window(address, end, (len <= 1, any), between, counts, shadow);
                 }
                 return shadow;
             }
@@ -7909,6 +7939,10 @@ fn loose_write() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, u64), Ar
 
 /// (`DILIH_FOUND_LOOSE`) Windows a thread found, remembered as [`FOUND`] remembers buffers' copies.
 mod loose_found;
+
+/// (`DILIH_FIND_SPAN`) Copies a thread found, remembered for every ask that has the same answer.
+mod span_memo;
+pub(crate) use span_memo::line as find_span_line;
 
 /// An ask of `[address, end)` is handed `shadow`, a window: noted on it
 /// (under [`LOOSE`]'s lock, or, remembered, after the checks of `loose_found`).
