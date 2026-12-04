@@ -102,6 +102,143 @@ const S_OWN_NS: usize = 14;
 const N: usize = 15;
 static C: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+/// (`DILIH_COPY_FANOUT_WHERE=1`, read once; a measurement) Where the submitting thread's copy time
+/// goes, every size: its refreshes (asking, walking and taking: count, ns, bytes), of them the
+/// bytes taken by size class ([`class`]: ns, bytes), its reads of title memory outside refreshes
+/// (the title's buffer copies, fills) by size class, and its wall in the refresh helpers' calls
+/// (`crate::shadow::wide`: count, ns). The refresh helpers' and fan-out threads' own are not counted.
+const W_REFRESH: usize = 0;
+const W_TAKE: usize = 3;
+const W_READ: usize = 11;
+const W_WIDE: usize = 19;
+/// Of the submitting thread's `wide_each` calls: numbers, their ns summed, the longest's ns summed
+/// over the calls, and the wall of those calls.
+const W_ITEMS: usize = 21;
+const WN: usize = 25;
+static W: [AtomicU64; WN] = [const { AtomicU64::new(0) }; WN];
+/// The size classes: under 64 KiB, 256 KiB, [`LEAST`], and the rest.
+const CLASSES: [&str; 4] = ["< 64 KiB", "64-256 KiB", "256-512 KiB", ">= 512 KiB"];
+
+fn class(bytes: usize) -> usize {
+    match bytes {
+        b if b < 64 << 10 => 0,
+        b if b < 256 << 10 => 1,
+        b if b < LEAST => 2,
+        _ => 3,
+    }
+}
+
+/// Whether the breakdown is counted.
+fn where_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DILIH_COPY_FANOUT_WHERE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// A refresh (`crate::host`'s `Batch::update`) begins on this thread: its time, if counted.
+pub(crate) fn refresh_begin() -> Option<Instant> {
+    (where_on() && !on_helper()).then(|| {
+        IN_REFRESH.set(true);
+        Instant::now()
+    })
+}
+
+/// ... and ends, having copied `bytes`.
+pub(crate) fn refresh_end(began: Option<Instant>, bytes: usize) {
+    if let Some(began) = began {
+        IN_REFRESH.set(false);
+        W[W_REFRESH].fetch_add(1, Ordering::Relaxed);
+        W[W_REFRESH + 1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        W[W_REFRESH + 2].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// This thread's wall in a call of the refresh helpers, if counted.
+pub(crate) fn wide_begin() -> Option<Instant> {
+    (where_on() && !on_helper()).then(Instant::now)
+}
+
+pub(crate) fn wide_end(began: Option<Instant>) {
+    if let Some(began) = began {
+        W[W_WIDE].fetch_add(1, Ordering::Relaxed);
+        W[W_WIDE + 1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// (`DILIH_COPY_FANOUT_WHERE`) The items of one `wide_each` call of the submitting thread: when
+/// it began, their ns summed, the longest.
+pub(crate) type Items = Option<Arc<(Instant, AtomicU64, AtomicU64)>>;
+
+/// A `wide_each` call of `n` numbers begins: timed if counted.
+pub(crate) fn items_begin(n: usize) -> Items {
+    (where_on() && !on_helper() && n > 1).then(|| Arc::new((Instant::now(), AtomicU64::new(0), AtomicU64::new(0))))
+}
+
+/// `work`, timed into `items` if there are any.
+pub(crate) fn timed_items(items: Items, work: impl Fn(usize) + Send + Sync + 'static) -> impl Fn(usize) + Send + Sync + 'static {
+    move |i| match &items {
+        None => work(i),
+        Some(t) => {
+            let began = Instant::now();
+            work(i);
+            let ns = began.elapsed().as_nanos() as u64;
+            t.1.fetch_add(ns, Ordering::Relaxed);
+            t.2.fetch_max(ns, Ordering::Relaxed);
+        }
+    }
+}
+
+/// ... and the call ends.
+pub(crate) fn items_end(items: Items) {
+    if let Some(t) = items {
+        W[W_ITEMS].fetch_add(1, Ordering::Relaxed);
+        W[W_ITEMS + 1].fetch_add(t.1.load(Ordering::Relaxed), Ordering::Relaxed);
+        W[W_ITEMS + 2].fetch_add(t.2.load(Ordering::Relaxed), Ordering::Relaxed);
+        W[W_ITEMS + 3].fetch_add(t.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// A copy of `bytes` at `at` ([`W_TAKE`] or [`W_READ`]) done on this thread since `began`.
+fn where_copied(at: usize, began: Option<Instant>, bytes: usize) {
+    if let Some(began) = began {
+        let c = class(bytes);
+        W[at + 2 * c].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        W[at + 2 * c + 1].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// The breakdown since the last call, taken.
+pub(crate) fn take_where() -> [u64; WN] {
+    std::array::from_fn(|i| W[i].swap(0, Ordering::Relaxed))
+}
+
+/// The breakdown's text over `frames` frames (empty if nothing was counted).
+pub(crate) fn where_text(w: &[u64; WN], frames: f64) -> String {
+    if w.iter().all(|&v| v == 0) {
+        return String::new();
+    }
+    let frames = frames.max(1.0);
+    let ms = |i: usize| w[i] as f64 / 1e6 / frames;
+    let mb = |i: usize| w[i] as f64 / 1e6 / frames;
+    let classes = |at: usize| {
+        CLASSES.iter().enumerate().map(|(c, name)| format!("{name} {:.2} ms {:.1} MB", ms(at + 2 * c), mb(at + 2 * c + 1))).collect::<Vec<_>>().join(", ")
+    };
+    format!(
+        "the submitting thread's copies per frame (DILIH_COPY_FANOUT_WHERE): {:.0} refreshes of its own {:.2} ms, {:.1} MB; \
+         bytes they took: {}; reads outside refreshes: {}; standing in the refresh helpers' calls {:.0} times, {:.2} ms; of them spread over numbers {:.0} calls, {:.2} ms wall for {:.2} ms of work on all threads, the longest number of each {:.2} ms in all",
+        w[W_REFRESH] as f64 / frames,
+        ms(W_REFRESH + 1),
+        mb(W_REFRESH + 2),
+        classes(W_TAKE),
+        classes(W_READ),
+        w[W_WIDE] as f64 / frames,
+        ms(W_WIDE + 1),
+        w[W_ITEMS] as f64 / frames,
+        ms(W_ITEMS + 3),
+        ms(W_ITEMS + 1),
+        ms(W_ITEMS + 2),
+    )
+}
+
 fn add(i: usize, n: u64) {
     C[i].fetch_add(n, Ordering::Relaxed);
 }
@@ -111,12 +248,17 @@ thread_local! {
     static HELPER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Inside a copy counted as left on one thread: the reads it makes are not counted again.
     static COUNTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (`DILIH_COPY_FANOUT_WHERE`) Inside a refresh counted on this thread.
+    static IN_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is a refresh helper: its copies are not the submitting thread's wait.
+/// Whether this thread is a refresh helper or a fan-out thread: its copies are not the submitting
+/// thread's wait.
 fn on_helper() -> bool {
     HELPER.with(|h| {
-        *h.get().get_or_insert_with(|| std::thread::current().name().is_some_and(|n| n.starts_with("dilih-wide")))
+        *h.get().get_or_insert_with(|| {
+            std::thread::current().name().is_some_and(|n| n.starts_with("dilih-wide") || n.starts_with("dilih-fanout"))
+        })
     })
 }
 
@@ -310,9 +452,11 @@ fn alone_end(began: Option<Instant>, bytes: usize, site: Site) {
 /// [`Shadow::take_all`] on one thread, counted when it could have been cut.
 pub(super) fn take_alone(shadow: &Shadow, runs: Vec<(usize, usize, bool)>, bytes: usize) {
     let began = alone_begin(bytes);
+    let counted = (where_on() && !on_helper()).then(Instant::now);
     for (from, to, known) in runs {
         shadow.take(from, to, known);
     }
+    where_copied(W_TAKE, counted, bytes);
     alone_end(began, bytes, Site::Refresh);
 }
 
@@ -361,7 +505,9 @@ fn read_with(threads: usize, src: *const u8, dst: *mut u8, len: usize, read: fn(
     let apart = s.saturating_add(len) <= d || d.saturating_add(len) <= s;
     if !(apart && len >= LEAST && threads > 0) {
         let began = alone_begin(len);
+        let counted = (where_on() && !on_helper() && !IN_REFRESH.get()).then(Instant::now);
         let done = read(src, dst, len);
+        where_copied(W_READ, counted, len);
         alone_end(began, len, Site::Read);
         return done;
     }
@@ -434,6 +580,10 @@ pub(crate) fn line(frames: f64) {
         *w = Some((Instant::now(), 0.0));
         (n, secs)
     };
+    let w = where_text(&take_where(), frames);
+    if !w.is_empty() {
+        tracing::info!(target: "dilih_gpu::host", "{w}");
+    }
     let c = take_counts();
     if c[F_CALLS] == 0 && c[S_CALLS] == 0 {
         return;

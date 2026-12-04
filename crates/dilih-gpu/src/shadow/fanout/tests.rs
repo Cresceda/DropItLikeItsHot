@@ -224,3 +224,34 @@ fn the_line_says_what_was_cut_and_what_was_left() {
     assert!(t.contains("stood 2.00 ms in them for 6.00 ms of work (saved ~4.00 ms"), "{t}");
     assert!(t.contains("left on one thread: 1.0 copies of 512 KiB and more, 0.5 MB (0.5 of refreshes, 0.0 of reads), 0.40 ms (0.20 on the submitting thread)"), "{t}");
 }
+
+#[test]
+fn the_breakdown_puts_copies_in_their_size_class() {
+    assert_eq!(class(0), 0);
+    assert_eq!(class((64 << 10) - 1), 0);
+    assert_eq!(class(64 << 10), 1);
+    assert_eq!(class(PIECE), 2);
+    assert_eq!(class(LEAST - 1), 2);
+    assert_eq!(class(LEAST), 3);
+    assert_eq!(where_text(&[0; WN], 10.0), "");
+    let mut w = [0u64; WN];
+    w[W_REFRESH] = 3_000;
+    w[W_REFRESH + 1] = 9_000_000;
+    w[W_REFRESH + 2] = 47_000_000;
+    w[W_TAKE + 2] = 1_000_000;
+    w[W_TAKE + 3] = 25_000_000;
+    w[W_READ] = 2_000_000;
+    w[W_READ + 1] = 18_000_000;
+    w[W_WIDE] = 540;
+    w[W_WIDE + 1] = 27_000_000;
+    w[W_ITEMS] = 540;
+    w[W_ITEMS + 1] = 95_000_000;
+    w[W_ITEMS + 2] = 7_000_000;
+    w[W_ITEMS + 3] = 27_800_000;
+    let t = where_text(&w, 10.0);
+    assert!(t.contains("300 refreshes of its own 0.90 ms, 4.7 MB"), "{t}");
+    assert!(t.contains("bytes they took: < 64 KiB 0.00 ms 0.0 MB, 64-256 KiB 0.10 ms 2.5 MB"), "{t}");
+    assert!(t.contains("reads outside refreshes: < 64 KiB 0.20 ms 1.8 MB"), "{t}");
+    assert!(t.contains("helpers' calls 54 times, 2.70 ms; of them spread over numbers 54 calls, 2.78 ms wall for 9.50 ms"), "{t}");
+    assert!(t.contains("the longest number of each 0.70 ms in all"), "{t}");
+}

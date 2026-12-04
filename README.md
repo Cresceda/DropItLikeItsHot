@@ -692,6 +692,13 @@ game run. Each names what turns it off.
   gives the MB cut in pieces, pieces, the share the fan-out threads did, the submitting thread's wall in the calls
   against their work (the difference is what it saved), the fan-out threads' busy share, and (also while off) what was
   left on one thread at 512 KiB and more; `dilih replay-bench` prints the same over its counted frames.
+  `DILIH_COPY_FANOUT_WHERE=1` (read once; a measurement) adds a line of where the submitting thread's copy time goes:
+  its own refreshes (and the bytes they took by size), its reads outside refreshes (the title's buffer copies, fills),
+  and its wall in the refresh helpers' calls against their work and their longest piece. In the submit bench (AO115's
+  recording) that time is 0.9 ms of own refreshes, 0.2 ms of reads and 2.7 ms in 54 helper calls a frame, and only
+  4.7 of 27 MB a frame lie in copies of 512 KiB and more: the fan-out took 0.1-0.15 ms a frame off the submitting
+  thread there, about 1 ms in the frames copying 60 MB and more. `DILIH_WIDE_THREADS=<n>` (read once, 1-16; unset:
+  the PC's size, 4 here) sizes the refresh helpers' pool; 6 or 8 gave nothing in the submit bench.
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the

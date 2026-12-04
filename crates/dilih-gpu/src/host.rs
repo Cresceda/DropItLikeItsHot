@@ -10534,9 +10534,11 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         // (`DILIH_CHUNK_FINAL`) Final chunks under it, as they are now.
         let numbers = crate::chunks::before(from, to);
+        let counted = crate::shadow::fanout::refresh_begin();
         // (`DILIH_FRONT_SPLIT`) Slices of one copy may be in the same flush:
         // what each takes stays on its thread (`crate::shadow::alone`).
         let copied = if front_split() != 0 { crate::shadow::alone(|| shadow.update(from, to - from)) } else { shadow.update(from, to - from) };
+        crate::shadow::fanout::refresh_end(counted, copied);
         crate::chunks::taken(shadow.id(), from, to, numbers);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
