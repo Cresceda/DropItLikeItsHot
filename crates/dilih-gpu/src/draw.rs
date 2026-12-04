@@ -989,6 +989,7 @@ fn same_count(i: usize) {
 /// For the frame lines.
 pub(crate) fn bind_same_line(frames: f64) {
     crate::listcpu::line(frames);
+    crate::streambound::line(frames);
     crate::descriptor::shape_memo::line();
     if bind_same() == 0 {
         return;
@@ -2160,7 +2161,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let shadow = crate::shadow::find(address, 1)?;
+    // (`DILIH_STREAM_BOUND`: a shader resource view up to the next texture.)
+    let shadow = if srv { crate::streambound::find(address)? } else { crate::shadow::find(address, 1)? };
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -4090,7 +4092,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::streambound::find(a).map(|s| (a, s)));
                 let Some(index) = self.slab.take(
                     slab::dynamic_slab(),
                     key.0,

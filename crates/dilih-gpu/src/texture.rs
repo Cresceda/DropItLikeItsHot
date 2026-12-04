@@ -904,6 +904,7 @@ pub(crate) fn forget(resource: usize) {
     // First, and with no other lock held: [`picked_aliases_due`] holds this
     // one while it takes the others.
     PICKED_ALIASES.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(r, _)| r != resource);
+    crate::streambound::texture_gone(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -3072,6 +3073,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         read_kind: std::sync::atomic::AtomicU8::new(0),
     });
     map.insert(resource as usize, s.clone());
+    crate::streambound::texture_made(resource as usize, s.memory as usize);
     Some(s)
 }
 

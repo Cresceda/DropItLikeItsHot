@@ -178,6 +178,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
 | `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; only with `DILIH_PLACED_OFFSET=1` at the start, which is not live; list translation, below) | per view new to a list's views (a slot's view and its two placed words are written together by the thread that owns the slot, and a view a list keeps holds both, so slots made under either value are right; `verify` makes every view as before and checks the words it would give: `differences since the start` must be 0) |
+| `DILIH_STREAM_BOUND` (`1`, `verify`; off by default; list translation, below) | per root shader resource view looked up (each ask stands alone; a list's root view slots are made anew at its reset; the index of textures it reads is filled only while on and emptied whenever a texture or its memory goes, on or off) |
 | `DILIH_FIND_SPAN` (on since AO198; `=0` off, `verify`; list translation, below) | per ask for a host copy (each ask stands alone: a remembered span is checked against both maps' counts of changes at every use; `verify` also looks every such ask up as before and compares: `differences since the start` must be 0) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
@@ -988,6 +989,17 @@ game run. Each names what turns it off.
     above). Windows picked among several (tails, `find_any` on a finer grid) are not remembered. `verify` looks
     every such ask up as before as well and compares the copies (`differences since the start` must be 0). Its
     line: `host copies found by span` (answered from a buffer's span, from a window's, looked up, remembered).
+  - `DILIH_STREAM_BOUND=1` (off, live; `verify`; `streambound.rs`; from foxhound 0aab0c5/9210cdf/ee4c714, after
+    VIctory-SandBar e4142045): a root shader resource view (mesh programs' vertex streams) gives no length, so its
+    window of title memory outside buffers was the rest of its 4 MiB cell (with `DILIH_WINDOW_TAILS`, the cell's
+    tail). With the switch it reaches only to the next texture in use that starts in its cell (64 KiB at least);
+    with no texture there, or inside a title buffer, it asks as before. Pays only with `DILIH_WINDOW_KB` below 4096
+    (the launcher runs 1024). SandBar measured on a Series S 24.7-25.6 fps against 22.7-23.9, about 1 GB less card
+    memory, the window refreshes 15.7 against 23-25 ms a frame. The risk: a stream that reaches past a texture's
+    start reads zeros there (collapsed or exploded meshes); watch characters and vehicles. `verify` counts what `1`
+    would bound and keeps the windows as before (nothing tells which bytes a mesh program reads, so it compares no
+    reads). Its line: `stream bound (1|verify) per frame: root views of streams, bounded by a texture, reach cut MB;
+    textures indexed`.
   - `DILIH_LIST_REPEAT_COUNT=1` (off, live; a count, it changes nothing that is translated; `listrepeat.rs`): how
     much of the title's list recording is the same as in the frames before, to judge whether a recording translated
     once could be used again. Each piece of a recording's words is hashed before it is translated, at four levels:

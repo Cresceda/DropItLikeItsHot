@@ -7794,6 +7794,12 @@ fn fine() -> bool {
     tails() || window() < WINDOW
 }
 
+/// (`crate::streambound`) Whether asks with a length are cut finer than the 4 MiB cell.
+pub(crate) fn fine_grid() -> bool {
+    window() < WINDOW
+}
+
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,

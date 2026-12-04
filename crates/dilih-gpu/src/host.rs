@@ -5421,7 +5421,7 @@ impl Host {
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<crate::picked::Range> =
-            picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).cloned().collect();
+            crate::addrset::not_among(picked.looked.iter().cloned(), declared.iter().map(|d| crate::addrset::of(&d.0)), |l| crate::addrset::of(&l.0));
         let sent_as = match order {
             Some(order) => {
                 *order += 1;
@@ -5450,6 +5450,8 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+        // The copies `dirty` holds (made at the first copy made whole).
+        let mut in_dirty: Option<crate::addrset::AddressSet> = None;
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
@@ -5457,7 +5459,8 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
-                if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
+                let set = in_dirty.get_or_insert_with(|| dirty.iter().map(|d| crate::addrset::of(&d.0)).collect());
+                if set.insert(crate::addrset::of(shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
             }
@@ -5511,7 +5514,7 @@ impl Host {
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
                     let mut sent = Vec::new();
-                    let mut transitioned = Vec::new();
+                    let mut transitioned = crate::addrset::AddressSet::default();
                     if let Some(own) = &own {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
@@ -5534,8 +5537,7 @@ impl Host {
                         traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                         if own.is_none() && before.is_some() && !ranges.is_empty() {
                             let raw = shadow.buffer.as_raw();
-                            if !transitioned.contains(&raw) {
-                                transitioned.push(raw);
+                            if transitioned.insert(raw as usize) {
                                 sent.push(transition(
                                     &shadow.buffer,
                                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -5550,6 +5552,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    // (One look per copy, not a scan of `whole`.)
+                    let whole_set: crate::addrset::AddressSet = whole.iter().map(crate::addrset::of).collect();
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -5563,7 +5567,7 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        let runs: Vec<crate::shadow::CardSpan> = if whole_set.contains(&crate::addrset::of(shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
                             // (In order: the next of the same piece, of the
@@ -5580,7 +5584,7 @@ impl Host {
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         // (`DILIH_LAZY_COMPARE`) Pieces left out of compares keep their hashes.
-                        let runs = if partial::takes(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        let runs = if partial::takes(shadow) && !whole_set.contains(&crate::addrset::of(shadow)) {
                             partial::after_send(shadow, runs)
                         } else {
                             runs

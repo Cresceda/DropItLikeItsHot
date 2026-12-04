@@ -5072,6 +5072,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         let _tickets = crate::mapsplit::span(crate::mapsplit::Step::Texback);
         crate::texback::remapped(at, len);
     }
+    // (`DILIH_STREAM_BOUND`) A texture whose memory was mapped anew ends no stream.
+    crate::streambound::memory_gone(at, len);
     let g = title_memory_changed(at, len);
     let _opening = crate::mapsplit::span(crate::mapsplit::Step::Protect);
     open(&g, at, at.saturating_add(len));
@@ -5105,6 +5107,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         let _tickets = crate::mapsplit::span(crate::mapsplit::Step::Texback);
         crate::texback::remapped(at, len);
     }
+    crate::streambound::memory_gone(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -5134,6 +5137,11 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::baketrace::unmapped(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
     }
     crate::shadow::write_combined_freed(at, len);
+    // (`DILIH_STREAM_BOUND`) Textures whose memory went end no stream; a whole allocation
+    // (no length) to the end found before it goes.
+    if crate::streambound::kept() {
+        crate::streambound::memory_gone(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
+    }
     // (Coder J, `DILIH_KNOWN_WRITES`) What it showed goes: a mapping change
     // (run-152's seven changed-or-uncompared misses: pages of streaming GPU-view
     // windows found written by a guard opened here, unreadable, no mark since the take).
