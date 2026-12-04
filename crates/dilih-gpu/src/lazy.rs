@@ -26,9 +26,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 const BLOCK: usize = 64 << 10;
 
 /// Whether the switch is on (`DILIH_COMMIT_ON_TOUCH=1`).
+///
+/// BREAKS THE PICTURE (run AO155, 2026-12-03, its first run with the title): shaded surfaces of the house
+/// came out pitch black and window reflections blocky; with the switch off (AO156, same build) the picture
+/// was fine. Do not use it until the cause is found; a warning is logged when it is given.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_COMMIT_ON_TOUCH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DILIH_COMMIT_ON_TOUCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("DILIH_COMMIT_ON_TOUCH=1 is known to break the picture (run AO155: black shading); leave it off");
+        }
+        on
+    })
 }
 
 /// The least bytes of an allocation left to be committed on touch
