@@ -2546,11 +2546,13 @@ struct Spare<T> {
     /// How many at the front were there at the last look of [`sparetrim`]
     /// and have not been taken since.
     settled: usize,
+    /// The fewest kept since [`spareidle`] last looked.
+    low: usize,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0, settled: 0 }
+        Spare { kept: Vec::new(), bytes: 0, settled: 0, low: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
@@ -2558,6 +2560,7 @@ impl<T> Spare<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
         self.settled -= usize::from(at < self.settled);
+        self.low = self.low.min(self.kept.len() - 1);
         Some(self.kept.remove(at).0)
     }
 
@@ -4750,6 +4753,7 @@ mod place;
 mod recycle;
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
+mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
 mod send;

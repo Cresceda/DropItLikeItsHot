@@ -284,7 +284,7 @@ pub(crate) fn tick(video: Option<[u64; 4]>) {
         let (kept, refused) = crate::shadow::windows_bar_figures();
         let plain = (crate::shadow::plain::usable(), crate::shadow::plain::alive());
         let lean = crate::sharedlean::text(crate::sharedlean::lean(), kept, refused, plain);
-        tracing::info!("{}; {lean}", text(&figures(video)));
+        tracing::info!("{}; {lean}; {}", text(&figures(video)), crate::holders::who::out_text());
         BUSY.store(false, Relaxed);
     });
     if spawned.is_err() {

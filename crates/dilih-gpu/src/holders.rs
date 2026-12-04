@@ -20,6 +20,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
+pub(crate) mod who; // where committed memory lies, whose it is, pages back (DILIH_MEMORY_BREAKDOWN, DILIH_PAGE_BACK)
+
+/// A region of the walk: allocation, start, bytes, committed, type, protection.
+type Region = (usize, usize, usize, bool, u32, u32);
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_HOLDERS").is_ok_and(|v| v.trim() == "1"))
@@ -209,9 +214,10 @@ pub(crate) fn last_walk() -> Option<([u64; 10], u64)> {
     (at != 0).then(|| (std::array::from_fn(|k| LAST_WALK[k].load(Relaxed)), at))
 }
 
-/// Asks which of the pages in `asked` (address, answer) are in physical
-/// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
+/// Asks where the pages in `asked` (address, answer) are ([`who::page_state`]) and adds the
+/// bytes each stands for (kind, bytes, whether it may be read back) to its kind's state;
+/// those in a page file that may be read back are noted in `paged` (up to 4 GiB of them).
+fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64, bool)>, states: &mut [[u64; 10]; who::STATES], paged: &mut Vec<(usize, usize)>) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -220,10 +226,11 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
         K32QueryWorkingSetEx(GetCurrentProcess(), asked.as_mut_ptr().cast(), (asked.len() * 16) as u32)
     } != 0;
     if ok {
-        for (a, &(kind, bytes)) in asked.iter().zip(stands.iter()) {
-            // Bit 0 of the answer: the page is in the process's memory.
-            if a[1] & 1 != 0 {
-                present[kind] += bytes;
+        for (a, &(kind, bytes, back)) in asked.iter().zip(stands.iter()) {
+            let state = who::page_state(a[1]);
+            states[state][kind] += bytes;
+            if back && state == who::IN_FILE && paged.len() < 1 << 16 {
+                paged.push((a[0], bytes as usize));
             }
         }
     }
@@ -246,8 +253,13 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
 pub(crate) fn log_memory_map() {
+    walk();
+}
+
+/// [`log_memory_map`]; the breakdown's line, if its switch is on (`who::BREAKDOWN`).
+fn walk() -> Option<String> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
+        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_WRITECOMBINE,
         VirtualQuery,
     };
     const KINDS: [&str; 10] = [
@@ -267,8 +279,6 @@ pub(crate) fn log_memory_map() {
     /// One page asked about stands for this much.
     const STEP: usize = 64 << 10;
     let started = std::time::Instant::now();
-    // Allocation, start, bytes, committed, type, protection.
-    type Region = (usize, usize, usize, bool, u32, u32);
     let mut regions: Vec<Region> = Vec::new();
     let mut at = 0usize;
     loop {
@@ -325,25 +335,30 @@ pub(crate) fn log_memory_map() {
         }
     };
     let mut committed = [0u64; 10];
-    let mut present = [0u64; 10];
+    let mut states = [[0u64; 10]; who::STATES];
+    let mut paged: Vec<(usize, usize)> = Vec::new();
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
-    let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
+    let mut stands: Vec<(usize, u64, bool)> = Vec::with_capacity(4096);
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
         committed[k] += r.2 as u64;
+        // Read back from a page file (`DILIH_PAGE_BACK`): private memory that may be read, not the card's.
+        let back = matches!(k, 0 | 3 | 4 | 6 | 7) && r.5 & (PAGE_GUARD | PAGE_NOACCESS) == 0;
         let mut offset = 0;
         while offset < r.2 {
             asked.push([r.1 + offset, 0]);
-            stands.push((k, STEP.min(r.2 - offset) as u64));
+            stands.push((k, STEP.min(r.2 - offset) as u64, back));
             if asked.len() == 4096 {
-                in_memory(&mut asked, &mut stands, &mut present);
+                in_memory(&mut asked, &mut stands, &mut states, &mut paged);
             }
             offset += STEP;
         }
     }
     if !asked.is_empty() {
-        in_memory(&mut asked, &mut stands, &mut present);
+        in_memory(&mut asked, &mut stands, &mut states, &mut paged);
     }
+    let present = states[0];
+    who::walked(&states, &paged);
     for (kept, bytes) in LAST_WALK.iter().zip(committed) {
         kept.store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
@@ -433,6 +448,11 @@ pub(crate) fn log_memory_map() {
             by_kind().iter().map(|(k, n, b)| format!("{k}: {n} {} MB", b >> 20)).collect();
         tracing::info!(target: "dilih_gpu::framelog", "memory map, buffers of ours mapped by the PC (DILIH_HOLDERS), by name: {}", kinds.join("; "));
     }
+    who::BREAKDOWN.on().then(|| {
+        let line = who::breakdown(&regions, kind, &whole);
+        tracing::info!(target: "dilih_gpu::framelog", "{line}");
+        line
+    })
 }
 
 /// With every [`memory_map`]-th memory line: the walk ([`log_memory_map`])
