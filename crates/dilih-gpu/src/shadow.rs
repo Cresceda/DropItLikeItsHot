@@ -1741,9 +1741,16 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: `DILIH_WIDE_THREADS` (1 to 16) if set, else the PC's.
 fn wide_threads() -> usize {
-    dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Wide, std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let set = std::env::var("DILIH_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0);
+        set.map_or_else(
+            || dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::Wide, std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)),
+            |n| n.min(16),
+        )
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1805,6 +1812,7 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    let counted = fanout::wide_begin();
     // Helpers woken: one for each job beyond the one this thread takes
     // first, at most all of them. All were woken for every call (4 for 2
     // jobs), and those that found nothing went back to sleep; a helper busy
@@ -1850,6 +1858,7 @@ fn wide(jobs: Vec<Job>) {
             finished = done.1.wait(finished).unwrap_or_else(|e| e.into_inner());
         }
     }
+    fanout::wide_end(counted);
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1887,7 +1896,9 @@ pub(crate) fn alone<T>(f: impl FnOnce() -> T) -> T {
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    // (`DILIH_COPY_FANOUT_WHERE`) Each number timed, for the longest against the sum.
+    let items = fanout::items_begin(n);
+    let work = Arc::new(fanout::timed_items(items.clone(), work));
     let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
@@ -1904,6 +1915,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         })
         .collect();
     wide(jobs);
+    fanout::items_end(items);
 }
 
 /// (`DILIH_REFRESH_OVERLAP`) Work begun on the kept threads and not waited for: [`wide_begin`].
@@ -5842,13 +5854,16 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        // (`DILIH_COPY_FANOUT`) In pieces on threads of its own, which the
+        // `copied` held here cannot block ([`fanout`]).
+        if fanout::take_all(self, &runs, bytes) {
+            return bytes;
+        }
         // (`DILIH_FRONT_SPLIT`, [`alone`]) Not spread: this thread holds the
         // copy's `copied`, and waiting on the threads it would take another
         // slice of the same copy.
         if bytes < LONG || !crate::watch::light() || ALONE.get() {
-            for (from, to, known) in runs {
-                self.take(from, to, known);
-            }
+            fanout::take_alone(self, runs, bytes);
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
@@ -6951,6 +6966,9 @@ mod rangememo;
 
 /// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
 pub(crate) mod plain;
+
+/// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
+pub(crate) mod fanout;
 pub(crate) use rangememo::line as range_memo_line;
 
 /// Title buffers by (start address, resource), with their copy once made.

@@ -10544,9 +10544,11 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         // (`DILIH_CHUNK_FINAL`) Final chunks under it, as they are now.
         let numbers = crate::chunks::before(from, to);
+        let counted = crate::shadow::fanout::refresh_begin();
         // (`DILIH_FRONT_SPLIT`) Slices of one copy may be in the same flush:
         // what each takes stays on its thread (`crate::shadow::alone`).
         let copied = if front_split() != 0 { crate::shadow::alone(|| shadow.update(from, to - from)) } else { shadow.update(from, to - from) };
+        crate::shadow::fanout::refresh_end(counted, copied);
         crate::chunks::taken(shadow.id(), from, to, numbers);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
@@ -11224,7 +11226,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
     // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    // (`DILIH_COPY_FANOUT`) Long reads in pieces on threads of their own.
+    let whole = crate::shadow::fanout::read(src, dst, len, read)
+        || title_dst && crate::watch::again_after_change(since, || crate::shadow::fanout::read(src, dst, len, read));
     if title_dst {
         // (Coder J, `DILIH_KNOWN_WRITES`) The bytes are in: noted again (`writing` above notes before them).
         crate::knownwrites::note(crate::knownwrites::SRC_OUR_COPY, dst as usize, len);
@@ -11942,6 +11946,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::shadow::unwatched_line(frames);
         crate::shadow::range_memo_line(frames);
+        crate::shadow::fanout::line(frames);
         askahead::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
