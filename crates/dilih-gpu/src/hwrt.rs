@@ -49,6 +49,7 @@ mod late;
 mod keep;
 mod real;
 mod spare;
+mod txspan;
 mod vamap;
 
 use vamap::VaMap;
@@ -406,7 +407,7 @@ pub(crate) enum HwRtOp {
 ///
 /// # Safety
 /// `inputs` must point to valid geometry descriptors for `inputs.num_descs`.
-unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
+unsafe fn read_geometries(inputs: &XboxBuildInputs, span: &mut txspan::Span) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
@@ -450,9 +451,9 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let recorded_tx = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+            let recorded_tx = (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| {
                 crate::hwrt_tx::RecordedTx {
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
                     words: unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() },
                     frame: crate::frame::current(),
                 }
@@ -555,9 +556,9 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
-/// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
-fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+/// The run of committed, CPU-readable pages with one protection that holds
+/// `addr`, as Windows says now (one question): its start and its end.
+fn region_at(addr: u64) -> Option<(u64, u64)> {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -583,6 +584,21 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_GUARD: u32 = 0x100;
 
+    let mut mbi = MemBasicInfo::default();
+    // SAFETY: plain VirtualQuery on a process VA.
+    let got = unsafe { VirtualQuery(addr as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
+    if got == 0 || mbi.state != MEM_COMMIT {
+        return None;
+    }
+    if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
+        return None;
+    }
+    Some((mbi.base_address as u64, (mbi.base_address as u64).saturating_add(mbi.region_size as u64)))
+}
+
+/// Returns how many contiguous committed, CPU-readable bytes exist starting at
+/// `addr` (capped at `max_bytes`).
+fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     if addr == 0 || max_bytes == 0 {
         return 0;
     }
@@ -596,16 +612,9 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {
-        let mut mbi = MemBasicInfo::default();
-        // SAFETY: plain VirtualQuery on a process VA.
-        let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
-        if got == 0 || mbi.state != MEM_COMMIT {
+        let Some((_, next)) = region_at(cur) else {
             break;
-        }
-        if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
-            break;
-        }
-        let next = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
+        };
         if next <= cur {
             break;
         }
@@ -2407,6 +2416,7 @@ pub(crate) fn report_line(frames: f64) {
         spare >> 20,
     );
     ibmemo::line();
+    txspan::line();
     let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
     let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
     let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
@@ -4462,7 +4472,7 @@ impl HwRtManager {
                     late::stage_copy(stage, &mut work.late, transform3x4, 48)
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
                     let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
                     stage.extend_from_slice(slice);
                     staged |= 4;
@@ -5011,7 +5021,7 @@ pub fn prebuild_info(
         }
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp) };
+        let geoms = unsafe { read_geometries(&inp, &mut txspan::Span::default()) };
         host_geoms.reserve(geoms.len());
         for g in geoms {
             match g {
@@ -5155,6 +5165,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
         return;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
+    let mut span = txspan::Span::default();
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
@@ -5165,7 +5176,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             continue;
         }
         // SAFETY: valid geometry array when BLAS.
-        let geometries = unsafe { read_geometries(&d.desc.inputs) };
+        let geometries = unsafe { read_geometries(&d.desc.inputs, &mut span) };
         let mut postbuild = Vec::new();
         if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
             for j in 0..d.num_postbuild_info_descs as usize {
@@ -5234,11 +5245,12 @@ pub fn rehydrate_batched2(
         return S_OK;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
+    let mut span = txspan::Span::default();
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
-        let geometries = unsafe { read_geometries(&d.inputs) };
+        let geometries = unsafe { read_geometries(&d.inputs, &mut span) };
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,

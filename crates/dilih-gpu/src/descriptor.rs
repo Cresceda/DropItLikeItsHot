@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+/// (`DILIH_SHAPE_MEMO`) Placed views' shape numbers, kept by the thread that read them.
+pub(crate) mod shape_memo;
 /// (`DILIH_VIEW_CACHE`) Views records name, kept by the thread that read them.
 mod view_cache;
 
@@ -1361,8 +1363,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    // (`DILIH_SHAPE_MEMO`, live) Or one this thread read before: numbers never change.
+                    let shape = shape_memo::number(&shape, || {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        known.or_else(|| views_write().shape(shape))
+                    });
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
