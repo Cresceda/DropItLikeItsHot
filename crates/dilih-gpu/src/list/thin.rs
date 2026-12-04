@@ -224,7 +224,7 @@ impl<T> Ready<T> {
 }
 
 /// Whether the recordings of submitted lists go ahead of the others in the
-/// line (`DILIH_THIN_URGENT=1`; off by default: first come, first served).
+/// line (`DILIH_THIN_URGENT`; on by default since AO178, `=0`: first come, first served).
 ///
 /// Live (`crate::live`): read once per submission, by the thread that
 /// submits. It only chooses where a recording stands in the translating
@@ -233,7 +233,7 @@ impl<T> Ready<T> {
 /// the front ([`Ready`] counts those itself). So a frame half under each
 /// value has some of its lists translated in the other order, no more.
 fn urgent_on() -> bool {
-    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_URGENT", crate::live::one);
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_URGENT", crate::live::unless_zero);
     let on = ON.on();
     if on {
         static TOLD: std::sync::Once = std::sync::Once::new();
