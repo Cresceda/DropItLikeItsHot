@@ -29,7 +29,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
@@ -294,6 +294,10 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
     /// Submitted, with [`urgent_on`]: its words go ahead in the line.
     urgent: AtomicBool,
+    /// For the line of the log: 0 until it is submitted or translated to its
+    /// end; then [`now_us`] at its submission if that came first, or
+    /// [`TRANSLATED_FIRST`].
+    submitted_at: AtomicU64,
 }
 
 #[derive(Default)]
@@ -320,6 +324,7 @@ impl Recording {
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             urgent: AtomicBool::new(false),
+            submitted_at: AtomicU64::new(0),
         }
     }
 
@@ -343,6 +348,19 @@ impl Recording {
     /// Its number among the recordings made; never 0.
     pub(crate) fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// It is submitted, at `now` ([`now_us`]).
+    fn note_submitted(&self, now: u64) {
+        // (Translated to its end already: it says so itself.)
+        let _ = self.submitted_at.compare_exchange(0, now, Relaxed, Relaxed);
+    }
+
+    /// It is translated to its end, at `now`: the microseconds since its
+    /// submission, if that came first.
+    fn note_translated(&self, now: u64) -> Option<u64> {
+        let at = self.submitted_at.swap(TRANSLATED_FIRST, Relaxed);
+        (at != 0 && at != TRANSLATED_FIRST).then(|| now.saturating_sub(at))
     }
 
     /// Translates what there is.
@@ -373,6 +391,12 @@ impl Recording {
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
+                // Submitted before it was translated: how long after.
+                if let Some(late) = self.note_translated(now_us()) {
+                    LATE[0].fetch_add(1, Relaxed);
+                    LATE[1].fetch_add(late, Relaxed);
+                    LATE[2].fetch_max(late, Relaxed);
+                }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
                 crate::queue::line_moved();
@@ -421,36 +445,133 @@ fn back_list(kind: u32) -> This {
 fn start() {
     let threads = std::env::var("DILIH_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(|| dilih_core::cpu_budget::pick(dilih_core::cpu_budget::Pool::List, 8)).clamp(1, 32);
     for i in 0..threads {
-        let worker = move || {
-            crate::cores::keep_many_on_fast_cores("dilih-list");
-            crate::queue::no_drain_here();
-            loop {
-                let recording = {
-                    let mut ready = held(&READY);
-                    loop {
-                        match ready.pop() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
-                        }
-                    }
-                };
-                let _zone = crate::timeline::span("list translation: a recording");
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
-                    crate::host::fail(format_args!("a thread that translates lists panicked"));
-                }
-            }
-        };
-        if let Err(e) = std::thread::Builder::new().name(format!("dilih-list-{i}")).spawn(worker) {
+        if let Err(e) = std::thread::Builder::new().name(format!("dilih-list-{i}")).spawn(move || worker(None)) {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
+    THREADS.store(threads, Relaxed);
     tracing::info!(threads, "list calls are written down and translated by threads of ours (DILIH_THIN=1)");
 }
+
+/// A translating thread. `spare`: its number among those of
+/// `DILIH_THIN_MORE` ([`more`]), which translate only while the switch
+/// counts them in.
+fn worker(spare: Option<usize>) {
+    crate::cores::keep_many_on_fast_cores("dilih-list");
+    crate::queue::no_drain_here();
+    loop {
+        if let Some(i) = spare {
+            // Left out now: it looks again 20 times a second and takes
+            // nothing meanwhile.
+            while i >= more() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let recording = {
+            let mut ready = held(&READY);
+            loop {
+                match ready.pop() {
+                    Some(r) => break r,
+                    None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
+                }
+            }
+        };
+        let _zone = crate::timeline::span("list translation: a recording");
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+            crate::host::fail(format_args!("a thread that translates lists panicked"));
+        }
+    }
+}
+
+/// The translating threads started at the start ([`start`]), and those of
+/// `DILIH_THIN_MORE` started since ([`start_more`]).
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+static SPARES: AtomicUsize = AtomicUsize::new(0);
+/// A thread of `DILIH_THIN_MORE` could not be started.
+static NO_MORE: AtomicBool = AtomicBool::new(false);
+/// The most threads `DILIH_THIN_MORE` adds.
+const MORE_MOST: usize = 12;
+
+/// How many translating threads work beside those of the start
+/// (`DILIH_THIN_MORE=N`, 0 to 12; off: 0).
+///
+/// Why: the title records a frame's lists in a burst, far faster than they
+/// are translated (a call is a few words written against 3.5 us of
+/// translation), so the whole frame's translation stands in the threads'
+/// line early in the frame and the frame cannot be shorter than that work
+/// over the threads there are. At 1440p with DLSS Quality (AO178, AO179)
+/// the four threads were inside translation 216-221 ms of a 57-60 ms frame
+/// (about 90-95 % of the wall clock), every recording was still in their line
+/// when the title submitted it ("moved ahead in it" as many as lists), and
+/// the thread that prepares submissions stood 12 ms a frame at lists or at
+/// a wait behind them. More threads work the burst off sooner. (Eight at
+/// the start once cost the preparing thread 6 ms, the launcher's note; that
+/// was before it stood for them. Hence a number, and off.)
+///
+/// Live (`crate::live`): read once per submission, by the thread that
+/// submits ([`submitted`], which starts the threads the first time they are
+/// asked for), and by each of those threads before it takes a recording. It
+/// only says how many threads take recordings from the line. One that is
+/// counted out while it translates a recording finishes it (a recording is
+/// one thread's from its first words in the line to the last there are,
+/// whatever the switch says), and one that waited for work when the count
+/// fell translates at most one more. Every recording is translated either
+/// way, by one thread at a time and in its order.
+fn more() -> usize {
+    static N: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_MORE", crate::live::number);
+    (N.get() as usize).min(MORE_MOST)
+}
+
+/// Starts the threads of `DILIH_THIN_MORE` there are not yet, up to `wanted`.
+#[cold]
+fn start_more(wanted: usize) {
+    // (Threads of the title that submit come here, perhaps several at once.)
+    static STARTING: Mutex<()> = Mutex::new(());
+    let _one = held(&STARTING);
+    let base = THREADS.load(Relaxed);
+    let have = SPARES.load(Relaxed);
+    if have >= wanted {
+        return;
+    }
+    for i in have..wanted.min(MORE_MOST) {
+        if let Err(e) = std::thread::Builder::new().name(format!("dilih-list-{}", base + i)).spawn(move || worker(Some(i))) {
+            // (Not asked for again: the threads there are go on.)
+            tracing::warn!(error = %e, "a thread less to translate lists (DILIH_THIN_MORE)");
+            NO_MORE.store(true, Relaxed);
+            break;
+        }
+        SPARES.store(i + 1, Relaxed);
+    }
+    tracing::info!(
+        threads = base,
+        more = SPARES.load(Relaxed),
+        "more threads translate lists (DILIH_THIN_MORE={wanted}; live: those past its number take nothing from the line)"
+    );
+}
+
+/// Microseconds since the first call, never 0.
+fn now_us() -> u64 {
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    BEGAN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// [`Recording::submitted_at`] of one translated to its end before it was
+/// submitted (or counted already).
+const TRANSLATED_FIRST: u64 = u64::MAX;
+/// Since the last line of the log: recordings submitted before they were
+/// translated to their end, the microseconds from their submission to that
+/// end (all of them, and the longest), and recordings submitted.
+static LATE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
     let urgent = urgent_on();
+    let more = more();
+    if more > SPARES.load(Relaxed) && !NO_MORE.load(Relaxed) {
+        start_more(more);
+    }
+    let now = now_us();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -466,6 +587,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             front.submitted = true;
             if urgent && let Some(recording) = &front.recording {
                 hurry(recording);
+            }
+            if let Some(recording) = &front.recording {
+                LATE[3].fetch_add(1, Relaxed);
+                recording.note_submitted(now);
             }
             front.recording.clone()
         })
@@ -492,7 +617,23 @@ pub(crate) fn line(frames: f64) {
             "recordings a submission waits for, per frame (DILIH_THIN_URGENT=1): {first:.1} put in the translating threads' line at its front, \
              {moved:.1} moved ahead in it"
         );
-    }    crate::descriptor::host::list_keep::line(frames);
+    }
+    let [late, late_us, longest, of] = [0, 1, 2, 3].map(|i| LATE[i].swap(0, Relaxed) as f64);
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let wall_ms = held(&SINCE).replace(std::time::Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    let (threads, more) = (THREADS.load(Relaxed), more().min(SPARES.load(Relaxed)));
+    if wall_ms > 0.0 {
+        tracing::info!(
+            "the translating threads' line, per frame: {:.1} of the {:.1} lists submitted were not translated to their end yet,              and were {:.1} ms after their submission on average (the longest {:.1}); the {} threads were inside translation              {:.0} % of the wall clock ({threads} and {more} more, DILIH_THIN_MORE={more}: live, 0 to {MORE_MOST})",
+            late / frames,
+            of / frames,
+            late_us / late.max(1.0) / 1000.0,
+            longest / 1000.0,
+            threads + more,
+            s[1] / 1000.0 * frames / wall_ms / (threads + more).max(1) as f64 * 100.0,
+        );
+    }
+    crate::descriptor::host::list_keep::line(frames);
 }
 
 #[inline]
@@ -1048,6 +1189,23 @@ mod tests {
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
+    #[test]
+    fn a_recording_tells_how_long_after_its_submission_it_was_translated() {
+        // Submitted first: the time between the two, once.
+        let late = Recording::new(0);
+        late.note_submitted(1_000);
+        assert_eq!(late.note_translated(4_500), Some(3_500));
+        assert_eq!(late.note_translated(9_000), None);
+        // Translated first: not late, whenever it is submitted.
+        let early = Recording::new(0);
+        assert_eq!(early.note_translated(2_000), None);
+        early.note_submitted(3_000);
+        assert_eq!(early.note_translated(5_000), None);
+        // Never submitted (reset by the title): nothing to tell.
+        assert_eq!(Recording::new(0).note_translated(7), None);
+        assert!(now_us() > 0);
+    }
+
     #[test]
     fn every_recording_method_is_written_down() {
         const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];

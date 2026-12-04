@@ -40,7 +40,7 @@
 //! line.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -177,6 +177,12 @@ pub(super) struct Lane<W: Work> {
     /// microseconds our thread stood at each since [`Lane::take_stands`].
     stood: AtomicUsize,
     stand_us: [AtomicU64; STANDS],
+    /// Whether, at that look, the oldest entry stood at a wait while another
+    /// queue's first entry was a submission whose lists were still being
+    /// translated (what meets the wait may be in those lists); and the
+    /// microseconds our thread stood so since [`Lane::take_behind_lists`].
+    behind_lists: AtomicBool,
+    behind_lists_us: AtomicU64,
 }
 
 impl<W: Work> Lane<W> {
@@ -196,6 +202,8 @@ impl<W: Work> Lane<W> {
             moved: Condvar::new(),
             stood: AtomicUsize::new(STAND_EMPTY),
             stand_us: [const { AtomicU64::new(0) }; STANDS],
+            behind_lists: AtomicBool::new(false),
+            behind_lists_us: AtomicU64::new(0),
         }
     }
 
@@ -210,9 +218,25 @@ impl<W: Work> Lane<W> {
         std::array::from_fn(|i| self.stand_us[i].swap(0, Relaxed))
     }
 
+    /// Of the time stood at a wait (a fence, a memory value) since the last
+    /// call: the microseconds during which another queue's lists were still
+    /// being translated.
+    pub(super) fn take_behind_lists(&self) -> u64 {
+        self.behind_lists_us.swap(0, Relaxed)
+    }
+
+    /// Notes what a look found the line standing at.
+    fn stands(&self, kind: usize, behind_lists: bool) {
+        self.stood.store(kind, Relaxed);
+        self.behind_lists.store(behind_lists && kind != STAND_EMPTY && kind != STAND_LISTS, Relaxed);
+    }
+
     fn stand(&self, kind: usize, since: Instant) {
         let us = since.elapsed().as_micros() as u64;
         self.stand_us[kind.min(STANDS - 1)].fetch_add(us, Relaxed);
+        if kind != STAND_EMPTY && self.behind_lists.load(Relaxed) {
+            self.behind_lists_us.fetch_add(us, Relaxed);
+        }
         lead::stood(kind == STAND_EMPTY, us);
     }
 
@@ -369,7 +393,7 @@ impl<W: Work> Lane<W> {
             }
         }
         let Some(&(first, ..)) = heads.first() else {
-            self.stood.store(STAND_EMPTY, Relaxed);
+            self.stands(STAND_EMPTY, false);
             return false;
         };
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
@@ -385,13 +409,16 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 let oldest = heads[0].2.as_ref().map_or(STAND_OTHER, W::stands_at);
+                // (For the meter: a wait with lists of another queue still
+                // being translated behind it.)
+                let behind_lists = heads[1..].iter().any(|h| h.2.as_ref().is_some_and(|ask| W::stands_at(ask) == STAND_LISTS));
                 if folded {
-                    self.stood.store(oldest, Relaxed);
+                    self.stands(oldest, behind_lists);
                     return false;
                 }
                 let state = self.lock();
                 if !super::forces() || !state.items.iter().any(|e| e.number < limit && e.what.shows()) {
-                    self.stood.store(oldest, Relaxed);
+                    self.stands(oldest, behind_lists);
                     return false;
                 }
                 (first, true)
@@ -1190,6 +1217,14 @@ pub(super) fn line(frames: f64) {
         stood[STAND_OTHER],
         s[WAIT_AHEAD] / frames
     );
+    let behind_lists = LANE.take_behind_lists() as f64 / 1000.0 / frames;
+    let at_waits = stood[STAND_FENCE_SENT] + stood[STAND_FENCE] + stood[STAND_VALUE] + stood[STAND_OTHER];
+    if at_waits > 0.0 {
+        tracing::info!(
+            "of the {at_waits:.1} ms a frame our thread stood at a wait (a fence, a memory value): {behind_lists:.1} while another              queue's submission in the line had lists still being translated (what meets the wait may be in them:              DILIH_THIN_MORE), {:.1} with every submission in the line translated (the title has not submitted what meets              it, or its CPU writes it)",
+            (at_waits - behind_lists).max(0.0)
+        );
+    }
     lead::line(frames_most(), runs_most());
 }
 
@@ -1285,6 +1320,11 @@ mod tests {
                 }
             }
         }
+        fn stands_at(ask: &(usize, u64)) -> usize {
+            // (In a test: a wait for 1000 or more is a submission whose
+            // lists are still being translated.)
+            if ask.1 >= 1000 { STAND_LISTS } else { STAND_OTHER }
+        }
         fn mark_now() -> u64 {
             NOW.get()
         }
@@ -1366,6 +1406,41 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    /// Time stood at a wait is counted apart while another queue's first
+    /// entry is a submission whose lists are still being translated; not
+    /// when the oldest entry is such a submission itself, nor once those
+    /// lists are translated.
+    #[test]
+    fn a_wait_with_lists_being_translated_behind_it_is_counted_apart() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (wait, lists) = (fence(), fence());
+        lane.push(1, [T::Wait(wait, 1), T::Run("waited", log.clone())]);
+        lane.push(2, [T::Wait(lists, 1000), T::Run("translated", log.clone())]);
+        look(&lane);
+        assert_eq!(lane.stood.load(Relaxed), STAND_OTHER);
+        lane.stand(lane.stood.load(Relaxed), Instant::now() - Duration::from_millis(2));
+        assert!(lane.take_behind_lists() >= 2000);
+        assert_eq!(lane.take_behind_lists(), 0);
+        // Translated: the wait stands alone.
+        crate::fence::set(lists as This, 1000);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["translated"]);
+        assert_eq!(lane.stood.load(Relaxed), STAND_OTHER);
+        lane.stand(lane.stood.load(Relaxed), Instant::now() - Duration::from_millis(2));
+        assert_eq!(lane.take_behind_lists(), 0);
+        // The oldest entry is the submission being translated: time at lists, as before.
+        let lane = Lane::new();
+        let (wait, lists) = (fence(), fence());
+        lane.push(2, [T::Wait(lists, 1000), T::Run("translated", log.clone())]);
+        lane.push(1, [T::Wait(wait, 1), T::Run("waited", log.clone())]);
+        look(&lane);
+        assert_eq!(lane.stood.load(Relaxed), STAND_LISTS);
+        lane.stand(lane.stood.load(Relaxed), Instant::now() - Duration::from_millis(2));
+        assert_eq!(lane.take_behind_lists(), 0);
+        assert!(lane.take_stands()[STAND_LISTS] >= 2000);
     }
 
     /// A look that finds nothing free notes what the oldest entry stands at
