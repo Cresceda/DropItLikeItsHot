@@ -94,6 +94,12 @@ pub(crate) struct Marks {
     pub(crate) again: bool,
 }
 
+/// The latest frame whose passes a submission of lists with `marks` needs before it runs
+/// (0: none; `u64::MAX`: every one).
+pub(crate) fn needs(marks: &[Marks]) -> u64 {
+    marks.iter().map(Marks::needs).max().unwrap_or(0)
+}
+
 impl Marks {
     /// The latest frame whose passes this list needs before it runs: every
     /// one for a list submitted again that takes part in the passes.
@@ -166,6 +172,29 @@ impl<T> Passes<T> {
         }
         drop(state);
         self.rung.notify_all();
+    }
+
+    /// (`DILIH_HEAP_WAIT_NEED`, `crate::thinorder`) Only the wait of [`Passes::drain`]: at
+    /// most `limit` for the passes at work of a frame up to `needs` (0: none). Nothing
+    /// handed over is taken. Gives the time waited, whether passes needed were still at
+    /// work at the limit, and the passes of later frames found at work and not waited for.
+    pub(crate) fn wait(&self, needs: u64, limit: Duration) -> (Duration, bool, u64) {
+        let began = Instant::now();
+        let mut state = held(&self.state);
+        let mut late = false;
+        if needs != 0 {
+            while state.running.iter().any(|&f| f <= needs) {
+                let left = limit.saturating_sub(began.elapsed());
+                if left.is_zero() {
+                    late = true;
+                    break;
+                }
+                state = self.rung.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        let passed_by = state.running.iter().filter(|&&f| f > needs).count() as u64;
+        drop(state);
+        (if needs != 0 { began.elapsed() } else { Duration::ZERO }, late, passed_by)
     }
 
     /// For a submission of lists with `marks`, in order: waits at most `limit`
@@ -401,6 +430,45 @@ mod tests {
         let d = passes.drain(&[Marks { list: 0xA0, ran: 0, left: 0, again: true }], Duration::from_millis(15), 9);
         assert!(!d.late);
         assert!(d.work.is_empty());
+    }
+
+    #[test]
+    fn the_wait_alone_is_for_the_frames_needed_and_takes_nothing() {
+        let passes: &'static Passes<u8> = Box::leak(Box::new(Passes::new()));
+        // A pass of a later frame at work: gone past, not waited for.
+        let later = passes.enter(11, 0xB0);
+        let (waited, late, passed_by) = passes.wait(needs(&[marks(0xA0, 0, 10), marks(0xA8, 0, 0)]), Duration::from_secs(5));
+        assert!(!late);
+        assert!(waited < Duration::from_secs(1));
+        assert_eq!(passed_by, 1);
+        // Lists that left no pass out wait for none.
+        let (waited, late, _) = passes.wait(needs(&[marks(0xA0, 0, 0)]), Duration::from_secs(5));
+        assert_eq!((waited, late), (Duration::ZERO, false));
+        // The pass its list left out is waited for, to its end.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            later.hand(vec![5]);
+        });
+        rx.recv().unwrap();
+        let (waited, late, passed_by) = passes.wait(needs(&[marks(0xC0, 0, 11)]), Duration::from_secs(10));
+        assert!(!late);
+        assert!(waited >= Duration::from_millis(20));
+        assert_eq!(passed_by, 0);
+        worker.join().unwrap();
+        // What the pass handed over is still there for a drain.
+        assert_eq!(passes.drain(&[marks(0xC0, 0, 11)], Duration::from_secs(5), 11).work, vec![5]);
+        // A pass that never ends: late at the limit. A list submitted again needs every one.
+        let stuck = passes.enter(12, 0xB8);
+        let again = Marks { list: 0xA0, ran: 0, left: 2, again: true };
+        let (_, late, _) = passes.wait(needs(&[again]), Duration::from_millis(15));
+        assert!(late);
+        // Dropped without work, it is no longer waited for and leaves nothing behind.
+        drop(stuck);
+        let (_, late, _) = passes.wait(needs(&[again]), Duration::from_millis(15));
+        assert!(!late);
+        assert!(passes.drain(&[marks(0xC0, 0, 12)], Duration::from_secs(5), 12).work.is_empty());
     }
 
     #[test]
