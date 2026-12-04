@@ -44,10 +44,12 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 mod checks;
 mod gather;
 mod given;
+mod ibmemo;
 mod late;
 mod keep;
 mod real;
 mod spare;
+mod txspan;
 mod vamap;
 
 use vamap::VaMap;
@@ -405,7 +407,7 @@ pub(crate) enum HwRtOp {
 ///
 /// # Safety
 /// `inputs` must point to valid geometry descriptors for `inputs.num_descs`.
-unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
+unsafe fn read_geometries(inputs: &XboxBuildInputs, span: &mut txspan::Span) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
@@ -449,9 +451,9 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let recorded_tx = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+            let recorded_tx = (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| {
                 crate::hwrt_tx::RecordedTx {
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
                     words: unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() },
                     frame: crate::frame::current(),
                 }
@@ -554,9 +556,9 @@ fn format_bytes(fmt: DXGI_FORMAT) -> u64 {
     crate::resource::element(fmt.0 as u32).map_or(12, |(b, _)| b)
 }
 
-/// Returns how many contiguous committed, CPU-readable bytes exist starting at
-/// `addr` (capped at `max_bytes`).
-fn readable_len(addr: u64, max_bytes: u64) -> u64 {
+/// The run of committed, CPU-readable pages with one protection that holds
+/// `addr`, as Windows says now (one question): its start and its end.
+fn region_at(addr: u64) -> Option<(u64, u64)> {
     #[repr(C)]
     #[derive(Default)]
     struct MemBasicInfo {
@@ -582,6 +584,21 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_GUARD: u32 = 0x100;
 
+    let mut mbi = MemBasicInfo::default();
+    // SAFETY: plain VirtualQuery on a process VA.
+    let got = unsafe { VirtualQuery(addr as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
+    if got == 0 || mbi.state != MEM_COMMIT {
+        return None;
+    }
+    if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
+        return None;
+    }
+    Some((mbi.base_address as u64, (mbi.base_address as u64).saturating_add(mbi.region_size as u64)))
+}
+
+/// Returns how many contiguous committed, CPU-readable bytes exist starting at
+/// `addr` (capped at `max_bytes`).
+fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     if addr == 0 || max_bytes == 0 {
         return 0;
     }
@@ -595,16 +612,9 @@ fn readable_len(addr: u64, max_bytes: u64) -> u64 {
     let mut cur = addr;
     let end = addr.saturating_add(max_bytes);
     while cur < end {
-        let mut mbi = MemBasicInfo::default();
-        // SAFETY: plain VirtualQuery on a process VA.
-        let got = unsafe { VirtualQuery(cur as *const std::ffi::c_void, &mut mbi, size_of::<MemBasicInfo>()) };
-        if got == 0 || mbi.state != MEM_COMMIT {
+        let Some((_, next)) = region_at(cur) else {
             break;
-        }
-        if (mbi.protect & 0xFF) == PAGE_NOACCESS || (mbi.protect & PAGE_GUARD) != 0 {
-            break;
-        }
-        let next = (mbi.base_address as u64).saturating_add(mbi.region_size as u64);
+        };
         if next <= cur {
             break;
         }
@@ -650,6 +660,29 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Option<(u64, u32)> {
+    decode_title_meshlet_ib_read(ib_va, icount, vertex_count, flip_winding, stage).map(|(at, n, _)| (at, n))
+}
+
+/// (`DILIH_HW_RT_IB_MEMO`, [`ibmemo`]) What a meshlet decode read: its result is those bytes'
+/// alone unless it was `clipped`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MeshletSource {
+    /// From the buffer's first byte: header, meshlets, packed triangles and the vertex indices
+    /// up to the highest any triangle named.
+    len: u64,
+    /// A triangle named a vertex index past what was readable (given `0,0,0`): the result
+    /// depends on the mapping too.
+    clipped: bool,
+}
+
+/// [`decode_title_meshlet_ib`], and what it read.
+fn decode_title_meshlet_ib_read(
+    ib_va: u64,
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<(u64, u32, MeshletSource)> {
     let ib = ib_va & !3;
     let req_tris = icount / 3;
     if ib == 0 || req_tris == 0 || vertex_count == 0 || !title_readable(ib, 12) {
@@ -679,12 +712,87 @@ fn decode_title_meshlet_ib(
         return None;
     }
 
+    // SAFETY: `vertex_indices_off` bytes at `ib` and `max_vi_u16s` 16-bit words after them are
+    // readable (`title_readable`, `readable_len` above).
+    let (stage_off, bad_tris, source) = unsafe {
+        decode_meshlet_tris(ib as *const u8, num_meshlets, num_packed_tris, tris, max_vi_u16s, vertex_count, flip_winding, stage)
+    };
+    if bad_tris > 0 {
+        static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
+        if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                ib = format_args!("{ib_va:#x}"),
+                tris,
+                bad_tris,
+                num_meshlets,
+                vertex_count,
+                "hwrt: meshlet IB had out-of-range triangles (degenerated)"
+            );
+        }
+    }
+    Some((stage_off, tris * 3, source))
+}
+
+/// (`DILIH_HW_RT_IB_MEMO`) [`decode_title_meshlet_ib`] of bytes of ours (a copy of a buffer's
+/// first bytes): the same triangles as long as none names a vertex index past the copy
+/// (`clipped` then). `None` as the decode of title memory says it.
+fn decode_meshlet_copy(
+    bytes: &[u8],
+    icount: u32,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Option<(u32, MeshletSource)> {
+    let req_tris = icount / 3;
+    if req_tris == 0 || vertex_count == 0 || bytes.len() < 12 {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    let (num_meshlets, num_packed_tris) = (word(0) & 0x1_FFFF, word(4));
+    let tris = req_tris.min(num_packed_tris);
+    if num_meshlets == 0 || tris == 0 {
+        return None;
+    }
+    let vertex_indices_off = (12 + u64::from(num_meshlets) * 16).checked_add(u64::from(num_packed_tris) * 4)?;
+    let max_vi_u16s = (bytes.len() as u64).checked_sub(vertex_indices_off)? / 2;
+    if max_vi_u16s == 0 {
+        return None;
+    }
+    // SAFETY: `vertex_indices_off + max_vi_u16s * 2 <= bytes.len()`.
+    let (_, _, source) = unsafe {
+        decode_meshlet_tris(bytes.as_ptr(), num_meshlets, num_packed_tris, tris, max_vi_u16s, vertex_count, flip_winding, stage)
+    };
+    Some((tris * 3, source))
+}
+
+/// The triangles of [`decode_title_meshlet_ib`], appended to `stage` 16-byte aligned: where,
+/// how many were given `0,0,0`, and what was read.
+///
+/// # Safety
+/// `12 + num_meshlets * 16 + num_packed_tris * 4` bytes at `base` and `max_vi_u16s` 16-bit
+/// words after them must be readable; `tris <= num_packed_tris`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_meshlet_tris(
+    base_ptr: *const u8,
+    num_meshlets: u32,
+    num_packed_tris: u32,
+    tris: u32,
+    max_vi_u16s: u64,
+    vertex_count: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> (u64, u32, MeshletSource) {
+    let packed_tris_off = 12 + u64::from(num_meshlets) * 16;
+    let vertex_indices_off = packed_tris_off + u64::from(num_packed_tris) * 4;
     let stage_off = align_stage(stage);
     stage.reserve((tris as usize) * 6);
-    let base_ptr = ib as *const u8;
-    let packed_ptr = (ib + packed_tris_off) as *const u32;
-    let vi_ptr = vi_addr as *const u16;
+    // SAFETY: inside what the caller says is readable.
+    let packed_ptr = unsafe { base_ptr.add(packed_tris_off as usize) }.cast::<u32>();
+    // SAFETY: as above.
+    let vi_ptr = unsafe { base_ptr.add(vertex_indices_off as usize) }.cast::<u16>();
     let mut bad_tris = 0u32;
+    // The vertex indices named, and whether one lay past `max_vi_u16s`.
+    let (mut named, mut clipped) = (0u64, false);
 
     for t in 0..tris as usize {
         // SAFETY: `title_readable(ib, vertex_indices_off)` covers all packed tris.
@@ -706,7 +814,9 @@ fn decode_title_meshlet_ib(
         };
         let base_vi = ((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF);
         let max_loc = i0_loc.max(i1_loc).max(i2_loc);
+        named = named.max(u64::from(base_vi + max_loc) + 1);
         if u64::from(base_vi + max_loc) >= max_vi_u16s {
+            clipped = true;
             bad_tris += 1;
             stage.extend_from_slice(&[0u8; 6]);
             continue;
@@ -732,20 +842,7 @@ fn decode_title_meshlet_ib(
         stage.extend_from_slice(&v1.to_le_bytes());
         stage.extend_from_slice(&v2.to_le_bytes());
     }
-    if bad_tris > 0 {
-        static BAD_MESHLET: AtomicU64 = AtomicU64::new(0);
-        if BAD_MESHLET.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::warn!(
-                ib = format_args!("{ib_va:#x}"),
-                tris,
-                bad_tris,
-                num_meshlets,
-                vertex_count,
-                "hwrt: meshlet IB had out-of-range triangles (degenerated)"
-            );
-        }
-    }
-    Some((stage_off, tris * 3))
+    (stage_off, bad_tris, MeshletSource { len: vertex_indices_off + named * 2, clipped })
 }
 
 /// Decodes the title's 24-24-16 quantized 3D vertex buffer (`VertexFormat == 16`,
@@ -2318,6 +2415,8 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
+    ibmemo::line();
+    txspan::line();
     let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
     let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
     let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
@@ -4373,7 +4472,7 @@ impl HwRtManager {
                     late::stage_copy(stage, &mut work.late, transform3x4, 48)
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
-                    // SAFETY: `title_readable(transform3x4, 48)` verified.
+                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
                     let slice = unsafe { std::slice::from_raw_parts(transform3x4 as *const u8, 48) };
                     stage.extend_from_slice(slice);
                     staged |= 4;
@@ -4922,7 +5021,7 @@ pub fn prebuild_info(
         }
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp) };
+        let geoms = unsafe { read_geometries(&inp, &mut txspan::Span::default()) };
         host_geoms.reserve(geoms.len());
         for g in geoms {
             match g {
@@ -5066,6 +5165,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
         return;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
+    let mut span = txspan::Span::default();
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
@@ -5076,7 +5176,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             continue;
         }
         // SAFETY: valid geometry array when BLAS.
-        let geometries = unsafe { read_geometries(&d.desc.inputs) };
+        let geometries = unsafe { read_geometries(&d.desc.inputs, &mut span) };
         let mut postbuild = Vec::new();
         if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
             for j in 0..d.num_postbuild_info_descs as usize {
@@ -5145,11 +5245,12 @@ pub fn rehydrate_batched2(
         return S_OK;
     }
     let mut builds = Vec::with_capacity(num_descs as usize);
+    let mut span = txspan::Span::default();
     for i in 0..num_descs as usize {
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
-        let geometries = unsafe { read_geometries(&d.inputs) };
+        let geometries = unsafe { read_geometries(&d.inputs, &mut span) };
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,

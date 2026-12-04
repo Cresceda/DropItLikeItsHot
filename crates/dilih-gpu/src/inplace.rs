@@ -695,6 +695,26 @@ pub(crate) fn shown_once(start: usize, end: usize) -> bool {
     true
 }
 
+/// Whether a 64 KiB page of `[start, end)` is shown at more addresses than the guards hold
+/// together (`crate::watch::MANY_VIEWS`): a write through one of those faults at that address
+/// alone (`DILIH_TEXTURE_GUARD_SKIP`, `crate::texture::blind`).
+pub(crate) fn shown_many(start: usize, end: usize) -> bool {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return false;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() > crate::watch::MANY_VIEWS) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1665,6 +1685,33 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    /// (`DILIH_TEXTURE_GUARD_SKIP`) A page is shown "many" times only past what the guards hold
+    /// together, at every address of it, and no longer once a view goes.
+    #[test]
+    fn a_page_is_shown_many_times_only_past_the_guards_reach() {
+        const K64: usize = 64 << 10;
+        let (a, far) = (0x7ff4_0000_0000_usize, 0x7ff5_0000_0000_usize);
+        // Two pages at `a`; the second is shown again at `far`, view after view.
+        super::title_memory_view(a, 2 * K64, 4343, 0);
+        assert!(!super::shown_many(a, a + 2 * K64));
+        for n in 0..crate::watch::MANY_VIEWS - 1 {
+            super::title_memory_view(far + n * K64, K64, 4343, K64 as u64);
+        }
+        // As many views as the guards hold together: not many yet, though not shown once.
+        assert!(!super::shown_many(a, a + 2 * K64));
+        assert!(!super::shown_once(a, a + 2 * K64));
+        super::title_memory_view(far + (crate::watch::MANY_VIEWS - 1) * K64, K64, 4343, K64 as u64);
+        assert!(super::shown_many(a, a + 2 * K64), "a range that holds the page");
+        assert!(super::shown_many(a + K64 + 100, a + K64 + 200), "inside the page");
+        assert!(super::shown_many(far + 3 * K64, far + 4 * K64), "at another address of it");
+        assert!(!super::shown_many(a, a + K64), "the page before it");
+        assert!(!super::shown_many(a, a), "an empty range");
+        super::views_gone(far, K64);
+        assert!(!super::shown_many(a, a + 2 * K64));
+        super::views_gone(a, 2 * K64);
+        super::views_gone(far, crate::watch::MANY_VIEWS * K64);
     }
 
     /// (coder K) A page shown at two addresses is shown twice at both until one view goes.

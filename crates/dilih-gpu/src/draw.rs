@@ -986,6 +986,7 @@ fn same_count(i: usize) {
 /// For the frame lines.
 pub(crate) fn bind_same_line(frames: f64) {
     crate::listcpu::line(frames);
+    crate::descriptor::shape_memo::line();
     if bind_same() == 0 {
         return;
     }

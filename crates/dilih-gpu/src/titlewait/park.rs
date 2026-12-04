@@ -17,6 +17,13 @@
 //!   spin on something else (a lock, a word the card writes) would be held up
 //!   to a millisecond (two when the timer is late), so a thread whose parks
 //!   run out [`MISSES`] times in a row is left alone for [`REST`].
+//! - `DILIH_SPIN_PAUSE=<microseconds>` (live; 0 or unset: off; at most 1000): a thread that has
+//!   spun for [`PARK_AFTER`] stays in the processor's pause instruction for that long after each
+//!   yield, before the title looks again. One title thread yields about 25,000 times a frame and
+//!   spins 27 ms of it on nothing of ours (AO198, AO199: "fences 0.0"), so it cannot be parked on a
+//!   fence; paused, it leaves its core's other thread the core and makes fewer calls into Windows.
+//!   The title sees the same from its yield, later by the pause: whatever it spins for is seen up
+//!   to that much later. A spin shorter than [`PARK_AFTER`] is never paused.
 
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -37,6 +44,11 @@ pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DILIH_SPIN_PARK").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// `DILIH_SPIN_PAUSE`: microseconds, read per yield (each yield stands alone).
+static PAUSE: crate::live::Switch = crate::live::Switch::new("DILIH_SPIN_PAUSE", crate::live::number);
+/// The longest pause after one yield.
+const PAUSE_MOST: u64 = 1000;
 
 /// Times a fence of ours moved.
 static MOVES: AtomicU32 = AtomicU32::new(0);
@@ -72,9 +84,19 @@ impl Spin {
         gap
     }
 
+    /// Whether the thread yielding at `now` has spun for [`PARK_AFTER`].
+    fn long(&self, now: Instant) -> bool {
+        self.began.is_some_and(|began| now.saturating_duration_since(began) >= PARK_AFTER)
+    }
+
     /// Whether the thread yielding at `now` has spun long enough to be parked.
     fn parks(&self, now: Instant) -> bool {
-        self.began.is_some_and(|began| now.saturating_duration_since(began) >= PARK_AFTER) && self.rest_until.is_none_or(|until| now >= until)
+        self.long(now) && self.rest_until.is_none_or(|until| now >= until)
+    }
+
+    /// (`DILIH_SPIN_PAUSE=pause`) How long the thread whose yield began at `now` pauses after it.
+    fn pause(&self, now: Instant, pause: u64) -> Option<Duration> {
+        (pause != 0 && self.long(now)).then(|| Duration::from_micros(pause.min(PAUSE_MOST)))
     }
 
     /// How a park ended at `now`: a fence had moved, or its time ran out.
@@ -124,7 +146,16 @@ pub(super) fn yielding<T>(real: impl FnOnce() -> T) -> Option<T> {
         None
     } else {
         let result = real();
-        let after = Instant::now();
+        let mut after = Instant::now();
+        if let Some(pause) = spin.pause(now, PAUSE.get()) {
+            let until = after + pause;
+            while after < until {
+                for _ in 0..8 {
+                    std::hint::spin_loop();
+                }
+                after = Instant::now();
+            }
+        }
         super::add(super::Kind::Yield, (after - now).as_nanos() as u64);
         spin.returns(after);
         Some(result)
@@ -152,6 +183,45 @@ mod tests {
         // A longer pause: work between two yields, a new spin.
         assert_eq!(s.gap(t + 500 * US), None);
         assert!(!s.parks(t + 500 * US));
+    }
+
+    #[test]
+    fn only_a_long_spin_is_paused_and_never_for_more_than_a_millisecond() {
+        let t = Instant::now();
+        let mut s = Spin::default();
+        assert_eq!(s.gap(t), None);
+        s.returns(t);
+        // A short spin, and the switch off.
+        assert_eq!(s.pause(t + 100 * US, 20), None);
+        assert_eq!(s.pause(t + 200 * US, 0), None);
+        assert_eq!(s.pause(t + 200 * US, 20), Some(20 * US));
+        assert_eq!(s.pause(t + 200 * US, 50_000), Some(1000 * US));
+        // Work between two yields: a new spin, not paused. (Unlike a park, a rest does not stop it.)
+        assert_eq!(s.gap(t + 900 * US), None);
+        assert_eq!(s.pause(t + 900 * US, 20), None);
+        s.rest_until = Some(t + REST);
+        assert_eq!(s.pause(t + 1100 * US, 20), Some(20 * US));
+    }
+
+    #[test]
+    fn a_paused_yield_still_calls_the_titles_and_returns_its_result() {
+        // On a thread of its own: the spin is the thread's.
+        std::thread::spawn(|| {
+            crate::live::set_for_test("DILIH_SPIN_PAUSE", Some("300"));
+            let began = Instant::now();
+            let (mut calls, mut longest) = (0, Duration::ZERO);
+            // Yields close together: once the spin is long, each takes the pause.
+            while began.elapsed() < Duration::from_millis(3) {
+                calls += 1;
+                let before = Instant::now();
+                assert_eq!(yielding(|| calls), Some(calls));
+                longest = longest.max(before.elapsed());
+            }
+            crate::live::set_for_test("DILIH_SPIN_PAUSE", None);
+            assert!(longest >= 300 * US, "{longest:?}");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

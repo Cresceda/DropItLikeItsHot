@@ -4744,6 +4744,7 @@ mod digest;
 pub(crate) mod inair;
 mod overlap;
 mod evenness;
+mod reach; // how the picture reaches the screen: directly or through the desktop's compositor
 mod fetchstep;
 mod pace;
 #[cfg(any(test, feature = "diagnostics"))]
@@ -11810,6 +11811,7 @@ impl Presenter {
                 tracing::info!("{line}");
             }
         }
+        reach::asked(&self.swap_chain, frame);
         self.pace.shown(std::time::Instant::now());
         self.meter.frame(self.hwnd);
     }
@@ -12951,6 +12953,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            reach::made(hwnd, width, height);
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
