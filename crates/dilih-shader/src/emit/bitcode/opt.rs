@@ -86,18 +86,24 @@ pub const GUARDS: u32 = 256;
 /// the lane's own ([`Module::own_lanes_of_alike`]). Not in [`DEFAULT`]: `emit::shader_opt()`
 /// adds it with `DILIH_FIRST_UNIFORM=1`.
 pub const UNIFORM: u32 = 512;
+/// The legacy product's test for a zero factor left out, or asked of one factor, where
+/// nothing can tell which zero the product gives ([`Module::plain_unseen_zeros`]). Not in
+/// [`DEFAULT`]: `emit::shader_opt()` adds it with `DILIH_ZERO_UNSEEN=1`.
+pub const ZEROS: u32 = 1024;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM | ZEROS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// The passes that run when nothing says which: every one but [`WIDE`],
 /// which no card has shown a gain for yet (`DILIH_SHADER_OPT=127` asks
 /// for it).
-pub const DEFAULT: u32 = ALL & !WIDE & !HOIST & !GUARDS & !UNIFORM;
+pub const DEFAULT: u32 = ALL & !WIDE & !HOIST & !GUARDS & !UNIFORM & !ZEROS;
 
 #[path = "uniform.rs"]
 mod uniform;
 pub(crate) use uniform::on as first_uniform;
+#[path = "zeros.rs"]
+pub(crate) mod zeros;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -302,6 +308,11 @@ impl Module {
         // ([`UNIFORM`]) After the rest, which names one value once: what read a lane's
         // copy reads the value, and two that did are one.
         if passes & UNIFORM != 0 && self.own_lanes_of_alike() && passes & (FOLD | REUSE) != 0 {
+            self.merge(passes);
+        }
+        // ([`ZEROS`]) Last, on the values the other passes left: the tests of legacy
+        // products whose zero nothing sees.
+        if passes & ZEROS != 0 && self.plain_unseen_zeros(super::finite::legacy_finite()) && passes & (FOLD | REUSE) != 0 {
             self.merge(passes);
         }
         if passes & DEAD != 0 {

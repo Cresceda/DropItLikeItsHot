@@ -1165,6 +1165,24 @@ this one. That is one frame of overlap; the card runs each submission right behi
   another fence wait, a memory value. It ends with the fence waits that went before the fence was set (0 unless
   `DILIH_WAIT_SENT=1`).
 
+### Card time (off unless set)
+
+Switches for the card's time per frame, from the profile of 2026-12-03 (`DILIH_PSO_PROF=1`; the translated
+programs hold some 2.7 host instructions per console instruction, a fifth of them the legacy product's test for
+a zero factor, a tenth the float compares' NaN tests). The two that change translations are part of the shader
+cache's key: the first run with one set translates every shader again (run `dilih shaders` and `dilih warm
+--used --library` with the same switch first, or expect "COMPILING SHADERS" for some minutes).
+
+| Switch | What it does |
+| --- | --- |
+| `DILIH_ZERO_UNSEEN=1` | Changes translations. The console's `v_mul_legacy_f32` gives +0 where a factor is 0; the translation tests both factors for it at every such product (five instructions beside the product). With the switch, a product whose zero nothing can tell from the other zero (it only reaches compares, absolute values, conversions to integers, its own square, the coordinates of a sample of a texture that is no cube, arithmetic that ends in those, or another product's kept test) loses the test where both factors are finite, and asks one factor where only that one is. Finite is what `DILIH_LEGACY_FINITE` takes as finite (values read from constant buffers, textures and buffers, and sums and products of them); with `DILIH_LEGACY_FINITE=0` only what is proved, and the result is then the console's for every input. A product that reaches a store, an export, a divisor, a reciprocal root, a logarithm or its own bits keeps its test. Of the 9,745 legacy products in the 31 programs the deck's profile names, 1,729 become plain and 1,864 ask one factor (3.6 % of those modules' instructions). Unlike `DILIH_HOST_FLOAT=7`, no -0 reaches a place that tells it from +0. |
+| `DILIH_NAN_JOINED=1` | Changes translations. Exact. With `DILIH_NAN_EXACT` (on by default) a float compare asks whether either operand is a NaN by the operands' bits; with the switch it asks once, of the larger of the two magnitudes (`umax`), and takes the sense it needs from that compare: two instructions fewer per compare of two values, one fewer against a constant, the same result for every input. |
+| `DILIH_PSO_PROF_FILE=<path>` | With `DILIH_PSO_PROF=1`: every 5 s window's pipeline families, all of them (the log names the 15 pipelines and 8 families that took longest, about a quarter of the frame), appended to the file as tab-separated rows: a `window` row (seconds, frames, families), then `kind`, ms a frame, runs a frame, pipelines, the longest run in ms and the family's name. The file holds the title's program names: keep it on the PC. No effect on the picture or on the card. |
+
+Offline, `dilih translate <files> --list` with `DILIH_SHADER_CENSUS=<file>` counts each translated module's
+instructions by kind; with `DILIH_HOST_WAVE=32 DILIH_HOST_NVIDIA=1` it translates as a run on an NVIDIA card
+does, and with `DILIH_ZERO_UNSEEN=1` it prints what the pass made of the legacy products it met.
+
 ### Submit bench (record once, replay without the game)
 
 To judge a change to the submitting thread's work with title memory (copies, refreshes, write-watch asks,

@@ -207,4 +207,20 @@ fn float_compares_keep_the_nan_case() {
     let on = built(&compare(0x08), ALL);
     let off = built(&compare(0x08), all_but(0));
     assert_ne!(on.dxil, off.dxil, "DILIH_NAN_EXACT=0 gives the same program");
+    // (`DILIH_NAN_JOINED=1`) the NaN case asked once, of the larger magnitude: the same
+    // results, another program
+    use super::super::lower::exact_alu::TEST_NAN_JOINED;
+    let infinity = INF;
+    let more = [[n, one, 0, 0], [one, n, 0, 0], [n, n, 0, 0], [one, two, 0, 0], [two, two, 0, 0], [three, two, 0, 0], [infinity, n | 0x8000_0000, 0, 0], [infinity, infinity, 0, 0], [infinity | 0x8000_0000, one, 0, 0], [0x7F80_0001, one, 0, 0]];
+    for (op, name, rel, unordered) in ops {
+        TEST_NAN_JOINED.set(true);
+        let shader = built(&compare(op), ALL);
+        TEST_NAN_JOINED.set(false);
+        assert_ne!(shader.dxil, built(&compare(op), ALL).dxil, "DILIH_NAN_JOINED=1 gives the same program (v_cmp_{name}_f32)");
+        run_cases(&shader, &more, |backend, _, i, got| {
+            let (a, b) = (f32::from_bits(i[0]), f32::from_bits(i[1]));
+            let want = if a.is_nan() || b.is_nan() { unordered } else { rel(a, b) };
+            assert_eq!(got, u32::from(want), "{backend}: joined v_cmp_{name}_f32 {a}, {b}");
+        });
+    }
 }

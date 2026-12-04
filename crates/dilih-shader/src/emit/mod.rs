@@ -196,6 +196,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use bitcode::opt::zeros::COUNTS as ZERO_UNSEEN_COUNTS;
 pub use link::{link_mesh, link_stages, mesh_fits};
 pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, mesh_fallback};
 pub use sampler::StaticSampler;
@@ -572,6 +573,12 @@ pub fn shader_opt() -> u32 {
         // drops what nothing reads: the read left out is dropped by it.
         if passes & bitcode::opt::DEAD != 0 && bitcode::opt::first_uniform() {
             passes |= bitcode::opt::UNIFORM;
+        }
+        // `DILIH_ZERO_UNSEEN=1` (off by default): legacy products whose zero nothing can
+        // tell from the other one lose their test for a zero factor, or ask one factor
+        // (`bitcode::opt::ZEROS`). With the pass that drops what nothing reads.
+        if passes & bitcode::opt::DEAD != 0 && bitcode::opt::zeros::on() {
+            passes |= bitcode::opt::ZEROS;
         }
         passes
     })
@@ -2374,11 +2381,14 @@ mod tests {
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         // (the first-lane reads of what every lane holds alike are pass 512)
+        // (and the legacy products whose zero nothing sees are pass 1024)
         let lanes = super::bitcode::opt::UNIFORM;
-        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS & !lanes);
-        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS & !lanes);
-        assert_eq!(parse_shader_opt(Some("511")), all & !lanes);
-        assert_eq!(parse_shader_opt(Some("1023")), all);
+        let zeros = super::bitcode::opt::ZEROS;
+        assert_eq!(parse_shader_opt(Some("127")), all & !super::bitcode::opt::HOIST & !super::bitcode::opt::GUARDS & !lanes & !zeros);
+        assert_eq!(parse_shader_opt(Some("255")), all & !super::bitcode::opt::GUARDS & !lanes & !zeros);
+        assert_eq!(parse_shader_opt(Some("511")), all & !lanes & !zeros);
+        assert_eq!(parse_shader_opt(Some("1023")), all & !zeros);
+        assert_eq!(parse_shader_opt(Some("2047")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -2388,9 +2398,9 @@ mod tests {
     /// one is never masked away; every module pass is in the mask.
     #[test]
     fn the_lowering_choices_are_not_masked_as_module_passes() {
-        use super::bitcode::opt::{ALL, DEAD, FACTS, FIRST, FOLD, GUARDS, HOIST, LOADS, MODULE, REUSE, UNIFORM, WIDE};
+        use super::bitcode::opt::{ALL, DEAD, FACTS, FIRST, FOLD, GUARDS, HOIST, LOADS, MODULE, REUSE, UNIFORM, WIDE, ZEROS};
         assert_eq!(MODULE & (FIRST | WIDE), 0);
-        assert_eq!(MODULE, DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM);
+        assert_eq!(MODULE, DEAD | FOLD | REUSE | FACTS | LOADS | HOIST | GUARDS | UNIFORM | ZEROS);
         assert_eq!(ALL, MODULE | FIRST | WIDE);
         assert_eq!(parse_shader_opt(Some("127")) & WIDE, WIDE);
     }

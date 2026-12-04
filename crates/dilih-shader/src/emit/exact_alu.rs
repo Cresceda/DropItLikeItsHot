@@ -50,6 +50,40 @@ pub(super) fn nan_exact() -> bool {
     switch(0, "DILIH_NAN_EXACT", &ON)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`nan_joined`] as given for this thread's translations only.
+    pub(crate) static TEST_NAN_JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `DILIH_NAN_JOINED=1` (off by default until a game run has tested it), with
+/// [`nan_exact`]: a float compare asks once whether either operand is a NaN, of the larger
+/// of the two magnitudes' bits (`umax(|a|, |b|)` above infinity's bits, the bits of one
+/// operand alone where the other is a constant number), and takes the answer in the sense
+/// it needs (above, or not above) from that one compare. The same answer for every input
+/// (integer arithmetic on the operands' bits, as before): two instructions fewer for each
+/// compare of two values (and, compare, and, compare, or, not: and, and, umax, compare),
+/// one fewer where one is a constant. Part of the translation: the shader cache keys on it
+/// by name.
+pub(super) fn nan_joined() -> bool {
+    #[cfg(test)]
+    {
+        TEST_NAN_JOINED.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("DILIH_NAN_JOINED").is_some_and(|v| v == "1"))
+    }
+}
+
+/// Whether either of two floats is a NaN, by the larger of their magnitudes' bits: what
+/// [`nan_joined`] writes. Pure, for testing.
+#[cfg(test)]
+pub(super) fn either_nan_joined(a: u32, b: u32) -> bool {
+    (a & 0x7FFF_FFFF).max(b & 0x7FFF_FFFF) > 0x7F80_0000
+}
+
 /// `DILIH_DIV_FIXUP_ZERO_FIRST` (see the module's notes).
 fn div_fixup_zero_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -103,11 +137,15 @@ impl Lower<'_> {
             l.s.m.bin(c, Bin::Or, lt, gt)
         };
         if nan_exact() && !matches!(op, "f" | "tru") {
-            let nan_a = self.is_nan_f32(a);
-            let nan_b = self.is_nan_f32(b);
-            let nan = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-            let yes = self.s.m.bool(true);
-            let no_nan = self.s.m.bin(c, Bin::Xor, nan, yes);
+            let (nan, no_nan) = if nan_joined() {
+                self.either_nan(a, b)
+            } else {
+                let nan_a = self.is_nan_f32(a);
+                let nan_b = self.is_nan_f32(b);
+                let nan = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+                let yes = self.s.m.bool(true);
+                (nan, self.s.m.bin(c, Bin::Xor, nan, yes))
+            };
             // (the ordered sense, whether a NaN makes it true)
             let (sense, unordered) = match op {
                 "o" => return Some(no_nan),
@@ -159,6 +197,31 @@ impl Lower<'_> {
             _ => return None,
         };
         Some(self.s.m.cmp(c, p, a, b))
+    }
+
+    /// ([`nan_joined`]) Whether `a` or `b` is a NaN, and whether neither is: the larger of
+    /// the two magnitudes' bits against infinity's (a constant that is a number is never the
+    /// NaN: the other's magnitude alone).
+    fn either_nan(&mut self, a: V, b: V) -> (V, V) {
+        let c = self.cur;
+        let number = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| !k.is_nan());
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let most = match (number(self, a), number(self, b)) {
+            (true, true) => self.s.m.i32(0),
+            (true, false) | (false, true) => {
+                let x = if number(self, a) { b } else { a };
+                let bits = self.as_int(x);
+                self.s.m.bin(c, Bin::And, bits, mask)
+            }
+            (false, false) => {
+                let (ia, ib) = (self.as_int(a), self.as_int(b));
+                let (ma, mb) = (self.s.m.bin(c, Bin::And, ia, mask), self.s.m.bin(c, Bin::And, ib, mask));
+                let i32t = self.s.t.i32;
+                self.s.op(c, "binary.i32", super::Attr::ReadNone, i32t, 39, &[ma, mb])
+            }
+        };
+        let inf = self.s.m.i32(0x7F80_0000);
+        (self.s.m.cmp(c, pred::IUGT, most, inf), self.s.m.cmp(c, pred::IULE, most, inf))
     }
 
     /// `v_div_fixup_f32` of the quotient `q`, denominator `den` and numerator `num`, as integer
@@ -255,7 +318,18 @@ impl Lower<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cvt_bounds, on_unless_zero};
+    use super::{cvt_bounds, either_nan_joined, on_unless_zero};
+
+    #[test]
+    fn the_larger_magnitude_tells_whether_either_is_a_nan() {
+        let values = [0u32, 0x8000_0000, 1, 0x3F80_0000, 0xBF80_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7F80_0001, 0x7FC0_0000, 0xFFC0_0000, 0xFFFF_FFFF, 0xFF80_0001];
+        for a in values {
+            for b in values {
+                let want = f32::from_bits(a).is_nan() || f32::from_bits(b).is_nan();
+                assert_eq!(either_nan_joined(a, b), want, "{a:#x} {b:#x}");
+            }
+        }
+    }
 
     #[test]
     fn the_switches_are_on_unless_zero() {
