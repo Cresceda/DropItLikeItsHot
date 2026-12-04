@@ -164,6 +164,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_HEAP_SYNC_AT_SUBMIT` (`1`; off by default; live since 2026-12-04) | twice per submission: where the title submits it (on: a round of the heaps' records is asked for there, so it runs while the submission waits in the line) and where our thread prepares it (on: it waits for the round of its mark; off: it asks for a round there, as before). The marks are kept whatever it says (off: the number of the first round nobody asked for yet, and nobody is woken), a wait that goes raises its queue's floor either way, and a step of ours that writes a heap's title memory (a title buffer copy or a placed copy into a heap of descriptors, any step of ours whose writes are not known) raises the floor of every later submission. So a submission submitted under one value and prepared under the other has a mark that names a round begun after its records were written, or none and the old way. Line: `the heaps' records asked for at the title's submit` |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_LIST_REUSE` (on since AO188; `=0` off; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
+| `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -883,6 +884,25 @@ game run. Each names what turns it off.
     Constant buffer views, samplers, structures, raw twins and the title's own heap slots are made as before. Its
     line: `view descriptors reused over lists` (hits, misses, mismatches, what each part costs, ms saved or, at
     `verify`, that would be saved).
+  - `DILIH_LIST_REPEAT_COUNT=1` (off, live; a count, it changes nothing that is translated; `listrepeat.rs`): how
+    much of the title's list recording is the same as in the frames before, to judge whether a recording translated
+    once could be used again. Each piece of a recording's words is hashed before it is translated, at four levels:
+    word for word; but for places (the words that only say where something lies or what memory held: descriptor
+    table handles, root view addresses, vertex and index buffer addresses, offsets into buffers, addresses and
+    values of memory writes and waits); by its calls alone (which calls, how long, any arguments); and but for places
+    with the same records in the descriptor tables made anew for its draws (the hash translation makes of a fresh
+    table's records anyway, so it costs nothing more; tables read in place are not in it). The same for
+    draw groups (a draw, dispatch or indirect execution with the calls since the one before), at the first two
+    levels. Lines, per frame, with the other `list::thin` lines: `list recordings repeated, per frame` (recordings,
+    words, calls, draw groups, what the counting cost), `list recordings repeated, word for word` / `but for places (`
+    / `by their calls alone` / `but for places, with the same records in the tables made for them` (recordings like one of the last 1 / 2 / 8 frames and their share of recordings, words
+    and calls; those with a twin in their own frame), `list draw groups repeated, ...` (the same for groups), and
+    `list recordings repeated, the largest` (the five hashes with the most repeated words: kind, words, calls, how
+    often, how often word for word and with the same tables). A frame is the title's present count when the recording was begun. Cost: one
+    pass over the words (about 1.4 ms a frame of processor time on the translating threads in a synthetic frame of 60,000 calls; the first line
+    says what it was), 8 MiB for the draw groups' table from the first use on. The same words do not make the same
+    translation: tables read in place, the host copies behind addresses and memory values are read when a call is
+    translated or when its list is submitted, and are not in the count.
   - What a call costs, in every run: the `list::thin` line `a translated list call cost X us of the wall clock, Y us
     of it on a processor` (the threads' own cycles around each piece), with the frame's ms inside translation, on a
     processor, and blocked or pushed off it. The figure a cut in translation should move.

@@ -295,6 +295,9 @@ pub(crate) fn translating() -> Option<u64> {
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    /// The title's presents when it was begun (`crate::listrepeat`: the
+    /// frame it is counted in).
+    frame: u64,
     /// Its number among the recordings made (`DILIH_BAKE_TRACE`: what tells
     /// a draw being translated which submission is its list's).
     serial: u64,
@@ -322,6 +325,8 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// (`DILIH_LIST_REPEAT_COUNT`) Its words' hashes so far.
+    repeat: crate::listrepeat::Running,
 }
 
 impl Recording {
@@ -329,6 +334,7 @@ impl Recording {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         Recording {
             kind,
+            frame: crate::queue::presents_so_far(),
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -377,7 +383,7 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, back, mut repeat) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -386,18 +392,27 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, inner.repeat)
             };
+            // (`DILIH_LIST_REPEAT_COUNT`, live: the piece's words hashed, outside the time
+            // and cycles of translation below. Off: a read of the switch.)
+            crate::listrepeat::piece(&mut repeat, self.kind, self.frame, &chunk, repeat_class);
             // (The thread's own cycles beside the clock: what of a piece's time it was
             // on a processor. Two reads a piece, some 460 pieces a frame.)
             let (began, cycles) = (std::time::Instant::now(), crate::checklean::thread_cycles());
             TRANSLATING.set(self.serial);
+            crate::listrepeat::translating(&repeat);
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            crate::listrepeat::translated(&mut repeat);
             TRANSLATING.set(0);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             ON_CPU.fetch_add(crate::checklean::thread_cycles().wrapping_sub(cycles), Relaxed);
+            if closed {
+                crate::listrepeat::closed(&mut repeat, self.kind, self.frame);
+            }
             let mut inner = held(&self.inner);
+            inner.repeat = repeat;
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
@@ -671,6 +686,7 @@ pub(crate) fn line(frames: f64) {
         (wall - on_cpu) * s[0] / 1000.0,
     );
     crate::listreuse::line(frames);
+    crate::listrepeat::line(frames);
     crate::descriptor::host::view_reuse::line(frames);
     crate::descriptor::host::list_keep::line(frames);
 }
@@ -1126,6 +1142,61 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     (calls, closed)
 }
 
+/// (`DILIH_LIST_REPEAT_COUNT`) What of a call's words only says where
+/// something lies, or what memory held, and moves from frame to frame while
+/// the call does the same; and which calls end a draw group.
+fn repeat_class(op: u64) -> crate::listrepeat::Class {
+    use crate::listrepeat::Class;
+    const fn plain(op: Plain) -> u64 {
+        op as u64
+    }
+    const COMPUTE_TABLE: u64 = plain(Plain::COMPUTE_TABLE);
+    const GRAPHICS_TABLE: u64 = plain(Plain::GRAPHICS_TABLE);
+    const COMPUTE_VIEW: u64 = plain(Plain::COMPUTE_VIEW);
+    const GRAPHICS_VIEW: u64 = plain(Plain::GRAPHICS_VIEW);
+    const DRAW: u64 = plain(Plain::DRAW);
+    const DRAW_INDEXED: u64 = plain(Plain::DRAW_INDEXED);
+    const DISPATCH: u64 = plain(Plain::DISPATCH);
+    const DISPATCH_X: u64 = plain(Plain::DISPATCH_X);
+    const DISPATCH_MESH: u64 = plain(Plain::DISPATCH_MESH);
+    const DISPATCH_MESH_X: u64 = plain(Plain::DISPATCH_MESH_X);
+    const EXECUTE_INDIRECT: u64 = plain(Plain::EXECUTE_INDIRECT);
+    const COPY_BUFFER: u64 = plain(Plain::COPY_BUFFER);
+    const COPY_MEMORY: u64 = plain(Plain::COPY_MEMORY);
+    const RESOLVE_QUERIES: u64 = plain(Plain::RESOLVE_QUERIES);
+    const WRITE32: u64 = plain(Plain::WRITE32);
+    const WRITE64: u64 = plain(Plain::WRITE64);
+    const WAIT_VALUE: u64 = plain(Plain::WAIT_VALUE);
+    const WAIT_VALUE64: u64 = plain(Plain::WAIT_VALUE64);
+    const SYNC: u64 = plain(Plain::SYNC);
+    match op {
+        // (slot, handle) and (slot, address).
+        COMPUTE_TABLE | GRAPHICS_TABLE | COMPUTE_VIEW | GRAPHICS_VIEW => Class::places(0b10),
+        DRAW | DRAW_INDEXED | DISPATCH | DISPATCH_X | DISPATCH_MESH => Class::DRAW,
+        // (x, flags, indirect, payload).
+        DISPATCH_MESH_X => Class::places(0b1100).draw(),
+        // (signature, max, arguments, offset, count, count offset).
+        EXECUTE_INDIRECT => Class::places(0b10_1000).draw(),
+        // (dst, dst offset, src, src offset, len).
+        COPY_BUFFER => Class::places(0b0_1010),
+        // (dst, src, ..); (address, value, ..).
+        COPY_MEMORY | WRITE32 | WRITE64 => Class::places(0b11),
+        // (heap, kind, first, count, buffer, offset).
+        RESOLVE_QUERIES => Class::places(0b10_0000),
+        // (address, comparison, reference).
+        WAIT_VALUE | WAIT_VALUE64 => Class::places(0b101),
+        // (flags, control, address, size).
+        SYNC => Class::places(0b100),
+        // (given, address, size and format).
+        INDEX_BUFFER => Class::places(0b10),
+        // (start and count, given, then per view: address, size and stride).
+        VERTEX_BUFFERS => Class::every(2, 2),
+        // A box of ours.
+        UPLOAD | EXTERNAL => Class::OURS,
+        _ => Class::PLAIN,
+    }
+}
+
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
 pub(super) const fn table(newer: bool) -> [*const (); 160] {
@@ -1277,6 +1348,41 @@ mod tests {
                 METHODS.iter().chain(MORE_METHODS.iter()).any(|m| m.0 == slot),
                 "slot {slot} is written down and not there"
             );
+        }
+    }
+
+    /// (`DILIH_LIST_REPEAT_COUNT`) The words the count leaves out are the
+    /// ones the calls write as places: per call as its method takes them.
+    #[test]
+    fn the_repeat_count_knows_each_calls_places() {
+        use crate::listrepeat::Class;
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        let (index, vertex) = (IndexView::default(), [VertexView::default(); 3]);
+        f.put_with(INDEX_BUFFER, &[1], &[bytes_of(&index, 1)]);
+        f.put_with(VERTEX_BUFFERS, &[3 << 32, 1], &[bytes_of(vertex.as_ptr(), 3)]);
+        let s = std::mem::take(&mut f.words);
+        // An index view is its address and a word of size and format; a vertex view
+        // likewise: the places are the words the class names.
+        assert_eq!((s[0] & 0xffff, s[0] >> 16), (INDEX_BUFFER, 3));
+        assert_eq!(repeat_class(INDEX_BUFFER), Class::places(0b10));
+        assert_eq!((s[4] & 0xffff, s[4] >> 16), (VERTEX_BUFFERS, 2 + 3 * 2));
+        assert_eq!(repeat_class(VERTEX_BUFFERS), Class::every(2, 2));
+        assert_eq!((size_of::<IndexView>(), size_of::<VertexView>()), (16, 16));
+        // Tables and root views: the handle or address, not the slot.
+        for op in [Plain::COMPUTE_TABLE, Plain::GRAPHICS_TABLE, Plain::COMPUTE_VIEW, Plain::GRAPHICS_VIEW] {
+            assert_eq!(repeat_class(op as u64), Class::places(0b10));
+        }
+        // Draws end a group and have no place; an indirect execution's offsets are places.
+        for op in [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH, Plain::DISPATCH_X, Plain::DISPATCH_MESH] {
+            assert_eq!(repeat_class(op as u64), Class::DRAW);
+        }
+        assert_eq!(repeat_class(Plain::EXECUTE_INDIRECT as u64), Class::places(0b10_1000).draw());
+        // Our boxes are in no hash; state calls are whole.
+        assert_eq!(repeat_class(UPLOAD), Class::OURS);
+        assert_eq!(repeat_class(EXTERNAL), Class::OURS);
+        for op in [Plain::SET_PIPELINE as u64, Plain::TOPOLOGY as u64, RESET, CLOSE, TARGETS, BARRIER, GRAPHICS_CONSTANTS, HEAPS] {
+            assert_eq!(repeat_class(op), Class::PLAIN);
         }
     }
 
