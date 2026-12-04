@@ -7,6 +7,7 @@
 
 /// (From another DILIH fork, GPL-3.0: `DILIH_LIST_VIEWS_KEEP`.)
 pub(crate) mod list_keep;
+mod keep_lean;
 /// The list views themselves ([`ListViews`]).
 mod list_made;
 
@@ -3638,7 +3639,7 @@ impl HostHeap {
                         self.clear_twin(index);
                     }
                     self.write_stride(index, made.stride_word);
-                    self.keep(index, made.kept.clone());
+                    self.keep_ref(index, made.kept.as_ref());
                 }
                 Some(batch) => {
                     #[cfg(feature = "diagnostics")]
@@ -3746,6 +3747,44 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
+            Self::let_go(old);
+        }
+    }
+
+    /// [`HostHeap::keep`] of a resource the caller holds: (`DILIH_KEEP_LEAN`,
+    /// live) cloned only if the slot shows another; off, cloned first as
+    /// before.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        if !crate::listcpu::KEEP_LEAN.on() {
+            return self.keep(index, resource.cloned());
+        }
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                crate::listcpu::count(crate::listcpu::c::KEEP_SAME);
+                return;
+            }
+            crate::listcpu::count(crate::listcpu::c::KEEP_CHANGED);
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            Self::let_go(old);
+        }
+    }
+
+    /// What a slot showed is retired: (`DILIH_KEEP_LEAN`) with the thread's
+    /// batch, else at once under the lock of all retirements.
+    fn let_go(old: ID3D12Resource) {
+        if crate::listcpu::KEEP_LEAN.on() {
+            keep_lean::retire(old);
+        } else {
+            if keep_lean::holding() {
+                keep_lean::flush();
+            }
             crate::host::retire_resource(old);
         }
     }
@@ -3784,7 +3823,7 @@ impl HostHeap {
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3829,7 +3868,7 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.write_stride(index, 1);
-        self.keep(index, Some(buffer.clone()));
+        self.keep_ref(index, Some(buffer));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -3930,7 +3969,7 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep_ref(index, holds.then_some(buffer));
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -4289,7 +4328,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap, and a live host structure (kept by the slot below).
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
-            self.keep(index, Some(kept.clone()));
+            self.keep_ref(index, Some(kept));
         }
     }
 

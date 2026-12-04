@@ -561,6 +561,25 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), (started, Retired::Resource(object)));
 }
 
+/// (`DILIH_KEEP_LEAN`) The number [`retire_resource`] retires at now, counted
+/// as it counts; `None`: nothing runs, drop it at once.
+pub(crate) fn retire_stamp() -> Option<u64> {
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    let now = bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire);
+    RETIREMENTS[usize::from(!now)].fetch_add(1, Ordering::Relaxed);
+    (!now).then_some(started)
+}
+
+/// (`DILIH_KEEP_LEAN`) Resources [`retire_stamp`] numbered, retired under one
+/// lock (none is dropped before its number's submissions have finished).
+pub(crate) fn retire_resources(batch: &mut Vec<(u64, ID3D12Resource)>) {
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    for (at, object) in batch.drain(..) {
+        burypace::push(&mut retired, (at, Retired::Resource(object)));
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -8115,6 +8134,24 @@ impl HostList {
         resource: crate::object::This,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
+        // (`DILIH_HOSTED_LEAN`) A copy the list's states hold already: found by
+        // its address, without the texture's lock or a reference count.
+        if crate::listcpu::HOSTED_LEAN.on()
+            && !resource.is_null()
+            && let Some(key) = crate::resource::copy_address_kept(resource)
+        {
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, now, copy)) = states.get_mut(&key) {
+                // SAFETY: as below; the list's states hold the copy.
+                let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+                let wanted = legal_for(copy.flags(), wanted);
+                let before = std::mem::replace(now, wanted);
+                if before != wanted {
+                    self.changed_something();
+                }
+                return (before != wanted).then_some((texture, before));
+            }
+        }
         let copy = crate::resource::host_copy(resource)?;
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
@@ -8188,7 +8225,11 @@ impl HostList {
         write: bool,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
-        // Asked for every texture a draw reads: most have no twin.
+        // Asked for every texture a draw reads: most have no twin
+        // (`DILIH_HOSTED_LEAN`: told by the description, without the lock).
+        if crate::listcpu::HOSTED_LEAN.on() && !crate::resource::may_have_twin(resource) {
+            return false;
+        }
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
         };

@@ -370,6 +370,13 @@ fn apply(reg: &mut Registry, name: &str, text: Option<&str>) -> Option<String> {
     (was != new).then(|| name.to_string())
 }
 
+/// Tests and benches: switch `name` (as its variable is named) takes `text`,
+/// as a line of the live file sets it.
+#[cfg(test)]
+pub(crate) fn set_for_test(name: &str, text: Option<&str>) {
+    apply(&mut registry(), name, text);
+}
+
 /// The frame-rate line's second ended: it began at `began`, held `frames`
 /// frames, and per frame `preparing` and `copies` ms and `draws` draws.
 pub(crate) fn second(began: Instant, frames: f64, preparing: f64, copies: f64, draws: f64) {

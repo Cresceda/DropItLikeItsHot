@@ -144,6 +144,9 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
+| `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
+| `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
+| `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -716,6 +719,33 @@ game run. Each names what turns it off.
   have left as it was. With any of them set, a line at the frame lines, `tables taken as known per frame`, says the
   hits, the sampled nanoseconds of both ways and the milliseconds saved by them (all recording threads, not frame
   time); its three "must be 0" counts have to be 0 before `=1`.
+- **List translation, less CPU** (`crates/dilih-gpu/src/listcpu.rs`; each `=1`, off, live, to be measured): the
+  lookups every draw repeats on the four `dilih-list` threads, answered from what the thread found before while a
+  cheap count says nothing changed, and locks and reference counts the threads took on the same lines. AO136 (deck,
+  60 s sample): the list threads take 122.6 ms of CPU a frame, and the submitting thread stood 8.4 ms a frame at lists
+  still being translated. A line at the frame lines, `list cpu switches per frame`, gives each one's answers from
+  the thread's table against those asked the old way.
+  - `DILIH_KEEP_LEAN`: a heap slot's hold of what it views is compared with the resource before it is cloned (the
+    list's scratch and the graphics heap's copy were cloned and dropped again for nearly every constant buffer slot),
+    and what a slot lets go is retired with a batch of the thread's own (32, or 50 ms), under one lock, numbered as
+    before: nothing is dropped sooner; a thread holds at most 31 such resources a little longer.
+  - `DILIH_PLACED_CACHE`: the resource of a placed texture (each placed view a draw reads asked a map under one lock
+    of all threads, by fifteen words) from a table of the thread's own; the map's entries never change or go.
+  - `DILIH_VIEW_CACHE`: the view a record names, without the table of views' shared lock, from the thread's table
+    while no entry of its group (one of 4,096) was forgotten since (the title releasing a resource); placed views'
+    shapes are never changed.
+  - `DILIH_HOSTED_LEAN`: which host copy a texture has (the table memo's check, a list's state changes), from the
+    thread's table while no host copy changed and the texture was used this moment already: no lock, no reference
+    count; a state change of a copy the list holds already is found by its address. Whether a texture can have a
+    colour twin is read from its description (depth with unordered access), not under its lock.
+  - `DILIH_FOUND_LOOSE`: windows of title memory outside buffers are remembered by the thread as buffers' copies are
+    (`DILIH_QUICK_FIND`), handed out under the same checks, so that a window let go is never handed out.
+  - Live now as well, so the same run can try them: `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP`
+    (above; verified 0 differences in AO77/AO78) and `DILIH_BIND_SAME` (`=1`, off, never run in the game: `=verify`
+    first; a bind with the same pipeline, heaps, depth, root arguments and descriptor bytes as the last one, with
+    nothing changed in the list since, records nothing; its line `same binds` gives hits and the counts that must be 0).
+  Synthetic bench: `cargo test --release -p dilih-gpu --lib list_cpu_switches -- --ignored --nocapture
+  --test-threads=1` (with the launcher's `DILIH_TABLE_MEMO=1 DILIH_LIST_ALIAS_EXACT=1 DILIH_LIST_HOLD=1` set).
 - `DILIH_RANGE_MEMO=1` (off, to be tried; `=verify` first; after Tidewalk's `TIDEWALK_RANGE_MEMO`): each host copy
   over 4 KiB remembers up to 64 ranges it took whole, a slot each picked by a hash of the range's ends, beside the two
   it remembered before (the last and the longest). A page a range holds only in part is never noted as taken, so a

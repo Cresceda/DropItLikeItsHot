@@ -40,7 +40,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::BuildHasherDefault;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// When something was looked up.
@@ -78,14 +77,30 @@ thread_local! {
     pub(super) static IN_TEST: Cell<Option<[Mode; 3]>> = const { Cell::new(None) };
 }
 
+/// The three switches, live (`crate::live`, 2026-12-03): each read per
+/// entry, table or slot as it is gone through. A flip in the middle of a list
+/// is no harm: every answer kept is checked at its use against the list's
+/// epoch and the stamp (and a group against its bytes), whichever mode kept
+/// it, and a mode only decides whether answers are kept and used.
+static SWITCHES: [crate::live::Switch; 3] = [
+    crate::live::Switch::new("DILIH_MEMO_STAMP", read_mode),
+    crate::live::Switch::new("DILIH_TABLE_GROUPS", read_mode),
+    crate::live::Switch::new("DILIH_ALIAS_STAMP", read_mode),
+];
+
+fn read_mode(value: Option<&str>) -> u64 {
+    parse(value) as u64
+}
+
 fn modes() -> [Mode; 3] {
     #[cfg(test)]
     if let Some(modes) = IN_TEST.get() {
         return modes;
     }
-    static MODES: OnceLock<[Mode; 3]> = OnceLock::new();
-    *MODES.get_or_init(|| {
-        ["DILIH_MEMO_STAMP", "DILIH_TABLE_GROUPS", "DILIH_ALIAS_STAMP"].map(|name| parse(std::env::var(name).ok().as_deref()))
+    std::array::from_fn(|i| match SWITCHES[i].get() {
+        1 => Mode::On,
+        2 => Mode::Verify,
+        _ => Mode::Off,
     })
 }
 
