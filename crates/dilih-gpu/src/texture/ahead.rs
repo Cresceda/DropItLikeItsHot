@@ -165,9 +165,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
+        || busy()
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -217,6 +216,28 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 pub(crate) fn send(job: &Arc<Job>) {
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Whether [`take`] turns every texture down now for the bytes on their way
+/// ([`MOST`]).
+pub(crate) fn busy() -> bool {
+    BYTES.load(Relaxed) >= if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }
+}
+
+/// (`DILIH_HEAP_TEXTURES_ASIDE`) Waits until [`busy`] is not, until `until`,
+/// or until a list wants the texture pass (the pass beside the lists must not
+/// keep it waiting); whether there is room.
+pub(crate) fn wait_room(until: std::time::Instant) -> bool {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while busy() {
+        let now = std::time::Instant::now();
+        if now >= until || crate::host::aside::TEXTURE_PASS_WANTED.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// Waits until every upload currently on its way here has finished copying
