@@ -452,7 +452,8 @@ fn start_ahead() {
             loop {
                 {
                     let mut g = WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    while SEQ.load(SeqCst) <= DONE_UPTO.load(SeqCst) && !cover::ASKED.load(SeqCst) {
+                    // (`DILIH_TWIN_ASKED_ONLY`) With the switch, only a submission's ask wakes it.
+                    while cover::ahead_rests(cover::asked_only(), SEQ.load(SeqCst), DONE_UPTO.load(SeqCst), cover::ASKED.load(SeqCst)) {
                         g = WAKE.wait_timeout(g, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
                     }
                     // (`DILIH_TWIN_EARLY`) The pass below begins after any ask made so far.

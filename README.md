@@ -140,6 +140,10 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
 | `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
+| `DILIH_CHECK_SPLIT` (a measurement) | at each place it counts (a piece begun before a change is not counted) |
+| `DILIH_ASK_FIT_ROBUST` (`1`, `verify`) | per kernel write-watch call timed, and per asking that joins ranges (any gap is correct: it only chooses between one kernel call and two) |
+| `DILIH_JOURNAL_FLAT` (`1`, `verify`) | per look and per refresh's answer, under the journal's lock (the table is kept in every mode, so it is whole whenever the switch comes on) |
+| `DILIH_TWIN_ASKED_ONLY` | by the heap mirror's thread each time it wakes (what covers a submission does not change; one not covered makes its own pass) |
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
@@ -874,6 +878,35 @@ game run. Each names what turns it off.
   4.7 of 27 MB a frame lie in copies of 512 KiB and more: the fan-out took 0.1-0.15 ms a frame off the submitting
   thread there, about 1 ms in the frames copying 60 MB and more. `DILIH_WIDE_THREADS=<n>` (read once, 1-16; unset:
   the PC's size, 4 here) sizes the refresh helpers' pool; 6 or 8 gave nothing in the submit bench.
+- **Checking title memory for changes, leaner (perf/check-lean, 2026-12-03; all off, all live; none run in the
+  game yet).** Of AO146's "copies 10.6 ms 29.4 MB; copy-back 6.5 ms 1.73 MB" a frame about 3 ms is moving bytes;
+  the rest is finding out what changed (research note `2026-12-03-check-lean.md`).
+  - `DILIH_CHECK_SPLIT=1` (a measurement): one line every 5 s, `check split per frame`: the kernel's write-watch
+    calls by thread (the submitting thread, the heap mirror's, the others) with their wall time, the part on a
+    processor and the part standing (a lock, or off the processor), MB walked, 4 KiB pages reset, calls of 1 ms and
+    more; waits for the watch's own locks; looks; refreshes' journal answers, page walks and bytes taken; and the
+    copy-back: choosing pieces, waits for the card's fetches, the merge (wall, all threads, guards, lock), MB
+    compared and MB put. Costs two clock reads at each place and two cycle-count reads per kernel call.
+  - `DILIH_ASK_FIT_ROBUST=1` (`=verify` first): the write-watch cost fit (`DILIH_ASK_COST`) believed every call's
+    time, so a few calls a second standing behind the address space's lock made it say "139.8 us a call, 0.000 us a
+    page walked" and open the gap between ranges asked together to its 32 MiB cap, in just the seconds the lock was
+    busy: the submitting thread's asking went from 5 to 15-70 ms a frame there (AO146, 03:38:42-53, 03:40:08-17).
+    The robust fit clips a call's time at 4 times what it expects plus 20 us, keeps about two seconds of calls, and
+    keeps the gap of before when a refit cannot tell what a page's walk costs. `=verify` asks over the old gap and
+    adds both fits to the `write-watch cost` line with how often the two gaps lay a factor of two apart (that count
+    is the size of the fix, not an error: every range is asked about with any gap).
+  - `DILIH_JOURNAL_FLAT=1` (`=verify` first): the journal's "page: the asking that last found it written" is also
+    kept in a flat table (8 bytes a 64 KiB page, in pieces of 1 GiB of title memory), and the looks (some 15,000 a
+    frame) and the refreshes' answers read that and not the ordered map, whose descent was about 1.6 ms a frame of
+    the submitting thread in the CPU sampler (AO73) and more on the helper threads. Same lock, same answers.
+    `=verify` reads both, uses the map's and counts answers that differ (`journal flat table` line, every 5 s):
+    **must be 0**.
+  - `DILIH_TWIN_ASKED_ONLY=1` (needs `DILIH_TWIN_EARLY`, on by default): the graphics heap mirror's thread makes a
+    pass only when a submission asks for one, not at every submission of the title's as well. AO146: 27-28.5
+    passes a frame (7-8.5 ms of kernel walks over the mirror's 174 MB) for 19.4-20 asks, the passes in between
+    covering no submission. The rule by which a submission's own pass is left out is unchanged, so there is nothing
+    to verify byte by byte; on the `graphics heap mirror` line "passes before submissions" must not rise, "ahead:
+    N passes" should fall to about the asks, and the line's end counts the wakes that made no pass.
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the

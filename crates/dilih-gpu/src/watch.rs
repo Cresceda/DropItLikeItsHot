@@ -61,6 +61,45 @@ fn parts_on() -> bool {
 }
 
 impl Journal {
+    /// The pages of `[first, last)` ever found written, with the asking that last did, in
+    /// page order. (`DILIH_JOURNAL_FLAT`) From the flat table for ranges it is quicker
+    /// for; with `verify` from both, the map's used.
+    fn written_in(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let by_map = || -> Vec<(usize, u64)> { self.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+        let mode = if self.flat && last.saturating_sub(first) <= flat::MOST && flat::holds(first, last) { flat::mode() } else { 0 };
+        match mode {
+            0 => by_map(),
+            1 => {
+                flat::answered(last - first, None);
+                flat::written_in(first, last)
+            }
+            _ => {
+                let old = by_map();
+                flat::answered(last - first, Some(flat::written_in(first, last) != old));
+                old
+            }
+        }
+    }
+
+    /// Whether no page of `[first, last)` was found written after the copy took it
+    /// (`taken`, from `first` on) or after `ranged`. (`DILIH_JOURNAL_FLAT`) As above.
+    fn none_newer(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        let by_map = || self.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged));
+        let mode = if self.flat && flat::holds(first, last) { flat::mode() } else { 0 };
+        match mode {
+            0 => by_map(),
+            1 => {
+                flat::looked(last - first, None);
+                flat::none_newer(first, taken, ranged)
+            }
+            _ => {
+                let old = by_map();
+                flat::looked(last - first, Some(flat::none_newer(first, taken, ranged) != old));
+                old
+            }
+        }
+    }
+
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
@@ -69,6 +108,10 @@ impl Journal {
         // (Coder W, `DILIH_REFRESH_STALE`) Into the log the copies read their changes from.
         stalelog::append(page, now);
         let before = self.written.insert(page, now).unwrap_or(0);
+        // (`DILIH_JOURNAL_FLAT`) And in the table beside the map, kept in every mode.
+        if self.flat {
+            flat::note(page, now);
+        }
         // (Coder W, diagnostics) The journal's size over the session, every 30 s.
         #[cfg(feature = "diagnostics")]
         {
@@ -172,6 +215,9 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// Whether this is the journal the flat table mirrors ([`flat`]): the one there is,
+    /// not one a test makes for itself.
+    flat: bool,
 }
 
 /// Read by many threads at once (a submission's refreshes run on several),
@@ -263,6 +309,7 @@ static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
+    flat: true,
 });
 
 fn journal() -> std::sync::RwLockReadGuard<'static, Journal> {
@@ -509,8 +556,9 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
-    f()
+fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    // (`DILIH_CHECK_SPLIT`) Timed for its line; else as it was.
+    crate::checklean::lock_wait(what, f)
 }
 
 /// [`WAITS`], taken, for the log: per frame.
@@ -590,6 +638,8 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let bench = crate::subrec::clock();
         // (`DILIH_PREP_SPLIT`) The submitting thread's askings in its turn.
         let split = crate::host::prepsplit::ask_begin();
+        // (`DILIH_CHECK_SPLIT`) Every thread's askings: wall, processor, pages.
+        let check = crate::checklean::ask_begin();
         let zone = crate::timeline::span("write watch: an ask");
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
@@ -604,6 +654,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         } != 0;
         zone.end();
         crate::host::prepsplit::ask_end(split, (last - first) as u64, if failed { 0 } else { count as u64 });
+        crate::checklean::ask_end(check, (last - first) as u64, if failed { 0 } else { count as u64 });
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -671,6 +722,8 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
 /// (`DILIH_COLD_WW`) Blocks no asking found written for many frames.
 mod cold;
+/// (`DILIH_JOURNAL_FLAT`) The journal's last writes in a flat table, for the looks.
+mod flat;
 /// What an asking made clean published under the guards' lock shared (`DILIH_FAST_PUBLISH`).
 mod fast_publish;
 
@@ -1558,7 +1611,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written_in(first, last) };
     // (coder K, `DILIH_GPU_ONLY=1`) Pages the title keeps GPU-only (F24): nothing but our own known writes
     // changes them, and those are in the journal (`crate::pagekinds::known`). No kernel, no guard.
     // With `DILIH_KNOWN_WRITES=1` a buffer copy's refresh reaches here only for the pages
@@ -1749,8 +1802,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+    (ranged != 0 || taken.iter().all(|&at| at != 0)) && j.none_newer(first, last, taken, ranged)
 }
 
 /// Why [`nothing_new`] did not say "nothing" ([`new_why`]): shaders may be writing a range of
@@ -5687,6 +5739,7 @@ mod parts_tests {
             ahead: Ahead::new(),
             ahead_asked: 0,
             kept: false,
+            flat: false,
         };
         assert_eq!(j.parts_since(7, 0), WHOLE);
         assert_eq!(j.note(7, WHOLE, 3), 0);
@@ -5766,6 +5819,46 @@ mod tests {
             )
             .is_none()
         );
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// (`DILIH_JOURNAL_FLAT`) What askings note is in the flat table as in the map, and the
+    /// journal answers the same from either, in every mode.
+    #[test]
+    fn the_flat_table_answers_as_the_journal_map() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 4 * PAGE);
+        let (first, last) = (p / PAGE, p / PAGE + 4);
+        let (none, _) = writes(start, end, false).expect("watched");
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((p + PAGE + 8) as *mut u8).write(1);
+            ((p + 3 * PAGE) as *mut u8).write(1);
+        }
+        let (now, _) = writes(start, end, false).expect("watched");
+        assert_eq!(flat::last(first + 1), now);
+        assert_eq!(flat::last(first + 3), now);
+        let differed = flat::differed_ever();
+        for mode in [None, Some("1"), Some("verify")] {
+            crate::live::set_for_test("DILIH_JOURNAL_FLAT", mode);
+            let j = journal();
+            let by_map: Vec<(usize, u64)> = j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            assert_eq!(j.written_in(first, last), by_map, "{mode:?}");
+            assert_eq!(flat::written_in(first, last), by_map);
+            // A copy that took every page after the writes; one that took them before; one
+            // that took a range over them whole after; one that never took the last page
+            // (not written: nothing newer there either).
+            assert!(j.none_newer(first, last, &[now; 4], 0), "{mode:?}");
+            assert!(!j.none_newer(first, last, &[none; 4], 0), "{mode:?}");
+            assert!(j.none_newer(first, last, &[none; 4], now), "{mode:?}");
+            assert!(j.none_newer(first, first + 1, &[none], 0) == by_map.iter().all(|&(p, w)| p != first || w <= none), "{mode:?}");
+            assert!(!j.none_newer(first + 1, first + 2, &[none], 0), "{mode:?}");
+        }
+        crate::live::set_for_test("DILIH_JOURNAL_FLAT", None);
+        assert_eq!(flat::differed_ever(), differed, "verify found the table and the map apart");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
