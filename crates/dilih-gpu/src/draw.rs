@@ -592,6 +592,9 @@ pub(crate) struct State {
     /// (`DILIH_BIND_FILTER`) Root arguments as last given to
     /// the host list, graphics and compute, by parameter.
     given: [Vec<GivenRoot>; 2],
+    /// (`DILIH_PLACED_OFFSET`) The strides and placed words' address for these heaps
+    /// ([`State::heap_strides`] asked once).
+    placed_strides: Option<([usize; 2], u64)>,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// (`DILIH_IA_FILTER`) The vertex buffer views and the index buffer view
@@ -3753,7 +3756,19 @@ impl State {
                         // Ours: the shader inspects typed view kinds for its
                         // descriptor tables only (already mirrored by `tables`),
                         // so bind the strides buffer without sweeping the heap.
-                        match self.heap_strides(list) {
+                        // (`DILIH_PLACED_OFFSET`) Every shader that reads a table's buffer
+                        // has it then: found once for the list's heaps, given when it changes.
+                        let placed = crate::descriptor::host::placed_offset::words_kept();
+                        let gpu = match self.placed_strides {
+                            Some((heaps, gpu)) if placed && heaps == self.heaps => Some(gpu),
+                            _ => {
+                                let gpu = self.heap_strides(list);
+                                self.placed_strides = gpu.filter(|_| placed).map(|gpu| (self.heaps, gpu));
+                                gpu
+                            }
+                        };
+                        match gpu {
+                            Some(gpu) if placed && self.same_root(compute, param, GivenRoot::View(1, gpu)) => {}
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe {

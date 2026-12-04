@@ -24,6 +24,9 @@ pub(super) struct ListView {
     words: [u32; 3],
     pub(super) kept: Kept,
     pub(super) listed: Listed,
+    /// (`DILIH_PLACED_OFFSET`) Served from its copy's whole view: that view, held while
+    /// this is, and the slot's placed words ([`super::placed_offset`]).
+    pub(super) placed: Option<(std::sync::Arc<super::placed_offset::Whole>, (u32, u32))>,
 }
 
 #[derive(Default)]
@@ -65,7 +68,7 @@ impl ListMade {
         debug_assert!(words[0] == VIEW_TAG && !self.index.contains_key(&key(words)));
         let place = self.views.len() as u32;
         self.index.insert(key(words), place);
-        self.views.push(ListView { twin, list_kept: false, stride_word, words, kept, listed: Listed { place, ..listed } });
+        self.views.push(ListView { twin, list_kept: false, stride_word, words, kept, listed: Listed { place, ..listed }, placed: None });
         self.described.push(view);
         place
     }

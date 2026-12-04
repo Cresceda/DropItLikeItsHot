@@ -12,6 +12,7 @@ mod keep_lean;
 mod list_made;
 /// A thread's view descriptors copied for its next lists (`DILIH_VIEW_REUSE`).
 pub(crate) mod view_reuse;
+pub(crate) mod placed_offset;
 
 use std::sync::Mutex;
 
@@ -205,6 +206,9 @@ pub(crate) struct HostHeap {
     /// (`dilih_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// (`DILIH_PLACED_OFFSET`) `strides` holds two placed words a slot behind the strides
+    /// (`dilih_shader::emit::PLACED_WORDS_AT`).
+    placed_words: bool,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1995,7 +1999,8 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(dilih_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // (`DILIH_PLACED_OFFSET`) With two placed words a slot behind the strides.
+                let bytes = u64::from(dilih_shader::emit::SLOT_STRIDES_COUNT) * if placed_offset::words_kept() { 12 } else { 4 };
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::Descriptors);
                 // SAFETY: the buffer's whole mapping; a live buffer.
@@ -2033,6 +2038,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
+            placed_words: placed_offset::words_kept(),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
@@ -3537,6 +3543,42 @@ impl HostHeap {
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            // (`DILIH_PLACED_OFFSET`) Whatever is made in the slot is read where it
+            // begins, to its own end, unless its maker says otherwise after this.
+            if self.placed_words {
+                self.write_placed(index, (0, u32::MAX));
+            }
+        }
+    }
+
+    /// (`DILIH_PLACED_OFFSET`) Writes the placed words of slot `index`: the byte the title's
+    /// view begins at in the view the slot shows, and the title's view's bytes (`u32::MAX`:
+    /// to the slot's view's own end).
+    fn write_placed(&self, index: u32, (base, bytes): (u32, u32)) {
+        if let Some((_, _, data)) = &self.strides
+            && self.placed_words
+            && index < dilih_shader::emit::SLOT_STRIDES_COUNT
+        {
+            let at = (dilih_shader::emit::PLACED_WORDS_AT + 2 * index) as usize;
+            // SAFETY: inside the mapping (three times `SLOT_STRIDES_COUNT` dwords with
+            // `placed_words`); the slot is the writing thread's own until its list has run.
+            unsafe {
+                let words = (*data as *mut u32).add(at);
+                words.write_volatile(base);
+                words.add(1).write_volatile(!bytes);
+            }
+        }
+    }
+
+    /// (`DILIH_PLACED_OFFSET`) The placed words of slot `index` as the shaders read them.
+    #[cfg(test)]
+    pub(crate) fn placed_in_test(&self, index: u32) -> Option<(u32, u32)> {
+        let (_, _, data) = self.strides.as_ref().filter(|_| self.placed_words)?;
+        let at = (dilih_shader::emit::PLACED_WORDS_AT + 2 * index) as usize;
+        // SAFETY: inside the mapping, as `write_placed`.
+        unsafe {
+            let words = (*data as *const u32).add(at);
+            Some((words.read_volatile(), !words.add(1).read_volatile()))
         }
     }
 
@@ -3633,19 +3675,30 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                // (rv47, `DILIH_MOVE_CACHED_TWINS`: its twin slot is this thread's own while it is made.)
-                let raw_slot = views.slot(at + 1);
-                // (`DILIH_VIEW_REUSE`: the driver's call for it may be a copy of this thread's own.)
-                let kept = view_reuse::listed(|| {
-                    with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), twins_shown().then_some(raw_slot)))
-                })?;
-                let stride_word = view_stride_word(&view) | take_twin_shift();
+                // (`DILIH_PLACED_OFFSET`) A view of placed memory as its copy's whole view
+                // and the slot's placed words: nothing made.
+                let served = placed_offset::listed(&view);
+                let (kept, stride_word, placed) = match served {
+                    Some(served) => (Some(served.kept), view_stride_word(&view), Some((served.whole, served.words))),
+                    None => {
+                        // (rv47, `DILIH_MOVE_CACHED_TWINS`: its twin slot is this thread's own while it is made.)
+                        let raw_slot = views.slot(at + 1);
+                        // (`DILIH_VIEW_REUSE`: the driver's call for it may be a copy of this thread's own.)
+                        let kept = view_reuse::listed(|| {
+                            with_own_twin(raw_slot, || make_twinned(&view, views.slot(at), twins_shown().then_some(raw_slot)))
+                        })?;
+                        (kept, view_stride_word(&view) | take_twin_shift(), None)
+                    }
+                };
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ..Listed::unknown()
                 };
-                views.made.put(words, view, twin, stride_word, kept, listed);
+                let place = views.made.put(words, view, twin, stride_word, kept, listed);
+                if let (Some(placed), Some(made)) = (placed, views.made.at(place)) {
+                    made.placed = Some(placed);
+                }
                 #[cfg(feature = "diagnostics")]
                 LISTED_NEW.with(|n| n.set(n.get() + 1));
                 list_keep::made(began);
@@ -3654,8 +3707,14 @@ impl HostHeap {
             let place = known.unwrap_or(views.made.len() as u32 - 1);
             let at = 2 * place;
             views.stint.reused(at);
-            let (slot0, slot1) = (views.slot(at), views.slot(at + 1));
+            let (mut slot0, mut slot1) = (views.slot(at), views.slot(at + 1));
             let made = views.made.at(place)?;
+            // (`DILIH_PLACED_OFFSET`) Its copy's whole view (its raw twin the same), and
+            // the words after the stride's below.
+            let placed = made.placed.as_ref().map(|(whole, words)| {
+                (slot0, slot1) = (whole.at(), whole.at());
+                *words
+            });
             match batch {
                 None => {
                     self.copy_from(index, slot0);
@@ -3666,6 +3725,9 @@ impl HostHeap {
                         self.clear_twin(index);
                     }
                     self.write_stride(index, made.stride_word);
+                    if let Some(words) = placed {
+                        self.write_placed(index, words);
+                    }
                     self.keep_ref(index, made.kept.as_ref());
                 }
                 Some(batch) => {
@@ -3690,6 +3752,9 @@ impl HostHeap {
                         self.clear_twin(index);
                     }
                     self.write_stride(index, made.stride_word);
+                    if let Some(words) = placed {
+                        self.write_placed(index, words);
+                    }
                     // The list holds the view's resource from its first use in
                     // this recording until it is reset: the slot, owned by
                     // the list until then, needs no hold of its own.
@@ -5011,13 +5076,15 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
-fn buffer_srv(
+/// The host copy and the host description [`buffer_srv`] makes its view with, and of the
+/// description: first element, elements, stride, whether raw, and the copy's bytes. `None`:
+/// no view (null).
+#[allow(clippy::type_complexity)]
+fn buffer_srv_desc(
     address: u64,
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, D3D12_SHADER_RESOURCE_VIEW_DESC, (u64, u32, u32, bool, u64))> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -5080,6 +5147,17 @@ fn buffer_srv(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
+    Some((shadow, desc, (first, count, stride, raw, width)))
+}
+
+fn buffer_srv(
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    let (shadow, mut desc, (first, count, stride, raw, width)) = buffer_srv_desc(address, len, desc)?;
     let host = host()?;
     // (`DILIH_VIEW_REUSE`: made, or for a list's views copied from one made before.)
     view_reuse::buffer_srv(&host.device, &shadow, &desc, at);
@@ -7904,6 +7982,94 @@ mod list_views_tests {
             assert_eq!(bytes(heap.cpu(first + 5)), made.0, "{view:?}");
         }
         set(None);
+        heap.release(first, 8);
+    }
+
+    /// (`DILIH_PLACED_OFFSET`) A shader view of a placed buffer the host would make a raw
+    /// view of is, new to a list, a copy of its host copy's whole view, with the slot's
+    /// placed words that view's first byte and its bytes; found again in the list the
+    /// same; any other view is made as before with words of zero, and so is every view
+    /// at `verify` (which finds no difference) and off; a slot made anew for another view
+    /// has words of zero again.
+    #[test]
+    fn a_placed_view_is_its_copys_whole_view_and_words() {
+        use placed_offset::{OFF, ON, TEST_MODE, VERIFY};
+        let mode = |m: Option<u8>| TEST_MODE.with(|t| t.set(m));
+        mode(Some(OFF));
+        let Some(heap) = HostHeap::new(false, 4) else {
+            mode(None);
+            return; // no host GPU
+        };
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut of = [0u8; 32];
+            assert!(crate::host::read_into(at.ptr as *const u8, &mut of));
+            of
+        };
+        let memory = vec![0u64; 4096];
+        let at = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let first = heap.dynamic(8).unwrap();
+        let word = |slot: u32| {
+            let data = heap.strides.as_ref().unwrap().2;
+            // SAFETY: inside the mapping of the strides.
+            unsafe { *(data as *const u32).add(slot as usize) }
+        };
+        // The two dwords as the shaders read them.
+        let raw = |slot: u32| (word(dilih_shader::emit::PLACED_WORDS_AT + 2 * slot), word(dilih_shader::emit::PLACED_WORDS_AT + 2 * slot + 1));
+        let none = Some((0, u32::MAX));
+        let mut recording = 0x7f00_0000u64;
+        // Structured on 16 bytes (a raw view on the host), structured off them, typed.
+        for (format, stride, served) in [(0, 16, true), (0, 20, false), (28, 0, false)] {
+            let view = placed(false, format, stride, at);
+            let mut record = [0u32; 8];
+            crate::descriptor::record(record.as_mut_ptr() as u64, view.clone());
+            let words = [record[0], record[1], record[2]];
+            mode(Some(OFF));
+            recording += 1;
+            assert!(heap.make_listed(recording, words, first).is_some());
+            let made = (bytes(heap.cpu(first)), word(first), heap.kept_in(first));
+            assert_eq!(heap.placed_in_test(first), none, "{view:?}");
+            assert_eq!(raw(first), (0, 0), "{view:?}");
+            mode(Some(ON));
+            recording += 1;
+            let before = placed_offset::counts();
+            // New to the list, and found in it.
+            for slot in [first + 1, first + 2] {
+                let listed = heap.make_listed(recording, words, slot).unwrap();
+                assert_eq!(listed_view(recording, words, &listed), Some(view.clone()));
+                assert_eq!((word(slot), heap.kept_in(slot)), (made.1, made.2.clone()), "{view:?}");
+                if served {
+                    let shadow = crate::shadow::find(at, 8192).unwrap();
+                    let whole = shadow.whole(|| None).expect("made with the view");
+                    let base = (shadow.offset(at) + 2 * 16) as u32;
+                    assert_eq!(heap.placed_in_test(slot), Some((base, 64 * 16)), "{view:?}");
+                    assert_eq!(raw(slot), (base, !(64 * 16)), "{view:?}");
+                    assert_eq!(bytes(heap.cpu(slot)), bytes(whole.at()), "{view:?}");
+                } else {
+                    assert_eq!(heap.placed_in_test(slot), none, "{view:?}");
+                    assert_eq!(bytes(heap.cpu(slot)), made.0, "{view:?}");
+                }
+            }
+            let after = placed_offset::counts();
+            assert_eq!(after.0 - before.0, u64::from(served), "{view:?}: served once, then found");
+            // `verify`: as made before, the words checked.
+            mode(Some(VERIFY));
+            recording += 1;
+            assert!(heap.make_listed(recording, words, first + 3).is_some());
+            assert_eq!((bytes(heap.cpu(first + 3)), word(first + 3), heap.kept_in(first + 3)), made, "{view:?}");
+            assert_eq!(heap.placed_in_test(first + 3), none, "{view:?}");
+            let verified = placed_offset::counts();
+            assert_eq!((verified.1 - after.1, verified.2), (u64::from(served), 0), "{view:?}");
+            // Off again, in a slot that had words: none.
+            mode(Some(OFF));
+            recording += 1;
+            assert!(heap.make_listed(recording, words, first + 1).is_some());
+            assert_eq!(bytes(heap.cpu(first + 1)), made.0, "{view:?}");
+            assert_eq!(heap.placed_in_test(first + 1), none, "{view:?}");
+            // And by itself.
+            heap.make_at(first + 2, &view);
+            assert_eq!(heap.placed_in_test(first + 2), none, "{view:?}");
+        }
+        mode(None);
         heap.release(first, 8);
     }
 }

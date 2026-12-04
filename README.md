@@ -166,6 +166,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_REUSE` (on since AO188; `=0` off; list translation, below) | once per reset of a list, between two recordings (a list reset under either value begins empty: emptied tables or new ones; nothing a recording reads differs) |
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
+| `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; only with `DILIH_PLACED_OFFSET=1` at the start, which is not live; list translation, below) | per view new to a list's views (a slot's view and its two placed words are written together by the thread that owns the slot, and a view a list keeps holds both, so slots made under either value are right; `verify` makes every view as before and checks the words it would give: `differences since the start` must be 0) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -885,6 +886,34 @@ game run. Each names what turns it off.
     Constant buffer views, samplers, structures, raw twins and the title's own heap slots are made as before. Its
     line: `view descriptors reused over lists` (hits, misses, mismatches, what each part costs, ms saved or, at
     `verify`, that would be saved).
+  - `DILIH_PLACED_OFFSET=1` (off; read once at the start: it changes translations, so it is part of the shader
+    cache's key; never run in the game; `descriptor/host/placed_offset.rs`, `dilih-shader`'s `emit::placed_offset`)
+    with `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; live; only with the first): the title places its
+    per-draw buffers at addresses that move every frame, so each is another view record every frame and a list makes
+    a host view for it (AO191: 12,396 of the 14,809 views new to their recording a frame are of placed memory; AO187:
+    buffer views made for lists 8.1 ms a frame of the translating threads' 115.8, 4.4 of it the driver's
+    `CreateShaderResourceView`). With the switch a translated program adds two words the host keeps per view-heap slot
+    to every raw read and write it makes through a descriptor table's view: the byte the title's view begins at in
+    the slot's view, and the title's view's bytes (a read past them gives zeros and a store is dropped, each dword by
+    itself, as through a view of just those bytes; a buffer's size asked of the slot is the title's view's). The
+    words lie behind the strides in the buffer of `t252, space 1` (two dwords a slot from dword 2,097,152 on, 16 MB
+    more of upload memory a view heap); every program that reads a table's buffer then has that root view (two more
+    root signature dwords a stage: a pipeline that takes past the 64 a root signature has gets no host pipeline, and
+    the log says `root signature: ...`). A slot the host writes no words for holds zeros and reads as before. The
+    host then gives a list's slot for a shader view of a placed buffer a copy of the one raw view of the buffer's
+    whole host copy (made once a copy, kept with it; up to 3.5 GiB from the copy's start) and the two words, and asks
+    the driver for nothing. Served: the views the host would make a raw view of on the copy the address finds (raw
+    views, and structured ones that begin on 16 bytes and are whole dwords). Made as before, with words of zero:
+    typed views, views off their copy's elements, unordered access views, views of resources, the title's own heap
+    slots, and everything with `DILIH_PLACED_OFFSET_VIEWS=0`. `DILIH_PLACED_OFFSET_VIEWS=verify` also makes every
+    view as before, and checks for each view it would serve that the host address the words give is the copy's own
+    for the title's address (`differences since the start` must be 0): with the translation that of `=1`, a
+    `0` or `verify` segment shows what the translation alone costs the card and that the picture is the same. Its
+    line: `views of placed memory new to a list` (served, verified, each kind made as before, and `table buffer
+    handles translated without the words`, which must be 0). Not covered: typed views (they would need a view a
+    format), and finding the host copy for the address, which every new view still does (2.8 ms in AO187). An A/B is
+    two runs (unset against `=1`), each after `dilih shaders` and `dilih warm --used --library` with the same value;
+    the three values of `DILIH_PLACED_OFFSET_VIEWS` are segments of the second.
   - `DILIH_LIST_REPEAT_COUNT=1` (off, live; a count, it changes nothing that is translated; `listrepeat.rs`): how
     much of the title's list recording is the same as in the frames before, to judge whether a recording translated
     once could be used again. Each piece of a recording's words is hashed before it is translated, at four levels:

@@ -45,6 +45,10 @@ mod colour_guard;
 pub(super) mod nan_scrub;
 #[path = "hdr_watch.rs"]
 mod hdr_watch;
+/// `DILIH_PLACED_OFFSET`: the host's placed words added to raw accesses through a table's view.
+#[path = "placed.rs"]
+mod placed;
+use placed::Placed;
 /// Compares, `v_div_fixup_f32`, float-to-int conversions and scalar SCC as RDNA 2 gives them.
 #[path = "exact_alu.rs"]
 pub(super) mod exact_alu;
@@ -557,6 +561,15 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// (`DILIH_PLACED_OFFSET`) The heap slot each raw buffer handle of a table's view was
+    /// made at ([`Self::placed_note`]).
+    placed_index: HashMap<V, V>,
+    /// (`DILIH_PLACED_OFFSET`) The host's placed words read by block and heap slot
+    /// ([`Self::placed`]).
+    placed_words: HashMap<(usize, V), Placed>,
+    /// (`DILIH_PLACED_OFFSET`) Inside code that adds the placed words to what it reads
+    /// through the handles it asks for (not 0).
+    placed_scope: u32,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1999,6 +2012,9 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            placed_index: HashMap::new(),
+            placed_words: HashMap::new(),
+            placed_scope: 0,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -6426,7 +6442,12 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
-            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Smem { .. } => {
+                self.placed_scope += 1;
+                let done = self.smem(inst, (b, i));
+                self.placed_scope -= 1;
+                done
+            }
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),
@@ -6440,7 +6461,12 @@ impl<'a> Lower<'a> {
                     .map_err(|why| unsupported(offset, why));
             }
             Fields::Image { .. } => self.image(inst, b, i),
-            Fields::Buffer { .. } => self.buffer(inst, b, i),
+            Fields::Buffer { .. } => {
+                self.placed_scope += 1;
+                let done = self.buffer(inst, b, i);
+                self.placed_scope -= 1;
+                done
+            }
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
@@ -7456,6 +7482,13 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
+            // (`DILIH_PLACED_OFFSET`) A table's view: at the host's offset, to the title's end.
+            if !root && let Some(p) = self.placed(h) {
+                for (k, x) in self.placed_dwords(h, p, addr, count).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                }
+                return Ok(());
+            }
             if Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
@@ -7800,6 +7833,16 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
+                // (`DILIH_PLACED_OFFSET`) The title's view's bytes where the host gave them:
+                // the slot's view is then a whole host copy's.
+                let n = match self.placed(h) {
+                    Some(p) => {
+                        let zero = self.s.m.i32(0);
+                        let given = self.s.m.cmp(c, pred::NE, p.cut, zero);
+                        self.s.m.select(c, given, p.size, n)
+                    }
+                    None => n,
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))
@@ -7994,12 +8037,16 @@ impl<'a> Lower<'a> {
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned.
-    fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
+    fn format_load(&mut self, h: V, off: V, format: u8, channels: u32, placed: Option<Placed>) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
         let total: u32 = bits.iter().sum();
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let load = |l: &mut Self, at: V, n: u32| -> Vec<V> {
+            // (`DILIH_PLACED_OFFSET`) At the host's offset, to the title's view's end.
+            if let Some(p) = placed {
+                return l.placed_dwords(h, p, at, n);
+            }
             let mask = l.s.m.i8((1u8 << n) - 1);
             let r = l.s.op(
                 c,
@@ -8512,9 +8559,11 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    self.placed_asked(h);
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                let slot = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -8523,6 +8572,7 @@ impl<'a> Lower<'a> {
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
+                self.placed_note(src, h, slot, sampler, props);
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
@@ -8569,7 +8619,9 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.placed_note(src, h, phi, sampler, props);
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8587,16 +8639,22 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                let slot = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.placed_note(src, h, slot, sampler, props);
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                let slot = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                self.placed_note(src, h, slot, sampler, props);
+                Ok(h)
             }
         }
     }
@@ -12845,6 +12903,25 @@ impl<'a> Lower<'a> {
             u |= 0x4000;
         }
         let iu = self.s.m.undef(self.s.t.i32);
+        // (`DILIH_PLACED_OFFSET`) A raw access through a table's view: the handle every
+        // case below asks for, and the host's placed words of its slot. A raw buffer read
+        // by index (stride 1) is by its byte from here on.
+        let placed = if !typed && super::placed_offset() {
+            if let Some(element) = index
+                && used.is_some_and(|u| u.stride == 1)
+            {
+                off = self.s.m.bin(c, Bin::Add, element, off);
+                index = None;
+            }
+            if index.is_none() {
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                self.placed(h).map(|p| (h, p))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -12874,6 +12951,9 @@ impl<'a> Lower<'a> {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
                 let dword = |l: &mut Self, at: V| {
+                    if let Some((h, p)) = placed {
+                        return l.placed_dwords(h, p, at, 1)[0];
+                    }
                     let r = l.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -12916,6 +12996,10 @@ impl<'a> Lower<'a> {
             let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
+            let (aligned, next) = match placed {
+                Some((_, p)) => (self.placed_store_at(p, aligned), self.placed_store_at(p, next)),
+                None => (aligned, next),
+            };
             let at = self.begin_guarded(guard);
             for (op, x) in [(and, keep), (or, set)] {
                 let args = [h, op, aligned, iu, iu, x];
@@ -12952,6 +13036,10 @@ impl<'a> Lower<'a> {
                     (h, [index, off, iu])
                 }
                 None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+            };
+            let coords = match placed {
+                Some((_, p)) => [self.placed_store_at(p, coords[0]), iu, iu],
+                None => coords,
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -13036,6 +13124,20 @@ impl<'a> Lower<'a> {
                 }
                 vals = wide;
             }
+            // (`DILIH_PLACED_OFFSET`) A dword a store, each where the title's view has it.
+            if let Some((h, p)) = placed {
+                let at = self.begin_guarded(guard);
+                let void = self.s.t.void;
+                for (k, &x) in vals.iter().enumerate().take(count as usize) {
+                    let four = self.s.m.i32(4 * k as u32);
+                    let a = self.s.m.bin(self.cur, Bin::Add, off, four);
+                    let a = self.placed_store_at(p, a);
+                    let args = [h, a, iu, x, iu, iu, iu, self.s.m.i8(1), self.s.m.i32(4)];
+                    self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                }
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut args = Vec::new();
             let (op, name) = if typed {
                 // shortcut: typed stores are taken to write all four channels
@@ -13101,11 +13203,22 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            let mut xs = self.format_load(h, off, f, count)?;
+            let mut xs = self.format_load(h, off, f, count, placed.map(|(_, p)| p))?;
             if d16 {
                 xs = self.d16_channels(f, xs)?;
             }
             for (k, x) in xs.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
+        // (`DILIH_PLACED_OFFSET`) Dwords through a table's view: at the host's offset, to
+        // the title's view's end.
+        if let Some((h, p)) = placed {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            for (k, x) in self.placed_dwords(h, p, off, count).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
