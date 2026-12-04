@@ -37,7 +37,7 @@
 //! admission): what such a pass hands over late goes with the next
 //! submission, and the round is counted as late.
 //!
-//! **`DILIH_HEAP_WAIT_NEED=1`** (live, off unless `1`; [`WAIT_NEED`]): the
+//! **`DILIH_HEAP_WAIT_NEED`** (live, on unless `=0` since AO184; [`WAIT_NEED`]): the
 //! wait above is for the pass of the round, whichever frame it is of. The
 //! line of submissions lies most of a frame behind the translation, so the
 //! pass a submission finds at work is nearly always the next frame's, which
@@ -388,14 +388,17 @@ static REFRESHES: Gate<Refreshes> = Gate::new();
 /// ranges claimed by a submission, bytes of them, then the waits as above.
 static HEAP_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
-/// (`DILIH_HEAP_WAIT_NEED=1`, live; off unless `1`) A submission waits only for the heap
+/// (`DILIH_HEAP_WAIT_NEED`, live; on unless `=0`) A submission waits only for the heap
 /// buffer passes its lists may have left out, by frame, and takes what the gate holds.
 /// Its reader: once per submission ([`drain_refreshes`]). A change between two
 /// submissions of a frame is no harm: passes are in the gate's round and among the
 /// passes by frame whatever its value ([`heap_entry`]), every list is noted as submitted
 /// whatever its value, and [`Gate::take`] closes no round, so either way of draining
 /// finds what it waits for after any number of drains the other way.
-pub(crate) static WAIT_NEED: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_WAIT_NEED", crate::live::one);
+/// On by default since run AO184 (2026-12-04, 1440p, DLSS Quality, live A/B, 6 rounds): the preparing
+/// thread busy -2.25 ms (better in 6 of 6), fps 18.6 -> 19.2 (5 of 6), median frame -1.75 ms, frames over
+/// 100 ms unchanged; picture clean. `=0` waits for every pass at work, as before.
+pub(crate) static WAIT_NEED: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_WAIT_NEED", crate::live::unless_zero);
 
 /// Since the last line, with [`WAIT_NEED`] on: submissions drained that way, and those
 /// of them that found a pass of a later frame at work and went on.
