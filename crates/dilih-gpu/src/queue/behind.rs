@@ -45,6 +45,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::This;
+use super::lead;
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -210,7 +211,9 @@ impl<W: Work> Lane<W> {
     }
 
     fn stand(&self, kind: usize, since: Instant) {
-        self.stand_us[kind.min(STANDS - 1)].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+        let us = since.elapsed().as_micros() as u64;
+        self.stand_us[kind.min(STANDS - 1)].fetch_add(us, Relaxed);
+        lead::stood(kind == STAND_EMPTY, us);
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
@@ -741,7 +744,9 @@ impl Work for Job {
         }
         // (The mark was this submission's alone.)
         crate::heap_marks::set_mark(0);
-        STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let us = began.elapsed().as_micros() as u64;
+        STATS[BUSY].fetch_add(us, Relaxed);
+        lead::worked(us);
     }
 }
 
@@ -803,10 +808,23 @@ fn wait_sent() -> bool {
 }
 
 /// How many submissions may be in the line when a submit call returns
-/// (`DILIH_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`DILIH_SUBMIT_DEPTH`; unset: 64 for each present that may be in the
+/// line, [`frames_most`], so 64 as it always was at one).
+///
+/// It follows `DILIH_SUBMIT_FRAMES` where it is not set so that that switch
+/// alone, changed while the title runs, lets the title a frame further
+/// ahead: with 64 the wait for room took the present wait's place (a frame
+/// is 18 submissions and about 37 parts, and two of them do not fit).
+/// Read by each submit call for its own wait; nothing is sized by it.
 fn runs_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("DILIH_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    static SET: OnceLock<Option<usize>> = OnceLock::new();
+    room_for(*SET.get_or_init(|| number("DILIH_SUBMIT_DEPTH")), frames_most())
+}
+
+/// Room in the line: what was `set`, else 64 for each of the `frames`
+/// presents that may wait in it (64 for none too).
+fn room_for(set: Option<usize>, frames: usize) -> usize {
+    set.unwrap_or(64 * frames.max(1)).max(1)
 }
 
 /// How many presents may be in the line when a present call returns
@@ -1029,6 +1047,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
         let before = QUEUED.fetch_add(1, Relaxed);
         STATS[DEPTH].fetch_add(before, Relaxed);
         STATS[DEEPEST].fetch_max(before + 1, Relaxed);
+        lead::submitted();
         LANE.push(queue, [Job::Lists(queue, recordings)]);
         room(before + 1);
         return;
@@ -1039,6 +1058,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     STATS[RUNS].fetch_add(runs, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + runs, Relaxed);
+    lead::submitted();
     LANE.push(queue, jobs);
     room(before + runs);
 }
@@ -1125,7 +1145,10 @@ pub(super) fn present(
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
-    STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    let waited = began.elapsed().as_micros() as u64;
+    STATS[AT_PRESENT].fetch_add(waited, Relaxed);
+    // (The frame ends here for the line "overlap, per frame that drew".)
+    lead::presented(waited);
 }
 
 /// For the frame-rate line.
@@ -1167,12 +1190,24 @@ pub(super) fn line(frames: f64) {
         stood[STAND_OTHER],
         s[WAIT_AHEAD] / frames
     );
+    lead::line(frames_most(), runs_most());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn room_in_the_line_follows_the_presents_allowed_in_it() {
+        // Unset: 64 as before at one present (and at none), two frames' worth at two.
+        assert_eq!(room_for(None, 1), 64);
+        assert_eq!(room_for(None, 0), 64);
+        assert_eq!(room_for(None, 2), 128);
+        // Set: that, whatever the frames; never none.
+        assert_eq!(room_for(Some(96), 2), 96);
+        assert_eq!(room_for(Some(0), 3), 1);
+    }
 
     type Log = Arc<Mutex<Vec<String>>>;
 

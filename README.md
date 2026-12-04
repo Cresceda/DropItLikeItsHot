@@ -135,7 +135,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_PAGE_PARTS` | per page the write watch notes, under the journal's lock |
 | `DILIH_ASK_FIRST` | once per submission, as it begins |
 | `DILIH_JOIN_COPIES` | per title buffer copy recorded |
-| `DILIH_SUBMIT_FRAMES` | per present, for its own wait (with `DILIH_ASYNC_SUBMIT`) |
+| `DILIH_SUBMIT_FRAMES` | per present, for its own wait (with `DILIH_ASYNC_SUBMIT`); the room for submissions follows it unless `DILIH_SUBMIT_DEPTH` is set |
+| `DILIH_THIN_URGENT` | per submission, by the thread that submits (it only chooses a recording's place in the translating threads' line; every recording in it is translated either way) |
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
@@ -1162,7 +1163,8 @@ this one. That is one frame of overlap; the card runs each submission right behi
 | Switch | What it does |
 |---|---|
 | `DILIH_SUBMIT_FRAMES=N` | Presents that may wait in the line when the title's Present returns (1 if unset; 0: none). `2` lets the title run one more frame ahead, with one frame more input latency. Launcher: `-SubmitFrames 2`. |
-| `DILIH_SUBMIT_DEPTH=N` | Submissions that may wait in the line before a submit call waits for room (64 if unset). The title makes about 34-38 a frame, so with `DILIH_SUBMIT_FRAMES=2` set this to 128, or the room wait takes the present wait's place. |
+| `DILIH_SUBMIT_DEPTH=N` | Submissions that may wait in the line before a submit call waits for room. Unset: 64 for each present `DILIH_SUBMIT_FRAMES` allows (64 at 1, 128 at 2), so `DILIH_SUBMIT_FRAMES` alone, also changed live, lets the title a frame further ahead. Set, it is that number whatever the frames. |
+| `DILIH_THIN_URGENT=1` | (off, live) The recordings of a submitted list go ahead of the others in the translating threads' line: what our submitting thread stands at ("lists still being translated", 3.4 ms of the median second of the game in AO174, 5.4 in AO173) is translated before lists the title is still recording for later. Counter: the line "recordings a submission waits for, per frame". Not tried in a game yet. |
 | `DILIH_WAIT_SENT=1` | (off) A queue's wait for a fence goes as soon as the signal stands behind flights already sent to our one queue: what goes next runs on the card after them anyway. Unset, our thread stands until the relay has landed those flights and set the fence, and the card may run dry meanwhile. Not tried in a game yet. |
 
 - The frame log's "frames in the air at present" counts, at each title present, that present and those before it
@@ -1173,6 +1175,17 @@ this one. That is one frame of overlap; the card runs each submission right behi
   being translated, a fence wait whose signal stands behind flights sent (what `DILIH_WAIT_SENT=1` would let go),
   another fence wait, a memory value. It ends with the fence waits that went before the fence was set (0 unless
   `DILIH_WAIT_SENT=1`).
+- The line "overlap, per frame that drew" (beside it, always on) says who waits for whom. A frame is what lies
+  between two returns of the title's Present: the wait in that Present, and what our thread stood and worked
+  meanwhile. It gives the median frame (the wait's p90 and longest too), and leaves out frames with under 8
+  submissions: the menu and the loads present every 16 ms with 3 submissions, our thread idles there, and a
+  median over a whole run's "stood with nothing in it" then reads 16 ms where no frame of the game has it
+  (AO174: 0.4 ms in the game). It ends with the reading:
+  - "our thread sets the pace": the title waits at its Present and our thread does not wait for the title. The
+    two overlap already; a longer line (`DILIH_SUBMIT_FRAMES=2`) takes the title's wait away and leaves the frame
+    as long (AO83). What shortens the frame is our thread's work, or what it stands at.
+  - "the title sets the pace": our thread waits for the title's next call.
+  - "they take turns": each waits for the other about as long. Only then does `DILIH_SUBMIT_FRAMES=2` gain.
 
 ### Submit bench (record once, replay without the game)
 
