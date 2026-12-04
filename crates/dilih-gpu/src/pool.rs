@@ -999,6 +999,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
             return None;
         }
         let (buffer, data) = host.upload_buffer(BLOCK)?;
+        crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::StagingBlock);
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     });
@@ -1928,7 +1929,8 @@ fn governor_look(memory: Option<[u64; 4]>) {
         return;
     };
     let line = crate::governor::line(budget);
-    let kept = crate::shadow::card_room_kept() + crate::resource::targets_room_kept();
+    // (Without the windows' room, `DILIH_WINDOWS_BAR_RESERVE`: blocks it turned down would park textures.)
+    let kept = crate::shadow::card_room_kept_for_blocks() + crate::resource::targets_room_kept();
     let then = CARD_THEN[0].swap(used, Ordering::Relaxed);
     let made = CARD_THEN[1].swap(0, Ordering::Relaxed);
     CARD_LEFT.store(crate::governor::grow_room(line, used, kept, then, made), Ordering::Relaxed);

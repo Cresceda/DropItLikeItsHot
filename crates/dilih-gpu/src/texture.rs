@@ -2952,6 +2952,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 return None;
             }
             let (buffer, data) = host.upload_buffer(upload_bytes)?;
+            crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::TextureStaging);
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

@@ -208,6 +208,9 @@ mod pagemap;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+// DILIH_SHARED_LEAN, DILIH_WINDOWS_BAR_RESERVE, DILIH_CPU_SIDE_PLAIN: less memory shared with the card
+#[cfg(windows)]
+mod sharedlean;
 // DILIH_REBAR: card memory the CPU maps for list scratch and write-combined copies (Darner's way)
 #[cfg(windows)]
 mod rebar;

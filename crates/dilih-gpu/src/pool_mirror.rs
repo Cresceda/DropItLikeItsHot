@@ -652,6 +652,7 @@ impl State {
                 )
                 .ok()?;
             let r = r?;
+            crate::host::vidbook::book(&self.dev, &r, crate::host::vidbook::Kind::PoolMirror);
             let mut p = std::ptr::null_mut();
             r.Map(0, None, Some(&mut p)).ok()?;
             Some((r, p.cast()))

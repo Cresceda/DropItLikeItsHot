@@ -35,7 +35,9 @@ pub(crate) fn buffer(device: &ID3D12Device5, heap: D3D12_HEAP_TYPE, bytes: u64, 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation; committed buffers are 64 KiB aligned (the structures need 256).
     unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }?;
-    made.ok_or_else(windows::core::Error::empty)
+    let made = made.ok_or_else(windows::core::Error::empty)?;
+    crate::host::vidbook::book(device, &made, crate::host::vidbook::Kind::DxrBuild);
+    Ok(made)
 }
 
 /// Records the build of `vertices` (non-indexed, opaque) on `list`, then a UAV

@@ -245,6 +245,7 @@ fn made(host: &Host, size: u64) -> Option<Memory> {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
+    vidbook::kind(&buffer, vidbook::Kind::Send);
     name(&buffer, || "bytes a submission sends up".into());
     ALIVE[0].fetch_add(1, Ordering::Relaxed);
     ALIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -254,6 +255,39 @@ fn made(host: &Host, size: u64) -> Option<Memory> {
         size,
         given: 0,
     })
+}
+
+/// (`DILIH_CPU_SIDE_PLAIN`) [`memory`] for sends out of plain CPU sides, which the card
+/// cannot copy from: never none. Upload memory first, then memory shared with the card, then
+/// card memory the CPU maps; then the same again every 5 ms (other sends come back as their
+/// submissions finish, the system's pressure passes) for two seconds; then the process stops,
+/// said: a send left out would leave a card side stale, and its shaders would read old bytes.
+fn memory_for_plain(host: &Host, size: u64) -> Memory {
+    if let Some(m) = memory(host, size) {
+        return m;
+    }
+    let started = std::time::Instant::now();
+    loop {
+        let size = made_size(size);
+        let other = host.shared_buffer(size).or_else(|| host.mapped_card_buffer(size, false));
+        if let Some((buffer, data)) = other {
+            vidbook::kind(&buffer, vidbook::Kind::Send);
+            name(&buffer, || "bytes a submission sends up (a plain CPU side's)".into());
+            ALIVE[0].fetch_add(1, Ordering::Relaxed);
+            ALIVE[1].fetch_add(size, Ordering::Relaxed);
+            tracing::warn!(bytes = size, "send buffer: no upload memory; sending a plain CPU side's bytes from another kind");
+            return Memory { buffer, data: data as usize, size, given: 0 };
+        }
+        if started.elapsed() > std::time::Duration::from_secs(2) {
+            fail(format_args!(
+                "no memory of any kind for {size} bytes a submission sends up from plain CPU sides (DILIH_CPU_SIDE_PLAIN) in 2 s"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        if let Some(m) = memory(host, size) {
+            return m;
+        }
+    }
 }
 
 /// The submission has run.
@@ -290,7 +324,15 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    // (`DILIH_CPU_SIDE_PLAIN`) Plain CPU sides have no buffer the card could copy from: their
+    // bytes go through memory of the submission's own, or not at all.
+    let plain = dirty.iter().any(|(shadow, _)| shadow.card_sides().is_some_and(|(cpu, ..)| cpu.is_none()));
+    if pass(host).is_none() {
+        if plain {
+            fail(format_args!("the send pass is missing and plain CPU sides (DILIH_CPU_SIDE_PLAIN) have nothing else to send by"));
+        }
+        return None;
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -309,7 +351,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = if plain { memory_for_plain(host, at) } else { memory(host, at)? };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -429,6 +471,45 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::made_size;
+
+    /// (`DILIH_CPU_SIDE_PLAIN`) A copy whose CPU side is plain memory sends what changed in it
+    /// to its card side, byte for byte, by pairs and by copies, and nothing else.
+    #[test]
+    fn a_plain_cpu_side_sends_what_changed_to_the_card_side() {
+        let Some(host) = super::host() else {
+            return; // no host GPU
+        };
+        const LEN: u64 = 1 << 17;
+        let card = host.uav_buffer(LEN).expect("a card side");
+        let (shadow, data) = crate::shadow::plain_card_copy_for_tests(card.clone(), LEN).expect("plain memory");
+        assert!(shadow.card_sides().is_some_and(|(cpu, ..)| cpu.is_none()), "the CPU side is no buffer");
+        // SAFETY: the plain side's bytes, written here alone.
+        let cpu = unsafe { std::slice::from_raw_parts_mut(data, LEN as usize) };
+        for (i, b) in cpu.iter_mut().enumerate() {
+            *b = (i * 7 + (i >> 9)) as u8 | 1;
+        }
+        // Whole words (pairs of one dispatch), a long run (a copy) and odd bytes (a copy).
+        let ranges = vec![(256, 512), (4096, 70_000), (100_001, 100_007)];
+        let dirty = vec![(shadow.clone(), ranges.clone())];
+        let own = super::take(host, &dirty).expect("sent through memory of the submission's own");
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list of ours; live buffers.
+        unsafe { own.record(host, &list.list, &dirty, |_| false) };
+        list.close();
+        host.execute(&[&list]);
+        let (out, out_data) = host.shared_buffer(LEN).unwrap();
+        let back = host.new_list().unwrap();
+        // SAFETY: an open list; live buffers of LEN bytes.
+        unsafe { back.list.CopyBufferRegion(&out, 0, &card, 0, LEN) };
+        back.close();
+        host.execute(&[&back]);
+        // SAFETY: the mapping, LEN bytes; the card is done.
+        let got = unsafe { std::slice::from_raw_parts(out_data, LEN as usize) };
+        for (i, (&got, &want)) in got.iter().zip(cpu.iter()).enumerate() {
+            let sent = ranges.iter().any(|&(a, b)| (a..b).contains(&i));
+            assert_eq!(got, if sent { want } else { 0 }, "byte {i}");
+        }
+    }
 
     #[test]
     fn send_buffers_double_up_to_16_mib_then_grow_by_16_mib_steps() {

@@ -2526,6 +2526,7 @@ impl HwRtManager {
                     &mut res,
                 )?;
                 let buffer = res.ok_or_else(windows::core::Error::empty)?;
+                crate::host::vidbook::book(device, &buffer, crate::host::vidbook::Kind::Hwrt);
                 let mut ptr = std::ptr::null_mut();
                 buffer.Map(0, None, Some(&mut ptr))?;
                 // NaN everywhere: nine vertex components, then the box.
@@ -2762,7 +2763,7 @@ impl HwRtManager {
             )
         }
         .ok()?;
-        res.map(|r| (r, bucket))
+        res.inspect(|r| crate::host::vidbook::book(&self.device, r, crate::host::vidbook::Kind::Hwrt)).map(|r| (r, bucket))
     }
 
     /// The BLAS budget (#3706): [`blas_budget`] of the card's local budget,

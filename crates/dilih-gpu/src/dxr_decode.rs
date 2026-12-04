@@ -947,6 +947,7 @@ fn upload_take(bytes: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
     }
     let cap = if upload_pool() { crate::growth::stepped(bytes, 64 << 10) } else { bytes };
     let (buffer, data) = crate::host::host().and_then(|h| h.upload_buffer(cap))?;
+    crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::DxrDecode);
     Some((buffer, data, cap))
 }
 

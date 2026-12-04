@@ -464,7 +464,10 @@ impl Bars {
                 if let Some((old, _)) = self.zero.take() {
                     self.kept.push(old);
                 }
-                self.zero = host.upload_buffer(need).map(|(buffer, _)| (buffer, need));
+                self.zero = host.upload_buffer(need).map(|(buffer, _)| {
+                    crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::FrameGen);
+                    (buffer, need)
+                });
             }
             if let Some((zero, _)) = &self.zero {
                 let src = |rows: u32| D3D12_TEXTURE_COPY_LOCATION {
