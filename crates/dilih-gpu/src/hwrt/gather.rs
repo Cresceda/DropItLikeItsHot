@@ -25,13 +25,26 @@
 //! its own is still changing, and what the copy maps is title memory with no structure of ours
 //! in it until a build names it.
 //!
+//! The one case where *when* matters (audit 2026-12-03, research note rt-motion): with
+//! `DILIH_THIN=1` (the runs' setting) structure builds run on our translating threads while the
+//! title's thread is inside a copy, and a list recorded before the copy may be submitted after it
+//! (the console then builds after the copy, over the new mapping). Told page by page, a build that
+//! lands after its page's note keeps its structure; kept to the copy's end, the end's walk took it
+//! away again (the object then masked in every top level until the title builds it anew, for a
+//! static mesh never), and until the end a lookup still found the old mapping's structures. So
+//! the kept ranges are global, and whoever uses the RT tables while some wait ([`settle`]: a
+//! build or copy op, or a top level looked up for a dispatch) walks them first; the copy's end
+//! walks the rest. A note that arrives while one build op runs still waits for the next use (one
+//! op's time, not the copy's). `DILIH_HW_RT_GATHER_SETTLE=0`: the copy's end alone, as ported.
+//!
 //! A line every 5 s (target `dilih_gpu::hwrt::gather`), with the switch on or off while native
 //! RT is on: ranges told one at a time and their ms, the copies gathered, their ranges, pages,
-//! walks and ms, and the structures those walks removed.
+//! walks and ms, the structures those walks removed, and the walks a use of the tables made
+//! early ([`settle`]).
 
-use std::cell::RefCell;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{BlasLru, HwRtManager, STATS, manager, requested};
@@ -59,8 +72,72 @@ thread_local! {
 }
 
 thread_local! {
-    /// How deep this thread is in [`freed_gathered`] calls that gather, and the ranges kept.
-    static KEPT: RefCell<(u32, Vec<(u64, u64)>)> = const { RefCell::new((0, Vec::new())) };
+    /// How deep this thread is in [`freed_gathered`] calls that gather.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The ranges gathering copies (on any thread) kept and no walk took yet, and how many.
+static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static PENDING_N: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a use of the tables walks what waits first (`DILIH_HW_RT_GATHER_SETTLE`, on unless `0`).
+fn settling() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = SETTLE_FORCED.with(Cell::get) {
+        return forced;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::default_on("DILIH_HW_RT_GATHER_SETTLE"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (Tests) [`settling`] on this thread alone.
+    static SETTLE_FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Keeps `(at, len)` for the next walk.
+fn keep(at: u64, len: u64) {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.push((at, len));
+    PENDING_N.store(p.len(), Release);
+}
+
+/// Everything kept so far, taken.
+fn take_pending() -> Vec<(u64, u64)> {
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    PENDING_N.store(0, Release);
+    std::mem::take(&mut *p)
+}
+
+/// Before a use of the RT tables (a build, a copy, a top level looked up; no lock of the manager
+/// held): ranges a copy still running unmapped leave them now, as they would have page by page,
+/// so the use sees them gone and what it builds is not taken away at the copy's end.
+pub(crate) fn settle() {
+    if PENDING_N.load(Acquire) == 0 || !settling() {
+        return;
+    }
+    let kept = take_pending();
+    if kept.is_empty() {
+        return;
+    }
+    COUNTS[7].fetch_add(1, Relaxed);
+    walk(&kept);
+}
+
+/// The walk of `kept` and its counts.
+fn walk(kept: &[(u64, u64)]) {
+    if !requested() {
+        return;
+    }
+    let started = Instant::now();
+    let removed = freed_many(kept);
+    COUNTS[2].fetch_add(1, Relaxed);
+    COUNTS[3].fetch_add(kept.len() as u64, Relaxed);
+    COUNTS[4].fetch_add(kept.iter().map(|r| r.1.div_ceil(4096)).sum(), Relaxed);
+    COUNTS[5].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[6].fetch_add(removed as u64, Relaxed);
+    line();
 }
 
 /// Runs `f`, a page-mapping copy: with the switch (and native RT), the ranges unmapped in it
@@ -71,14 +148,14 @@ pub fn freed_gathered<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// [`KEPT`]'s depth while it lives.
+/// [`DEPTH`] while it lives.
 struct Gather(bool);
 
 impl Gather {
     fn begin() -> Self {
         let on = gathering();
         if on {
-            KEPT.with(|k| k.borrow_mut().0 += 1);
+            DEPTH.with(|d| d.set(d.get() + 1));
         }
         Gather(on)
     }
@@ -89,22 +166,15 @@ impl Drop for Gather {
         if !self.0 {
             return;
         }
-        let kept = KEPT.with(|k| {
-            let mut k = k.borrow_mut();
-            k.0 -= 1;
-            if k.0 == 0 { std::mem::take(&mut k.1) } else { Vec::new() }
+        let outermost = DEPTH.with(|d| {
+            d.set(d.get() - 1);
+            d.get() == 0
         });
-        if kept.is_empty() || !requested() {
-            return;
+        // (Another thread's copy still running has its ranges walked now: earlier, as page
+        // by page.)
+        if outermost && PENDING_N.load(Acquire) != 0 {
+            walk(&take_pending());
         }
-        let started = Instant::now();
-        let removed = freed_many(&kept);
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(kept.len() as u64, Relaxed);
-        COUNTS[4].fetch_add(kept.iter().map(|r| r.1.div_ceil(4096)).sum(), Relaxed);
-        COUNTS[5].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[6].fetch_add(removed as u64, Relaxed);
-        line();
     }
 }
 
@@ -114,15 +184,11 @@ pub(crate) fn unmapping(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let kept = KEPT.with(|k| {
-        let mut k = k.borrow_mut();
-        let inside = k.0 > 0;
-        if inside {
-            k.1.push((at as u64, len as u64));
-        }
-        inside
-    });
-    if kept || !requested() {
+    if DEPTH.with(Cell::get) > 0 {
+        keep(at as u64, len as u64);
+        return;
+    }
+    if !requested() {
         return;
     }
     let started = Instant::now();
@@ -132,9 +198,10 @@ pub(crate) fn unmapping(at: usize, len: usize) {
     line();
 }
 
-/// Since the last line: ranges told one at a time, their ns; copies gathered, their ranges,
-/// pages, ns, structures and requests their walks removed.
-static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Since the last line: ranges told one at a time, their ns; walks of gathered ranges, their
+/// ranges, pages, ns, structures and requests they removed; of the walks, those a use of the
+/// tables made before the copy's end ([`settle`]).
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// The 5 s line, when it is due.
 fn line() {
@@ -155,7 +222,7 @@ fn line() {
 /// The line's words: `c` as [`COUNTS`].
 fn line_text(secs: f64, on: bool, c: &[u64]) -> String {
     format!(
-        "native RT tables told of unmapped title memory, last {secs:.1} s (DILIH_HW_RT_FREED_GATHERED={}): {} ranges one at a time, {:.1} ms; {} copies gathered {} ranges ({} pages) into one walk each, {:.1} ms, {} structures and requests gone",
+        "native RT tables told of unmapped title memory, last {secs:.1} s (DILIH_HW_RT_FREED_GATHERED={}): {} ranges one at a time, {:.1} ms; {} copies gathered {} ranges ({} pages) into one walk each, {:.1} ms, {} structures and requests gone; {} of the walks made early by a use of the tables during a copy",
         u8::from(on),
         c[0],
         c[1] as f64 / 1e6,
@@ -164,6 +231,7 @@ fn line_text(secs: f64, on: bool, c: &[u64]) -> String {
         c[4],
         c[5] as f64 / 1e6,
         c[6],
+        c.get(7).copied().unwrap_or(0),
     )
 }
 
@@ -302,7 +370,8 @@ mod tests {
     /// with the switch off, or outside, nothing is kept.
     #[test]
     fn ranges_are_kept_until_the_outermost_copy_ends() {
-        let depth = || KEPT.with(|k| (k.borrow().0, k.borrow().1.len()));
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let depth = || (DEPTH.with(Cell::get), PENDING_N.load(Acquire));
         FORCED.with(|f| f.set(Some(true)));
         freed_gathered(|| {
             unmapping(0x1000, 0x1000);
@@ -319,12 +388,82 @@ mod tests {
         FORCED.with(|f| f.set(None));
     }
 
+    /// The gather's state is global: its tests one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// A copy unmaps a range and maps it again while a build on another thread uses the tables:
+    /// the use walks the range first (as the page-by-page note would have), so nothing waits to
+    /// be walked at the copy's end, and what the build makes there stays. Without settling the
+    /// range waits for the copy's end, whose walk would take the new build away.
+    #[test]
+    fn a_use_during_a_copy_walks_its_ranges_first() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        FORCED.with(|f| f.set(Some(true)));
+        let (to_build, built) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<usize>());
+        let (go, wait) = to_build;
+        let (done, seen) = built;
+        let builder = std::thread::spawn(move || {
+            SETTLE_FORCED.with(|f| f.set(Some(true)));
+            wait.recv().unwrap();
+            // The build op's start (`execute_op`).
+            settle();
+            done.send(PENDING_N.load(Acquire)).unwrap();
+        });
+        freed_gathered(|| {
+            unmapping(0x40_0000, 0x1_0000);
+            assert_eq!(PENDING_N.load(Acquire), 1);
+            go.send(()).unwrap();
+            // The build saw nothing left to walk: the range had left the tables before it.
+            assert_eq!(seen.recv().unwrap(), 0);
+        });
+        builder.join().unwrap();
+        assert_eq!(PENDING_N.load(Acquire), 0);
+        // Settling off: the range waits for the copy's end.
+        SETTLE_FORCED.with(|f| f.set(Some(false)));
+        freed_gathered(|| {
+            unmapping(0x40_0000, 0x1_0000);
+            settle();
+            assert_eq!(PENDING_N.load(Acquire), 1);
+        });
+        assert_eq!(PENDING_N.load(Acquire), 0);
+        SETTLE_FORCED.with(|f| f.set(None));
+        FORCED.with(|f| f.set(None));
+    }
+
+    /// Two threads' copies: the first to end walks what both kept (earlier for the other, as
+    /// page by page); the other's end finds nothing left.
+    #[test]
+    fn the_first_copy_to_end_walks_what_another_kept() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        FORCED.with(|f| f.set(Some(true)));
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ended, end_seen) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            FORCED.with(|f| f.set(Some(true)));
+            freed_gathered(|| {
+                unmapping(0x80_0000, 0x1_0000);
+                go.send(()).unwrap();
+                end_seen.recv().unwrap();
+                assert_eq!(PENDING_N.load(Acquire), 0);
+            });
+        });
+        freed_gathered(|| {
+            wait.recv().unwrap();
+            unmapping(0x90_0000, 0x1_0000);
+            assert_eq!(PENDING_N.load(Acquire), 2);
+        });
+        assert_eq!(PENDING_N.load(Acquire), 0);
+        ended.send(()).unwrap();
+        other.join().unwrap();
+        FORCED.with(|f| f.set(None));
+    }
+
     #[test]
     fn the_line_says_both_ways() {
-        let t = line_text(5.0, true, &[3, 2_500_000, 2, 40, 40, 1_200_000, 7]);
+        let t = line_text(5.0, true, &[3, 2_500_000, 2, 40, 40, 1_200_000, 7, 1]);
         assert_eq!(
             t,
-            "native RT tables told of unmapped title memory, last 5.0 s (DILIH_HW_RT_FREED_GATHERED=1): 3 ranges one at a time, 2.5 ms; 2 copies gathered 40 ranges (40 pages) into one walk each, 1.2 ms, 7 structures and requests gone"
+            "native RT tables told of unmapped title memory, last 5.0 s (DILIH_HW_RT_FREED_GATHERED=1): 3 ranges one at a time, 2.5 ms; 2 copies gathered 40 ranges (40 pages) into one walk each, 1.2 ms, 7 structures and requests gone; 1 of the walks made early by a use of the tables during a copy"
         );
     }
 }

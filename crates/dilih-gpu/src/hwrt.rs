@@ -1447,6 +1447,9 @@ const REFITS_PER_FRAME: u32 = 2048;
 const CHUNK_BUILDS: usize = 64;
 const CHUNK_BYTES: u64 = 16 << 20;
 
+/// The title's `PERFORM_UPDATE` in a request's flags.
+const UPDATE_FLAG: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+
 /// What a BLAS request costs: builds and rehydrates share one budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BlasJob {
@@ -3655,6 +3658,9 @@ impl HwRtManager {
             // Keys taken from the backlog, given in this list ([`given`]).
             let mut from_backlog: Vec<u64> = Vec::new();
             if let Some((given, deferred)) = budget.roll(frame) {
+                // (The motion check) Updates still waiting as this frame begins: a frame late each.
+                let late = waiting.items.values().filter(|w| w.item.flags & UPDATE_FLAG != 0).count();
+                crate::motionline::add(crate::motionline::M::UpdatesLate, late as u64);
                 BUDGET[6].fetch_max(u64::from(given), Ordering::Relaxed);
                 BUDGET[7].fetch_max(u64::from(deferred), Ordering::Relaxed);
                 if !waiting.is_empty() {
@@ -3682,27 +3688,48 @@ impl HwRtManager {
                 let bytes = input_bytes(&b);
                 go.push((b, job, bytes));
             }
-            {
+            // (The motion check) Requests for a structure in use: the title's updates, or one
+            // asked for within the last two frames (looked at before this ask is noted).
+            let moving: Vec<bool> = {
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
+                let moving = new
+                    .iter()
+                    .map(|b| {
+                        b.dest_va != 0
+                            && !b.is_tlas
+                            && (b.flags & UPDATE_FLAG != 0
+                                || lru.last.get(&b.dest_va).is_some_and(|&f| f.saturating_add(2) >= frame))
+                    })
+                    .collect();
                 for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
                     lru.asked(b, frame);
                 }
-            }
-            for b in new {
+                moving
+            };
+            for (b, moving) in new.into_iter().zip(moving) {
                 if b.dest_va == 0 || b.is_tlas {
                     continue;
                 }
+                let motion = |m: crate::motionline::M| {
+                    if moving {
+                        crate::motionline::add(m, 1);
+                    }
+                };
+                motion(crate::motionline::M::Moving);
                 let (job, bytes) = (self.job_of(&b), input_bytes(&b));
                 let key = b.dest_va;
                 if let Some(&at) = taken.get(&key) {
                     // Taken from the backlog just now: the newer request
                     // in its place.
                     go[at] = (b, job, bytes);
+                    motion(crate::motionline::M::MovingNow);
                     continue;
                 }
                 if waiting.contains(key) {
                     if b.postbuild.is_empty() {
                         waiting.push(key, b, job, bytes);
+                        motion(crate::motionline::M::MovingReplaced);
+                        motion(crate::motionline::M::MovingDeferred);
                         continue;
                     }
                     waiting.remove(key);
@@ -3713,9 +3740,12 @@ impl HwRtManager {
                     budget.force(job, bytes);
                     BUDGET[5].fetch_add(1, Ordering::Relaxed);
                     go.push((b, job, bytes));
+                    motion(crate::motionline::M::MovingNow);
                 } else if budget.admit(job, bytes) {
                     go.push((b, job, bytes));
+                    motion(crate::motionline::M::MovingNow);
                 } else {
+                    motion(crate::motionline::M::MovingDeferred);
                     let i = match job {
                         BlasJob::Build => 0,
                         BlasJob::Rehydrate => 1,
@@ -4389,6 +4419,8 @@ impl HwRtManager {
         if b.dest_va == 0 {
             return;
         }
+        // (The motion check) Built, and its instances' transforms sampled.
+        crate::motionline::top_level(b.dest_va, b.instance_descs_va, b.num_descs);
         // (`DILIH_PSO_PROF`) The instance remap and build, a run of their own.
         list.prof_title("native RT TLAS builds");
         let started = std::time::Instant::now();
@@ -5141,6 +5173,8 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// bound a pipeline of its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let Some(mgr) = manager() else { return false };
+    // (`DILIH_HW_RT_FREED_GATHERED=1`) What a copy running now unmapped leaves the tables first.
+    gather::settle();
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
     // In the trail a device loss prints (`crate::host::log_removal_context`):
@@ -5200,6 +5234,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// alive on `list`), or the valid empty dummy TLAS if not built yet.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     let Some(mgr) = manager() else { return 0 };
+    gather::settle();
     if console_tlas_va != 0 {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)

@@ -213,6 +213,7 @@ mod heatmap;
 // DILIH_NAN_METER=1: NaNs and infinities counted per program where they are stored
 #[cfg(feature = "diagnostics")]
 mod nanmeter;
+mod motionline; // the motion check line: RT moving structures, top levels, DLSS inputs (DILIH_MOTION_PROBE)
 mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame line
 #[cfg(windows)]
 mod raytiles; // DILIH_RAY_TILE_SORT: the sort of the fog and cloud tiles left out with DLSS
