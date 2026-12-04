@@ -1888,6 +1888,14 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         return *CAPPED.get_or_init(|| {
             let asked = std::env::var("DILIH_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
             let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, (null / 2).max(DYNAMIC));
+            // (`DILIH_TITLE_IN_PLACE=<slots>`) So many of the title's slots in place, the
+            // dynamic ones only what is left of the heap (at least `DYNAMIC_LEAST`): the
+            // tables of title slots past the heap's are each made anew for every draw
+            // (AO191: 9,900 of 10,700 new tables a frame with 500,000 in place).
+            let slots = match capped_in_place(std::env::var("DILIH_TITLE_IN_PLACE").ok().as_deref(), null) {
+                Some(dynamic) => dynamic,
+                None => slots,
+            };
             if slots != DYNAMIC {
                 tracing::warn!(slots, title_in_place = null - slots, "dynamic descriptor slots on a capped view heap");
             }
@@ -1895,6 +1903,18 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         });
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// The fewest dynamic slots `DILIH_TITLE_IN_PLACE` leaves.
+const DYNAMIC_LEAST: u32 = 1 << 16;
+
+/// (`DILIH_TITLE_IN_PLACE=<slots>`) The dynamic slots of a capped view heap
+/// whose null slot is `null` when `asked` title slots are to be in place:
+/// the rest of the heap, never fewer than [`DYNAMIC_LEAST`]. `None`: not
+/// asked (unset, 0 or no number).
+fn capped_in_place(asked: Option<&str>, null: u32) -> Option<u32> {
+    let title = asked?.trim().parse::<u32>().ok().filter(|&n| n != 0)?;
+    Some(null.saturating_sub(title).max(DYNAMIC_LEAST.min(null / 2)))
 }
 
 impl HostHeap {
@@ -7707,6 +7727,53 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
             made.listed = listed;
         }
     });
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    #[test]
+    fn title_slots_in_place_leave_the_rest_dynamic() {
+        let null = PORTABLE_VIEWS - 1;
+        assert_eq!(capped_in_place(None, null), None);
+        assert_eq!(capped_in_place(Some("0"), null), None);
+        assert_eq!(capped_in_place(Some("many"), null), None);
+        assert_eq!(capped_in_place(Some("737856"), null), Some(null - 737_856));
+        assert_eq!(capped_in_place(Some(" 900000 "), null), Some(99_999));
+        // Never fewer than the least, whatever is asked.
+        assert_eq!(capped_in_place(Some("990000"), null), Some(DYNAMIC_LEAST));
+        assert_eq!(capped_in_place(Some("4000000"), null), Some(DYNAMIC_LEAST));
+        // (A heap smaller than twice the least keeps half.)
+        assert_eq!(capped_in_place(Some("100000"), 100_000), Some(50_000));
+    }
+
+    /// The most views this host takes in a shader-visible heap.
+    /// `cargo test -p dilih-gpu --lib most_shader_visible_views -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a probe of the host"]
+    fn most_shader_visible_views() {
+        let Some(host) = host() else { return };
+        let fits = |count: u32| {
+            // SAFETY: plain heap creation; the heap is released at once.
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            };
+            made.is_ok()
+        };
+        let (mut low, mut high) = (1u32 << 16, 1u32 << 23);
+        assert!(fits(low));
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if fits(middle) { low = middle } else { high = middle }
+        }
+        println!("the host takes shader-visible view heaps of up to {low} views");
+    }
 }
 
 #[cfg(test)]

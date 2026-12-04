@@ -17,7 +17,12 @@ impl State {
         ks: &[u32],
     ) {
         let slot = group.slot;
-        let mut why = crate::tablerepeat::Why { span: group.needs_snapshot(heap, host_count, table), ..Default::default() };
+        let mut why = crate::tablerepeat::Why {
+            span: group.needs_snapshot(heap, host_count, table),
+            index: heap.index(table).unwrap_or(u32::MAX),
+            in_place: host_count,
+            ..Default::default()
+        };
         why.half = half.iter().any(|&(s, at)| {
             s == slot && crate::descriptor::view(table + u64::from(at) * 4).is_some_and(|v| crate::descriptor::host::half_view(&v).is_some())
         });
