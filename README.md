@@ -690,7 +690,7 @@ game run. Each names what turns it off.
   holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
   resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
   title's is under way; `=N`: N pages a hold. The same pages are discarded under the same checks.
-- `DILIH_LETGO_BOUNDS` (off unless set, to be measured; a live switch; `1`, `verify`): once any title memory is in
+- `DILIH_LETGO_BOUNDS` (on since AO172: let-go time 2,645 -> 49 ms, frames over 100 ms 97 -> 74 with pans; `=0` off; a live switch; `verify`): once any title memory is in
   place (one region of renderer port 1 is enough), every note of a mapping change took the windows' and the buffers'
   tables for writing and walked 256 buffers to let go what is in place there, twice a page, and each take made every
   thread forget what it had found in those tables. AO170: 776,189 such walks, 2.9 s, none of which found anything; one

@@ -212,7 +212,7 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     letgo::line();
 }
 
-/// `DILIH_LETGO_BOUNDS` (live; off unless set; `1` on, `verify`): the title's
+/// `DILIH_LETGO_BOUNDS` (live; on unless `0`; `verify`): the title's
 /// mapping calls no longer walk the copies' tables for memory nothing was
 /// ever placed in.
 ///
@@ -245,9 +245,12 @@ pub(crate) mod letgo {
     pub(super) const OFF: u64 = 0;
     pub(super) const VERIFY: u64 = 2;
 
+    // On by default since run AO172 (2026-12-04, live A/B with pans, 6 rounds): the let-go time 2,645 ms
+    // (off, walked to verify) against 49 ms (on), frames over 100 ms 97 against 74, verify 0 copies
+    // outside the bounds, picture clean. `=0` turns it off.
     fn read(text: Option<&str>) -> u64 {
         match text.map(str::trim) {
-            Some("1" | "on") => 1,
+            None | Some("1" | "on") => 1,
             Some("verify") => VERIFY,
             _ => OFF,
         }
@@ -341,7 +344,7 @@ pub(crate) mod letgo {
 
         #[test]
         fn the_switch_reads_off_on_and_verify() {
-            assert_eq!(read(None), OFF);
+            assert_eq!(read(None), 1);
             assert_eq!(read(Some("0")), OFF);
             assert_eq!(read(Some(" 1 ")), 1);
             assert_eq!(read(Some("verify")), VERIFY);
