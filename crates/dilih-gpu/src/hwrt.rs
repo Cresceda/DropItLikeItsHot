@@ -41,6 +41,7 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+mod checks;
 mod gather;
 mod given;
 mod late;
@@ -2346,6 +2347,7 @@ pub(crate) fn report_line(frames: f64) {
         if fast_trace() { "on" } else { "off" },
         keep::report(),
     );
+    tracing::info!("{}", checks::report());
     crate::hwrt_tx::log_counts();
     keep::prune(|va| {
         let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -3999,10 +4001,11 @@ impl HwRtManager {
         start_address: u64,
         stride: u64,
     ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
-        if start_address == 0 || count == 0 || stride < 24 {
+        if start_address == 0 {
             return None;
         }
-        let bytes = count.saturating_mul(stride);
+        // (`DILIH_HW_RT_AABB_STRIDE=1`: a stride DXR takes, the bytes up to the last box's end)
+        let (bytes, stride) = checks::aabb_layout(count, stride)?;
         let sh = crate::shadow::find(start_address, bytes)?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
@@ -5067,6 +5070,11 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
         let is_tlas = d.desc.inputs.kind == 0;
+        // (`DILIH_HW_RT_POINTER_TLAS_SKIP=1`) Instances by pointer, which the remap would read as
+        // instances.
+        if checks::skip_build(d.desc.inputs.kind, d.desc.inputs.descs_layout) {
+            continue;
+        }
         // SAFETY: valid geometry array when BLAS.
         let geometries = unsafe { read_geometries(&d.desc.inputs) };
         let mut postbuild = Vec::new();
@@ -5088,6 +5096,9 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             geometries,
             postbuild,
         });
+    }
+    if builds.is_empty() {
+        return;
     }
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
 }
@@ -5159,6 +5170,10 @@ pub fn rehydrate_batched2(
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     if list.is_null() || dest_va == 0 || src_va == 0 {
+        return;
+    }
+    // (`DILIH_HW_RT_COPY_MODES=1`) Decode, serialize and deserialize are not done.
+    if checks::refuse_copy(mode) {
         return;
     }
     crate::list::record_hwrt(
