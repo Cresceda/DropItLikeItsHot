@@ -991,6 +991,7 @@ pub(crate) fn bind_same_line(frames: f64) {
     crate::listcpu::line(frames);
     crate::streambound::line(frames);
     crate::descriptor::shape_memo::line();
+    crate::descriptor::placed_pad::line();
     if bind_same() == 0 {
         return;
     }

@@ -16,6 +16,8 @@ pub(crate) mod host;
 pub(crate) mod shape_memo;
 /// (`DILIH_VIEW_CACHE`) Views records name, kept by the thread that read them.
 mod view_cache;
+/// (`DILIH_PLACED_PAD_IGNORE`, `DILIH_OWNERLESS_VIEWS_MOST`) Placed shapes and ownerless entries kept bounded.
+pub(crate) mod placed_pad;
 // What a round of the heaps' records costs and who makes it (`DILIH_HEAP_SYNC_SELF`, `DILIH_SYNC_ALONE`).
 mod rounds;
 
@@ -1306,6 +1308,10 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// Entries of views no resource releases (constant buffer and placed
+    /// views that did not fit a record), oldest first, with the generation
+    /// each was made at (`DILIH_OWNERLESS_VIEWS_MOST`, [`placed_pad`]).
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1319,6 +1325,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    ownerless: std::collections::VecDeque::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1448,6 +1455,42 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, placed_pad::most())
+    }
+
+    /// [`Views::entry`], keeping at most `most` entries of views without a
+    /// resource (0: all); past it the oldest is freed (trustno1 89fd936).
+    fn entry_kept(&mut self, view: View, most: usize) -> [u32; 2] {
+        let ownerless = matches!(view, View::Constant(..) | View::Placed(..)) && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if ownerless {
+            placed_pad::N[placed_pad::MADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.ownerless.push_back((words[0], words[1]));
+            while most != 0 && self.ownerless.len() > most {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation`:
+    /// records naming it go stale, as [`forget`] makes them.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        view_cache::forgot(i);
+        self.free.push(i);
+        placed_pad::N[placed_pad::FREED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1497,6 +1540,9 @@ fn words_for(view: View) -> [u32; 2] {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
                     }
+                    placed_pad::N[placed_pad::FULL].fetch_add(1, Relaxed);
+                } else {
+                    placed_pad::N[placed_pad::FAR].fetch_add(1, Relaxed);
                 }
             }
             _ => {}
@@ -1898,6 +1944,8 @@ pub(crate) extern "system" fn create_placed_srv(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
+        // (`DILIH_PLACED_PAD_IGNORE`, live) Without the words that tell no views apart.
+        let (resource, desc) = placed_pad::words(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
 }
@@ -1911,6 +1959,8 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         #[cfg(windows)]
         crate::loadmeter::placed_view(&resource, &desc);
+        // (`DILIH_PLACED_PAD_IGNORE`, live) Without the words that tell no views apart.
+        let (resource, desc) = placed_pad::words(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2151,6 +2201,53 @@ pub(crate) fn refresh_tlas_views(
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// (`DILIH_OWNERLESS_VIEWS_MOST`, trustno1 89fd936) Entries of views no
+    /// resource releases stay under their cap: the oldest go stale, the
+    /// newest still name their views, entries are reused, views of
+    /// resources are never dropped.
+    #[test]
+    fn ownerless_entries_are_capped() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::BTreeMap::new(),
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let named = |views: &Views, words: [u32; 2], view: &View| {
+            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
+        };
+        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
+        assert_eq!(views.index.len(), 4);
+        assert!(views.list.len() <= 5, "entries reused: {}", views.list.len());
+        for n in 0..6 {
+            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
+        }
+        for n in 6..10 {
+            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
+        }
+        // Asked again: the same words, nothing added.
+        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
+        assert_eq!(views.ownerless.len(), 4);
+        let shader = View::Shader(0x1234, None);
+        let kept = views.entry_kept(shader.clone(), 4);
+        let constant = views.entry_kept(View::Constant(0x10, 0x7fff_ffff), 4);
+        for n in 10..40 {
+            views.entry_kept(placed(n), 4);
+        }
+        assert!(named(&views, kept, &shader), "a resource's view stays");
+        assert!(!named(&views, constant, &View::Constant(0x10, 0x7fff_ffff)), "a constant view is ownerless too");
+        assert!(views.list.len() <= 6);
+        // 0: all kept, as before.
+        for n in 40..60 {
+            views.entry_kept(placed(n), 0);
+        }
+        assert_eq!(views.index.len(), 1 + 4 + 20);
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

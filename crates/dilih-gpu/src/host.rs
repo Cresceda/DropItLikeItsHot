@@ -1619,7 +1619,8 @@ impl Drop for PreludeSlot {
 }
 
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// With when it was made (`DILIH_ALLOCATOR_RENEW_S`, [`ramtrim`]).
+    allocator: ramtrim::Allocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -1652,7 +1653,8 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// (`DILIH_BUDGET_PACK`: a slot of a shared buffer, [`ramtrim`].)
+    budget: OnceLock<Option<ramtrim::Budget>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
@@ -4753,6 +4755,7 @@ pub(crate) mod indirects;
 mod partial;
 mod place;
 mod recycle;
+mod ramtrim; // (`DILIH_ALLOCATOR_RENEW_S`, `DILIH_BUDGET_PACK`) RAM trims after skornuta's victory-memory-stack
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
@@ -5226,7 +5229,7 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
+                allocator: ramtrim::allocator(allocator),
                 list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8114,14 +8117,19 @@ impl HostList {
             }
         }
         if !left_open {
+            let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+            // (`DILIH_ALLOCATOR_RENEW_S`, live) A new one, which needs no reset.
+            let old = ramtrim::renew(&mut allocator);
             // SAFETY: the list is not executing.
             let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
+                (if old.is_some() { Ok(()) } else { allocator.0.Reset() })
+                    .and_then(|()| self.list.Reset(&allocator.0, None))
             };
             if let Err(e) = reset {
                 fail(format_args!("a host command list did not reset ({e})"));
+            }
+            if let Some(old) = old {
+                ramtrim::let_go(old);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -9058,13 +9066,8 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
+        let ramtrim::Budget { buffer, offset, data, .. } =
+            self.budget.get_or_init(|| ramtrim::Budget::new(host()?)).as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
@@ -9095,8 +9098,8 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        // SAFETY: live buffers.
+        Some(unsafe { card.map_or_else(|| buffer.GetGPUVirtualAddress() + offset, |c| c.GetGPUVirtualAddress()) })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -9149,7 +9152,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some(card)), Some(Some(ramtrim::Budget { buffer: mapped, offset, .. }))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -9162,7 +9165,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 20);
+            self.list.CopyBufferRegion(mapped, offset + 4, card, 4, 20);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -12049,6 +12052,7 @@ impl Meter {
         crate::shadow::fanout::line(frames);
         crate::shadow::handoff::line(frames);
         askahead::line();
+        ramtrim::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
