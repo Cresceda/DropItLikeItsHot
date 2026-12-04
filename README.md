@@ -925,7 +925,7 @@ game run. Each names what turns it off.
     slots lie past those the host's heap has in place: how many have a constant buffer that does not bind in the
     mirror either (rebuilt wherever they lie), how many a larger heap would use in place, and where they begin, in
     steps of 65,536 title slots.
-  - `DILIH_TITLE_IN_PLACE=<slots>` (unset: as before; read once, when the first view heap is made, so an A/B is two
+  - `DILIH_TITLE_IN_PLACE=<slots>` (the start command sets 737856 since AO192: 0 tables refused, rebuilt tables 10,347 -> 8,893 a frame; 934464 ran out of dynamic slots in AO193; unset: as before; read once, when the first view heap is made, so an A/B is two
     runs; only on a host that caps shader-visible view heaps at 1,000,000 views, NVIDIA): so many of the title's view
     slots have their host slot in place, and the dynamic slots (for tables made anew) are what is left of the heap,
     at least 65,536; it takes the place of `DILIH_DYNAMIC_SLOTS` there. Why: the title's view heap has 1,245,184

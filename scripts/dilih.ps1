@@ -222,6 +222,9 @@ $set = [ordered]@{
 
     # RTX 3070 8GB VRAM budget + Scarlett page pool (-1.2 GB texture VRAM)
     DILIH_DYNAMIC_SLOTS        = '524288'
+    # Run AO192 (2026-12-04): 737,856 title slots in place (was 500,000) left 262,143 dynamic slots, 0 tables refused,
+    # tables rebuilt 10,347 -> 8,893 a frame. 934,464 (AO193) ran out of dynamic slots: draws dropped. Keep 737856.
+    DILIH_TITLE_IN_PLACE       = '737856'
     DILIH_MAX_PRELUDES         = '32'
     DILIH_CARD_BUFFERS_MB      = "$CardBuffersMB"
     DILIH_CARD_WINDOWS_MB      = "$CardWindowsMB"
