@@ -55,6 +55,8 @@ pub(super) struct Frames {
     pub p90: f64,
     pub p99: f64,
     pub worst: f64,
+    /// Frames over 50 ms: the owner's long-frame line since 2026-12-04.
+    pub over50: usize,
     pub over100: usize,
     pub over200: usize,
     /// Their sum, s.
@@ -164,6 +166,7 @@ pub(super) fn summarize(ms: &mut [f32]) -> Frames {
         p90: rank(ms, 0.9),
         p99: rank(ms, 0.99),
         worst: f64::from(ms[ms.len() - 1]),
+        over50: ms.iter().filter(|&&m| m > 50.0).count(),
         over100: ms.iter().filter(|&&m| m > 100.0).count(),
         over200: ms.iter().filter(|&&m| m > 200.0).count(),
         seconds: sum / 1000.0,
@@ -180,7 +183,7 @@ pub(super) fn line(r: &Report, label: &str, values: &str) -> String {
     let f = &r.frames;
     format!(
         "live segment {} {} [{}]: secs {:.1}, measured {:.1}, frames {}, mean {:.1}, median {:.1}, p90 {:.1}, p99 {:.1}, \
-         worst {:.1}, over100 {}, over200 {}, busy {}, stood {}, preparing {}, copies {}, cpu {}, draws {}, windows {} \
+         worst {:.1}, over50 {}, over100 {}, over200 {}, busy {}, stood {}, preparing {}, copies {}, cpu {}, draws {}, windows {} \
          (frame ms; busy to draws per frame over the frame-rate line's seconds wholly in the segment; the first {:.1} s left out)",
         r.number,
         if label.is_empty() { "-" } else { label },
@@ -193,6 +196,7 @@ pub(super) fn line(r: &Report, label: &str, values: &str) -> String {
         f.p90,
         f.p99,
         f.worst,
+        f.over50,
         f.over100,
         f.over200,
         opt(r.busy),

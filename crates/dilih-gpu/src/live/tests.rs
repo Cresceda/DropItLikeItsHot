@@ -162,9 +162,9 @@ fn frame_times_are_summed_up() {
     let f = segment::summarize(&mut ms);
     assert_eq!(
         (
-            f.count, f.median, f.p90, f.p99, f.worst, f.over100, f.over200
+            f.count, f.median, f.p90, f.p99, f.worst, f.over50, f.over100, f.over200
         ),
-        (100, 50.0, 90.0, 150.0, 250.0, 2, 1)
+        (100, 50.0, 90.0, 150.0, 250.0, 50, 2, 1)
     );
     assert!((f.mean - (5050.0 - 199.0 + 400.0) / 100.0).abs() < 1e-9);
     assert!((f.seconds - 5.251).abs() < 1e-9);
