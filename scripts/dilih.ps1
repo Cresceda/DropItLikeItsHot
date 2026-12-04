@@ -317,7 +317,7 @@ $set = [ordered]@{
     DILIH_THIN                 = '1'    # offload 45k-60k list calls/frame to 6 worker threads (8 starved submit thread by +6 ms)
     DILIH_THIN_THREADS         = '4'
     DILIH_WINDOWS_BAR_MB       = '1024' # Resizable BAR GPU upload heap for windows (proven sweet spot on RTX 40-series)
-    DILIH_WC_BAR               = '0'    # map write-combined buffers directly in RTX 4080 Resizable BAR (no CPU twin, no hashes/compares!)
+    # DILIH_WC_BAR is left unset so DILIH_REBAR decides (its copies take the smart rule); '0' here used to turn them off.
     DILIH_VIEW_KNOWN           = '0'    # skip redundant kernel checks on known guarded view memory
     DILIH_ARM_SPAN             = '0'    # coalesce VirtualProtect TLB shootdowns across small clean gaps
     DILIH_CAS                  = $Cas.ToString([System.Globalization.CultureInfo]::InvariantCulture)
@@ -566,7 +566,9 @@ if ($PrintEnv) {
     exit 0
 }
 
-foreach ($k in $set.Keys) { Set-Item -Path "Env:$k" -Value $set[$k] }
+# A switch already in the environment (a test harness's --env, or one the user set) wins over these defaults:
+# before, DILIH_WC_BAR=0 here silently turned off DILIH_REBAR's copies in runs AO98/AO99.
+foreach ($k in $set.Keys) { if (-not (Test-Path "Env:$k")) { Set-Item -Path "Env:$k" -Value $set[$k] } }
 
 if (-not $NoPrewarm) {
     # Switches that do not change a shader's translation stay out of the stamp (as in launcher\Launcher.cs).
