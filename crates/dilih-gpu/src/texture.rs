@@ -2072,13 +2072,13 @@ impl Staging {
         }
         // (`DILIH_TEXTURE_BLIND_SKIP`, [`blind`]) What could have written it
         // unseen, once that is known (below, with its memory held).
-        let blind_class = std::cell::Cell::new(None::<blind::Class>);
+        let blind_class = std::cell::Cell::new(None::<(blind::Class, bool)>);
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind {
                 last.blind_found = true;
-                if let Some(class) = blind_class.get() {
-                    blind::found(class, size);
+                if let Some((class, together)) = blind_class.get() {
+                    blind::found(class, size, together);
                 }
             }
             if blind && hot_textures() {
@@ -2125,8 +2125,8 @@ impl Staging {
             }
             last.partial = Some(frame);
             if blind {
-                blind_class.set(Some(blind::Class::Partly));
-                blind::hashed(blind::Class::Partly, size);
+                blind_class.set(Some((blind::Class::Partly, false)));
+                blind::hashed(blind::Class::Partly, size, false);
             } else {
                 blind::written(size);
             }
@@ -2169,14 +2169,18 @@ impl Staging {
         // (`DILIH_TEXTURE_BLIND_SKIP`, [`blind`]) No write noted, all of it
         // mapped: counted by what could have written it unseen, and not read
         // where nothing could (the switch on). `exact` reads whatever.
+        // (`DILIH_TEXTURE_GUARD_SKIP`) Nor where the guards hold every view
+        // of its pages together: a write through any of them was noted.
         if blind {
             let class = blind::class(start, size, last.blind_found);
-            if !exact && blind::skip(class) {
-                blind::skipped(class, size);
+            // (Not pages the journal alone answers for, `DILIH_GPU_ONLY`: no guard was asked.)
+            let together = !untracked && blind::together(class, start, size, last.blind_found);
+            if !exact && (blind::skip(class) || together && blind::skip_together()) {
+                blind::skipped(class, size, together);
                 return 0;
             }
-            blind_class.set(Some(class));
-            blind::hashed(class, size);
+            blind_class.set(Some((class, together)));
+            blind::hashed(class, size, together);
         } else {
             blind::written(size);
         }
