@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// The sort of the fog and cloud ray tiles (`crate::raytiles`).
     #[cfg(windows)]
     pub(crate) ray_tile_sort: bool,
+    /// Its group of ray-traced effects (`crate::rtmiss`, by its program's name; 0: none).
+    #[cfg(windows)]
+    pub(crate) rt_group: u8,
     /// The terrain virtual texture's page write (`crate::vtbake::is_page_write`).
     #[cfg(windows)]
     pub(crate) page_write: bool,
@@ -131,6 +134,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 sky_miss: stage == "compute" && crate::ambient::is_miss(bytes),
                 #[cfg(windows)]
                 ray_tile_sort: stage == "compute" && make::program_name(bytes).is_some_and(|n| crate::raytiles::is_sort(&n)),
+                #[cfg(windows)]
+                rt_group: make::program_name(bytes).map_or(0, |n| crate::rtmiss::group(&n)),
                 #[cfg(windows)]
                 page_write: crate::vtbake::is_page_write(stage, bytes),
                 #[cfg(windows)]
@@ -210,6 +215,12 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The program's name as its container carries it (for log lines).
+    #[cfg(windows)]
+    pub(crate) fn program_name(&self) -> Option<String> {
+        make::program_name(&self.container)
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<dilih_shader::NativeProgram>> {
         use dilih_shader::{Container, FourCC};

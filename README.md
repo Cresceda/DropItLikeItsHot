@@ -140,6 +140,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
 | `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
+| `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
+| `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.

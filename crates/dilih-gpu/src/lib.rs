@@ -223,6 +223,8 @@ mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame
 #[cfg(windows)]
 mod raytiles; // DILIH_RAY_TILE_SORT: the sort of the fog and cloud tiles left out with DLSS
 #[cfg(windows)]
+mod rtmiss; // DILIH_RT_OFF_*: one group of ray-traced effects made to miss every ray (live)
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;

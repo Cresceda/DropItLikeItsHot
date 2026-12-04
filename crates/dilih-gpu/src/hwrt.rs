@@ -5252,6 +5252,14 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
+/// The empty top level (every ray misses), kept on `list`; 0 without native ray tracing
+/// (`crate::rtmiss`).
+pub(crate) fn empty_tlas_gpu_va(list: &HostList) -> u64 {
+    let Some(mgr) = manager() else { return 0 };
+    list.keep(&mgr.empty_tlas.buffer);
+    mgr.empty_tlas.gpu_va
+}
+
 /// (DILIH) Whether a host top level was made for the console structure at `console_tlas_va`
 /// (one [`tlas_gpu_va`] would bind; it does not count as an ask).
 pub(crate) fn tlas_known(console_tlas_va: u64) -> bool {

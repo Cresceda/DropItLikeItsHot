@@ -3645,7 +3645,13 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
-                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        // (`DILIH_RT_OFF_*`, live) The program's group of effects switched off:
+                        // the empty structure, every ray misses.
+                        let gpu = if crate::rtmiss::misses(p) {
+                            crate::hwrt::empty_tlas_gpu_va(list)
+                        } else {
+                            crate::hwrt::tlas_gpu_va(list, console_va)
+                        };
                         if gpu == 0 {
                             once!(slot, "a lifted ray query without native ray tracing on: the dispatch is dropped");
                             return false;
