@@ -212,8 +212,10 @@ pub(crate) fn learning() -> bool {
 static ROBUST: crate::live::Switch = crate::live::Switch::new("DILIH_ASK_FIT_ROBUST", robust_mode);
 
 fn robust_mode(text: Option<&str>) -> u64 {
+    // On by default since run AO163 (2026-12-03, live A/B 5 rounds: submit thread busy -2.4 ms, preparing
+    // -2.5 ms, copies -1.6 ms; AO162 verify clean); `=0` turns it off.
     match text.map(str::trim) {
-        Some("1") => 1,
+        None | Some("1") => 1,
         Some("verify") => 2,
         _ => 0,
     }
@@ -464,7 +466,7 @@ mod tests {
 
     #[test]
     fn the_robust_switch_reads_0_1_and_verify() {
-        assert_eq!(robust_mode(None), 0);
+        assert_eq!(robust_mode(None), 1);
         assert_eq!(robust_mode(Some("0")), 0);
         assert_eq!(robust_mode(Some(" 1 ")), 1);
         assert_eq!(robust_mode(Some("verify")), 2);

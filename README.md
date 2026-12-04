@@ -887,7 +887,7 @@ game run. Each names what turns it off.
     more; waits for the watch's own locks; looks; refreshes' journal answers, page walks and bytes taken; and the
     copy-back: choosing pieces, waits for the card's fetches, the merge (wall, all threads, guards, lock), MB
     compared and MB put. Costs two clock reads at each place and two cycle-count reads per kernel call.
-  - `DILIH_ASK_FIT_ROBUST=1` (`=verify` first): the write-watch cost fit (`DILIH_ASK_COST`) believed every call's
+  - `DILIH_ASK_FIT_ROBUST` (on since AO163; `=0` off, `=verify` to check): the write-watch cost fit (`DILIH_ASK_COST`) believed every call's
     time, so a few calls a second standing behind the address space's lock made it say "139.8 us a call, 0.000 us a
     page walked" and open the gap between ranges asked together to its 32 MiB cap, in just the seconds the lock was
     busy: the submitting thread's asking went from 5 to 15-70 ms a frame there (AO146, 03:38:42-53, 03:40:08-17).
@@ -895,13 +895,13 @@ game run. Each names what turns it off.
     keeps the gap of before when a refit cannot tell what a page's walk costs. `=verify` asks over the old gap and
     adds both fits to the `write-watch cost` line with how often the two gaps lay a factor of two apart (that count
     is the size of the fix, not an error: every range is asked about with any gap).
-  - `DILIH_JOURNAL_FLAT=1` (`=verify` first): the journal's "page: the asking that last found it written" is also
+  - `DILIH_JOURNAL_FLAT` (on since AO163; `=0` off, `=verify` to check): the journal's "page: the asking that last found it written" is also
     kept in a flat table (8 bytes a 64 KiB page, in pieces of 1 GiB of title memory), and the looks (some 15,000 a
     frame) and the refreshes' answers read that and not the ordered map, whose descent was about 1.6 ms a frame of
     the submitting thread in the CPU sampler (AO73) and more on the helper threads. Same lock, same answers.
     `=verify` reads both, uses the map's and counts answers that differ (`journal flat table` line, every 5 s):
     **must be 0**.
-  - `DILIH_TWIN_ASKED_ONLY=1` (needs `DILIH_TWIN_EARLY`, on by default): the graphics heap mirror's thread makes a
+  - `DILIH_TWIN_ASKED_ONLY` (on since AO163, `=0` off; needs `DILIH_TWIN_EARLY`, on by default): the graphics heap mirror's thread makes a
     pass only when a submission asks for one, not at every submission of the title's as well. AO146: 27-28.5
     passes a frame (7-8.5 ms of kernel walks over the mirror's 174 MB) for 19.4-20 asks, the passes in between
     covering no submission. The rule by which a submission's own pass is left out is unchanged, so there is nothing

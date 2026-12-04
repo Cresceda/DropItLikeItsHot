@@ -58,7 +58,7 @@ pub(crate) fn early() -> bool {
 /// `DILIH_TWIN_ASKED_ONLY` (live; on for `1`), and only with [`early`]: without the asks
 /// nothing would wake the thread ahead.
 pub(super) fn asked_only() -> bool {
-    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_TWIN_ASKED_ONLY", crate::live::one);
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_TWIN_ASKED_ONLY", crate::live::unless_zero);
     ON.on() && early()
 }
 
