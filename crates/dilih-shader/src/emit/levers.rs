@@ -116,7 +116,7 @@ fn parse_unfold(value: Option<&str>) -> Vec<String> {
 }
 
 /// The program's name as its container carries it (`<group>:<name>_Wrapped`), if any.
-fn program_name(container: &[u8]) -> Option<&str> {
+pub(super) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let at = container.windows(END.len()).position(|w| w == END)?;
     let start = container[..at]

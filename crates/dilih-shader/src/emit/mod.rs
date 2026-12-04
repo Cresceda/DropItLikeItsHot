@@ -121,6 +121,8 @@ pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
 #[cfg(all(test, windows))]
+mod packed_store_tests;
+#[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
@@ -496,6 +498,25 @@ pub fn probe_rays() -> bool {
 pub fn nan_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_NAN_METER").is_some_and(|v| v == "1"))
+}
+
+/// `DILIH_PACKED_STORE` (on unless `=0`): a typed image store of words integer or bit-field
+/// instructions made, packed light among them, is an integer store that keeps the words' bits
+/// (`lower/packed_store.rs`); off, every image store is a float store, which gives 0 on NVIDIA
+/// for a word whose bits read as a NaN. Part of the translation: the shader cache keys on it.
+pub fn packed_store() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACKED_STORE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`packed_store`], for its thread only.
+    pub(crate) static TEST_PACKED_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `DILIH_BVH_PAGE_REUSE=1`: the second 64 bytes of a 128-byte box node of a ray-tracing

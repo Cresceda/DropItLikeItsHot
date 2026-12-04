@@ -43,6 +43,9 @@ mod colour_guard;
 /// `DILIH_NAN_SCRUB`: NaN results stopped where they are made, in the programs it names.
 #[path = "nan_scrub.rs"]
 pub(super) mod nan_scrub;
+/// `DILIH_PACKED_STORE`: integer image stores of integer-made words.
+#[path = "packed_store.rs"]
+mod packed_store;
 #[path = "hdr_watch.rs"]
 mod hdr_watch;
 /// Compares, `v_div_fixup_f32`, float-to-int conversions and scalar SCC as RDNA 2 gives them.
@@ -85,6 +88,9 @@ pub fn d16_view_kinds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_D16_VIEW_KINDS").is_none_or(|v| v != "0"))
 }
+
+/// (`DILIH_PACKED_STORE`) Image stores lowered as integer stores, since the start.
+pub static PACKED_STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// (portB) Counters of the d16 / halves accesses lowered by each mechanism, since the start.
 pub static HALVES_PLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3548,6 +3554,18 @@ impl<'a> Lower<'a> {
     /// Whether the image `src` names is one of 32-bit integers (one channel):
     /// the program has an integer atomic on the same table entry, which
     /// takes no other view.
+    /// `textureStore.i32` of `vals` at `coords` through the integer handle `h`, under `guard`.
+    fn texture_store_i32(&mut self, h: V, coords: Vec<V>, vals: [V; 4], guard: Option<V>) {
+        let at = self.begin_guarded(guard);
+        let mut args = vec![h];
+        args.extend(coords);
+        args.extend(vals);
+        args.push(self.s.m.i8(0xF));
+        let void = self.s.t.void;
+        self.s.op(self.cur, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        self.end_guarded(at, &[]);
+    }
+
     fn is_counter(&self, src: &Source) -> bool {
         let Some(this) = self.entry(src) else {
             return false;
@@ -11987,23 +12005,29 @@ impl<'a> Lower<'a> {
                     return Err("a 16-bit image store of one channel");
                 }
                 let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x105))?;
-                let at = self.begin_guarded(guard);
                 // All four channels are written (the validator wants them
                 // all): the view has the first alone.
-                let mut args = vec![h];
-                args.extend(cs);
-                args.extend([x; 4]);
-                args.push(self.s.m.i8(0xF));
-                let void = self.s.t.void;
-                self.s.op(
-                    self.cur,
-                    "textureStore.i32",
-                    Attr::NoUnwind,
-                    void,
-                    67,
-                    &args,
-                );
-                self.end_guarded(at, &[]);
+                self.texture_store_i32(h, cs, [x; 4], guard);
+                return Ok(());
+            }
+            // (`DILIH_PACKED_STORE`) Words integer instructions made, one at least put
+            // together from bit fields (packed light into R32_UINT): an integer store keeps
+            // their bits, where the float store gave 0 on NVIDIA for those that read as a NaN.
+            if !*d16 && let Some(words) = self.packed_words(inst, reg) {
+                let mut lowered = [self.s.m.i32(0); 4];
+                for (x, v) in lowered.iter_mut().zip(words) {
+                    *x = self.i32_of(v)?;
+                }
+                for &x in &lowered {
+                    let f = self.as_float(x);
+                    // (counted as integer-made words with such bits, as before)
+                    self.nan_meter(f, guard, 1);
+                }
+                PACKED_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The counter path's integer store, through a handle of four 32-bit
+                // integer channels.
+                let h = self.handle(site, src, false, (kind | 0x1000 | rov, 0x405))?;
+                self.texture_store_i32(h, cs, lowered, guard);
                 return Ok(());
             }
             let mut vals = Vec::new();
@@ -13043,12 +13067,28 @@ impl<'a> Lower<'a> {
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                // Four unsigned integers for halves, four floats otherwise.
-                let component = if halves { 0x405 } else { 0x409 };
+                // (`DILIH_PACKED_STORE`) Words integer instructions made, packed ones
+                // among them: four integers, which keep their bits (see the image store).
+                let packed = !halves
+                    && !d16
+                    && match data.as_ref() {
+                        Some(Operand::Vector { reg, .. }) => self.packed_words(inst, *reg).is_some(),
+                        _ => false,
+                    };
+                if packed {
+                    PACKED_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Four unsigned integers for halves and packed words, four floats otherwise.
+                let integer = halves || packed;
+                let component = if integer { 0x405 } else { 0x409 };
                 args.push(self.handle(site, src, false, (10 | u, component))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
                     if halves {
+                        args.push(x);
+                    } else if packed {
+                        let f = self.as_float(x);
+                        self.nan_meter(f, guard, 1);
                         args.push(x);
                     } else {
                         let f = self.as_float(x);
@@ -13057,7 +13097,7 @@ impl<'a> Lower<'a> {
                         args.push(self.nan_guard(f, false));
                     }
                 }
-                (69, if halves { "bufferStore.i32" } else { "bufferStore.f32" })
+                (69, if integer { "bufferStore.i32" } else { "bufferStore.f32" })
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
