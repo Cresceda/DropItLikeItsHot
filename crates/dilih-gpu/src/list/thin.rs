@@ -493,7 +493,7 @@ static NO_MORE: AtomicBool = AtomicBool::new(false);
 const MORE_MOST: usize = 12;
 
 /// How many translating threads work beside those of the start
-/// (`DILIH_THIN_MORE=N`, 0 to 12; off: 0).
+/// (`DILIH_THIN_MORE=N`, 0 to 12; unset: [`MORE_DEFAULT`]; `=0` none).
 ///
 /// Why: the title records a frame's lists in a burst, far faster than they
 /// are translated (a call is a few words written against 3.5 us of
@@ -518,8 +518,19 @@ const MORE_MOST: usize = 12;
 /// fell translates at most one more. Every recording is translated either
 /// way, by one thread at a time and in its order.
 fn more() -> usize {
-    static N: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_MORE", crate::live::number);
+    static N: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_MORE", more_of);
     (N.get() as usize).min(MORE_MOST)
+}
+
+/// Threads [`more`] adds when `DILIH_THIN_MORE` is unset. Run AO183 (2026-12-04, 1440p, DLSS
+/// Quality, live 3-way A/B, 4 rounds): 2 more gave fps 17.1 -> 18.3 (better in 4 of 4), the
+/// preparing thread's stand 11.2 -> 4.6 ms; 4 more gave fps 18.6 but frames over 100 ms 1 -> 4
+/// and a worst frame 103 -> 138 ms (stutter first), so 2. Picture clean.
+const MORE_DEFAULT: u64 = 2;
+
+/// `DILIH_THIN_MORE`'s text: a number, [`MORE_DEFAULT`] when unset or not a number.
+fn more_of(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse().ok()).unwrap_or(MORE_DEFAULT)
 }
 
 /// Starts the threads of `DILIH_THIN_MORE` there are not yet, up to `wanted`.
@@ -1161,6 +1172,14 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     /// Without urgent items the line is first come, first served; urgent
     /// items go ahead of the others, in their own order (from the fork's test).
+    #[test]
+    fn more_is_two_unless_given() {
+        assert_eq!(super::more_of(None), 2);
+        assert_eq!(super::more_of(Some("0")), 0);
+        assert_eq!(super::more_of(Some(" 4 ")), 4);
+        assert_eq!(super::more_of(Some("x")), 2);
+    }
+
     #[test]
     fn urgent_recordings_go_ahead_in_their_own_order() {
         let mut line = super::Ready::new();
