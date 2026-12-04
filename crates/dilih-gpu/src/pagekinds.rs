@@ -27,13 +27,15 @@ pub fn gpu_only_mode() -> u8 {
             );
             1
         }
+        // (`DILIH_GPU_ONLY_CARD=1|verify`) Card-only needs the rule.
+        _ if crate::cardonly::wants_rule() => 1,
         _ => 0,
     })
 }
 
-/// Whether the runtime keeps the page kinds (the meter or B).
+/// Whether the runtime keeps the page kinds (the meter, B, or `DILIH_GPU_ONLY_CARD`).
 pub fn tracked() -> bool {
-    on() || gpu_only_mode() != 0
+    on() || gpu_only_mode() != 0 || crate::cardonly::any()
 }
 
 /// The runtime's count of legitimate changes of the pool page at a title address: our DirectStorage writes into
@@ -459,7 +461,7 @@ fn linear_at(at: usize) -> bool {
 }
 
 /// The linear-view address of the page shown at `at`, if the title has a linear view of its section.
-fn linear_of(at: usize) -> Option<usize> {
+pub(crate) fn linear_of(at: usize) -> Option<usize> {
     let (section, offset) = crate::inplace::key_of(at)?;
     let l = LINEAR.read().unwrap_or_else(|e| e.into_inner());
     l.iter().find(|v| v.2 == section && (offset as usize) < v.1).map(|v| v.0 + offset as usize)
@@ -591,6 +593,7 @@ pub(crate) enum Known {
 /// A known event on `[at, at + len)`: its untracked blocks are noted written in the journal.
 pub(crate) fn known(kind: Known, at: usize, len: usize) {
     event(10 + kind as u8, at, len);
+    crate::cardonly::known(kind as u8, at, len);
     if gpu_only_mode() != 1 || len == 0 {
         return;
     }
@@ -608,6 +611,12 @@ pub(crate) fn known(kind: Known, at: usize, len: usize) {
             for (other, real) in crate::inplace::other_views(b * BLOCK) {
                 if real && UNTRACKED.any(other / BLOCK, other / BLOCK + 1) {
                     blocks.push(other / BLOCK);
+                }
+                // (`DILIH_GPU_ONLY_CARD`) The same bytes at the page's other address, where a copy may be
+                // card-only.
+                if real {
+                    let (from, to) = (at.max(b * BLOCK), at.saturating_add(len).min((b + 1) * BLOCK));
+                    crate::cardonly::known(kind as u8, other / BLOCK * BLOCK + from % BLOCK, to - from);
                 }
             }
         }
@@ -678,6 +687,7 @@ pub(crate) static LIFE: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// The title's free 0x1403716a0 of a level at `[at, at + len)` (under the title's lock: short).
 pub fn level_freed(at: usize, len: usize) {
+    crate::cardonly::level_freed(at, len);
     if gpu_only_mode() != 1 || len == 0 || !table_gpu_only(at, len) {
         return;
     }
@@ -799,8 +809,14 @@ pub(crate) fn held(serial: u64, at: u64) {
     HELD_AT.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(serial, at);
 }
 
+/// The asking at or after which the bytes host copy `serial` holds were read.
+pub(crate) fn held_at(serial: u64) -> Option<u64> {
+    HELD_AT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&serial).copied()
+}
+
 /// A host copy went: its note goes.
 pub(crate) fn copy_gone(serial: u64) {
+    crate::cardonly::copy_gone(serial);
     if gpu_only_mode() != 1 {
         return;
     }
@@ -862,7 +878,8 @@ fn net_round(from: u64, seen: &mut std::collections::HashMap<u64, crate::texture
             continue;
         };
         let (s, e) = (start as usize, (start + len) as usize);
-        if len == 0 || !exempt(s, e) {
+        // (`DILIH_GPU_ONLY_CARD`) A copy taken card-only: its title memory is not to be read.
+        if len == 0 || !exempt(s, e) || crate::cardonly::holds(s, e - s) {
             continue;
         }
         let (first, last) = (s / BLOCK, e.div_ceil(BLOCK));
@@ -1112,7 +1129,7 @@ pub fn set_region(f: Region) {
     REGION.store(f as usize, Relaxed);
 }
 
-fn region() -> (usize, usize, usize, usize) {
+pub(crate) fn region() -> (usize, usize, usize, usize) {
     match REGION.load(Relaxed) {
         0 => (0, 0, 0, 0),
         f => {

@@ -474,6 +474,31 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   sides, one copy or a window in card memory the CPU maps, in place). Line: `copies by title memory per frame
   (DILIH_COPY_KINDS)`. It sizes what a design without a copy could save: only title memory the title's CPU
   never reads (GPU-only pages, write-combined memory) could live in card memory the CPU maps with no copy.
+- GPU-only title memory on the card only (`DILIH_GPU_ONLY_CARD=1|verify|count`, live; off by default;
+  `crates/dilih-gpu/src/cardonly.rs`). Pool pages the title maps into its GPU view alone (streamed texture
+  levels) are never read by its CPU, yet each lies in the PC's memory besides its host copy on the card.
+  - `=count`: the 5 s line only (`card-only (DILIH_GPU_ONLY_CARD=...)`): MB of GPU-only title memory by the
+    title's table, how much of it is in RAM now, and what lies over it (texture copies, buffer copies and
+    windows, neither). Works in release builds. It hooks the title's mapping call and level allocator, as
+    `DILIH_GPU_ONLY=verify` does; nothing else changes.
+  - `=1` (implies `DILIH_GPU_ONLY=1`): a host copy of a placed texture that holds its whole texture, with no
+    known write since, seen so twice two seconds apart, and whose title memory digests to what it holds, becomes
+    the master: the 4 KiB pages wholly inside it are given back to Windows (`DiscardVirtualMemory`, else
+    `MEM_RESET`). RAM and page-file use fall; commit does not (a section's pages cannot be decommitted). The copy
+    is kept until the title ends it (the idle sweep and the room rule pass it over), and its refresh reads
+    nothing. A known write (DirectStorage, a kernel read, a landing) makes title memory the truth again and the
+    copy takes it as today; a new level at the address, the title's free or a mapping change end it.
+  - Not built: reading a copy back from the card. A page given back that later gets a CPU view, or that anything
+    reads, has lost its bytes: counted and logged, the copy stays the master (the picture stays right, a CPU
+    reader sees zeros). So run `=verify` first.
+  - `=verify` (implies `DILIH_GPU_ONLY=1`): the same copies are taken in the books only; up to
+    `DILIH_GPU_ONLY_CARD_VERIFY_MB` (512) of their pages are taken out of the working set, so any access shows.
+    Nothing is given back, kept or spared.
+  - The line's "fallbacks, must be 0": read by our layer, touched by the title's CPU or the kernel, left the
+    GPU-only rule while taken, written again only in part, copy lost while the master.
+  - `DILIH_GPU_ONLY_CARD_MIN_KB` (64): the smallest copy taken. `DILIH_GPU_ONLY_CARD_MB` (0: no cap): the most
+    held at once. Live: the mode changes among those the start allows (`1` and `verify` need the rule from the
+    start); turning it off stops new copies being taken, those taken stay on the card alone.
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and

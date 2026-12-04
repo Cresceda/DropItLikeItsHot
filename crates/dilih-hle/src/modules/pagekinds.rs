@@ -455,6 +455,8 @@ fn started() {
         dilih_gpu::pagekinds::set_our_views(super::xmem::section_windows());
         dilih_gpu::pagekinds::set_linear_views(super::xmem::linear_views());
         tracing::info!("page kinds meter on (DILIH_PAGE_KINDS=1): 'page kinds' line every 5 s");
+        // (`DILIH_GPU_ONLY_CARD`) Its thread and 5 s line.
+        dilih_gpu::cardonly::start();
         let _ = std::thread::Builder::new().name("dilih-pagekinds".into()).spawn(|| {
             let mut frame = dilih_gpu::frame::current();
             let began = std::time::Instant::now();
