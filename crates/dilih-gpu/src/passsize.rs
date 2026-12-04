@@ -103,6 +103,7 @@ pub(crate) fn part(w: &Watched, runs: u64, groups: [u32; 2], frames: f64) -> Str
 pub(crate) fn line(frames: f64) {
     crate::raytiles::line(frames);
     crate::rtmiss::line(frames);
+    crate::rrdenoise::line(frames);
     if !on() {
         return;
     }

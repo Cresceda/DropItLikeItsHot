@@ -73,6 +73,9 @@ pub(crate) struct Shader {
     /// Its group of ray-traced effects (`crate::rtmiss`, by its program's name; 0: none).
     #[cfg(windows)]
     pub(crate) rt_group: u8,
+    /// Which of the title's denoiser passes it is (`crate::rrdenoise::pass_of`; 0: none).
+    #[cfg(windows)]
+    pub(crate) rr_denoise: u8,
     /// The terrain virtual texture's page write (`crate::vtbake::is_page_write`).
     #[cfg(windows)]
     pub(crate) page_write: bool,
@@ -136,6 +139,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ray_tile_sort: stage == "compute" && make::program_name(bytes).is_some_and(|n| crate::raytiles::is_sort(&n)),
                 #[cfg(windows)]
                 rt_group: make::program_name(bytes).map_or(0, |n| crate::rtmiss::group(&n)),
+                #[cfg(windows)]
+                rr_denoise: if stage == "compute" {
+                    crate::rrdenoise::pass_of(make::program_name(bytes).as_deref(), &full.to_hex()[..16])
+                } else {
+                    0
+                },
                 #[cfg(windows)]
                 page_write: crate::vtbake::is_page_write(stage, bytes),
                 #[cfg(windows)]

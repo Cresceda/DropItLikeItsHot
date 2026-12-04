@@ -235,6 +235,8 @@ mod raytiles; // DILIH_RAY_TILE_SORT: the sort of the fog and cloud tiles left o
 #[cfg(windows)]
 mod rtmiss; // DILIH_RT_OFF_*: one group of ray-traced effects made to miss every ray (live)
 #[cfg(windows)]
+mod rrdenoise; // DILIH_RR_SKIP_DENOISE: the title's denoisers left out under DLSS Ray Reconstruction (live)
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
