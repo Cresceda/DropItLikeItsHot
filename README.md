@@ -169,7 +169,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per piece of a recording, by the thread that translates it (a recording with a piece that went by uncounted is left out of the count and counted as left out) |
 | `DILIH_TABLE_REPEAT_COUNT` (`1`; off by default; counts only; list translation, below) | per descriptor table made anew for a draw (tables made while it was off are not among those seen, so the first frames after it comes on count low) |
 | `DILIH_PLACED_OFFSET_VIEWS` (`1` unless set, `0`, `verify`; only with `DILIH_PLACED_OFFSET=1` at the start, which is not live; list translation, below) | per view new to a list's views (a slot's view and its two placed words are written together by the thread that owns the slot, and a view a list keeps holds both, so slots made under either value are right; `verify` makes every view as before and checks the words it would give: `differences since the start` must be 0) |
-| `DILIH_FIND_SPAN` (`1`, `verify`; off unset; list translation, below) | per ask for a host copy (each ask stands alone: a remembered span is checked against both maps' counts of changes at every use; `verify` also looks every such ask up as before and compares: `differences since the start` must be 0) |
+| `DILIH_FIND_SPAN` (on since AO198; `=0` off, `verify`; list translation, below) | per ask for a host copy (each ask stands alone: a remembered span is checked against both maps' counts of changes at every use; `verify` also looks every such ask up as before and compares: `differences since the start` must be 0) |
 | `DILIH_VIEW_REUSE` (`1`, `verify`; off by default; list translation, below) | when a translating thread takes up another recording, for the views it makes for that one (what a thread keeps is found only by the same host resource and description, whether the switch was on or off in between, so it may change at any time; `verify` makes every view as before and compares: its line's `mismatches since the start` must be 0, and after one `=1` goes on as `verify` for the rest of the run) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -954,7 +954,7 @@ game run. Each names what turns it off.
     an unordered view reads no words: the host serves shader views only from whole copies (`unordered` in the line),
     so those words are always zero, and stores and atomics are one call again, as without `DILIH_PLACED_OFFSET`.
     The host side and the words are unchanged. With the switch unset the translation is byte for byte that of before.
-  - `DILIH_FIND_SPAN=1` (off, live; `verify`; `shadow/span_memo.rs`): the host copy of a range of title memory is
+  - `DILIH_FIND_SPAN` (on since AO198, `=0` off, live; `verify`; `shadow/span_memo.rs`): the host copy of a range of title memory is
     remembered by the thread that found it for every ask the lookup must answer the same way, not only for the
     same ask again (`DILIH_QUICK_FIND`, `DILIH_FOUND_LOOSE`): the views of the title's per-draw buffers are asks
     nobody made before, every frame, and each went through the buffers' lock and index and, outside buffer objects,

@@ -54,9 +54,11 @@ pub(super) const ON: u8 = 1;
 pub(super) const VERIFY: u8 = 2;
 
 /// `DILIH_FIND_SPAN`'s value: `1` on, `verify`, anything else (and unset) off.
+/// On by default since run AO198 (2026-12-04, live 3-way, 4 rounds): verify 0 differences, 87 % of asks answered
+/// from a remembered span, CPU a translated call 3.11 -> 3.07 us, frames over 50 ms 304 -> 272; picture clean.
 fn mode_of(text: Option<&str>) -> u64 {
     match text.map(str::trim) {
-        Some("1") => u64::from(ON),
+        None | Some("1") => u64::from(ON),
         Some("verify") => u64::from(VERIFY),
         _ => u64::from(OFF),
     }
@@ -372,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_switch_is_off_unless_one_or_verify() {
-        assert_eq!(mode_of(None), u64::from(OFF));
+        assert_eq!(mode_of(None), u64::from(ON));
         assert_eq!(mode_of(Some("0")), u64::from(OFF));
         assert_eq!(mode_of(Some("on")), u64::from(OFF));
         assert_eq!(mode_of(Some(" 1 ")), u64::from(ON));
