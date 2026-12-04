@@ -1,6 +1,7 @@
 //! `DILIH_HW_RT_MIN_T=1` (off by default, under test): a callback accumulator that holds the
 //! least candidate distance seen ([`is_min_t`]) leaves its lifted loop only if it is nearer than
-//! the committed hit; otherwise it leaves with its value from before the loop.
+//! the committed hit; otherwise it leaves with its value from before the loop. `=2`: nearer or
+//! at the same distance ([`Hold::AtOrBefore`]).
 //!
 //! Why: the console's walk visits the nearest boxes first and prunes everything past the hit it
 //! has committed, so a running minimum of candidate distances ends up as the least over the
@@ -20,10 +21,32 @@ use std::collections::HashSet;
 use super::{Callback, Fields, IrIndex, callback_sites, read_op};
 use crate::ir::Value;
 
-/// Whether `DILIH_HW_RT_MIN_T=1`.
-pub(super) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DILIH_HW_RT_MIN_T").is_ok_and(|v| v.trim() == "1"))
+/// How the minimum is held to the committed hit: `DILIH_HW_RT_MIN_T=1` [`Hold::Before`], `=2`
+/// [`Hold::AtOrBefore`]; anything else not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hold {
+    /// Kept only if nearer than the committed hit (`<`).
+    Before,
+    /// Kept if nearer or at the same distance (`<=`): a front face in the plane of the committed
+    /// back face (a thin wall of two faces, the two sides of one panel) still counts. The
+    /// console's walk sees such a pair either way round, by its order; `<` drops the front
+    /// face every time, and the interior test then reads the probe as inside the wall.
+    AtOrBefore,
+}
+
+/// The switch's value, read once ([`hold_of`]).
+pub(super) fn hold() -> Option<Hold> {
+    static HOLD: std::sync::OnceLock<Option<Hold>> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| hold_of(std::env::var("DILIH_HW_RT_MIN_T").ok().as_deref()))
+}
+
+/// [`hold`] from the switch's text. Pure, for testing.
+pub(super) fn hold_of(text: Option<&str>) -> Option<Hold> {
+    match text.map(str::trim) {
+        Some("1") => Some(Hold::Before),
+        Some("2") => Some(Hold::AtOrBefore),
+        _ => None,
+    }
 }
 
 /// Whether the callback accumulator with header PHI `hp` (in-loop copies `old`, value out of
@@ -128,6 +151,16 @@ pub(super) fn is_min_t(
 #[cfg(test)]
 mod tests {
     /// The switch is one the shader cache keys on (every `DILIH_*` literal of this crate).
+    #[test]
+    fn the_switch_picks_the_comparison() {
+        use super::{Hold, hold_of};
+        assert_eq!(hold_of(None), None);
+        assert_eq!(hold_of(Some("0")), None);
+        assert_eq!(hold_of(Some(" 1 ")), Some(Hold::Before));
+        assert_eq!(hold_of(Some("2")), Some(Hold::AtOrBefore));
+        assert_eq!(hold_of(Some("yes")), None);
+    }
+
     #[test]
     fn the_min_t_switch_is_keyed() {
         assert!(env!("DILIH_SHADER_SWITCHES").split(',').any(|s| s == "DILIH_HW_RT_MIN_T"));

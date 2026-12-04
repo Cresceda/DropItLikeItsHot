@@ -1230,6 +1230,34 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
 
     // Flags beyond the title's (`DILIH_HW_RT_OCCLUSION` and the rest, [`lift_flags`]).
     lift_flags::tune_plan(parts.p, &mut plan, super::paired_form(parts), why);
+    if why {
+        // What each query's hit is read for (`DILIH_HW_RT_WHY=1`), and the program's form.
+        let mut kinds: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for load in plan.attr_loads.values() {
+            let who = match load.source {
+                AttrSource::Single(q) => format!("Q{q}"),
+                AttrSource::Merged(m) => format!("M{m}"),
+            };
+            let what = if load.candidate { "cand" } else { "committed" };
+            kinds.entry(who).or_default().insert(format!("{what} {:?}", load.kind));
+        }
+        for (who, k) in &kinds {
+            eprintln!("HWRT-ATTRS {who}: {}", k.iter().cloned().collect::<Vec<_>>().join(", "));
+        }
+        for (m, mq) in plan.merged_queries.iter().enumerate() {
+            eprintln!("HWRT-MERGED M{m}: block B{} queries {:?} preds {:?}", mq.merge_block, mq.queries, mq.pred_query);
+        }
+        for (q, query) in plan.query_list.iter().enumerate() {
+            let accs: Vec<String> = query.accumulators.iter().map(|a| format!("min_t={}", a.min_t)).collect();
+            eprintln!(
+                "HWRT-QUERY Q{q}: tmin={:?} cb={} accumulators=[{}] paired_form={}",
+                query.tmin,
+                query.callback.as_ref().map_or("none".to_owned(), |c| format!("{:?} abort={}", c.commit_decision, c.abort_on_commit)),
+                accs.join(","),
+                super::paired_form(parts)
+            );
+        }
+    }
 
     plan.tlas_bindings = tlas_slot_map
         .into_iter()
@@ -7371,15 +7399,22 @@ impl<'a> Lower<'a> {
         let mut cached_ff: Option<V> = None;
 
         // `DILIH_HW_RT_MIN_T=1` ([`lift_min_t`]): a running minimum of candidate distances
-        // leaves only if nearer than the committed hit, else with its value from before the loop.
+        // leaves only if nearer than the committed hit, else with its value from before the loop
+        // (`=2`: nearer or at the same distance).
         let mut acc_outs = acc_phis.clone();
-        if lift_min_t::on() && q.accumulators.iter().any(|a| a.min_t) {
+        if let Some(hold) = lift_min_t::hold()
+            && q.accumulators.iter().any(|a| a.min_t)
+        {
             let t_f = self.s.ray_query_state_f32(done_blk, rq, rq_op::COMMITTED_RAY_T);
             cached_t = Some(self.as_int(t_f));
+            let cmp = match hold {
+                lift_min_t::Hold::Before => pred::OLT,
+                lift_min_t::Hold::AtOrBefore => pred::OLE,
+            };
             for (i, a) in q.accumulators.iter().enumerate() {
                 if a.min_t {
                     let acc_f = self.as_float(acc_phis[i]);
-                    let nearer = self.s.m.cmp(done_blk, pred::OLT, acc_f, t_f);
+                    let nearer = self.s.m.cmp(done_blk, cmp, acc_f, t_f);
                     acc_outs[i] = self.s.m.select(done_blk, nearer, acc_phis[i], acc_inits[i]);
                 }
             }

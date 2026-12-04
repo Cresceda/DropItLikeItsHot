@@ -1379,4 +1379,38 @@ pub(crate) mod tests {
         println!("{}", c.line());
         println!("wave walks recognised {}, not {}", waves.0, waves.1);
     }
+
+    /// `DILIH_HWRT_BOOK=<known-shaders.bin> DILIH_HWRT_ONE=<16 hex digits, as the log names the
+    /// program, or several with `,`> DILIH_HWRT_DUMP=<folder>`: one program's IR (every walker's, not only), then
+    /// its translation, so that `DILIH_RT_NATIVE=1 DILIH_HW_RT_WHY=1` print the lifting plan
+    /// (exploration; nothing of the title's is kept in the tree).
+    #[test]
+    #[ignore]
+    fn dump_one() {
+        let (Some(path), Some(one)) = (std::env::var_os("DILIH_HWRT_BOOK"), std::env::var("DILIH_HWRT_ONE").ok()) else { return };
+        let dir = std::path::PathBuf::from(std::env::var_os("DILIH_HWRT_DUMP").expect("dump folder"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (_, hash, container) in book(std::path::Path::new(&path)) {
+            // The book's hash is the log's (blake3 of the container), whole.
+            let name = &hex(&hash[..8]);
+            if !one.split(',').any(|o| o.trim() == name) {
+                continue;
+            }
+            println!("==== {name} {}", crate::Container::parse(&container).ok().and_then(|c| c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)).and_then(|d| crate::native_programs(d.data).ok()).map(|v| v.iter().map(|n| format!("wave{}", if n.wave64 { 64 } else { 32 })).collect::<Vec<_>>().join(","))).unwrap_or_default());
+            let Ok(c) = crate::Container::parse(&container) else { continue };
+            let Some(dxil) = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC)) else { continue };
+            for (k, n) in crate::native_programs(dxil.data).unwrap_or_default().into_iter().enumerate() {
+                let mut out = String::new();
+                match crate::spill::build(&n) {
+                    Ok(p) => dump(&p, &mut out),
+                    Err(e) => out = format!("ir: {e}"),
+                }
+                std::fs::write(dir.join(format!("{name}.{k}.txt")), out).unwrap();
+            }
+            match crate::emit::translate(&container) {
+                Ok(h) => println!("{name}: translated, {} bytes of DXIL", h.dxil.len()),
+                Err(e) => println!("{name}: {e}"),
+            }
+        }
+    }
 }
