@@ -26,8 +26,13 @@ mod made;
 /// (`DILIH_HOSTED_LEAN`) Which host copy a texture has, kept by the thread that asked.
 #[cfg(windows)]
 mod hosted_cache;
+/// (`DILIH_SMALL_WHEN_FULL`) Stand-ins of a texture's small levels while the card is full.
+#[cfg(windows)]
+mod small;
 #[cfg(windows)]
 pub(crate) use made::changes;
+#[cfg(windows)]
+pub(crate) use small::{GROW_PER_PASS, grow_small, small_counts, small_when_full, stand_in};
 #[cfg(windows)]
 pub(crate) use commit::{idle_copies, placed_overlaps, written_copies};
 
@@ -1322,6 +1327,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// (`DILIH_SMALL_WHEN_FULL`) For want of room its host copy starts at this
+    /// level (0: not small), until [`small::grow_small`] clears it.
+    small: std::sync::atomic::AtomicU32,
     /// (coder K, `DILIH_GPU_ONLY=1`) The room rule skipped its copy (the title still holds the level):
     /// its next use counts as a copy not made again.
     spared: std::sync::atomic::AtomicBool,
@@ -1580,6 +1588,12 @@ pub(crate) fn want_level(this: This, first: u32) -> bool {
     let Some((host, _)) = made.as_ref() else {
         return r.host.wanted.fetch_min(first, Relaxed) > first;
     };
+    // A copy made small for want of room keeps its small levels until
+    // `small::grow_small` (replaced here, it was made small again at once).
+    if r.host.small.load(Relaxed) != 0 {
+        r.host.wanted.fetch_min(first, Relaxed);
+        return false;
+    }
     if host.base == 0 || host.base <= base_level(&r.desc, first).max(mip_drop_base(&r.desc)) {
         return false;
     }
@@ -1587,6 +1601,15 @@ pub(crate) fn want_level(this: This, first: u32) -> bool {
         return false;
     }
     r.host.wanted.store(first, Relaxed);
+    replace_copy(this, r, &mut made);
+    true
+}
+
+/// Under `made`'s lock: the host copy of `this` goes, to be made with more
+/// levels at its next use; kept in [`REPLACED`] while a thread may record it.
+#[cfg(windows)]
+fn replace_copy(this: This, r: &Resource, made: &mut made::MadeGuard<'_>) {
+    use std::sync::atomic::Ordering::Relaxed;
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
@@ -1594,7 +1617,6 @@ pub(crate) fn want_level(this: This, first: u32) -> bool {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
-    true
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2008,6 +2030,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             } else {
                 base = dropped;
             }
+            // (`DILIH_SMALL_WHEN_FULL`) Made small for want of room: from that level on.
+            base = base.max(r.host.small.load(Relaxed));
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -4246,6 +4270,7 @@ fn hand_out_resource(
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
+            small: std::sync::atomic::AtomicU32::new(0),
             grown: std::sync::atomic::AtomicBool::new(false),
             spared: std::sync::atomic::AtomicBool::new(false),
             unruled: std::sync::atomic::AtomicBool::new(false),

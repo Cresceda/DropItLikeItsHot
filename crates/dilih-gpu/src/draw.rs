@@ -4829,6 +4829,8 @@ impl State {
         // now (`full_card_pass`).
         if room {
             host.texture_slots_room(frame);
+            // (`DILIH_SMALL_WHEN_FULL`) And stand-ins of small levels grow back.
+            crate::resource::grow_small(crate::resource::GROW_PER_PASS);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
@@ -5125,7 +5127,9 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // (`DILIH_SMALL_WHEN_FULL`) Or shown from its small levels until there is room.
+                let small = !has_its_texture && crate::resource::stand_in(|| heap.handle(index).and_then(crate::descriptor::view), memory);
+                if !has_its_texture && !small {
                     refused += 1;
                     crate::bakemap::note(|c| c.refused += 1);
                     if full_card_pass() {
@@ -5141,8 +5145,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if small { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                if n == 1 || n != 0 && n.is_multiple_of(500) {
                     tracing::info!(
                         so_far = n,
                         slot = index,

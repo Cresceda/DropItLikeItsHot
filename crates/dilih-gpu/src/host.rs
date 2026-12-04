@@ -12265,6 +12265,7 @@ impl Meter {
                 let [checked, more, whole] =
                     [0, 1, 2].map(|i| crate::texture::MAPPED_CHECKED[i].load(Ordering::Relaxed));
                 let [critical, soft] = [0, 1].map(|i| crate::residency::CAPPED[i].load(Ordering::Relaxed));
+                crate::residency::line();
                 tracing::info!(
                     "textures picked by index, since the start: passes cut by a host-RAM cap {critical} critical, {soft} soft \
                      (DILIH_TEXTURE_RAM_CAPS={}; host memory pressure now {}); partial answers of the runtime's views checked \

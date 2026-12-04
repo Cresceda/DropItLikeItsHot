@@ -133,6 +133,28 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// `DILIH_PRESSURE_RELATIVE=1` (off; live): host memory pressure by the PC's own sizes
+/// ([`next_pressure_relative`]) instead of the fixed 3/4 GB to enter and 5/6 GB to leave, which
+/// our 32 GB PC is under for most of a run (and a 16 GB one would never leave); under it the
+/// soft cap halves the texture pass instead of a flat 64 MiB ([`prefetch_limit`]). Port of
+/// foxhound 804431e. Read at each once-a-second sample and each pass: a change takes the next.
+static PRESSURE_RELATIVE: crate::live::Switch = crate::live::Switch::new("DILIH_PRESSURE_RELATIVE", crate::live::one);
+
+/// [`PRESSURE_RELATIVE`]'s rule. Commit first (what fails): entered at a headroom of
+/// max(3 GB, 8 % of the commit limit) or less, left at 1.5 times that. Physical second, by the
+/// PC's RAM: entered at 6 % of it free or less, left at 10 %. Either enters; both must clear.
+fn next_pressure_relative(was: bool, physical: u64, commit: u64, total_physical: u64, commit_limit: u64) -> bool {
+    let commit_line = (3 * GIB).max(commit_limit / 100 * 8);
+    if was {
+        commit < commit_line / 2 * 3 || physical < total_physical / 10
+    } else {
+        commit <= commit_line || physical <= total_physical / 100 * 6
+    }
+}
+
+/// Once-a-second samples since the last [`line`], and those under pressure.
+static PRESSURE_SECONDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB
@@ -147,7 +169,13 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, commit_left(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = if PRESSURE_RELATIVE.on() {
+        next_pressure_relative(was, physical, commit, status.ullTotalPhys, status.ullTotalPageFile)
+    } else {
+        next_pressure(was, physical, commit)
+    };
+    PRESSURE_SECONDS[0].fetch_add(1, Ordering::Relaxed);
+    PRESSURE_SECONDS[1].fetch_add(u64::from(pressure), Ordering::Relaxed);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -205,22 +233,74 @@ pub(crate) fn soft_caps() -> bool {
 /// by the critical clause, by the soft ones.
 pub(crate) static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `DILIH_TEXTURE_BURST=1` (off; live): while the texture queue has at least 512 slots due
+/// (`=N`: N) at the pass's own count, host-RAM pressure does not cut the pass's bytes (the
+/// staging guard and the critical 16 MiB still do). Driving, 850-930 slots were due with the
+/// oldest 27-86 frames late while the card had room, the pass held to 64 MiB a frame by
+/// pressure alone (foxhound 1b2678b). Read at each pass.
+static TEXTURE_BURST: crate::live::Switch = crate::live::Switch::new("DILIH_TEXTURE_BURST", burst_due);
+
+/// [`TEXTURE_BURST`]'s value: the slots due from which a pass bursts (0: off).
+fn burst_due(text: Option<&str>) -> u64 {
+    match crate::live::number(text) {
+        1 => 512,
+        n => n,
+    }
+}
+
+/// Passes that kept their whole budget under pressure for a backlog ([`TEXTURE_BURST`]),
+/// since the last [`line`].
+static BURSTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pressure cut is lifted: the switch's threshold `at_least` (0: off) reached by
+/// the slots `due`, under pressure, without a critical commit.
+fn bursts(at_least: u64, due: u64, pressure: bool, critical: bool) -> bool {
+    at_least > 0 && due >= at_least && pressure && !critical
+}
+
 /// [`prefetch_limit`] as the pass takes it ([`soft_caps`]), counted.
 pub(crate) fn texture_pass_limit(bytes: u64) -> u64 {
     let critical = critical_commit();
     let soft = soft_caps();
-    let limit = prefetch_limit(bytes, soft && pressured(), critical, soft && limited_host_ram(), crate::texture::live_staging_bytes());
+    let mut pressure = soft && pressured();
+    let due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+    if bursts(TEXTURE_BURST.get(), due, pressure, critical) {
+        BURSTS.fetch_add(1, Ordering::Relaxed);
+        pressure = false;
+    }
+    let (limited, staging) = (soft && limited_host_ram(), crate::texture::live_staging_bytes());
+    let limit = prefetch_limit(bytes, pressure, critical, limited, staging, PRESSURE_RELATIVE.on());
     if limit < bytes {
         CAPPED[usize::from(!critical)].fetch_add(1, Ordering::Relaxed);
     }
     limit
 }
 
+/// The 5-second line of these switches: passes that burst, seconds under pressure, and the
+/// stand-ins of textures made small while the card was full (`crate::resource::small_counts`).
+pub(crate) fn line() {
+    let bursts = BURSTS.swap(0, Ordering::Relaxed);
+    let [seen, under] = [0, 1].map(|i| PRESSURE_SECONDS[i].swap(0, Ordering::Relaxed));
+    let [made, grown, gone, whole, waiting] = crate::resource::small_counts();
+    tracing::info!(
+        "texture budget switches, last {seen} s: host memory pressure {under} s (DILIH_PRESSURE_RELATIVE={}), passes that kept \
+         their whole budget for a backlog of due slots {bursts} (DILIH_TEXTURE_BURST={}); since the start, textures shown from \
+         their small levels while the card was full {made} (and {whole} small enough to make whole), grown back {grown}, gone \
+         before they grew {gone}, waiting to grow {waiting} (DILIH_SMALL_WHEN_FULL={})",
+        PRESSURE_RELATIVE.get(),
+        TEXTURE_BURST.get(),
+        crate::resource::small_when_full(),
+    );
+}
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+/// `relative` ([`PRESSURE_RELATIVE`]): pressure alone halves it, not a cliff.
+pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64, relative: bool) -> u64 {
     if critical {
         bytes.min(16 << 20)
+    } else if pressure && relative && !(limited && staging >= GIB) {
+        bytes / 2
     } else if pressure || (limited && staging >= GIB) {
         bytes.min(64 << 20)
     } else {
@@ -257,15 +337,46 @@ mod tests {
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
     }
 
+    /// The relative rule: our PC driving (32 GB, 2.5 GB free, 26 GB of a 64 GB commit limit
+    /// left) is not under pressure; a 16 GB PC goes by its own sizes; both must clear to leave.
+    #[test]
+    fn relative_pressure_goes_by_the_pcs_own_sizes() {
+        let r = next_pressure_relative;
+        assert!(!r(false, 2560 * MIB, 26 * GIB, 32 * GIB, 64 * GIB));
+        assert!(r(false, 1800 * MIB, 26 * GIB, 32 * GIB, 64 * GIB), "under 6 % of RAM free");
+        assert!(r(false, 8 * GIB, 5 * GIB, 32 * GIB, 64 * GIB), "commit at its line (5.1 GB)");
+        assert!(r(true, 3 * GIB, 26 * GIB, 32 * GIB, 64 * GIB), "physical not back to 10 %");
+        assert!(!r(true, 4 * GIB, 26 * GIB, 32 * GIB, 64 * GIB), "both clear");
+        assert!(r(true, 8 * GIB, 7 * GIB, 32 * GIB, 64 * GIB), "commit not yet 1.5 times its line");
+        assert!(!r(false, 1200 * MIB, 10 * GIB, 16 * GIB, 32 * GIB));
+        assert!(r(false, 900 * MIB, 10 * GIB, 16 * GIB, 32 * GIB));
+        assert!(r(false, 4 * GIB, 3 * GIB, 16 * GIB, 32 * GIB));
+        // Graded: half, the staging guard and the critical cap as before.
+        assert_eq!(prefetch_limit(192 << 20, true, false, false, 0, true), 96 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, true, GIB, true), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, true), 16 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 0, true), 512 << 20);
+    }
+
+    #[test]
+    fn a_backlog_lifts_the_pressure_cut_not_the_critical_one() {
+        assert_eq!((burst_due(None), burst_due(Some("0")), burst_due(Some("1")), burst_due(Some("300"))), (0, 0, 512, 300));
+        assert!(bursts(512, 512, true, false));
+        assert!(!bursts(512, 511, true, false), "below the backlog");
+        assert!(!bursts(0, 5000, true, false), "off");
+        assert!(!bursts(512, 5000, false, false), "nothing to lift");
+        assert!(!bursts(512, 5000, true, true), "critical commit still cuts");
+    }
+
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, false), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1, false), 512 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB, false), 512 << 20);
+        assert_eq!(prefetch_limit(0, true, true, false, 0, false), 0);
+        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0, false), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, false), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, false), 16 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0, false), 192 << 20);
     }
 }
