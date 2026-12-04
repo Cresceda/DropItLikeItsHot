@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{align_stage, decode_title_meshlet_ib, decode_title_quant24_vb, readable_len, title_readable};
+use super::{align_stage, decode_title_quant24_vb, readable_len, title_readable};
 
 /// 0 inputs read and decoded at submission, 1 of them whose first bytes changed since the build
 /// was recorded, 2 not decodable when recorded but whole at submission (a geometry the read at
@@ -45,7 +45,7 @@ pub(super) struct Seen {
 /// An input read at submission into its place in the batch's upload memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LateRead {
-    /// [`decode_title_meshlet_ib`] of `tris` triangles at most: `tris * 6` bytes.
+    /// [`super::decode_title_meshlet_ib`] of `tris` triangles at most: `tris * 6` bytes.
     MeshletIb { ib: u64, tris: u32, vertex_count: u32, flip: bool, seen: Seen },
     /// [`decode_title_quant24_vb`]: `vcount * 12` bytes.
     Quant24Vb { vb: u64, vcount: u32, stride: u64, seen: Seen },
@@ -209,9 +209,16 @@ fn read_into(slot: &mut [u8], read: &LateRead) {
     }
     SCRATCH.with_borrow_mut(|scratch| {
         scratch.clear();
+        // (`DILIH_HW_RT_IB_MEMO`) Indices kept from an earlier decode of the same bytes went
+        // into the place as they are.
+        let mut filled = false;
         let (ok, nan) = match *read {
             LateRead::MeshletIb { ib, tris, vertex_count, flip, .. } => {
-                (decode_title_meshlet_ib(ib, tris * 3, vertex_count, flip, scratch).is_some(), false)
+                let mut kept = |kept: &[u8]| {
+                    fill_slot(slot, Some(kept), false);
+                    filled = true;
+                };
+                (super::ibmemo::decode(ib, tris * 3, vertex_count, flip, scratch, &mut kept), false)
             }
             LateRead::Quant24Vb { vb, vcount, stride, .. } => {
                 (decode_title_quant24_vb(vb, vcount, stride, scratch).is_some(), true)
@@ -232,7 +239,9 @@ fn read_into(slot: &mut [u8], read: &LateRead) {
                 );
             }
         }
-        fill_slot(slot, ok.then_some(scratch.as_slice()), nan);
+        if !filled {
+            fill_slot(slot, ok.then_some(scratch.as_slice()), nan);
+        }
     });
 }
 
