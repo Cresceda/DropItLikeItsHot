@@ -5286,6 +5286,8 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        // (`DILIH_CHECK_SPLIT`) Looks, counted and timed.
+        let _look = crate::checklean::look();
         // (Coder W, `DILIH_CLEAN_STAMP=1|verify`) Found clean before, and nothing it rests
         // on changed since: clean, with no other lock, no walk.
         let stamp = crate::copystep::clean_stamp();
@@ -5437,7 +5439,9 @@ impl Shadow {
             // (Coder W, `DILIH_REFRESH_ACCOUNT=1`) Per copy: time, bytes taken, why pages were taken again.
             let accounted = crate::copystep::account_on().then(std::time::Instant::now);
             let asked_at = std::time::Instant::now();
+            let check = crate::checklean::begin();
             let answer = crate::watch::writes(from, to, true);
+            crate::checklean::spent(crate::checklean::ANSWER, check, 0);
             crate::copystep::rsplit(crate::copystep::R_OLD_ASK, asked_at, 0);
             if let Some(asking) = asking {
                 crate::knownwrites::count(crate::knownwrites::F_BASE_ASKS, 1);
@@ -5448,7 +5452,9 @@ impl Shadow {
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let walked_at = std::time::Instant::now();
+                let check = crate::checklean::begin();
                 let copied = self.copy_stale(from, to, now, &written);
+                crate::checklean::spent(crate::checklean::WALK, check, 0);
                 crate::copystep::rsplit(crate::copystep::R_OLD_WALK, walked_at, 0);
                 rangememo::refreshed(asked_at);
                 self.refresh_check(from, to);
@@ -5830,7 +5836,9 @@ impl Shadow {
         // (`DILIH_RANGE_MEMO=verify`) What the memo would have left, against title memory.
         kept.compare(self.start as usize, self.data, !self.bar_copy());
         let took = std::time::Instant::now();
+        let check = crate::checklean::begin();
         let bytes = self.take_all(runs);
+        crate::checklean::spent(crate::checklean::TAKE, check, bytes);
         crate::copystep::rsplit(crate::copystep::R_OLD_TAKE, took, bytes);
         kept.took(took, bytes);
         if crate::watch::light() {

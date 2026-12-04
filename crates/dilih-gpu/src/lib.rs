@@ -322,6 +322,7 @@ pub mod titlewrite;
 mod upload;
 #[cfg(windows)]
 mod askfit; // DILIH_ASK_COST: write-watch calls joined by their fitted cost
+mod checklean; // DILIH_CHECK_SPLIT: where checking the copies of title memory goes (5 s line)
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]

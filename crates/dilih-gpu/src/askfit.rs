@@ -18,6 +18,22 @@
 //! changes with the scene: a street asks about many times what an interior
 //! does). Until enough calls are in, and whenever the switch is off, the
 //! fixed gap is used.
+//!
+//! **`DILIH_ASK_FIT_ROBUST`** (live; unset or `0` off, `1` on, `verify`): the fit above
+//! believes every call's time. In AO146 a few calls a second stood for milliseconds (behind
+//! the address space's lock: the title's mapping calls, hard page faults), and least squares
+//! over a quarter of a second of calls put that on the fixed part: "139.8 us a call, 0.000
+//! us a page walked" where the quiet fit is 1 to 2 us a call and 0.06 us a page. A walk that
+//! costs nothing makes the gap its cap (32 MiB), so in just those seconds every asking walked
+//! (and reset) tens of MiB between its ranges: the submitting thread's asking went from 5 to
+//! 15-70 ms a frame. The robust fit is a second fit beside the first: a call's time counts at
+//! most [`CLIP`] times what the fit expects of it plus [`CLIP_FLOOR`] (a call that stood
+//! behind a lock says nothing of what calls cost), the fit keeps some two seconds of calls
+//! and not a quarter, and a refit that cannot tell the walk's cost (under [`WALK_LEAST`] a
+//! page) keeps the gap of before and never opens it. `1` asks over the robust gap; `verify`
+//! asks over the old one and says both, with how often they lay a factor of two apart. No
+//! gap is wrong: the gap only chooses between one kernel call and two, and every range is
+//! asked about either way.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -67,12 +83,17 @@ impl Sums {
     /// One call: `pages` 64 KiB pages walked, `found` 4 KiB pages found
     /// written, `ns` nanoseconds.
     pub(crate) fn add(&mut self, pages: u64, found: u64, ns: u64) {
+        self.add_kept(pages, found, ns, KEEP);
+    }
+
+    /// [`Sums::add`], every earlier call keeping `keep` of its weight.
+    fn add_kept(&mut self, pages: u64, found: u64, ns: u64, keep: f64) {
         let x = [1.0, pages as f64, found as f64];
         let t = ns as f64;
         for i in 0..3 {
-            self.xt[i] = self.xt[i] * KEEP + x[i] * t;
+            self.xt[i] = self.xt[i] * keep + x[i] * t;
             for j in 0..3 {
-                self.xx[i][j] = self.xx[i][j] * KEEP + x[i] * x[j];
+                self.xx[i][j] = self.xx[i][j] * keep + x[i] * x[j];
             }
         }
         self.calls += 1;
@@ -187,8 +208,118 @@ pub(crate) fn learning() -> bool {
     })
 }
 
+/// (`DILIH_ASK_FIT_ROBUST`) 0 off, 1 on, 2 verify.
+static ROBUST: crate::live::Switch = crate::live::Switch::new("DILIH_ASK_FIT_ROBUST", robust_mode);
+
+fn robust_mode(text: Option<&str>) -> u64 {
+    match text.map(str::trim) {
+        Some("1") => 1,
+        Some("verify") => 2,
+        _ => 0,
+    }
+}
+
+/// A call's time counts at most this many times what the robust fit expects of it, plus
+/// [`CLIP_FLOOR`] nanoseconds.
+const CLIP: f64 = 4.0;
+const CLIP_FLOOR: f64 = 20_000.0;
+/// The weight a call keeps in the robust fit: some sixteen thousand calls, two seconds of play.
+const ROBUST_KEEP: f64 = 1.0 - 1.0 / 16384.0;
+/// A fitted walk under this many nanoseconds a 64 KiB page is not believed (sixteen page
+/// table entries are read for each): the gap stays as it was.
+const WALK_LEAST: f64 = 4.0;
+
+/// The robust fit: its sums, the fit and gap of its last refit (`usize::MAX`: none yet), and
+/// counts for the line: calls clipped, refits that kept the gap, refits compared with the
+/// plain gap and those a factor of two apart.
+struct Robust {
+    sums: Sums,
+    fit: Fit,
+    gap: usize,
+    clipped: u64,
+    kept: u64,
+    refits: u64,
+    apart: u64,
+}
+
+impl Robust {
+    const fn new() -> Robust {
+        Robust { sums: Sums::new(), fit: START, gap: usize::MAX, clipped: 0, kept: 0, refits: 0, apart: 0 }
+    }
+
+    /// One call; whether it was a refit.
+    fn add(&mut self, pages: u64, found: u64, ns: u64) -> bool {
+        let most = CLIP * (self.fit.call + self.fit.walk * pages as f64 + self.fit.reset * found as f64) + CLIP_FLOOR;
+        let ns = if ns as f64 > most {
+            self.clipped += 1;
+            most as u64
+        } else {
+            ns
+        };
+        self.sums.add_kept(pages, found, ns, ROBUST_KEEP);
+        let calls = self.sums.calls();
+        if calls < READY || !calls.is_multiple_of(64) {
+            return false;
+        }
+        let fit = self.sums.fit();
+        if fit.walk < WALK_LEAST {
+            // The calls do not tell what a page costs: the gap of before, the parts of before
+            // (a clip from a fit not believed would let anything in).
+            self.kept += 1;
+        } else {
+            self.fit = fit;
+            self.gap = fit.gap(LONGEST);
+        }
+        true
+    }
+
+    /// At a refit: the plain fit's gap beside this one's.
+    fn compare(&mut self, plain: usize) {
+        if self.gap == usize::MAX || plain == usize::MAX {
+            return;
+        }
+        self.refits += 1;
+        if plain.max(1) > 2 * self.gap.max(1) || self.gap.max(1) > 2 * plain.max(1) {
+            self.apart += 1;
+        }
+    }
+}
+
+static ROBUST_FIT: Mutex<Robust> = Mutex::new(Robust::new());
+/// The robust gap (`usize::MAX`: none yet).
+static ROBUST_GAP: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// For the line: the robust fit's part (empty with the switch off).
+fn robust_text() -> String {
+    let mode = ROBUST.get();
+    if mode == 0 {
+        return String::new();
+    }
+    let r = ROBUST_FIT.lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        "; robust fit (DILIH_ASK_FIT_ROBUST={}): {:.1} us a call, {:.3} us a page walked, {:.2} us a page reset, ranges up to {} KiB apart{}; {} calls'          times clipped, {} refits kept the gap of before (the walk's cost not told), the two gaps a factor of two apart at {} of {} refits",
+        if mode == 1 { "1" } else { "verify" },
+        r.fit.call / 1e3,
+        r.fit.walk / 1e3,
+        r.fit.reset / 1e3,
+        if r.gap == usize::MAX { 0 } else { r.gap * 64 },
+        if mode == 1 { " (used)" } else { " (not used)" },
+        r.clipped,
+        r.kept,
+        r.apart,
+        r.refits,
+    )
+}
+
 /// One call that answered: `pages` walked, `found` written, `ns`.
 pub(crate) fn sample(pages: u64, found: u64, ns: u64) {
+    if ROBUST.get() != 0 {
+        let mut r = ROBUST_FIT.lock().unwrap_or_else(|e| e.into_inner());
+        if r.add(pages, found, ns) {
+            ROBUST_GAP.store(r.gap, Relaxed);
+            r.compare(GAP.load(Relaxed));
+        }
+    }
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     sums.add(pages, found, ns);
     let calls = sums.calls();
@@ -214,13 +345,14 @@ fn tell(fit: Fit, gap: usize, calls: u64) {
     drop(told);
     tracing::info!(
         "write-watch cost: {:.1} us a call, {:.3} us a 64 KiB page walked, {:.2} us a 4 KiB page reset, {:.3} written pages per page walked; \
-         ranges up to {} KiB apart asked together ({calls} calls fitted; DILIH_ASK_COST {})",
+         ranges up to {} KiB apart asked together ({calls} calls fitted; DILIH_ASK_COST {}){}",
         fit.call / 1e3,
         fit.walk / 1e3,
         fit.reset / 1e3,
         fit.found_per_page,
         gap * 64,
         if on() { "on" } else { "off" },
+        robust_text(),
     );
 }
 
@@ -229,6 +361,13 @@ fn tell(fit: Fit, gap: usize, calls: u64) {
 pub(crate) fn gap(fixed: usize) -> usize {
     if !on() {
         return fixed;
+    }
+    // (`DILIH_ASK_FIT_ROBUST=1`) The robust fit's gap, once it has one.
+    if ROBUST.get() == 1 {
+        match ROBUST_GAP.load(Relaxed) {
+            usize::MAX => {}
+            gap => return gap,
+        }
     }
     match GAP.load(Relaxed) {
         usize::MAX => fixed,
@@ -314,6 +453,115 @@ mod tests {
         // Written memory between the ranges makes the gap much shorter.
         let written = Fit { found_per_page: 1.0, ..fit };
         assert!(written.gap(10_000) < fit.gap(10_000) / 10);
+    }
+
+    /// Calls as AO146's quiet seconds fit them: 1.5 us a call, 0.06 us a page, 0.3 us a reset.
+    fn quiet(i: u64) -> (u64, u64, u64) {
+        let pages = 1 + (i * 37) % 300;
+        let found = (i * 13) % 20;
+        (pages, found, 1_500 + 60 * pages + 300 * found)
+    }
+
+    #[test]
+    fn the_robust_switch_reads_0_1_and_verify() {
+        assert_eq!(robust_mode(None), 0);
+        assert_eq!(robust_mode(Some("0")), 0);
+        assert_eq!(robust_mode(Some(" 1 ")), 1);
+        assert_eq!(robust_mode(Some("verify")), 2);
+        assert_eq!(robust_mode(Some("2")), 0);
+    }
+
+    #[test]
+    fn the_robust_fit_agrees_with_the_plain_one_on_quiet_calls() {
+        let (mut plain, mut robust) = (Sums::new(), Robust::new());
+        for i in 0..40_000u64 {
+            let (pages, found, ns) = quiet(i);
+            plain.add(pages, found, ns);
+            robust.add(pages, found, ns);
+        }
+        let fit = plain.fit();
+        assert!((robust.fit.call - fit.call).abs() < 100.0 && (robust.fit.walk - fit.walk).abs() < 2.0, "{:?} {fit:?}", robust.fit);
+        assert_eq!(robust.gap, fit.gap(LONGEST));
+        assert_eq!(robust.clipped, 0);
+        assert_eq!(robust.kept, 0);
+    }
+
+    #[test]
+    fn calls_that_stood_behind_a_lock_open_the_plain_gap_and_not_the_robust_one() {
+        let (mut plain, mut robust) = (Sums::new(), Robust::new());
+        for i in 0..40_000u64 {
+            let (pages, found, ns) = quiet(i);
+            plain.add(pages, found, ns);
+            robust.add(pages, found, ns);
+        }
+        let before = robust.gap;
+        // Then one call in 41 stands up to 5 ms (the address space's lock), as under load.
+        let mut widest = 0;
+        for i in 0..40_000u64 {
+            let (pages, found, mut ns) = quiet(i);
+            if i % 41 == 0 {
+                ns += 5_000_000 / (1 + pages / 8);
+            }
+            plain.add(pages, found, ns);
+            robust.add(pages, found, ns);
+            if i % 64 == 0 {
+                widest = widest.max(plain.fit().gap(LONGEST));
+                assert!(robust.gap <= 2 * before + 1, "robust gap {} at call {i} (before {before})", robust.gap);
+            }
+        }
+        // The plain fit puts the stands on the call and loses the walk: its gap goes to the cap.
+        assert_eq!(widest, LONGEST, "the plain fit's widest gap");
+        assert!(robust.clipped > 0);
+    }
+
+    #[test]
+    fn a_walk_the_calls_cannot_tell_keeps_the_gap_of_before() {
+        let mut robust = Robust::new();
+        for i in 0..20_000u64 {
+            let (pages, found, ns) = quiet(i);
+            robust.add(pages, found, ns);
+        }
+        let (gap, fit) = (robust.gap, robust.fit);
+        // Then (the earlier calls forgotten) dearer for smaller ranges: the walk fits
+        // negative, held at 0.
+        robust.sums = Sums::new();
+        for i in 0..200_000u64 {
+            let pages = 1 + (i * 17) % 200;
+            robust.add(pages, 0, 20_000u64.saturating_sub(60 * pages));
+        }
+        assert!(robust.kept > 0);
+        assert_eq!(robust.gap, gap);
+        assert_eq!(robust.fit, fit);
+    }
+
+    #[test]
+    fn calls_that_really_cost_more_move_the_robust_fit() {
+        let mut robust = Robust::new();
+        for i in 0..20_000u64 {
+            let (pages, found, ns) = quiet(i);
+            robust.add(pages, found, ns);
+        }
+        // Every call ten times dearer from now on (not a few of them): the clip rises with
+        // the fit, refit by refit.
+        for i in 0..400_000u64 {
+            let (pages, found, ns) = quiet(i);
+            robust.add(pages, found, ns * 10);
+        }
+        assert!((robust.fit.call - 15_000.0).abs() < 1_500.0, "{:?}", robust.fit);
+        assert!((robust.fit.walk - 600.0).abs() < 60.0, "{:?}", robust.fit);
+    }
+
+    #[test]
+    fn gaps_a_factor_of_two_apart_are_counted() {
+        let mut robust = Robust::new();
+        robust.compare(100);
+        assert_eq!((robust.refits, robust.apart), (0, 0));
+        robust.gap = 20;
+        robust.compare(30);
+        robust.compare(41);
+        robust.compare(9);
+        robust.compare(usize::MAX);
+        assert_eq!((robust.refits, robust.apart), (3, 2));
     }
 
     #[test]

@@ -142,6 +142,8 @@ static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COU
 
 pub(crate) fn count(which: usize, n: u64) {
     STATS[which].fetch_add(n, Ordering::Relaxed);
+    // (`DILIH_CHECK_SPLIT`) Its line takes its own.
+    crate::checklean::land(which, n);
 }
 
 /// Adds the microseconds since `from` to `which`; now.
