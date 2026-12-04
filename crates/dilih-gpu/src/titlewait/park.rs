@@ -46,7 +46,14 @@ pub(super) fn on() -> bool {
 }
 
 /// `DILIH_SPIN_PAUSE`: microseconds, read per yield (each yield stands alone).
-static PAUSE: crate::live::Switch = crate::live::Switch::new("DILIH_SPIN_PAUSE", crate::live::number);
+static PAUSE: crate::live::Switch = crate::live::Switch::new("DILIH_SPIN_PAUSE", pause_of);
+
+/// 5 us unless set, since AO215 (2026-12-04, arm C against B): median frame 48.4 -> 46.5 ms, frames over 50 ms
+/// 240 -> 181; 30 us was less good (arm D). `=0` off.
+fn pause_of(text: Option<&str>) -> u64 {
+    text.map_or(5, |_| crate::live::number(text))
+}
+
 /// The longest pause after one yield.
 const PAUSE_MOST: u64 = 1000;
 

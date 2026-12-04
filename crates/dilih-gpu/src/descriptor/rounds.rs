@@ -36,7 +36,9 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-static SELF: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_SYNC_SELF", crate::live::one);
+/// On by default since AO214 (2026-12-04, live 4-way, arm C against A): median frame 51.1 -> 44.7 ms, frames over
+/// 50 ms 292 -> 193, busy 41.4 -> 37.7 ms; picture clean. With SYNC_ALONE as well it was worse (arm D). `=0` off.
+static SELF: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_SYNC_SELF", crate::live::unless_zero);
 static ALONE: crate::live::Switch = crate::live::Switch::new("DILIH_SYNC_ALONE", crate::live::one);
 
 /// Whether the submitting thread makes a round nobody has begun itself.
@@ -267,10 +269,12 @@ mod tests {
     }
 
     #[test]
-    fn the_switches_are_off_unless_one() {
+    fn the_switches_default_as_measured() {
+        crate::live::set_for_test("DILIH_HEAP_SYNC_SELF", None);
+        assert!(self_on(), "HEAP_SYNC_SELF on unless 0 (AO214)");
         for (name, on) in [("DILIH_HEAP_SYNC_SELF", self_on as fn() -> bool), ("DILIH_SYNC_ALONE", alone_on)] {
             crate::live::set_for_test(name, None);
-            assert!(!on(), "{name} unset");
+            assert_eq!(on(), name == "DILIH_HEAP_SYNC_SELF", "{name} unset");
             crate::live::set_for_test(name, Some("0"));
             assert!(!on(), "{name}=0");
             crate::live::set_for_test(name, Some("1"));

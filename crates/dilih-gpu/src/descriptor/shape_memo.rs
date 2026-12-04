@@ -27,9 +27,10 @@ const VERIFY: u64 = 2;
 static MODE: crate::live::Switch = crate::live::Switch::new("DILIH_SHAPE_MEMO", mode_of);
 
 /// `DILIH_SHAPE_MEMO`'s value: `1` on, `verify`, anything else (and unset) off.
+/// On by default since AO215 (2026-12-04): verify 0 differences in 468 lines; busy -1.0 ms. `=0` off.
 fn mode_of(text: Option<&str>) -> u64 {
     match text.map(str::trim) {
-        Some("1") => ON,
+        None | Some("1") => ON,
         Some("verify") => VERIFY,
         _ => OFF,
     }
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn the_switch_reads_off_on_and_verify() {
-        assert_eq!(mode_of(None), OFF);
+        assert_eq!(mode_of(None), ON);
         assert_eq!(mode_of(Some("0")), OFF);
         assert_eq!(mode_of(Some("1 ")), ON);
         assert_eq!(mode_of(Some("verify")), VERIFY);
