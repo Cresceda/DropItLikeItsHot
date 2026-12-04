@@ -73,7 +73,7 @@ fn cas_strength() -> f32 {
 /// constant of the pass, set at every compose, so the next frame shows the change.
 fn nan_clean() -> bool {
     static ON: crate::live::Switch =
-        crate::live::Switch::new("DILIH_COMPOSE_NAN", crate::live::one);
+        crate::live::Switch::new("DILIH_COMPOSE_NAN", crate::live::unless_zero);
     ON.on()
 }
 

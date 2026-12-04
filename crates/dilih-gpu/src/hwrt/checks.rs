@@ -37,14 +37,14 @@ pub(super) static CHECKS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// `DILIH_HW_RT_POINTER_TLAS_SKIP=1`.
 fn pointer_tlas_skip() -> bool {
     static ON: crate::live::Switch =
-        crate::live::Switch::new("DILIH_HW_RT_POINTER_TLAS_SKIP", crate::live::one);
+        crate::live::Switch::new("DILIH_HW_RT_POINTER_TLAS_SKIP", crate::live::unless_zero);
     ON.on()
 }
 
 /// `DILIH_HW_RT_AABB_STRIDE=1`.
 fn aabb_stride() -> bool {
     static ON: crate::live::Switch =
-        crate::live::Switch::new("DILIH_HW_RT_AABB_STRIDE", crate::live::one);
+        crate::live::Switch::new("DILIH_HW_RT_AABB_STRIDE", crate::live::unless_zero);
     ON.on()
 }
 
