@@ -620,7 +620,8 @@ game run. Each names what turns it off.
   for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
   mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
   requests whose source was decompressed in the last 30 to 60 s already, and those served from the cache.
-  - `DILIH_DSTORAGE_ZERO_COPY=1` (off; not through a game run yet): a raw (uncompressed) request whose source is
+  - `DILIH_DSTORAGE_ZERO_COPY` (on; `=0` turns it off. AO140 on the deck: 23.0 fps against 21.8, frames over 100 ms
+    42 against 40, picture clean): a raw (uncompressed) request whose source is
     title memory and whose destination is physical pages that are not one run is written from the source where it
     lies, not first copied into a buffer: one copy instead of two. Compressed sources in memory are already inflated
     and unpacked where they lie, switch or not. The buffer was no snapshot: the title keeps a source unchanged until

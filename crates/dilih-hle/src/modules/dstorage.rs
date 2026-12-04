@@ -1817,7 +1817,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
-/// (`DILIH_DSTORAGE_ZERO_COPY=1`, off) A raw request from title memory into
+/// (`DILIH_DSTORAGE_ZERO_COPY`, on; `=0` turns it off) A raw request from title memory into
 /// physical pages that are not one run is written from its source in place,
 /// not from a buffer the source was first copied into
 /// ([`copy_from_memory`]). (Compressed sources in memory are inflated and
@@ -1825,9 +1825,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn zero_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("DILIH_DSTORAGE_ZERO_COPY").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("dstorage: raw requests from title memory into scattered pages written from the source in place (DILIH_DSTORAGE_ZERO_COPY=1)");
+        let on = std::env::var_os("DILIH_DSTORAGE_ZERO_COPY").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("dstorage: raw requests from title memory copied into a buffer first (DILIH_DSTORAGE_ZERO_COPY=0)");
         }
         on
     })
