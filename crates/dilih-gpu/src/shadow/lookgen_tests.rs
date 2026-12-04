@@ -66,7 +66,7 @@ fn write(at: usize, value: u8) {
 /// Off: no stamp is written or asked.
 #[test]
 fn off_nothing_is_stamped() {
-    let _mode = Mode::set(None);
+    let _mode = Mode::set(Some("0"));
     let (copy, region) = copy();
     let all = (region, region + LEN);
     update(&copy, all);

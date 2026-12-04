@@ -62,9 +62,12 @@ pub(crate) const OFF: u64 = 0;
 pub(crate) const ON: u64 = 1;
 pub(crate) const VERIFY: u64 = 2;
 
+// On by default since run AO175 (2026-12-04, 1440p live A/B, 6 rounds, with ASK_HOLD_OWN/LOOK_GEN together):
+// submit thread busy -3.05 ms (5 of 5 decided rounds), preparing -2.75 ms, fps +0.3, p99 -2.4 ms; AO170 verify
+// clean; picture clean. `=0` turns it off.
 fn read(text: Option<&str>) -> u64 {
     match text.map(str::trim) {
-        Some("1") => ON,
+        None | Some("1") => ON,
         Some("verify") => VERIFY,
         _ => OFF,
     }
@@ -363,7 +366,7 @@ mod tests {
 
     #[test]
     fn the_switch_reads_0_1_and_verify() {
-        assert_eq!(read(None), OFF);
+        assert_eq!(read(None), ON);
         assert_eq!(read(Some("0")), OFF);
         assert_eq!(read(Some(" 1 ")), ON);
         assert_eq!(read(Some("verify")), VERIFY);

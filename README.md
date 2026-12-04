@@ -928,7 +928,7 @@ game run. Each names what turns it off.
     look in an earlier frame; clean both times), and the four lock waits by the kind of thread that stood (the
     submitting thread, the heap mirror's, refresh helpers, relay and landing, list threads, others of ours, the
     title's).
-  - `DILIH_LOOK_GEN=1` (`=verify` first): a copy keeps two stamps "this range was found clean when the watch's
+  - `DILIH_LOOK_GEN` (on since AO175; `=0` off, `=verify` to check): a copy keeps two stamps "this range was found clean when the watch's
     block number was n". A later look of a range inside one is answered clean, with no look, if no range shaders
     may write meets it, bits or the standing asking cover it, and no block of it has a number above n (every
     journal note, cleared bit and write beside a guard raises its block's number). No journal lock, no walk of the
@@ -940,7 +940,7 @@ game run. Each names what turns it off.
     `=1` every 64th stamped answer of a thread is still compared, so a live run keeps that count. Like
     `DILIH_CLEAN_STAMP` (not live, one stamp behind a lock, AO59: no gain seen across runs) in what it rests on;
     do not run both.
-  - `DILIH_ASK_HOLD_OWN=1` (`=verify` first): a submission's write-watch asking held *all* memory against other
+  - `DILIH_ASK_HOLD_OWN` (on since AO175; `=0` off, `=verify` to check): a submission's write-watch asking held *all* memory against other
     threads' askings for as long as it lasted, so the heap mirror's passes, texture refreshes, landings and the
     refresh helpers stood behind it (AO162: 24 waits, 4.2 ms a frame). With the switch both parts hold only the
     pages they ask the kernel about (the first part as `DILIH_ASK_HOLD_RUNS`, which is not live; the second lists
