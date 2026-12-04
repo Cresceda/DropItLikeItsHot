@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-static SPIN: crate::live::Switch = crate::live::Switch::new("DILIH_WIDE_SPIN", us_of);
+static SPIN: crate::live::Switch = crate::live::Switch::new("DILIH_WIDE_SPIN", spin_us_of);
 static INLINE: crate::live::Switch = crate::live::Switch::new("DILIH_WIDE_INLINE_US", us_of);
 static MEASURE: crate::live::Switch = crate::live::Switch::new("DILIH_WIDE_MEASURE", crate::live::one);
 static SPIN_HELPERS: crate::live::Switch = crate::live::Switch::new("DILIH_WIDE_SPIN_HELPERS", crate::live::number);
@@ -66,6 +66,14 @@ static SPINNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Microseconds of a switch's text: at most 2,000; 0 unset or not a number.
 pub(super) fn us_of(text: Option<&str>) -> u64 {
     crate::live::number(text).min(2_000)
+}
+
+/// `DILIH_WIDE_SPIN`: 100 us unless given (`=0` off). Run AO149 (live A/B/C, 6 rounds): with one
+/// helper awake, frames over 100 ms 10 -> 8, worst 197 -> 140 ms, p99 122 -> 109 ms, fps +0.3 (4 of 6
+/// rounds), the title's threads not slowed (title other 227 -> 220 ms a frame); about 6 ms of a spare
+/// core a frame.
+pub(super) fn spin_us_of(text: Option<&str>) -> u64 {
+    if text.is_none() { 100 } else { us_of(text) }
 }
 
 /// A spinning helper yields its processor this often (ns): a thread ready on that processor (the

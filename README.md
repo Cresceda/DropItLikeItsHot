@@ -711,7 +711,8 @@ game run. Each names what turns it off.
 - `DILIH_WIDE_READY=<microseconds>` (off, to be tried; `1` is 300, at most 2000): the kept threads are woken when a
   submission is about to refresh in front, and stay awake that long for the work, so they begin a burst at once and
   not 50 us or more into it. Costs processor time while they wait; the `refresh overlap` line says how much.
-- `DILIH_WIDE_SPIN=<microseconds>` (off; live; at most 2000; was read once, and undocumented): a refresh helper
+- `DILIH_WIDE_SPIN=<microseconds>` (100 unless given, `=0` off; live; at most 2000. AO149: worst frame 197 -> 140 ms,
+  frames over 100 ms 10 -> 8, the title's threads not slowed): a refresh helper
   that finishes a job stays awake (a pause loop that yields its processor every 20 us to a thread ready on it)
   while a call of the helpers began or ended less than that long ago, so the next call's work is taken without a
   wake-up; the thread that handed work out waits awake that long for the last job before it sleeps. Costs
