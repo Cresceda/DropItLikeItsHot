@@ -153,14 +153,14 @@ and share its translated shaders. The older path that decodes the title's consol
 or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is native ray tracing and
 "Legacy DXR" the older path; on a card without DirectX Raytracing 1.1 both are the title's own ray casting.
 
-### Ray tracing light (off unless set)
+### Ray tracing light (off unless set, except where noted)
 
 | Variable | What it does |
 |---|---|
 | `DILIH_AMBIENT_RT=<least>,<most>` | With native ray tracing: the lighting estimate keeps running and the title's traced indirect (diffuse) light is held between `least` and `most` times it (e.g. `0.7,1.5`; `most` left out: 4), so rooms stop flickering or going black where the ray-tracing structures are partly wrong. Reflections and fog stay the title's. The estimate's share is `DILIH_AMBIENT` (0.8 when unset; off or `constant:` turns the band off). Wins over `DILIH_RT_DARK_LIFT` when both are set. |
 | `DILIH_AMBIENT_RT_SPECULAR=1` | Off, not tried in a run. With native ray tracing and `DILIH_AMBIENT_SPECULAR=<share>[,<sky>]`: reflection rays that hit nothing take the lighting estimate in place of the sky. Can dull reflections that are right. |
 | `DILIH_HW_RT_MIN_T=1` | Off, not tried in a run. With native ray tracing: a running minimum of hit distances counts only in front of the final hit. |
-| `DILIH_HW_RT_TMIN_BIAS=<relative>[,<metres>]` | Off, not tried in a run. With native ray tracing: rays start at least `relative` x the origin's largest coordinate + `metres` away (e.g. `1e-6,0.002`). |
+| `DILIH_HW_RT_TMIN_BIAS=<relative>[,<metres>]` | On by default since 2026-12-03: `1e-6,0.002` against shadow acne; `=0` (or `off`) off. With native ray tracing: rays start at least `relative` x the origin's largest coordinate + `metres` away. Part of the translation: changing it retranslates shaders. |
 | `DILIH_NAN_METER_HUGE=<threshold>` | Off. With `DILIH_NAN_METER=1` in a diagnostics build: the log names the programs that write finite values past the threshold. Stores whose values no float operation made directly are not counted. |
 | `DILIH_HDR_MAX_OF=<name or hash>[:<max>],...` | Off, not tried in a run. Holds the named programs' colour exports and float-made image stores to `max` (4096). |
 
