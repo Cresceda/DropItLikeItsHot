@@ -41,9 +41,11 @@ const VERIFY: u64 = 2;
 static MODE: crate::live::Switch = crate::live::Switch::new("DILIH_HW_RT_IB_MEMO", mode_of);
 
 /// `DILIH_HW_RT_IB_MEMO`'s value: `1` on, `verify`, anything else (and unset) off.
+/// On by default since run AO206 (2026-12-04): verify 248,515 hits compared, 0 differences; busy -1.4 ms alone,
+/// part of the both-on gain above (`texture/blind.rs`). `=0` off, `verify` to check.
 fn mode_of(text: Option<&str>) -> u64 {
     match text.map(str::trim) {
-        Some("1") => ON,
+        None | Some("1") => ON,
         Some("verify") => VERIFY,
         _ => OFF,
     }
@@ -258,7 +260,7 @@ mod tests {
 
     #[test]
     fn the_switch_reads_off_on_and_verify() {
-        assert_eq!(mode_of(None), OFF);
+        assert_eq!(mode_of(None), ON);
         assert_eq!(mode_of(Some("0")), OFF);
         assert_eq!(mode_of(Some(" 1 ")), ON);
         assert_eq!(mode_of(Some("verify")), VERIFY);
