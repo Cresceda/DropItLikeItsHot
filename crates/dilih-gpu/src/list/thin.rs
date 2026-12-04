@@ -225,15 +225,23 @@ impl<T> Ready<T> {
 
 /// Whether the recordings of submitted lists go ahead of the others in the
 /// line (`DILIH_THIN_URGENT=1`; off by default: first come, first served).
+///
+/// Live (`crate::live`): read once per submission, by the thread that
+/// submits. It only chooses where a recording stands in the translating
+/// threads' line; every recording in the line is translated whatever the
+/// switch says, and one marked urgent before a change keeps its place at
+/// the front ([`Ready`] counts those itself). So a frame half under each
+/// value has some of its lists translated in the other order, no more.
 fn urgent_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("DILIH_THIN_URGENT").is_some_and(|v| v == "1");
-        if on {
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_URGENT", crate::live::one);
+    let on = ON.on();
+    if on {
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| {
             tracing::info!("recordings of submitted lists go ahead of the others in the translating threads' line (DILIH_THIN_URGENT=1)");
-        }
-        on
-    })
+        });
+    }
+    on
 }
 
 /// Since the last line of the log, with [`urgent_on`]: recordings put in the
@@ -478,8 +486,8 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
-    if urgent_on() {
-        let [first, moved] = [0, 1].map(|i| URGENT_STATS[i].swap(0, Relaxed) as f64 / frames);
+    let [first, moved] = [0, 1].map(|i| URGENT_STATS[i].swap(0, Relaxed) as f64 / frames);
+    if urgent_on() || first + moved > 0.0 {
         tracing::info!(
             "recordings a submission waits for, per frame (DILIH_THIN_URGENT=1): {first:.1} put in the translating threads' line at its front, \
              {moved:.1} moved ahead in it"
