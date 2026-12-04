@@ -51,6 +51,7 @@ pub mod display; // DILIH_DISPLAY=borderless: the picture's window over the whol
 #[cfg(windows)]
 mod draw;
 mod listreuse; // DILIH_LIST_REUSE (live): a list's reset keeps its tables' memory
+mod listrepeat; // DILIH_LIST_REPEAT_COUNT (live): how much of the title's list recording repeats from frame to frame (a count)
 mod listcpu; // DILIH_KEEP_LEAN, _PLACED_CACHE, _VIEW_CACHE, _HOSTED_LEAN, _FOUND_LOOSE (live): less list-translation CPU
 pub mod dxgi;
 // DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling

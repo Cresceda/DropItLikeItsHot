@@ -6960,6 +6960,8 @@ impl State {
                 let twins = half.iter().any(|&(s, _)| s == slot);
                 (table, n, if twins { h.0 ^ 0x9e37_79b9_7f4a_7c15 } else { h.0 })
             };
+            // (`DILIH_LIST_REPEAT_COUNT`: what this recording was translated from beside its words.)
+            crate::listrepeat::input(n, key.2);
             #[cfg(feature = "diagnostics")]
             ts.lap(4);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
