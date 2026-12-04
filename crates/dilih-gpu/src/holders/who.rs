@@ -271,8 +271,8 @@ pub(super) fn breakdown(regions: &[Region], kind: impl Fn(&Region) -> usize, who
     let (mut data, mut unread) = (0u64, 0u64);
     // Heap -> segments, bytes.
     let mut heaps: HashMap<usize, (u64, u64)> = HashMap::new();
-    // (Kind, whole size) -> allocations, bytes, votes.
-    let mut groups: HashMap<(usize, usize), (u64, u64, Vec<u32>)> = HashMap::new();
+    // (Kind, whole size) -> allocations, bytes, votes; then pages asked about and of them in memory.
+    let mut groups: HashMap<(usize, usize), (u64, u64, Vec<u32>, [u64; 2])> = HashMap::new();
     let mut page = [0usize; 512];
     for (base, k, parts) in &allocations {
         let bytes: usize = parts.iter().map(|p| p.1).sum();
@@ -294,6 +294,7 @@ pub(super) fn breakdown(regions: &[Region], kind: impl Fn(&Region) -> usize, who
         }
         let mut voted = vec![0u32; images.len()];
         let mut read = 0;
+        let size = whole.get(base).copied().unwrap_or(0);
         for a in asked.iter().filter(|a| a[1] & 1 != 0) {
             // Only pages in memory are read: a read would bring others in.
             let mut got = 0usize;
@@ -319,7 +320,9 @@ pub(super) fn breakdown(regions: &[Region], kind: impl Fn(&Region) -> usize, who
         for &(i, b) in &shared {
             by_module[i] += b;
         }
-        let group = groups.entry((*k, whole.get(base).copied().unwrap_or(0))).or_insert_with(|| (0, 0, vec![0; images.len()]));
+        let group = groups.entry((*k, size)).or_insert_with(|| (0, 0, vec![0; images.len()], [0; 2]));
+        group.3[0] += asked.len() as u64;
+        group.3[1] += asked.iter().filter(|a| a[1] & 1 != 0).count() as u64;
         group.0 += 1;
         group.1 += bytes as u64;
         for (all, v) in group.2.iter_mut().zip(&voted) {
@@ -340,21 +343,22 @@ pub(super) fn breakdown(regions: &[Region], kind: impl Fn(&Region) -> usize, who
             format!("{name} {} in {n} segments", b >> 20)
         })
         .collect();
-    let mut groups: Vec<((usize, usize), (u64, u64, Vec<u32>))> = groups.into_iter().collect();
+    let mut groups: Vec<((usize, usize), (u64, u64, Vec<u32>, [u64; 2]))> = groups.into_iter().collect();
     groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.1.1));
     let groups: Vec<String> = groups
         .iter()
-        .take(12)
-        .map(|((k, size), (n, bytes, voted))| {
+        .take(20)
+        .map(|((k, size), (n, bytes, voted, [asked, present]))| {
             let all: u64 = voted.iter().map(|&v| u64::from(v)).sum();
             let mut top: Vec<(u32, &str)> = voted.iter().zip(&names).filter(|(v, _)| **v > 0).map(|(v, n)| (*v, n.as_str())).collect();
             top.sort_unstable_by(|a, b| b.cmp(a));
             let top: Vec<String> = top.iter().take(3).map(|(v, n)| format!("{n} {} %", u64::from(*v) * 100 / all.max(1))).collect();
             format!(
-                "{n} of {:.2} MB{}: {} MB, {}",
+                "{n} of {:.2} MB{}: {} MB, {} % of it in memory, {}",
                 *size as f64 / (1 << 20) as f64,
                 if *k == 3 { " (heap segments)" } else { "" },
                 bytes >> 20,
+                present * 100 / (*asked).max(1),
                 if all < LEAST { "no pointers into code (plain data)".to_owned() } else { format!("pointing into {}", top.join(", ")) }
             )
         })
@@ -448,6 +452,7 @@ mod tests {
         assert!(line.contains("the process heap (ours, the C runtime's, the driver's malloc)"), "{line}");
         let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_ascii_lowercase();
         assert!(line.contains(&format!("pointing into {exe} 100 %")), "{exe}: {line}");
+        assert!(line.contains(&format!("64 MB, 100 % of it in memory, pointing into {exe} 100 %")), "{line}");
         assert_eq!(pointers.len(), 8 << 20);
     }
 

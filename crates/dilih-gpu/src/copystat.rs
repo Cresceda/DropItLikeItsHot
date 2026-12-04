@@ -345,8 +345,11 @@ static BIG_AT: [std::sync::atomic::AtomicUsize; 64] = [const { std::sync::atomic
 static BIG_BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 const BIG: usize = 32 << 20;
 
+mod sites; // (`DILIH_HEAP_SITES`) our own allocations alive, by the code that made them
+
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
+    sites::note(at, size, made);
     if size < BIG {
         return;
     }
@@ -675,6 +678,7 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    sites::line();
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description (one resource and host copy each since the filler left the key; DILIH_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

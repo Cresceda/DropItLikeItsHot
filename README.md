@@ -153,6 +153,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
+| `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
@@ -452,13 +453,20 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     that is not video memory, by the module its pages point into (up to eight pages in memory of each allocation
     are read and their words that point into a loaded program or library counted: the driver's memory points into
     the driver, ours into `dilih.exe`; an estimate), plain data with no such pointers, heap segments by heap, and
-    the twelve biggest groups by size each with the modules they point into. No byte read is logged and the
-    title's own memory is not read. Tens of milliseconds on the walk's thread.
+    the twenty biggest groups by size, each with the share of it in memory and the modules they point into. `dilih-image-*.dll` is the title's own program: memory pointing into it is the title's. No byte
+    read is logged and the title's own memory is not read. Tens of milliseconds on the walk's thread.
   - `DILIH_PAGE_BACK=<MB>`: after each walk up to that many MB of private pages found in a page file are read back
     in one batch (`PrefetchVirtualMemory`) and touched, on the walk's thread, so no frame waits for the disk for
     them. Use it with `DILIH_WS_FLOOR=1`, which keeps Windows from trimming them again. It takes that much RAM
     from the standby list and other programs; with none to spare Windows pages something else out and the next
     walk reads it back (disk traffic every 30 s): turn it off if `in a page file` does not fall.
+  - `DILIH_LIST_POOL_IDLE_S=<n>` (the launcher's `-ListIdle N`) is live since 2026-12-04: host lists that lay
+    in the pool for n seconds go, at most eight a second (each is two command allocators with the driver's
+    memory for their longest recording; run AO199 had 225 to 336 of 1,457 idle at any time). Unset or `0`: kept.
+  - `DILIH_HEAP_SITES=1` (diagnostics builds only; read at the first allocation): our own allocations alive by
+    the code that made them (`copystat/sites.rs`): every block of 64 KiB and more and one in 64 of the smaller
+    are followed from their making to their release, and a line every 30 s names the 16 sites holding the most
+    with their callers. For finding what of ours grows in the process heap. Not for fps runs.
   - `DILIH_SPARE_IDLE_S=<n>`: spare send buffers given back n seconds ago and not taken since go (64 MB stay
     whatever their age), and as many spare list scratch chunks as were spare at every moment of the last n seconds
     (8 stay); at most four of each per second. Unlike the caps (`DILIH_SEND_SPARE_MB`, `DILIH_LIST_SCRATCH_MB`;

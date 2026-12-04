@@ -423,14 +423,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// needed with them over a reset: up to 512 such lists stayed for the whole run.
 #[cfg(windows)]
 fn idle_list_ms() -> u64 {
-    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| {
-        // (#167) Unset: two minutes with `DILIH_MEM_PLAN=1` on a PC of 32 GB or less (`crate::memplan`).
-        std::env::var("DILIH_LIST_POOL_IDLE_S")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or_else(|| crate::memplan::list_idle_s(crate::memplan::plan_limited()), |s| s.min(3600))
-    }) * 1000
+    // Live since 2026-12-04 (`DILIH_LIVE_FILE`): a run can turn it on once the world is loaded.
+    static S: crate::live::Switch = crate::live::Switch::new("DILIH_LIST_POOL_IDLE_S", idle_list_s);
+    S.get() * 1000
+}
+
+/// The switch's seconds from its text. Unset or not a number: two minutes with
+/// `DILIH_MEM_PLAN=1` on a PC of 32 GB or less (`crate::memplan`, #167), else 0 (kept for good).
+#[cfg(windows)]
+fn idle_list_s(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).map_or_else(|| crate::memplan::list_idle_s(crate::memplan::plan_limited()), |s| s.min(3600))
 }
 
 /// Lets go of the host lists that stayed idle for [`idle_list_ms`] and 60
@@ -445,7 +447,8 @@ pub(crate) fn let_go_idle_lists() {
     }
     let went: Vec<Idle> = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let old = idle.0.iter().take_while(|Idle(_, _, put)| crate::host::long_ago(*put, ms, 60)).count();
+        // At most eight a sweep: a switch turned on in the world finds hundreds, and each is two allocators to free.
+        let old = idle.0.iter().take_while(|Idle(_, _, put)| crate::host::long_ago(*put, ms, 60)).count().min(8);
         let went: Vec<Idle> = idle.0.drain(..old).collect();
         idle.1 -= went.iter().map(|Idle(_, bytes, _)| bytes).sum::<u64>();
         went
@@ -2697,6 +2700,18 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// `DILIH_LIST_POOL_IDLE_S`: its seconds, an hour at most; unset or no number, the plan's.
+    #[cfg(windows)]
+    #[test]
+    fn the_idle_seconds_come_from_the_switch_or_the_plan() {
+        let unset = crate::memplan::list_idle_s(crate::memplan::plan_limited());
+        assert_eq!(idle_list_s(Some(" 90 ")), 90);
+        assert_eq!(idle_list_s(Some("0")), 0);
+        assert_eq!(idle_list_s(Some("99999")), 3600);
+        assert_eq!(idle_list_s(Some("soon")), unset);
+        assert_eq!(idle_list_s(None), unset);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
