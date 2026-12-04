@@ -9468,6 +9468,8 @@ impl HostList {
                     crate::heap_twin::wrote_through(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    // (`DILIH_HEAP_SYNC_AT_SUBMIT`) Records of a heap, perhaps.
+                    crate::heap_marks::prep_wrote_at(dst, len);
                     // What the card holds there may be another value although
                     // ours did not change.
                     if send::own() {
@@ -9501,6 +9503,7 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    crate::heap_marks::prep_wrote_at(p.dst, p.len);
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -9533,6 +9536,7 @@ impl HostList {
                         crate::watch::ask_once_end();
                         crate::watch::askahead::forget();
                         crate::heap_twin::ours(0, usize::MAX);
+                        crate::heap_marks::prep_wrote();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -10609,6 +10613,7 @@ impl Batch {
         let _one = crate::timeline::span("a copy's refresh");
         // (`DILIH_CHUNK_FINAL`) Final chunks under it, as they are now.
         let numbers = crate::chunks::before(from, to);
+        crate::rebar::kinds::begin();
         let counted = crate::shadow::fanout::refresh_begin();
         // (`DILIH_FRONT_SPLIT`) Slices of one copy may be in the same flush:
         // what each takes stays on its thread (`crate::shadow::alone`).
@@ -12132,6 +12137,8 @@ impl Meter {
                 [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             crate::rebar::line(frames);
             crate::rebar::kinds::line(frames);
+            crate::heap_marks::line(frames);
+            crate::texture::blind::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             // (Pieces of 64 KiB, in MB.)
             let compared_mb = compared * 0.065_536;

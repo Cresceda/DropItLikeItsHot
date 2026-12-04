@@ -586,17 +586,19 @@ impl Work for Job {
     }
 
     fn mark_now() -> u64 {
-        if crate::heap_marks::on() { crate::descriptor::round_after_now() } else { 0 }
+        // (Live: taken whatever the switch says, asked for only with it on.)
+        crate::heap_marks::mark_at_submit()
     }
 
     fn mark_later() -> u64 {
-        // (Asked for now: the round runs while the line does what is before
-        // the part behind the wait.)
-        if crate::heap_marks::on() { crate::descriptor::round_after_now() } else { 0 }
+        // (Asked for now, with the switch on: the round runs while the line
+        // does what is before the part behind the wait.)
+        crate::heap_marks::mark_at_submit()
     }
 
     fn raises(&self) -> bool {
-        // (Without the switch no mark is taken: the memory is not read.)
+        // (Without the switch the memory is not read: every wait raises its
+        // queue's floor, which is the safe side.)
         if !crate::heap_marks::on() {
             return true;
         }

@@ -159,7 +159,9 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
-| `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes |
+| `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes; each row's time is split in asking the write watch, walking the copy's pages, taking the bytes and the rest |
+| `DILIH_TEXTURE_BLIND_SKIP` (`1`; off by default) | once per texture refresh, by the thread that makes it (a frame half under each value hashes some unwritten textures and not others, which either value alone may do: the staging buffer keeps what it holds, as in the seven frames of eight between two hashes today). With `1` a guarded texture no write was noted in is not read and hashed when all of it is mapped, no page of it lies in a view kept in the books alone, no page of it is shown at another address, and no hash ever found it changed unseen. The line `texture reads per frame by cause` (every 5 s, whatever the switch says) counts the hashes by class and how many found a change: its "hashes of textures alone in their pages that found a change, since the start" must be 0 for `=1` to leave the picture as it is |
+| `DILIH_HEAP_SYNC_AT_SUBMIT` (`1`; off by default; live since 2026-12-04) | twice per submission: where the title submits it (on: a round of the heaps' records is asked for there, so it runs while the submission waits in the line) and where our thread prepares it (on: it waits for the round of its mark; off: it asks for a round there, as before). The marks are kept whatever it says (off: the number of the first round nobody asked for yet, and nobody is woken), a wait that goes raises its queue's floor either way, and a step of ours that writes a heap's title memory (a title buffer copy or a placed copy into a heap of descriptors, any step of ours whose writes are not known) raises the floor of every later submission. So a submission submitted under one value and prepared under the other has a mark that names a round begun after its records were written, or none and the old way. Line: `the heaps' records asked for at the title's submit` |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -477,6 +479,13 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   the copies count with the card copies of title buffers and their limit; the PC's memory they took is saved.
   Send buffers in card memory (`DILIH_SEND_BAR`) were removed: filling them took the submitting thread 8-9 ms a
   frame instead of 3 (stores through the bus cost more than stores into the PC's memory).
+- Texture reads by cause (`crates/dilih-gpu/src/texture/blind.rs`; the line is always written, the switch
+  `DILIH_TEXTURE_BLIND_SKIP=1` is live and off by default): the frame line's "textures" (4.6-5.5 ms and 30-37 MB
+  a frame in AO185) are textures read whole at a submission. One a write was noted in is read and detiled. One
+  with no write noted is still read and hashed every eighth frame, and at every check in its first 64 frames,
+  for what the guard cannot see (a write through another view of its pages). The line splits those hashes by
+  what could have written the texture unseen (alone in its pages; other views show them; in the books alone;
+  partly mapped) with how many found a change. `=1` leaves out the hashes of textures alone in their pages.
 - Copies by title memory (`DILIH_COPY_KINDS=1`, live; off by default): every 5 s, per frame, the MB and ms of
   the submitting thread's refreshes of host copies and the MB of shaders' writes put back into title memory,
   split by the kind of title memory (graphics heap; GPU-only pages, with `DILIH_PAGE_KINDS`/`DILIH_GPU_ONLY` or
@@ -484,6 +493,9 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   sides, one copy or a window in card memory the CPU maps, in place). Line: `copies by title memory per frame
   (DILIH_COPY_KINDS)`. It sizes what a design without a copy could save: only title memory the title's CPU
   never reads (GPU-only pages, write-combined memory) could live in card memory the CPU maps with no copy.
+  Each row's time is split: asking the write watch (with the waits for its locks), walking the copy's pages,
+  taking the bytes, the rest. A row's MB per ms is not a copy's speed (AO165's 1.2 MB a ms for cached windows
+  in card memory has the asking in it); "taking" is.
 - GPU-only title memory on the card only (`DILIH_GPU_ONLY_CARD=1|verify|count`, live; off by default;
   `crates/dilih-gpu/src/cardonly.rs`). Pool pages the title maps into its GPU view alone (streamed texture
   levels) are never read by its CPU, yet each lies in the PC's memory besides its host copy on the card.

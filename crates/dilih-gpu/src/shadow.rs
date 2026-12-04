@@ -5672,6 +5672,7 @@ impl Shadow {
             let answer = crate::watch::writes(from, to, true);
             crate::checklean::spent(crate::checklean::ANSWER, check, 0);
             crate::copystep::rsplit(crate::copystep::R_OLD_ASK, asked_at, 0);
+            crate::rebar::kinds::part(crate::rebar::kinds::P_ASK, asked_at.elapsed().as_nanos() as u64);
             if let Some(asking) = asking {
                 crate::knownwrites::count(crate::knownwrites::F_BASE_ASKS, 1);
                 crate::knownwrites::count(crate::knownwrites::F_BASE_NS, asking.elapsed().as_nanos() as u64);
@@ -5685,6 +5686,7 @@ impl Shadow {
                 let copied = self.copy_stale(from, to, now, &written);
                 crate::checklean::spent(crate::checklean::WALK, check, 0);
                 crate::copystep::rsplit(crate::copystep::R_OLD_WALK, walked_at, 0);
+                crate::rebar::kinds::part(crate::rebar::kinds::P_WALK, walked_at.elapsed().as_nanos() as u64);
                 rangememo::refreshed(asked_at);
                 self.refresh_check(from, to);
                 if let Some(at) = accounted {
@@ -6069,6 +6071,7 @@ impl Shadow {
         let bytes = self.take_all(runs);
         crate::checklean::spent(crate::checklean::TAKE, check, bytes);
         crate::copystep::rsplit(crate::copystep::R_OLD_TAKE, took, bytes);
+        crate::rebar::kinds::part(crate::rebar::kinds::P_TAKE, took.elapsed().as_nanos() as u64);
         kept.took(took, bytes);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.

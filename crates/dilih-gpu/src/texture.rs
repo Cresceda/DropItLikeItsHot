@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod blind;
 pub(crate) mod cause;
 pub(crate) mod delta;
 pub(crate) mod direct;
@@ -221,6 +222,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// (`DILIH_TEXTURE_BLIND_SKIP`, [`blind`]) A hash found it changed with
+    /// no write noted, once: its hashes are never left out.
+    blind_found: bool,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -2013,6 +2017,7 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            blind::written(size);
             // (coder K) Read after this asking: every note in its answer is in the bytes.
             self.fill_began.store(now, std::sync::atomic::Ordering::Relaxed);
             // Read through the copy, which stands unmapped pages: memory of
@@ -2065,8 +2070,17 @@ impl Staging {
             }
             blind = unwritten;
         }
+        // (`DILIH_TEXTURE_BLIND_SKIP`, [`blind`]) What could have written it
+        // unseen, once that is known (below, with its memory held).
+        let blind_class = std::cell::Cell::new(None::<blind::Class>);
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            if blind {
+                last.blind_found = true;
+                if let Some(class) = blind_class.get() {
+                    blind::found(class, size);
+                }
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -2084,7 +2098,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now_in(start, size) else {
-                return self.refresh_unlocked(last, size);
+                return self.refresh_unlocked(last, size, blind);
             };
             mapped
         } else {
@@ -2110,6 +2124,12 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            if blind {
+                blind_class.set(Some(blind::Class::Partly));
+                blind::hashed(blind::Class::Partly, size);
+            } else {
+                blind::written(size);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -2145,6 +2165,20 @@ impl Staging {
                 found_blind(last);
             }
             return size;
+        }
+        // (`DILIH_TEXTURE_BLIND_SKIP`, [`blind`]) No write noted, all of it
+        // mapped: counted by what could have written it unseen, and not read
+        // where nothing could (the switch on). `exact` reads whatever.
+        if blind {
+            let class = blind::class(start, size, last.blind_found);
+            if !exact && blind::skip(class) {
+                blind::skipped(class, size);
+                return 0;
+            }
+            blind_class.set(Some(class));
+            blind::hashed(class, size);
+        } else {
+            blind::written(size);
         }
         // (V2, `DILIH_SOFT_VIEWS`) A texture with pages in views the runtime
         // keeps in its books alone has no memory to read in place there: its
@@ -2206,7 +2240,7 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
-    fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
+    fn refresh_unlocked(&self, last: &mut Last, size: usize, blind: bool) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
@@ -2215,6 +2249,9 @@ impl Staging {
             self.read_noted(READ_WHOLE);
             let hash = digest(read);
             if last.hash != Some(hash) {
+                // ([`blind`]) A change with no write noted, found on this
+                // way: its hashes are never left out from now on.
+                last.blind_found |= blind;
                 last.hash = Some(hash);
                 self.detile(read);
             }

@@ -21,6 +21,10 @@
 //! the CPU maps (`DILIH_WINDOWS_BAR_MB`); in place (the card reads title memory itself: no
 //! copy). Each split again by holder: a title buffer's copy, or a window outside buffers.
 //!
+//! Each row's time is split in parts ([`part`]): asking the write watch, walking the copy's
+//! pages, taking the bytes, the rest. (A row's "MB in ms" is not a copy's speed: AO165's cached
+//! windows in card memory read 1.2 MB a ms, with the asking and its waits in the time.)
+//!
 //! Costs nothing with the switch off (one atomic load per refresh).
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -159,6 +163,43 @@ pub(crate) fn step(k: StepKind, bytes: u64, ns: u64) {
     STEPS[at + 2].fetch_add(ns, Relaxed);
 }
 
+/// The parts of a refresh's time ([`part`]): asking the write watch (the journal's answer, the
+/// kernel or the guards where it has none, and the waits for their locks), walking the copy's
+/// pages for those to take (its lock and the notes; the taking not counted), and taking the
+/// bytes (the copy itself; where it is spread over threads, the time it took, not their sum).
+/// What is left of a refresh's time is its beginning: the ranges shaders are writing, the
+/// chunks' numbers, the ledger's filter.
+pub(crate) const P_ASK: usize = 0;
+pub(crate) const P_WALK: usize = 1;
+pub(crate) const P_TAKE: usize = 2;
+const PARTS: usize = 3;
+/// Per row, since the last line: nanoseconds of each part.
+static PART_NS: [AtomicU64; ROWS * PARTS] = [const { AtomicU64::new(0) }; ROWS * PARTS];
+
+thread_local! {
+    /// The parts of the refresh this thread is in, until [`refreshed`] takes them.
+    static IN_REFRESH: std::cell::Cell<[u64; PARTS]> = const { std::cell::Cell::new([0; PARTS]) };
+}
+
+/// `ns` of part `p` of the refresh this thread is in (nothing with the switch off).
+pub(crate) fn part(p: usize, ns: u64) {
+    if on() {
+        IN_REFRESH.with(|c| {
+            let mut parts = c.get();
+            parts[p] += ns;
+            c.set(parts);
+        });
+    }
+}
+
+/// A refresh begins on this thread: parts left by one that told no row (a refresh made outside
+/// the batch) are not its own.
+pub(crate) fn begin() {
+    if on() {
+        IN_REFRESH.set([0; PARTS]);
+    }
+}
+
 /// A refresh of a copy of class `c` took `bytes` in `ns`.
 pub(crate) fn refreshed(c: Class, bytes: u64, ns: u64) {
     let at = row(c) * FIELDS;
@@ -168,6 +209,12 @@ pub(crate) fn refreshed(c: Class, bytes: u64, ns: u64) {
     }
     REFRESH[at + F_BYTES].fetch_add(bytes, Relaxed);
     REFRESH[at + F_NS].fetch_add(ns, Relaxed);
+    let parts = IN_REFRESH.replace([0; PARTS]);
+    // (The walk's clock ran over the taking.)
+    let parts = [parts[P_ASK], parts[P_WALK].saturating_sub(parts[P_TAKE]), parts[P_TAKE]];
+    for (p, ns) in parts.into_iter().enumerate() {
+        PART_NS[row(c) * PARTS + p].fetch_add(ns, Relaxed);
+    }
 }
 
 /// `bytes` shaders wrote in a copy of class `c` went back into title memory.
@@ -182,17 +229,18 @@ pub(crate) fn line(frames: f64) {
     let refresh: Vec<u64> = REFRESH.iter().map(|a| a.swap(0, Relaxed)).collect();
     let back: Vec<u64> = BACK.iter().map(|a| a.swap(0, Relaxed)).collect();
     let steps: Vec<u64> = STEPS.iter().map(|a| a.swap(0, Relaxed)).collect();
+    let parts: Vec<u64> = PART_NS.iter().map(|a| a.swap(0, Relaxed)).collect();
     if !on() {
         return;
     }
-    if let Some(text) = line_text(frames, &refresh, &back, &steps) {
+    if let Some(text) = line_text(frames, &refresh, &back, &steps, &parts) {
         tracing::info!("{text}");
     }
 }
 
 /// [`line`]'s words: the totals by kind of memory first, then every row that moved something,
 /// the most bytes first.
-fn line_text(frames: f64, refresh: &[u64], back: &[u64], steps: &[u64]) -> Option<String> {
+fn line_text(frames: f64, refresh: &[u64], back: &[u64], steps: &[u64], parts: &[u64]) -> Option<String> {
     if refresh.iter().all(|&n| n == 0) && back.iter().all(|&n| n == 0) && steps.iter().all(|&n| n == 0) {
         return None;
     }
@@ -218,13 +266,18 @@ fn line_text(frames: f64, refresh: &[u64], back: &[u64], steps: &[u64]) -> Optio
         .into_iter()
         .map(|r| {
             let (m, window, d) = class_of(r);
+            let [ask, walk, take] = [P_ASK, P_WALK, P_TAKE].map(|p| parts[r * PARTS + p]);
             format!(
-                "{} {}s {}: {:.2} MB in {:.2} ms ({:.0} refreshes, {:.0} took nothing), {:.2} MB back",
+                "{} {}s {}: {:.2} MB in {:.2} ms (asking {:.2}, walking {:.2}, taking {:.2}, the rest {:.2}; {:.0} refreshes, {:.0} took nothing), {:.2} MB back",
                 MEMORY_NAMES[m],
                 if window { "window" } else { "buffer" },
                 DEST_NAMES[d],
                 mb(field(r, F_BYTES)),
                 ms(field(r, F_NS)),
+                ms(ask),
+                ms(walk),
+                ms(take),
+                ms(field(r, F_NS).saturating_sub(ask + walk + take)),
                 field(r, F_REFRESHES) as f64 / frames,
                 field(r, F_EMPTY) as f64 / frames,
                 mb(back[r]),
@@ -277,6 +330,27 @@ mod tests {
     }
 
     #[test]
+    fn a_refreshes_parts_go_to_its_row_and_the_walk_is_less_the_taking() {
+        crate::live::set_for_test("DILIH_COPY_KINDS", Some("1"));
+        // (A row no other test and no copy of a test uses.)
+        let c = Class { memory: Memory::GpuOnly, window: true, dest: Dest::InPlace };
+        let at = row(c) * PARTS;
+        let before: Vec<u64> = (0..PARTS).map(|p| PART_NS[at + p].load(Relaxed)).collect();
+        part(P_ASK, 700);
+        part(P_TAKE, 300);
+        part(P_WALK, 1_000);
+        part(P_ASK, 50);
+        refreshed(c, 4096, 5_000);
+        let now: Vec<u64> = (0..PARTS).map(|p| PART_NS[at + p].load(Relaxed) - before[p]).collect();
+        assert_eq!(now, [750, 700, 300]);
+        // Taken: the next refresh of the thread begins at nothing.
+        refreshed(c, 0, 10);
+        let again: Vec<u64> = (0..PARTS).map(|p| PART_NS[at + p].load(Relaxed) - before[p]).collect();
+        assert_eq!(again, [750, 700, 300]);
+        crate::live::set_for_test("DILIH_COPY_KINDS", None);
+    }
+
+    #[test]
     fn rows_round_trip() {
         for m in [Memory::Heap, Memory::GpuOnly, Memory::WriteCombined, Memory::Cached] {
             for window in [false, true] {
@@ -291,7 +365,7 @@ mod tests {
 
     #[test]
     fn the_line_is_per_frame_biggest_first_and_quiet_when_idle() {
-        assert_eq!(line_text(10.0, &[0; ROWS * FIELDS], &[0; ROWS], &[0; STEP_KINDS * 3]), None);
+        assert_eq!(line_text(10.0, &[0; ROWS * FIELDS], &[0; ROWS], &[0; STEP_KINDS * 3], &[0; ROWS * PARTS]), None);
         let mut refresh = [0u64; ROWS * FIELDS];
         let mut back = [0u64; ROWS];
         let cached_two = row(Class { memory: Memory::Cached, window: false, dest: Dest::TwoSided });
@@ -301,12 +375,18 @@ mod tests {
         back[cached_two] = 3_000_000;
         let mut steps = [0u64; STEP_KINDS * 3];
         steps[..3].copy_from_slice(&[50, 5_000_000, 3_000_000]);
-        let text = line_text(10.0, &refresh, &back, &steps).expect("something to say");
+        let mut parts = [0u64; ROWS * PARTS];
+        parts[cached_two * PARTS..cached_two * PARTS + PARTS].copy_from_slice(&[20_000_000, 5_000_000, 10_000_000]);
+        let text = line_text(10.0, &refresh, &back, &steps, &parts).expect("something to say");
         assert!(text.contains("steps beside refreshes: the title's buffer copies run on the CPU 0.50 MB in 0.30 ms (5);"), "{text}");
         assert!(text.contains("refreshes took 10.00 MB in 6.00 ms, shaders' writes put back 0.30 MB"), "{text}");
         assert!(text.contains("write-combined 8.00 MB in 2.00 ms, 0.00 MB back, cached 2.00 MB in 4.00 ms, 0.30 MB back"), "{text}");
-        let wc = text.find("write-combined windows in the PC's memory: 8.00 MB in 2.00 ms (100 refreshes, 90 took nothing)").expect(&text);
-        let cached = text.find("cached buffers two sides (sent up): 2.00 MB in 4.00 ms (40 refreshes, 10 took nothing), 0.30 MB back").expect(&text);
+        let wc = text
+            .find("write-combined windows in the PC's memory: 8.00 MB in 2.00 ms (asking 0.00, walking 0.00, taking 0.00, the rest 2.00; 100 refreshes, 90 took nothing)")
+            .expect(&text);
+        let cached = text
+            .find("cached buffers two sides (sent up): 2.00 MB in 4.00 ms (asking 2.00, walking 0.50, taking 1.00, the rest 0.50; 40 refreshes, 10 took nothing), 0.30 MB back")
+            .expect(&text);
         assert!(wc < cached, "{text}");
     }
 }
