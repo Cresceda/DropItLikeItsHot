@@ -144,6 +144,9 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
+| `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
+| `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
+| `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
@@ -617,6 +620,29 @@ game run. Each names what turns it off.
   written out, our faults, free RAM, and since the start per second with a floor and without, with the faults and MB
   the floor kept (the difference of the rates, an estimate for stretches of the same scene). The frame log's
   `faults:` field now also gives the whole PC's transition and demand-zero faults of each frame.
+- `DILIH_MAP_SPLIT` (on unless `0`): a line every 5 s (log target `dilih_gpu::mapsplit`) that splits the time inside
+  the title's memory mapping calls by step: the wait for the runtime's views lock, the wait for readers in place,
+  `UnmapViewOfFile2`, placeholder cuts, `MapViewOfFile3`, commits, and our notes of the change, those split again
+  (the wait for the guards' lock, opening guards, the views' record and the wait for it, descriptor ranges, in place
+  let go, read-back tickets, ray tracing's tables, copies and windows let go); how much of the calls' time their
+  threads ran (the rest they waited); calls over 5, 50 and 100 ms; the longest call with its kind, address, pages and
+  own split; the calls made off the title's threads (`DILIH_MAP_DEFER`); how long the pool discard held the views
+  lock; our hard faults against every process's; the PC's commit left, the least in the window, and each growth of
+  the page files with its time. Under a microsecond a call; the line is made on a thread of its own.
+- `DILIH_COMMIT_AHEAD` (off unless set, to be measured; a live switch): the page file grown ahead of need. In AO146
+  every mapping-call freeze over 200 ms lay in a 5 s window where the PC's commit was nearly gone (183 MB left) and
+  Windows grew the page files by about 1 GB. `=1`: ten times a second, while less than 2,048 MB of commit is left, a
+  thread of ours asks for a committed section (mapped nowhere: no RAM) a little larger than what is left, so that
+  Windows grows the page file while only that thread waits, and closes it; and it keeps a cushion of 1,024 MB of such
+  sections, given back 256 MB at a time when less than 1,024 MB is left. `=<low>` or `=<low>,<cushion>` in MB. A
+  refused request is not made again for 30 s. The page files end up to low + cushion MB larger. Line every 5 s once
+  on (`dilih_gpu::commitahead`): commit left, requests, refused, growth that did not stay, MB grown, cushion.
+- `DILIH_MAP_DEFER=1` is now a live switch (`DILIH_LIVE_FILE`), for an A/B of unmappings applied on the `dilih-map`
+  thread against in the call.
+- `DILIH_MAP_DISCARD_YIELD` (off unless set, to be measured; a live switch): the pool discard (`DILIH_POOL_DISCARD`)
+  holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
+  resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
+  title's is under way; `=N`: N pages a hold. The same pages are discarded under the same checks.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)

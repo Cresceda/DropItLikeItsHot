@@ -583,7 +583,9 @@ impl Section {
                 return None;
             }
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                if self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel) >> (p % 64) & 1 == 0 {
+                    POOL_COMMITTED.fetch_add(1, Ordering::Relaxed);
+                }
             }
             page += run;
         }
@@ -635,7 +637,9 @@ impl Section {
         }
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            if word.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+                POOL_COMMITTED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         true
     }
@@ -646,8 +650,16 @@ unsafe impl Send for Section {}
 // SAFETY: as above.
 unsafe impl Sync for Section {}
 
+/// Pages of the title's physical-page sections committed now (64 KiB each):
+/// commit the PC holds for them whether or not any view shows them (a
+/// section's page cannot be decommitted; it goes with its section). Said in
+/// the pool discard's line.
+static POOL_COMMITTED: AtomicU64 = AtomicU64::new(0);
+
 impl Drop for Section {
     fn drop(&mut self) {
+        let committed: u64 = self.committed.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum();
+        POOL_COMMITTED.fetch_sub(committed.min(POOL_COMMITTED.load(Ordering::Relaxed)), Ordering::Relaxed);
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
         if let Some(&base) = self.window.get()
             && base != 0
@@ -719,6 +731,12 @@ const SHORT: usize = 64;
 /// Taken after [`PHYSICAL`] where both are.
 static SHOWN: LazyLock<RwLock<Shown>> = LazyLock::new(Default::default);
 
+/// MB of distinct pages shown by a view of 64 pages or fewer (the title's
+/// streaming views; its whole-pool view shows every page and is left out).
+fn shown_distinct_mb() -> u64 {
+    (SHOWN.read().unwrap_or_else(|e| e.into_inner()).pages.len() * PAGE) as u64 >> 20
+}
+
 fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
     SHOWN.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -781,7 +799,14 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> MutexGuard<'static, Physical> {
     if !remap_meter::on() {
-        return PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+        // (`DILIH_MAP_SPLIT`) A wait for it inside a mapping call is a step of that call.
+        if let Ok(held) = PHYSICAL.try_lock() {
+            return held;
+        }
+        let waited = dilih_gpu::mapsplit::start();
+        let held = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+        dilih_gpu::mapsplit::stop(dilih_gpu::mapsplit::Step::TableWait, waited);
+        return held;
     }
     // (V, remap meter) The wait for the page table, into the call's parts.
     let t = std::time::Instant::now();
@@ -1491,7 +1516,10 @@ mod remap_meter {
 /// counted by the remap meter.
 fn remapping_in(ranges: &[(usize, usize)]) -> TimedRemapping {
     if !remap_meter::on() {
-        return TimedRemapping(Some(dilih_gpu::title_memory_remapping_in(ranges)));
+        let waited = dilih_gpu::mapsplit::start();
+        let changing = dilih_gpu::title_memory_remapping_in(ranges);
+        dilih_gpu::mapsplit::stop(dilih_gpu::mapsplit::Step::ReadersWait, waited);
+        return TimedRemapping(Some(changing));
     }
     let t = std::time::Instant::now();
     let r = dilih_gpu::title_memory_remapping_in(ranges);
@@ -1518,6 +1546,14 @@ impl Drop for TimedRemapping {
 
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
+    // (`DILIH_MAP_SPLIT`) Each Windows call a step of the mapping call it is made in.
+    let step = match call {
+        Call::Unmap => dilih_gpu::mapsplit::Step::Unmap,
+        Call::Split => dilih_gpu::mapsplit::Step::Split,
+        Call::Map => dilih_gpu::mapsplit::Step::Map,
+        Call::Commit => dilih_gpu::mapsplit::Step::Commit,
+    };
+    let f = move || dilih_gpu::mapsplit::sys(step, f);
     if remap_meter::on() {
         let started = std::time::Instant::now();
         let done = f();
@@ -1554,11 +1590,15 @@ struct Costed {
     /// (V, `DILIH_MAP_QUIET`) A mapping call in progress, for our own
     /// protection changes on other threads.
     _in_map: Option<map_quiet::InMap>,
+    /// (`DILIH_MAP_SPLIT`) The call for the line of mapping calls by step, if it is
+    /// the outermost one of its thread.
+    split: Option<dilih_gpu::mapsplit::Call>,
 }
 
 impl Costed {
     fn begin(pages: Option<usize>, what: &'static str, address: usize, len: usize) -> Option<Costed> {
-        (super::dstorage::stream_log::on() || remap_meter::on() || map_quiet::on()).then(|| Costed {
+        (super::dstorage::stream_log::on() || remap_meter::on() || map_quiet::on() || dilih_gpu::mapsplit::on()).then(|| Costed {
+            split: dilih_gpu::mapsplit::begin(what, address, pages.unwrap_or(len.div_ceil(PAGE))),
             started: std::time::Instant::now(),
             pages,
             waited: 0,
@@ -1572,6 +1612,12 @@ impl Costed {
 impl Drop for Costed {
     fn drop(&mut self) {
         let ns = self.started.elapsed().as_nanos() as u64;
+        if let Some(mut split) = self.split.take() {
+            let pages = self.pages.unwrap_or(self.meter_pages);
+            if pages != 0 {
+                split.pages(pages);
+            }
+        }
         if let Some(parts) = self.parts.take() {
             parts.end(ns, self.pages.unwrap_or(self.meter_pages));
         }
@@ -1844,6 +1890,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         // (F10, `DILIH_MAP_DEFER`) Unmappings deferred, maps as below.
         return scatter_deferred(addresses, n, pages).into();
     }
+    // (The switch is live: what was deferred while it was on goes first.)
+    DEFER.flush();
     scatter_now(addresses, n, pages)
 }
 
@@ -2164,6 +2212,8 @@ fn map_aliases_in(ranges: &[(u64, u64, u64)]) -> bool {
         super::mapdefer::line_now();
         return ok;
     }
+    // (The switch is live: what was deferred while it was on goes first.)
+    DEFER.flush();
     map_aliases_now(ranges)
 }
 
@@ -4472,6 +4522,44 @@ mod pool_discard {
         }
     }
 
+    /// `DILIH_MAP_DISCARD_YIELD` (live; off unless set): the discard gives way to
+    /// the title's mapping calls. Without it a pass holds the views lock
+    /// ([`super::PHYSICAL`], which every mapping call of the title's takes) for
+    /// up to 1,024 pages, 64 MB, of `MEM_RESET` and `VirtualUnlock` at a time,
+    /// twice a second while free RAM is short. `=1`: at most 16 pages (1 MB) a
+    /// hold, and before each hold it waits, at most [`YIELD_WAIT`], until no
+    /// mapping call of the title's is under way (`dilih_gpu::mapsplit`, which
+    /// counts them while `DILIH_MAP_SPLIT` is on). `=N`: N pages a hold. The
+    /// pages discarded and the checks made under the lock are the same.
+    fn yield_read(text: Option<&str>) -> u64 {
+        match text.map(str::trim) {
+            None | Some("" | "0") => 0,
+            Some(text) => text.parse::<u64>().map_or(0, |n| if n == 1 { 16 } else { n.clamp(1, 1024) }),
+        }
+    }
+
+    static YIELD: dilih_gpu::live::Switch = dilih_gpu::live::Switch::new("DILIH_MAP_DISCARD_YIELD", yield_read);
+
+    /// The longest a hold waits for the title's mapping calls to be over.
+    const YIELD_WAIT: Duration = Duration::from_millis(4);
+
+    /// Pages discarded in one hold of the views lock (`setting`: [`YIELD`]).
+    fn piece_pages(setting: u64) -> usize {
+        if setting == 0 { 1024 } else { setting as usize }
+    }
+
+    /// Returns once `busy` says no, or after `most`; whether it said no.
+    fn wait_quiet(busy: impl Fn() -> bool, most: Duration) -> bool {
+        let began = Instant::now();
+        while busy() {
+            if began.elapsed() >= most {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        true
+    }
+
     fn delay() -> Duration {
         match delay_setting() {
             0 => Duration::from_millis(DELAY_MS.load(Relaxed)),
@@ -4509,9 +4597,16 @@ mod pool_discard {
                 let n = queue.iter().take_while(|(at, _)| at.elapsed() >= quiet).count();
                 queue.drain(..n).map(|(_, s)| s).collect()
             };
-            // Pieces of 1,024 pages, the lock let go between them.
-            for piece in due.chunks(1024) {
+            // Pieces of 1,024 pages, the lock let go between them
+            // (`DILIH_MAP_DISCARD_YIELD`: smaller ones, each after the title's
+            // mapping calls under way).
+            let giving_way = YIELD.get();
+            for piece in due.chunks(piece_pages(giving_way)) {
+                if giving_way != 0 {
+                    wait_quiet(|| dilih_gpu::mapsplit::calls_under_way() != 0, YIELD_WAIT);
+                }
                 let physical = super::physical();
+                let held = Instant::now();
                 // (lasting view base, first index, pages)
                 let mut runs: Vec<(usize, usize, usize, Arc<Section>)> = Vec::new();
                 for page in piece {
@@ -4546,6 +4641,8 @@ mod pool_discard {
                     COUNTS[DISCARDED].fetch_add(n as u64, Relaxed);
                 }
                 drop(physical);
+                // (The mapping calls' line: how long the title's calls could not have it.)
+                dilih_gpu::mapsplit::table_held(held.elapsed().as_nanos() as u64);
             }
         }
     }
@@ -4560,7 +4657,9 @@ mod pool_discard {
         let mb = |pages: u64| (pages * PAGE as u64) >> 20;
         let failed = COUNTS[FAILED].load(Relaxed);
         format!(
-            "pool discard: pool pages resident {} MB, discarded this run {} MB, rewritten within 5 s of a discard {} MB (delay {} ms), working set {} MB (peak {} MB) (DILIH_POOL_DISCARD=1{}; only under {} MB free RAM, DILIH_POOL_DISCARD_BELOW_MB{})",
+            "pool discard: the title's page sections hold {} MB of commit ({} MB of pages are in a streaming view now; commit past that is of pages the title gave back, which stays until their section goes), pool pages resident {} MB, discarded this run {} MB, rewritten within 5 s of a discard {} MB (delay {} ms), working set {} MB (peak {} MB) (DILIH_POOL_DISCARD=1{}; only under {} MB free RAM, DILIH_POOL_DISCARD_BELOW_MB{})",
+            mb(super::POOL_COMMITTED.load(Relaxed)),
+            super::shown_distinct_mb(),
             mb(COUNTS[RESIDENT].load(Relaxed)),
             mb(COUNTS[DISCARDED].load(Relaxed)),
             mb(COUNTS[REWRITTEN].load(Relaxed)),
@@ -4576,6 +4675,37 @@ mod pool_discard {
     #[cfg(test)]
     mod tests {
         use super::{below_default_mb, next_delay};
+
+        #[test]
+        fn the_discard_gives_way_in_small_pieces_and_never_waits_long() {
+            use super::{piece_pages, wait_quiet, yield_read};
+            use std::time::{Duration, Instant};
+            assert_eq!(yield_read(None), 0);
+            assert_eq!(yield_read(Some("0")), 0);
+            assert_eq!(yield_read(Some(" 1 ")), 16);
+            assert_eq!(yield_read(Some("64")), 64);
+            assert_eq!(yield_read(Some("99999")), 1024);
+            assert_eq!(yield_read(Some("yes")), 0);
+            assert_eq!(piece_pages(0), 1024, "off: as before");
+            assert_eq!(piece_pages(16), 16);
+            // Nothing under way: at once.
+            let began = Instant::now();
+            assert!(wait_quiet(|| false, Duration::from_millis(50)));
+            assert!(began.elapsed() < Duration::from_millis(20));
+            // A call under way that ends: until then.
+            let calls = std::cell::Cell::new(3);
+            assert!(wait_quiet(
+                || {
+                    calls.set(calls.get() - 1);
+                    calls.get() > 0
+                },
+                Duration::from_millis(500)
+            ));
+            // Calls without end: it goes ahead after the most.
+            let began = Instant::now();
+            assert!(!wait_quiet(|| true, Duration::from_millis(4)));
+            assert!(began.elapsed() >= Duration::from_millis(4) && began.elapsed() < Duration::from_millis(200));
+        }
 
         #[test]
         fn discarding_starts_earlier_on_a_pc_of_32_gb_or_less() {

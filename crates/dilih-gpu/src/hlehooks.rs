@@ -26,6 +26,8 @@ pub fn title_memory_unmapped(at: usize, len: usize) {
     UNMAPPED_SEEN[0].fetch_add(1, Relaxed);
     UNMAPPED_SEEN[1].fetch_add(len as u64, Relaxed);
     if let Some(f) = UNMAPPED.get() {
+        let _split = crate::mapsplit::notes();
+        let _let_go = crate::mapsplit::span(crate::mapsplit::Step::Unmapped);
         f(at, len);
     }
 }

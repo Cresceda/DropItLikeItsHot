@@ -349,9 +349,13 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // (`DILIH_BAKE_TRACE`) And when, page by page.
     crate::baketrace::mapped(at, len);
     let _notes = crate::watch::NotesTimed::new();
+    let _split = crate::mapsplit::notes();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
     {
+        let waited = crate::mapsplit::start();
         let mut v = views_mut();
+        crate::mapsplit::stop(crate::mapsplit::Step::ViewsWait, waited);
+        let _record = crate::mapsplit::span(crate::mapsplit::Step::Views);
         v.views.insert(at, (len, section, offset));
         // (The hooked view heap's blocks here may be in a view now: what
         // they knew of being in none is let go.)
@@ -381,7 +385,10 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub(crate) fn views_gone(at: usize, len: usize) {
     // The hooked view heap's way to our view there goes too.
     crate::heap_hooks::views_gone(at, len);
+    let waited = crate::mapsplit::start();
     let mut v = views_mut();
+    crate::mapsplit::stop(crate::mapsplit::Step::ViewsWait, waited);
+    let _record = crate::mapsplit::span(crate::mapsplit::Step::Views);
     if v.views.is_empty() {
         return;
     }
