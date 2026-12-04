@@ -62,6 +62,11 @@ pub(crate) struct Shadow {
     /// with `crate::watch::block_seq_now` read before it looked: (number, from, to, from the
     /// journal); 0 = none. ([`clean_stamp_holds`])
     clean: Mutex<(u64, usize, usize, bool)>,
+    /// (`DILIH_LOOK_GEN`) Ranges found clean, each with the watch's block number read before
+    /// its look ([`crate::lookgen`]); read and written without a lock.
+    stamps: crate::lookgen::Stamps,
+    /// (`DILIH_CHECK_SPLIT`) The copy's last look: frame, range, answer (`crate::checklean::repeat`).
+    looked: AtomicU64,
     /// (Coder W, `DILIH_REFRESH_STALE`) The copy's stale pages (a bit per 64 KiB page from the
     /// copy's first) and where it read the note log to, per region; `None` before its first use.
     stale: Mutex<Option<(Vec<u64>, std::collections::HashMap<usize, u64>)>>,
@@ -4476,6 +4481,8 @@ impl Shadow {
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
             clean: Mutex::new((0, 0, 0, false)),
+            stamps: Default::default(),
+            looked: AtomicU64::new(0),
             stale: Mutex::new(None),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -5447,8 +5454,57 @@ impl Shadow {
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
+        // (`DILIH_LOOK_GEN`) Found clean before, no block of the range changed since, and bits
+        // or asking still cover it: clean, with no look. `verify`, and every 64th answer of a
+        // thread: the look is made all the same and the two compared.
+        let stamps = crate::lookgen::mode();
+        if stamps == crate::lookgen::OFF {
+            return self.look(from, to, None).0;
+        }
+        let number = crate::watch::block_seq_now();
+        let timed = crate::lookgen::timing(stamps);
+        let stamped = self.stamp_clean(from, to);
+        if stamped.is_some() && stamps == crate::lookgen::ON && !crate::lookgen::hit() {
+            return true;
+        }
+        if let (Some(timed), true) = (timed, stamped.is_some()) {
+            crate::lookgen::hit_took(timed);
+        }
+        let timed = crate::lookgen::began();
+        let (same, note, with_note) = self.look(from, to, stamped);
+        crate::lookgen::looked(timed, same);
+        // (Not an answer `DILIH_CLEAN_STAMP=1` gave in the look's place: a stamp rests on a look.)
+        if same && crate::copystep::clean_stamp() != 1 {
+            self.stamps.remember(from, to, number, note);
+        }
+        if stamped.is_some()
+            && crate::lookgen::compare(same, with_note, || self.stamp_clean(from, to).is_some()) == crate::lookgen::Compared::Differ
+        {
+            crate::lookgen::differed(self.start, from, to);
+        }
+        same
+    }
+
+    /// (`DILIH_LOOK_GEN`) The note of a stamp that answers `[from, to)` (inside the copy)
+    /// clean now: no range shaders may be writing meets it, bits or asking cover it, and no
+    /// block of it changed since the stamp's number ([`crate::lookgen`]). `None`: look.
+    fn stamp_clean(&self, from: usize, to: usize) -> Option<u64> {
+        let mut over = self.stamps.over(from, to).peekable();
+        over.peek()?;
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return None;
+        }
+        over.find(|&(number, _)| crate::watch::clean_since(from, to, number)).map(|(_, note)| note)
+    }
+
+    /// [`Shadow::nothing_new`]'s look of `[from, to)` (inside the copy, write-watched or
+    /// guarded): its answer, the note it used (the asking after which a range holding this one
+    /// was taken whole, 0: none), and (`DILIH_LOOK_GEN`) its answer with the note `kept` of a
+    /// stamp where that is the higher (else the answer again).
+    fn look(&self, from: usize, to: usize, kept: Option<u64>) -> (bool, u64, bool) {
+        let start = self.start as usize;
         // (`DILIH_CHECK_SPLIT`) Looks, counted and timed.
-        let _look = crate::checklean::look();
+        let mut look = crate::checklean::look();
         // (Coder W, `DILIH_CLEAN_STAMP=1|verify`) Found clean before, and nothing it rests
         // on changed since: clean, with no other lock, no walk.
         let stamp = crate::copystep::clean_stamp();
@@ -5456,7 +5512,8 @@ impl Shadow {
         let stamped = stamp != 0 && clean_stamp_holds(*self.clean.lock().unwrap_or_else(|e| e.into_inner()), from, to);
         if stamped && stamp == 1 {
             crate::copystep::stamp_count(crate::copystep::S_HIT, 1);
-            return true;
+            crate::checklean::repeat(&self.looked, from, to, true);
+            return (look.says(true), 0, true);
         }
         // (CPU round 2) Timed and counted only for the line that tells of it.
         let looked = crate::copystep::looks_counted().then(std::time::Instant::now);
@@ -5468,11 +5525,18 @@ impl Shadow {
             if stamped {
                 crate::copystep::stamp_miss(crate::watch::NEW_PENDING);
             }
-            return false;
+            crate::checklean::repeat(&self.looked, from, to, false);
+            return (look.says(false), 0, false);
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let (slots, memo) = self.ranged_parts(from, to);
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, rangememo::answer(slots, memo));
+        let note = rangememo::answer(slots, memo);
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, note);
+        // (`DILIH_LOOK_GEN`) Not clean, and a stamp kept a higher note: the look with that one.
+        let with_note = match kept {
+            Some(kept) if !same && kept > note => crate::watch::nothing_new(from, to, start / PAGE, &copied, kept),
+            _ => same,
+        };
         rangememo::looked(same, slots, memo, to - from, |note| crate::watch::nothing_new(from, to, start / PAGE, &copied, note));
         // (`DILIH_CLEAN_STAMP=verify`) A stamped answer the look did not confirm, by what the
         // look lacked (looked again for it: rare).
@@ -5508,7 +5572,8 @@ impl Shadow {
             add(C::Checked, (to - from) as u64);
             add(C::Unchanged, (to - from) as u64);
         }
-        same
+        crate::checklean::repeat(&self.looked, from, to, same);
+        (look.says(same), note, with_note)
     }
 
     /// (Diagnostics, `DILIH_CLEAN_STAMP=verify`) Every stamped answer the look disagreed with,
@@ -7135,6 +7200,8 @@ pub(crate) mod blocks;
 
 /// A copy's memo of ranges it took whole (`DILIH_RANGE_MEMO`, after Tidewalk's).
 mod rangememo;
+#[cfg(test)]
+mod lookgen_tests;
 
 /// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
 pub(crate) mod plain;

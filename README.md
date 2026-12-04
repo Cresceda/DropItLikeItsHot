@@ -144,6 +144,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_ASK_FIT_ROBUST` (`1`, `verify`) | per kernel write-watch call timed, and per asking that joins ranges (any gap is correct: it only chooses between one kernel call and two) |
 | `DILIH_JOURNAL_FLAT` (`1`, `verify`) | per look and per refresh's answer, under the journal's lock (the table is kept in every mode, so it is whole whenever the switch comes on) |
 | `DILIH_TWIN_ASKED_ONLY` | by the heap mirror's thread each time it wakes (what covers a submission does not change; one not covered makes its own pass) |
+| `DILIH_LOOK_GEN` (`1`, `verify`) | per look (a stamp is checked against the watch's block numbers whenever it is asked, so stamps written before a change of the switch stay right; off, none is written or asked) |
+| `DILIH_ASK_HOLD_OWN` (`1`, `verify`) | at each of the two parts of a submission's write-watch asking (a part begun under one value ends under it; either way every page asked about is held until its answer is noted) |
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
@@ -907,6 +909,37 @@ game run. Each names what turns it off.
     covering no submission. The rule by which a submission's own pass is left out is unchanged, so there is nothing
     to verify byte by byte; on the `graphics heap mirror` line "passes before submissions" must not rise, "ahead:
     N passes" should fall to about the asks, and the line's end counts the wakes that made no pass.
+- **Fewer looks, shorter waits (perf/fewer-looks, 2026-12-03; all off, all live; none run in the game yet).**
+  AO162 measured 16,225 looks a frame in 13.5 ms of all threads' time and 9.5 ms of waits for the watch's locks
+  (research note `2026-12-03-fewer-looks.md`).
+  - `DILIH_CHECK_SPLIT=1` now writes a second line, `check split, who`: the looks by the place that made them (in
+    front of a submission's steps or at a flush, by the submitting thread alone or handed to the refreshing
+    threads, one copy before shaders get it) with the share that found nothing, the looks by kind of thread, how
+    many looks were of a copy looked at before (the same range earlier in the frame; the same range as its last
+    look in an earlier frame; clean both times), and the four lock waits by the kind of thread that stood (the
+    submitting thread, the heap mirror's, refresh helpers, relay and landing, list threads, others of ours, the
+    title's).
+  - `DILIH_LOOK_GEN=1` (`=verify` first): a copy keeps two stamps "this range was found clean when the watch's
+    block number was n". A later look of a range inside one is answered clean, with no look, if no range shaders
+    may write meets it, bits or the standing asking cover it, and no block of it has a number above n (every
+    journal note, cleared bit and write beside a guard raises its block's number). No journal lock, no walk of the
+    asking's ranges or the journal's notes. The one case where it parts from the look: the copy's two notes of
+    ranges taken whole were since used for other ranges; the look then says "ask" for want of the note, the stamp
+    kept it and says clean (the bytes are as current as when it was stamped). `=verify` makes every look, uses its
+    answer and compares (`look stamps` line, every 5 s): "differed N (N since the start; MUST BE 0)"; "the look
+    lacked a note the stamp kept" and "changed between the two" are counted apart and are not differences. With
+    `=1` every 64th stamped answer of a thread is still compared, so a live run keeps that count. Like
+    `DILIH_CLEAN_STAMP` (not live, one stamp behind a lock, AO59: no gain seen across runs) in what it rests on;
+    do not run both.
+  - `DILIH_ASK_HOLD_OWN=1` (`=verify` first): a submission's write-watch asking held *all* memory against other
+    threads' askings for as long as it lasted, so the heap mirror's passes, texture refreshes, landings and the
+    refresh helpers stood behind it (AO162: 24 waits, 4.2 ms a frame). With the switch both parts hold only the
+    pages they ask the kernel about (the first part as `DILIH_ASK_HOLD_RUNS`, which is not live; the second lists
+    its ranges first and holds those). Every page asked about is still held from before its kernel call until its
+    answer is in the journal, which is all the hold is for. `=verify` holds everything as before and counts the
+    other threads' waits behind the asking by whether they were for pages it asked about (would still wait) or
+    other memory (would go on) (`asking holds` line). With `=1` the line counts kernel calls made while another
+    thread held pages of them: **must be 0**.
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the
