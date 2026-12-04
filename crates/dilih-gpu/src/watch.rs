@@ -4453,7 +4453,10 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
+    let split = crate::mapsplit::start();
     let g = guards();
+    crate::mapsplit::stop(crate::mapsplit::Step::GuardsWait, split);
+    let _opening = crate::mapsplit::span(crate::mapsplit::Step::Protect);
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
@@ -4468,6 +4471,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
     let _notes = NotesTimed::new();
+    let _split = crate::mapsplit::notes();
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     // (Coder J, `DILIH_KNOWN_WRITES`) The view and every other address of its
     // pages are opened: a mapping change for all (run-146 spared two such pages).
@@ -4478,7 +4482,10 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
+    let split = crate::mapsplit::start();
     let mut g = guards();
+    crate::mapsplit::stop(crate::mapsplit::Step::GuardsWait, split);
+    let _opening = crate::mapsplit::span(crate::mapsplit::Step::Protect);
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -4522,6 +4529,7 @@ impl Drop for Remapping {
         fine::line();
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
+            let _letting_go = crate::mapsplit::span(crate::mapsplit::Step::LetGo);
             guards().changing.clear();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4942,9 +4950,15 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     let _notes = NotesTimed::new();
+    let _split = crate::mapsplit::notes();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
-    crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    {
+        let _tickets = crate::mapsplit::span(crate::mapsplit::Step::Texback);
+        crate::texback::remapped(at, len);
+    }
+    let g = title_memory_changed(at, len);
+    let _opening = crate::mapsplit::span(crate::mapsplit::Step::Protect);
+    open(&g, at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4963,11 +4977,18 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::loadmeter::unmapping(at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
     let _notes = NotesTimed::new();
+    let _split = crate::mapsplit::notes();
     let _timed = crate::framelog::Timed::new(crate::framelog::T::RemapNotesNs);
     // (`DILIH_HW_RT_FREED_GATHERED=1`) Inside a page-mapping copy: at its end, with its other ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_unmapping(at, len);
-    crate::texback::remapped(at, len);
+    {
+        let _tables = crate::mapsplit::span(crate::mapsplit::Step::Hwrt);
+        crate::hwrt::title_memory_unmapping(at, len);
+    }
+    {
+        let _tickets = crate::mapsplit::span(crate::mapsplit::Step::Texback);
+        crate::texback::remapped(at, len);
+    }
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -5066,13 +5087,20 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 fn title_memory_changed(at: usize, len: usize) -> GuardsHeld {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
+    // (`crate::mapsplit`: each note a step of the mapping call it is made in.)
+    let split = crate::mapsplit::start();
     crate::descriptor::host::remapped(at, len);
+    crate::mapsplit::stop(crate::mapsplit::Step::Descriptor, split);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
+    let split = crate::mapsplit::start();
     crate::inplace::title_memory_freeing(at, len);
+    crate::mapsplit::stop(crate::mapsplit::Step::InPlace, split);
     view_forgotten(at, len);
+    let split = crate::mapsplit::start();
     let mut g = guards();
+    crate::mapsplit::stop(crate::mapsplit::Step::GuardsWait, split);
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {

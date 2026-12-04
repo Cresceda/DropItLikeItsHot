@@ -170,12 +170,17 @@ pub(crate) fn on() -> bool {
     }
     #[cfg(not(test))]
     {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = std::env::var_os("DILIH_MAP_DEFER").is_some_and(|v| v == "1");
-            tracing::info!(on, "DILIH_MAP_DEFER: unmappings of the title's mapping calls applied on the dilih-map thread");
-            on
-        })
+        // A live switch (`DILIH_LIVE_FILE`): off while the title runs, the
+        // unmappings still pending are applied in order as before, and the
+        // paths that do not look for pending ones flush them first
+        // ([`Deferrer::flush`]).
+        static ON: dilih_gpu::live::Switch = dilih_gpu::live::Switch::new("DILIH_MAP_DEFER", dilih_gpu::live::one);
+        static SAID: OnceLock<()> = OnceLock::new();
+        let on = ON.on();
+        SAID.get_or_init(|| {
+            tracing::info!(on, "DILIH_MAP_DEFER (live): unmappings of the title's mapping calls applied on the dilih-map thread");
+        });
+        on
     }
 }
 
@@ -355,6 +360,8 @@ impl Deferrer {
     }
 
     fn work(&self) {
+        // (`DILIH_MAP_SPLIT`) This thread's mapping calls are off the title's threads.
+        dilih_gpu::mapsplit::worker_thread();
         loop {
             {
                 let _site = dilih_gpu::hangwatch::at(&"map deferral worker: idle, waiting for an unmap to apply");
@@ -399,6 +406,15 @@ impl Deferrer {
         M[WAITS].fetch_add(1, Relaxed);
         M[WAIT_NS].fetch_add(ns, Relaxed);
         M[WAIT_MAX_NS].fetch_max(ns, Relaxed);
+    }
+
+    /// Every pending operation applied (nothing pending: one atomic load).
+    /// For a mapping call made with the switch off: `DILIH_MAP_DEFER` is a
+    /// live switch, and the paths taken with it off map without looking for
+    /// a pending unmapping of their pages, which would then be applied after
+    /// the map and take the new view away.
+    pub(crate) fn flush(&self) {
+        self.before(0, usize::MAX);
     }
 
     /// Before `[at, at + len)` is mapped or read for what it shows: its
@@ -506,6 +522,28 @@ mod tests {
 
     fn cpu(page: usize, pages: usize) -> Op {
         Op::Cpu { at: page * PAGE, pages }
+    }
+
+    /// The switch turned off while the title runs: a call that does not look
+    /// for pending unmappings has every one applied first, in order.
+    #[test]
+    fn a_flush_applies_everything_pending_in_order() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        TABLE.lock().unwrap().clear();
+        SLOW_MS.store(5, Relaxed);
+        let d = leak(LIMIT_PAGES);
+        d.flush(); // nothing pending: nothing done
+        let ops = [cpu(500, 3), Op::Gpu { at: 900 * PAGE, len: 2 * PAGE }, cpu(40, 1), cpu(501, 1)];
+        for op in ops {
+            d.defer(op);
+        }
+        d.flush();
+        for page in [500, 501, 502, 900, 901, 40] {
+            assert!(!d.pending_at(page * PAGE), "page {page} still pending");
+        }
+        let log: Vec<Op> = TABLE.lock().unwrap().iter().map(|e| e.1).collect();
+        assert_eq!(log, ops, "each once, in the order deferred");
+        SLOW_MS.store(0, Relaxed);
     }
 
     #[test]
