@@ -12112,6 +12112,7 @@ impl Meter {
             // "ray queries: lifted..." and "native RT: BLAS live...".
             #[cfg(windows)]
             crate::hwrt::report_line(frames);
+            crate::motionline::say(frames);
             #[cfg(feature = "diagnostics")]
             let copy_stats_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             // The lines of every 5 s: made by a thread of ours when on.

@@ -428,6 +428,11 @@ pub(super) struct Seen {
 }
 
 impl Seen {
+    /// The title's own camera's turn (degrees) and move (metres) in this frame.
+    pub(super) fn motion(&self) -> (f64, f64) {
+        self.view.motion()
+    }
+
     pub(super) fn fill(&self, constants: &mut abi::Constants) {
         self.view.fill(constants);
         if self.cut {

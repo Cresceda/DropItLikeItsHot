@@ -1059,6 +1059,18 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    // (The motion check) Asked, and refused: for want of motion vectors, or otherwise.
+    use crate::motionline::{M, add};
+    let taken = upscale_counted(up);
+    add(M::UpAsked, 1);
+    if matches!(taken, Taken::No(_)) {
+        add(if up.resources[MOTION].0.is_null() { M::UpNoMotion } else { M::UpRefused }, 1);
+    }
+    taken
+}
+
+/// [`upscale`] past the motion check's count.
+fn upscale_counted(up: &Upscale) -> Taken {
     let plan = PLAN.get();
     let dlss = plan.is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire);
     // (FSR 3 frame generation reads the same inputs at the present.)
@@ -1239,6 +1251,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
     let camera = up.camera;
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
+        crate::motionline::add(crate::motionline::M::UpFailed, 1);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
     };
@@ -1287,6 +1300,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
         Err(why) => return fail(&why) || decoded,
     };
     crate::external::output_written(up.resources[OUTPUT].0);
+    // (The motion check) Recorded; with `DILIH_MOTION_PROBE=1` the motion vectors DLSS read, read
+    // back on a grid.
+    crate::motionline::add(crate::motionline::M::UpRecorded, 1);
+    if let Some((motion, state)) = &textures[MOTION] {
+        let moving = seen.as_ref().map(|s| {
+            let (turned, moved) = s.motion();
+            crate::motionline::camera_moving(turned, moved)
+        });
+        crate::motionline::probe(host, motion, *state, recorded.mvec_scale, camera.render, moving);
+    }
     if recorded.reconstructed {
         crate::draw::camera_log::evaluated(camera.jitter);
     }

@@ -277,6 +277,7 @@ Nothing changes unless one of these is set:
 | `DILIH_DLSS_RR_GBUFFER` | Which G-buffer target holds which guide and how. Default `albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth`, the title's layout as read from its G-buffer shaders and pipelines (targets RGBA8 sRGB, RGBA8, RGBA8, RGBA8, RG16F motion vectors, RGBA8): diffuse albedo in target 0; smoothness in target 1's red and a 24-bit octahedral normal in its green, blue and alpha; specular F0 in target 2 as `sqrt(1 - sqrt(1 - F0))`. A small compute pass decodes normals, roughness and specular albedo before ray reconstruction. Slots are 0 to 3 and 5; codes: normals `oct24`, `unorm`, `raw`; specular `sqrt`, `raw`; roughness `<slot>[r\|g\|b\|a]` or `a` (the normals' alpha), `/smooth` for `1 - x`. Read from code, not yet checked in a frame. |
 | `DILIH_RAY_TILE_SORT` | The title's sort of its fog and cloud tiles (`CS_SortRayTiles`), which only sets the order they are marched in. On cards whose waves have 32 lanes (NVIDIA) the translated sort loses tiles at some list lengths, which short lists (DLSS) meet often: sky-coloured rectangles of the shot before stay on walls, heads and trees. Unset: left out where DLSS does the upscaling, run otherwise; `0`: always left out; `1`: always run. The log says once which, then `ray tiles (DILIH_RAY_TILE_SORT): sorts ... left out per frame: N`. With `DILIH_BARRIER_LOOPS` (on) the translated sort keeps every tile on the card; `1` runs it again (not yet tested in the game). |
 | `DILIH_DLSS_CAMERA=1` | The title's own camera for DLSS (Super Resolution, Ray Reconstruction, Frame Generation), off by default: at each upscaling the matrices of this frame and the last one are read from the title's 480-byte view constants (the buffer whose projection has the upscaling's jitter and shape) and given to Streamline without jitter, with the history reset at a camera cut. Where they are not found the placeholders are given, as without the switch. Every 5 s the log says `DLSS camera: the title's own found at X % of N upscalings ...`: resets, and by how many pixels `clipToPrevClip` differs from the camera of the frame before. Not tested in the game yet. |
+| `DILIH_MOTION_PROBE=1` | The motion check reads back the motion vectors DLSS is given, off by default (two barriers and 64 one-texel copies a frame): an 8x8 grid of them after each DLSS upscaling. The check's line (always, every 5 s, log target `dilih_gpu::motionline`, `motion check, ...`) says per frame the native RT structures in use the title updates or builds again (skinned and deforming meshes): how many were built in their own frame, how many waited for a later one with their instances masked, the updates late; the top levels built and how many sampled instance transforms changed; the upscalings asked, recorded, refused with no motion vectors or otherwise, failed. With the switch it adds how many texels move (over 1/20 of a render pixel) while the title's camera moves (`DILIH_DLSS_CAMERA=1`), stands still, or is not known. |
 | `DILIH_RR_CAMERA_LOG=1` | Diagnostics for ray reconstruction, off by default: about three times a second, at its evaluation, logs the title's constant buffers that hold what can be a world-to-clip matrix (where bound, the values, c13 and c22 to c25, the same from the frame before, the jitter, how far the view turned). Changes nothing on screen; costs time on the frames it looks at, so no fps from such a run. |
 | `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
 | `DILIH_FRAMEGEN_FRAMES` | Frames shown for each rendered one: `2` (default), `3` or `4` (DLSS Multi Frame Generation, RTX 50). The start command's `-FrameGen -FrameGenFrames 4` sets it with DLSS. Needs hardware-accelerated GPU scheduling and the game's window in front (no generated frame is shown for a window without focus). Every 5 s the log says `frame generation: base fps X, presented fps Y, generated per present Z, status ...`. |
@@ -531,6 +532,28 @@ game run. Each names what turns it off.
   made it. A line every 5 s, with the switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks
   served ready and made by the asker (ms, the longest), what was made ahead and its cost, the ms the askers were
   spared, and how often pressure held a fill back.
+- `DILIH_HW_RT_FREED_GATHERED=1` (on by default since 2026-12-03, see above; settled by DILIH_HW_RT_GATHER_SETTLE; a live switch, `DILIH_LIVE_FILE`; native RT only): the ranges
+  a page-mapping copy of the GPU view unmaps leave the native RT tables once, at the copy's end before it returns to
+  the title, instead of once per range: the RT manager's six locks taken once and its queue, LRU lists and index
+  buffer tables walked once for all of them. With or without `DILIH_MAP_JOIN` (which joins the notes per run of
+  views; each run still reaches the tables as one range). The tables lose the same entries; only when moves, to the
+  copy's end. A line every 5 s while native RT is on, with the switch on or off (log target
+  `dilih_gpu::hwrt::gather`): ranges told one at a time and their ms, copies gathered with their ranges, pages, walk
+  ms and the structures they removed (after Darner's 7a9d3fd). The kept ranges are shared by all threads: a
+  structure build or copy, or a top level looked up for a dispatch, while some wait walks them first, so a build our
+  translating threads run during the copy (`DILIH_THIN=1`) is not taken away again at its end, nor finds the old
+  mapping's structures; the line counts those early walks. `DILIH_HW_RT_GATHER_SETTLE=0` (on by default; only with
+  the gather): the copy's end alone, as first ported.
+- `DILIH_LANES_PRESSED=1` (off, to be measured): the lanes of buffers made ahead (`DILIH_ALLOC_AHEAD`) keep serving
+  while memory is short. Without it the PC's lanes are emptied whenever commit left is under 1.5 GiB and the card's
+  lane is filled only under 80 % of the card's budget; in the pan benches both held for the whole pan, and every
+  buffer was made by the thread that asked (0.8 ms each, a fifth of the slow frames' lost time). With it the PC's
+  lanes keep a quarter of their caps (17 MB at most) down to 512 MB of commit left (emptied below that, or after an
+  allocation was refused), the card's lane fills while 512 MB of the budget stay free, and the standby thread runs at
+  normal priority. A buffer handed out is new and made as the asker would have made it. A line every 5 s, with the
+  switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks served ready and made by the asker
+  (ms, the longest), what was made ahead and its cost, the ms the askers were spared, and how often pressure held a
+  fill back.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
