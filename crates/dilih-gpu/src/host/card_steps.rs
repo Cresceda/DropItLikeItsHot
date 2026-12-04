@@ -814,6 +814,13 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
+                    // (`DILIH_REBAR`) Its one copy is in card memory the CPU maps: what the card
+                    // wrote there could not come back (the CPU does not read that memory). The
+                    // copy is done on the CPU into title memory, and a refresh takes it there.
+                    if to.bar_copy() {
+                        crate::rebar::copy_kept_off_card();
+                        return Err("what it writes has its one copy in card memory the CPU maps (DILIH_REBAR)");
+                    }
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }

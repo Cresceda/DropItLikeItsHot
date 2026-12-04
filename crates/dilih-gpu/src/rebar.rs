@@ -20,18 +20,20 @@
 //!   world's load the next time; run AO96 (2026-12-03) did not hang, but the
 //!   picture went washed white at 106-142 s and black from 160 s, copying
 //!   back down from 5.5 to 0.9 ms. `DILIH_WC_BAR=1` is the smart rule now;
-//!   the old one is `DILIH_WC_BAR=all`, said at the start. A write-combined buffer that shaders write
+//!   the old "every one" rule is gone (2026-12-03). A write-combined buffer that shaders write
 //!   may hold what the title reads back (exposure: `DILIH_WC_NO_BACK`'s first
 //!   run took every one and the cutscenes went near black), so here it keeps
 //!   its copy-back unless `DILIH_WC_NO_BACK` leaves its writes on the card
 //!   anyway ([`wc_bar_takes`]).
 //!
 //! What Darner also does with card memory the CPU maps, and DILIH has had
-//! already: the graphics heap's mirror (`DILIH_HEAP_TWIN`, on by default),
-//! send buffers (`DILIH_SEND_BAR`) and windows outside buffers
-//! (`DILIH_WINDOWS_BAR_MB`; Darner puts 4096 MB there by itself on cards of
-//! 14 GB and more, which measured worse here at 1024 MB). Not part of this
-//! switch.
+//! already: the graphics heap's mirror (`DILIH_HEAP_TWIN`, on by default)
+//! and windows outside buffers (`DILIH_WINDOWS_BAR_MB`; the launcher sets
+//! 4096 on cards of 12 GB and more). Not part of this switch. Send buffers
+//! there (`DILIH_SEND_BAR`) were removed on 2026-12-03: filling them took
+//! the submitting thread 8-9 ms a frame instead of 3 (runs card-3 against
+//! card-1), as stores through the bus cost more than stores into the PC's
+//! memory.
 //!
 //! What it never does: read card memory the CPU maps. A read of such a
 //! mapping crosses the bus a few bytes at a time, uncached. The paths are
@@ -48,6 +50,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::host::Host;
+
+/// Where the submitting thread's copies come from and go to (`DILIH_COPY_KINDS`).
+pub(crate) mod kinds;
 
 /// What `DILIH_REBAR` turns on: unset or `0` nothing; `scratch` or `copies`
 /// one of the two (to tell which one a broken picture comes from); any other
@@ -81,15 +86,14 @@ pub(crate) fn scratch(host: &Host) -> bool {
 
 /// Which write-combined title buffers get one copy in card memory the CPU
 /// maps (`DILIH_WC_BAR`, else `DILIH_REBAR`).
+///
+/// Darner's `2`, every write-combined buffer (our old `DILIH_WC_BAR=1`, then
+/// `=all`), was removed on 2026-12-03: run AO96 went washed white at 106-142 s
+/// and black from 160 s, as what shaders wrote in buffers the title reads
+/// back never came back. `all` now reads as off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WcBar {
     Off,
-    /// `DILIH_WC_BAR=all`: every one, as `DILIH_WC_BAR=1` did before
-    /// (Darner's `2`). Known to break the picture: run AO96 (2026-12-03)
-    /// went washed white at 106-142 s and black from 160 s, only the HUD
-    /// left, with copying back down from 5.5 to 0.9 ms: what shaders wrote
-    /// in buffers the title reads back never came back. Said at the start.
-    All,
     /// `DILIH_WC_BAR=1`, `3` or `smart`, and `DILIH_REBAR` with
     /// `DILIH_WC_BAR` unset: those shaders cannot write, and those whose
     /// writes `DILIH_WC_NO_BACK` leaves on the card (Darner's `3`).
@@ -100,7 +104,6 @@ pub(crate) enum WcBar {
 /// decide. A value given wins, `0` included.
 pub(crate) fn wc_bar_of(value: Option<&str>, rebar_copies: bool) -> WcBar {
     match value.map(str::trim) {
-        Some("all") => WcBar::All,
         Some("1" | "3" | "smart") => WcBar::Smart,
         Some(_) => WcBar::Off,
         None if rebar_copies => WcBar::Smart,
@@ -121,12 +124,11 @@ pub(crate) fn wc_bar() -> WcBar {
 ///
 /// Shaders write the copy of a buffer made with unordered access, and the
 /// title may read what they wrote: copied back, that is a read of the
-/// mapping (through the bus) or wrong. So only `All` takes such a buffer
-/// whatever its length, as `DILIH_WC_BAR=1` did.
+/// mapping (through the bus) or wrong. So such a buffer is never taken unless
+/// its writes stay on the card anyway.
 pub(crate) fn wc_bar_takes(mode: WcBar, uav: bool, len: u64, left_from: Option<u64>) -> bool {
     match mode {
         WcBar::Off => false,
-        WcBar::All => true,
         WcBar::Smart => !uav || left_from.is_some_and(|least| len >= least),
     }
 }
@@ -162,7 +164,7 @@ pub(crate) const S_SPARE_BYTES: usize = 6;
 /// since the start: such copies alive and their bytes. Last, since the last
 /// line: bytes refreshed into such copies after the card wrote them (title
 /// memory's pages stored over what the card wrote there).
-pub(crate) static COPIES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+pub(crate) static COPIES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 pub(crate) const C_MADE: usize = 0;
 pub(crate) const C_REFUSED: usize = 1;
 pub(crate) const C_REFRESHES: usize = 2;
@@ -172,15 +174,38 @@ pub(crate) const C_LEFT_BYTES: usize = 5;
 pub(crate) const C_ALIVE: usize = 6;
 pub(crate) const C_ALIVE_BYTES: usize = 7;
 pub(crate) const C_OVER_BYTES: usize = 8;
+/// Since the last line: title copies (`Step::Copy`) into such a copy that the
+/// card would have done (`DILIH_COPIES_IN_PLACE`, `DILIH_CARD_STEPS`), done on
+/// the CPU into title memory instead ([`copy_kept_off_card`]).
+pub(crate) const C_KEPT_OFF: usize = 9;
+/// Since the last line: such copies let go after the card was declared to
+/// write them, to be made again with two sides (`crate::shadow::bar_copies_let_go`).
+pub(crate) const C_LET_GO: usize = 10;
+
+/// A title copy into a write-combined buffer whose one copy is in card memory
+/// the CPU maps is done on the CPU, into title memory, instead of on the card.
+///
+/// Run AO146 (2026-12-03, the first with the copies on) warned once that the
+/// card wrote such a buffer, one made without unordered access (4 KiB, 1,376
+/// bytes written): only a copy can, and what it wrote stayed on the card,
+/// never seen by the title. The smart rule cannot know at the copy's making
+/// that a copy will write the buffer, so the copy steps that would write it on
+/// the card turn it down here, and the title's copy runs as without them.
+pub(crate) fn copy_kept_off_card() {
+    COPIES[C_KEPT_OFF].fetch_add(1, Relaxed);
+}
 
 /// The card was declared to write `[address, address + len)` of a
 /// write-combined title buffer's one copy in card memory the CPU maps
 /// (`start`, `len`: the buffer; `uav`: made with unordered access). It stays
-/// there: copied back, it would be read through the bus. Under the smart rule
-/// only a copy (not a shader) can write such a buffer, and if the title's CPU
-/// read what it wrote, the picture would show it as AO96's did: counted for
-/// the line, and the first buffer said with its place, so a broken picture
-/// can be tied to it (`DILIH_REBAR=scratch` then leaves the copies out).
+/// there: copied back, it would be read through the bus. The smart rule
+/// takes buffers made without unordered access, but the title's console
+/// descriptors need not follow that flag (run AO146: a 4 KiB buffer written
+/// at the load, no title copy on the card then), and if the title's CPU read
+/// what was written, the picture would show it as AO96's did: counted for the
+/// line, the first buffer said with its place, and the copy let go at the
+/// frame's end to be made again with two sides
+/// (`crate::shadow::bar_copies_let_go`), so later writes come back.
 pub(crate) fn left_on_card(start: u64, buffer_len: u64, uav: bool, len: u64) {
     COPIES[C_LEFT_BYTES].fetch_add(len, Relaxed);
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -191,8 +216,8 @@ pub(crate) fn left_on_card(start: u64, buffer_len: u64, uav: bool, len: u64) {
             uav,
             written = len,
             "ReBAR (DILIH_REBAR): the card writes a write-combined title buffer whose one copy is in card memory the CPU maps; \
-             what it writes is not copied back. If the title reads it the picture breaks (DILIH_REBAR=scratch leaves such copies out); \
-              the 5 s line counts these writes"
+             these writes are not copied back, and its copy is let go at the frame's end to be made again with two sides; \
+             if the title reads them the picture breaks (DILIH_REBAR=scratch leaves such copies out); the 5 s line counts them"
         );
     }
 }
@@ -245,10 +270,6 @@ fn start_text(parts: Parts, wc: WcBar, supported: bool, budget: Option<u64>, bui
     };
     let copies = match wc {
         WcBar::Off => "write-combined buffers as without it",
-        WcBar::All => {
-            "every write-combined title buffer one copy there (DILIH_WC_BAR=all: what shaders write there never comes \
-             back; run AO96's picture went white, then black)"
-        }
         WcBar::Smart => "write-combined title buffers shaders cannot write one copy there (DILIH_WC_BAR=smart)",
     };
     format!("ReBAR ({asked}, Darner's way): the CPU maps the card's memory; {scratch}; {copies}; the card's budget {budget}")
@@ -297,6 +318,8 @@ pub(crate) fn line(frames: f64) {
         now(&COPIES, C_ALIVE),
         now(&COPIES, C_ALIVE_BYTES),
         take(&COPIES, C_OVER_BYTES),
+        take(&COPIES, C_KEPT_OFF),
+        take(&COPIES, C_LET_GO),
     ];
     if let Some(text) = line_text(frames, scratch, copies) {
         tracing::info!("{text}");
@@ -305,21 +328,22 @@ pub(crate) fn line(frames: f64) {
 
 /// [`line`]'s words, from the counts as [`SCRATCH`] and [`COPIES`] hold
 /// them; `None` when nothing was there to say.
-fn line_text(frames: f64, scratch: [u64; 7], copies: [u64; 9]) -> Option<String> {
+fn line_text(frames: f64, scratch: [u64; 7], copies: [u64; 11]) -> Option<String> {
     if scratch.iter().all(|&n| n == 0) && copies.iter().all(|&n| n == 0) {
         return None;
     }
     let frames = frames.max(1.0);
     let mb = |b: u64| b as f64 / 1e6;
     let [s_bytes, s_made, s_ns, s_back, s_alive, s_alive_bytes, s_spare] = scratch;
-    let [c_made, c_refused, c_refreshes, c_bytes, c_ns, c_left, c_alive, c_alive_bytes, c_over] = copies;
+    let [c_made, c_refused, c_refreshes, c_bytes, c_ns, c_left, c_alive, c_alive_bytes, c_over, c_kept_off, c_let_go] = copies;
     Some(format!(
         "ReBAR (DILIH_REBAR, Darner's way) per frame: list scratch written to card memory {:.2} MB ({} chunks there, {:.0} MB, \
          {:.0} MB of it spare; {s_made} made in {:.1} ms, {s_back} asks fell back to upload memory since the last line); \
          write-combined copies in card memory {c_alive} ({:.0} MB; {c_made} made, {c_refused} turned down for room since \
          the last line): {:.2} MB refreshed into them in {:.2} ms ({:.0} refreshes, none of them sent on the card or \
          compared), {:.2} MB of card writes declared in them left on the card (not copied back: should be 0 under the \
-          smart rule), {:.2} MB refreshed over what the card wrote",
+          smart rule), {:.2} MB refreshed over what the card wrote, {:.1} title copies into them done on the CPU instead \
+         of the card, {c_let_go} let go since the last line to be made again with two sides (the card wrote them)",
         mb(s_bytes) / frames,
         s_alive,
         mb(s_alive_bytes),
@@ -331,6 +355,7 @@ fn line_text(frames: f64, scratch: [u64; 7], copies: [u64; 9]) -> Option<String>
         c_refreshes as f64 / frames,
         mb(c_left) / frames,
         mb(c_over) / frames,
+        c_kept_off as f64 / frames,
     ))
 }
 
@@ -353,9 +378,9 @@ mod tests {
     fn wc_bar_given_wins_over_rebar() {
         assert_eq!(wc_bar_of(None, false), WcBar::Off);
         assert_eq!(wc_bar_of(None, true), WcBar::Smart);
-        // `1` is the safe rule now (AO96 broke the picture with every one); `all` the old one.
+        // `1` is the safe rule now (AO96 broke the picture with every one); `all`, the old one, is gone.
         assert_eq!(wc_bar_of(Some("1"), false), WcBar::Smart);
-        assert_eq!(wc_bar_of(Some("all"), true), WcBar::All);
+        assert_eq!(wc_bar_of(Some("all"), true), WcBar::Off);
         assert_eq!(wc_bar_of(Some("smart"), false), WcBar::Smart);
         assert_eq!(wc_bar_of(Some("3"), false), WcBar::Smart);
         // `0` given: off, whatever `DILIH_REBAR` asks.
@@ -373,8 +398,7 @@ mod tests {
         assert!(!wc_bar_takes(WcBar::Smart, true, mb, Some(4 * mb)));
         assert!(wc_bar_takes(WcBar::Smart, true, 4 * mb, Some(4 * mb)));
         assert!(wc_bar_takes(WcBar::Smart, true, 16, Some(0)));
-        // `1`: every one, as before; off: none.
-        assert!(wc_bar_takes(WcBar::All, true, 16, None));
+        // Off: none.
         assert!(!wc_bar_takes(WcBar::Off, false, 16, Some(0)));
     }
 
@@ -403,11 +427,11 @@ mod tests {
 
     #[test]
     fn the_line_is_per_frame_and_quiet_when_idle() {
-        assert_eq!(line_text(150.0, [0; 7], [0; 9]), None);
+        assert_eq!(line_text(150.0, [0; 7], [0; 11]), None);
         let text = line_text(
             100.0,
             [200_000_000, 3, 4_500_000, 2, 40, 41_943_040, 8_388_608],
-            [1, 0, 1_000, 50_000_000, 30_000_000, 2_000_000, 12, 96_000_000, 0],
+            [1, 0, 1_000, 50_000_000, 30_000_000, 2_000_000, 12, 96_000_000, 0, 50, 1],
         )
         .expect("something to say");
         // 200 MB over 100 frames; 50 MB, 30 ms and 1,000 refreshes over 100 frames.
@@ -416,6 +440,9 @@ mod tests {
         assert!(text.contains("0.50 MB refreshed into them in 0.30 ms (10 refreshes"), "{text}");
         // Card writes that never come back show, per frame.
         assert!(text.contains("0.02 MB of card writes declared in them left on the card"), "{text}");
+        // Title copies into them turned away from the card, per frame.
+        assert!(text.contains("0.5 title copies into them done on the CPU instead of the card"), "{text}");
+        assert!(text.contains("1 let go since the last line to be made again with two sides"), "{text}");
     }
 
     #[test]

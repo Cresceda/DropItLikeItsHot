@@ -116,6 +116,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// (`DILIH_COPY_KINDS`) The kind of title memory at `start`
+    /// (`crate::rebar::kinds::Memory::code`; 0 not looked at yet).
+    memory_kind: AtomicU8,
     /// (`DILIH_REBAR`) Of a write-combined buffer's one copy in card memory
     /// the CPU maps ([`Shadow::bar_copy`]): whether the title made the
     /// buffer with unordered access. For the warning when the card writes it.
@@ -2812,13 +2815,77 @@ fn wc_no_back_min() -> u64 {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// (`DILIH_REBAR`) Title buffers whose one copy in card memory the CPU maps the card was
+/// declared to write ([`Shadow::gpu_writes`]), by start: [`bar_copies_let_go`] lets their
+/// copies go at the frame's end.
+static BAR_WRITTEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// [`bar_copies_let_go`] over the entries of one title buffer start: each whose copy is a
+/// one copy in card memory the CPU maps (`is_bar`) counts as made with unordered access from
+/// now on, and its copy is taken out (returned, to be retired). Other copies stay.
+fn bar_let_go<'a, T: 'a>(entries: impl Iterator<Item = (&'a mut bool, &'a mut Option<T>)>, is_bar: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut gone = Vec::new();
+    for (uav, copy) in entries {
+        if copy.as_ref().is_some_and(&is_bar) {
+            *uav = true;
+            gone.extend(copy.take());
+        }
+    }
+    gone
+}
+
+/// (`DILIH_REBAR`) At a frame's end: the one copies in card memory the CPU maps that the card
+/// was declared to write are let go (once every submission using them has run), and their
+/// buffers count as made with unordered access, so that the next copy made for them has the
+/// usual sides and what the card writes in it is copied back. Run AO146 (2026-12-03) had the
+/// card write one buffer the title made without unordered access (4 KiB, 1,376 bytes, at
+/// the load): the title's console descriptors need not follow the flag. What the card wrote
+/// before is lost as it was (the CPU does not read that memory; counted on the 5 s line);
+/// later writes come back. Returns how many were let go.
+pub(crate) fn bar_copies_let_go() -> u64 {
+    let starts = std::mem::take(&mut *BAR_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+    if starts.is_empty() {
+        return 0;
+    }
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers();
+        for start in starts {
+            let entries = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| (&mut e.uav, &mut e.shadow));
+            gone.extend(bar_let_go(entries, |s| s.bar_copy()));
+        }
+    }
+    let n = gone.len() as u64;
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    crate::rebar::COPIES[crate::rebar::C_LET_GO].fetch_add(n, Ordering::Relaxed);
+    n
+}
+
+#[cfg(test)]
+mod bar_let_go_tests {
+    use super::bar_let_go;
+
+    #[test]
+    fn only_one_copies_in_card_memory_are_let_go_and_marked() {
+        // (uav, copy): copies 7 and 9 are one copies on the BAR (odd here), 4 is not, one has none.
+        let mut entries: Vec<(bool, Option<u32>)> = vec![(false, Some(7)), (false, Some(4)), (false, None), (true, Some(9))];
+        let gone = bar_let_go(entries.iter_mut().map(|(u, c)| (u, c)), |c| c % 2 == 1);
+        assert_eq!(gone, vec![7, 9]);
+        assert_eq!(entries, vec![(true, None), (false, Some(4)), (false, None), (true, None)]);
+        // Again: nothing left to let go.
+        assert!(bar_let_go(entries.iter_mut().map(|(u, c)| (u, c)), |c| c % 2 == 1).is_empty());
+    }
+}
+
 /// Whether a title buffer in write-combined memory of `len` bytes, made
 /// with unordered access or not (`uav`), gets one copy, in card memory the
 /// CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this PC's 4070
 /// SUPER has a 16 GiB one) instead of two sides (`DILIH_WC_BAR=1`, `smart`
 /// or `DILIH_REBAR`: those shaders cannot write, as Darner's
-/// `DARNER_WC_BAR=3`, see `crate::rebar::wc_bar_takes`; `=all`: every one,
-/// which broke the picture in run AO96; off by default: an experiment).
+/// `DARNER_WC_BAR=3`, see `crate::rebar::wc_bar_takes`; off by default: an
+/// experiment. Every one, which broke the picture in run AO96, is gone).
 ///
 /// Refreshes write title memory into the mapping through the bus (as they
 /// write a CPU's side now); shaders read and write the card's memory; there
@@ -4365,6 +4432,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            memory_kind: AtomicU8::new(0),
             uav: false,
             place: None,
             tiled: None,
@@ -4401,12 +4469,17 @@ impl Shadow {
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
         if self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
-            self.written.store(true, Ordering::Relaxed);
+            let first = !self.written.swap(true, Ordering::Relaxed);
             self.left.store(true, Ordering::Relaxed);
             let left = len.min(self.left(address));
             WC_LEFT.fetch_add(left, Ordering::Relaxed);
             if self.bar_copy() {
                 crate::rebar::left_on_card(self.start, self.len, self.uav, left);
+                // Its copy is let go at the frame's end and made again with the usual sides,
+                // so that what the card writes from then on comes back ([`bar_copies_let_go`]).
+                if first {
+                    BAR_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push(self.start);
+                }
             }
             return;
         }
@@ -4443,6 +4516,31 @@ impl Shadow {
     /// diagnostics that compare a copy with title memory pass it over.
     pub(crate) fn bar_copy(&self) -> bool {
         self.mapped && !self.window
+    }
+
+    /// (`DILIH_COPY_KINDS`) The copy's class for the split of copies: the kind of title memory
+    /// at its first address (found once), window or buffer, and where its bytes are.
+    pub(crate) fn split_class(&self) -> crate::rebar::kinds::Class {
+        use crate::rebar::kinds::{Class, Dest, Memory};
+        let memory = Memory::of_code(self.memory_kind.load(Ordering::Relaxed)).unwrap_or_else(|| {
+            let region = crate::lockmeter::region_of(self.start).0;
+            let heap = region <= 1 || crate::heap_twin::contains(self.start, 1);
+            let gpu_only = if crate::pagekinds::tracked() {
+                crate::pagekinds::query(self.start as usize, self.len as usize)[0] >= self.len
+            } else {
+                region == 2
+            };
+            // (Not `write_combined`, which says each one it finds in the log.)
+            let wc = match self.wc.load(Ordering::Relaxed) {
+                0 => is_write_combined(self.start, self.len),
+                known => known == 2,
+            };
+            let memory = Memory::classify(heap, gpu_only, wc);
+            self.memory_kind.store(memory.code(), Ordering::Relaxed);
+            memory
+        });
+        let in_place = self.place.is_some() || self.tiled.is_some();
+        Class { memory, window: self.window, dest: Dest::of(in_place, self.mapped, self.window, self.card.is_some()) }
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -6411,6 +6509,9 @@ impl Shadow {
     /// which shader-written buffers the title's CPU could see fresh in
     /// that frame, and how much of each changed.
     pub(crate) fn walls_merged(&self, fetched: usize, written: usize) {
+        if crate::rebar::kinds::on() {
+            crate::rebar::kinds::copied_back(self.split_class(), written as u64);
+        }
         if !crate::host::walls_trace() {
             return;
         }
