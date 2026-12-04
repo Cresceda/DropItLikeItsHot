@@ -14,6 +14,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 /// (`DILIH_VIEW_CACHE`) Views records name, kept by the thread that read them.
 mod view_cache;
+// What a round of the heaps' records costs and who makes it (`DILIH_HEAP_SYNC_SELF`, `DILIH_SYNC_ALONE`).
+mod rounds;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -203,16 +205,47 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Whether a thread is making a round now (or an early one): read and written with
+/// [`SYNC_ROUNDS`]' lock held, so rounds are one at a time whoever makes them
+/// (`DILIH_HEAP_SYNC_SELF`, [`rounds`]).
+#[cfg(windows)]
+static SYNC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A round is over, however it ends: counted done if it was asked for, and the next may begin.
+#[cfg(windows)]
+struct RoundOver(bool);
+
+#[cfg(windows)]
+impl Drop for RoundOver {
+    fn drop(&mut self) {
+        let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        rounds.1 += u64::from(self.0);
+        SYNC_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(rounds);
+        SYNC_ROUNDS.1.notify_all();
+    }
+}
+
+/// One round on this thread, which has taken [`SYNC_RUNNING`]: `asked`, a round asked for
+/// (counted done at its end); `by_self`, made by the submitting thread.
+#[cfg(windows)]
+fn make_round(asked: bool, by_self: bool) {
+    let _over = RoundOver(asked);
+    let _meter = rounds::Round::begin(asked, by_self);
+    let _round = crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+    let _ = std::panic::catch_unwind(sync_heaps);
+}
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
-pub(crate) struct SyncedHeaps(Option<u64>);
+pub(crate) struct SyncedHeaps(Option<u64>, rounds::Why);
 
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();
-        return SyncedHeaps(None);
+        return SyncedHeaps(None, rounds::Why::Anew);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     static THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -222,14 +255,6 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
-            /// A round is over, however it ends.
-            struct Over;
-            impl Drop for Over {
-                fn drop(&mut self) {
-                    SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
-                    SYNC_ROUNDS.1.notify_all();
-                }
-            }
             // Between the rounds asked for, while submissions come.
             let mut last = std::time::Instant::now();
             loop {
@@ -248,29 +273,39 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                // (`DILIH_HEAP_SYNC_SELF`) The submitting thread is making a round: after it, and
+                // only if one is still asked for (it may have made the one this thread woke for).
+                if SYNC_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                    while SYNC_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                        r = SYNC_ROUNDS.1.wait(r).unwrap_or_else(|e| e.into_inner());
+                    }
+                    if r.0 == r.1 {
+                        continue;
+                    }
+                    asked = true;
+                }
+                SYNC_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
                 drop(r);
                 priority.keep();
-                let _over = asked.then(|| {
+                if asked {
                     last = std::time::Instant::now();
-                    Over
-                });
-                let _round =
-                    crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                }
+                make_round(asked, false);
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
     });
     if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
         sync_heaps();
-        return SyncedHeaps(None);
+        return SyncedHeaps(None, rounds::Why::Anew);
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    rounds::asked(rounds.0 == rounds.1);
     rounds.0 += 1;
     let mine = rounds.0;
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
-    SyncedHeaps(Some(mine))
+    SyncedHeaps(Some(mine), rounds::Why::Anew)
 }
 
 /// (`DILIH_BAKE_SYNC`, `crate::bakesync`) A round of the heaps' records, made
@@ -302,6 +337,9 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
         return begin_sync_heaps();
     }
     let asked = rounds.0 < mark;
+    if asked {
+        rounds::asked(rounds.0 == rounds.1);
+    }
     rounds.0 = rounds.0.max(mark);
     drop(rounds);
     use crate::heap_marks::{EARLY_ROUNDS, LATE_ROUNDS, STATS};
@@ -311,7 +349,7 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     } else {
         STATS[EARLY_ROUNDS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    SyncedHeaps(Some(mark))
+    SyncedHeaps(Some(mark), if asked { rounds::Why::MarkedNow } else { rounds::Why::Marked })
 }
 
 /// The number of a round of the heaps' records that begins after this call,
@@ -329,6 +367,7 @@ pub(crate) fn round_after_now() -> u64 {
     }
     let (round, ask) = crate::heap_marks::round_after(rounds.0, rounds.1);
     if ask {
+        rounds::asked(rounds.0 == rounds.1);
         rounds.0 = round;
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
@@ -365,12 +404,25 @@ impl Drop for SyncedHeaps {
         let Some(mine) = self.0 else {
             return;
         };
+        use std::sync::atomic::Ordering::Relaxed;
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let found = rounds::found(mine, rounds.1, SYNC_RUNNING.load(Relaxed));
         while rounds.1 < mine {
+            // (`DILIH_HEAP_SYNC_SELF=1`) No thread is making a round: the next one asked for
+            // (this one's, or one before it) is made here. It begins now, after every call
+            // that was given its number, as one the rounds' thread began now would.
+            if !SYNC_RUNNING.load(Relaxed) && rounds::self_on() {
+                SYNC_RUNNING.store(true, Relaxed);
+                drop(rounds);
+                make_round(true, true);
+                rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
+        rounds::waited(found, self.1, began.elapsed().as_nanos() as u64);
         crate::heap_marks::heaps_waited(began.elapsed().as_nanos() as u64);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
@@ -414,7 +466,7 @@ pub(crate) fn sync_heaps() {
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+        rounds::each(before.len().div_ceil(records_a_job), &|n| {
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
@@ -474,7 +526,7 @@ pub(crate) fn sync_heaps() {
         // title's addresses by design.)
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        rounds::each(found.len(), &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
@@ -607,7 +659,7 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+        rounds::each(make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
@@ -623,6 +675,7 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
+    rounds::parts(spent);
     for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
         count.fetch_add(n, Relaxed);
     }
@@ -734,6 +787,7 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
     crate::heap_hooks::line(frames);
+    rounds::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(

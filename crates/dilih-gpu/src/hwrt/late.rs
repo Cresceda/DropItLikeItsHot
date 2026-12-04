@@ -112,6 +112,14 @@ fn first_bytes(at: u64, len: u64) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(at as *const u8, n as usize) }.to_vec()
 }
 
+/// What `readable_len(at, len)` says for each of `lens`, from `mapped`, its answer for the
+/// longest of them: `readable_len` gives the mapped bytes from `at` on, cut at the length asked,
+/// so a shorter ask's answer is the longer one's cut at its own length. (It also makes the
+/// views in the books under what it asks about real: the longest ask covers the others'.)
+fn asked_once<const N: usize>(mapped: u64, lens: [u64; N]) -> [u64; N] {
+    lens.map(|len| mapped.min(len))
+}
+
 /// A meshlet index buffer's place in `stage`, read at submission: its offset and index count.
 /// `None` when it cannot be given whatever the title writes (no buffer, nothing asked, its
 /// header not mapped).
@@ -124,15 +132,24 @@ pub(super) fn stage_meshlet(
     flip: bool,
 ) -> Option<(u64, u32)> {
     let ib = ib_va & !3;
-    if ib == 0 || icount < 3 || vertex_count == 0 || !title_readable(ib, 12) {
+    if ib == 0 || icount < 3 || vertex_count == 0 {
         return None;
     }
-    let tris = meshlet_tris(icount, readable_len(ib, 12 + u64::from(icount / 3) * 4));
+    // One question to Windows where there were three (the header's 12 bytes, the packed
+    // triangles, the first bytes): the mapped bytes from `ib` on, as far as the longest of the
+    // three asks, answer each of them ([`asked_once`]).
+    let packed = 12 + u64::from(icount / 3) * 4;
+    let [header, packed, first] = asked_once(readable_len(ib, packed.max(PRINT_BYTES)), [12, packed, PRINT_BYTES]);
+    if header < 12 {
+        return None;
+    }
+    let tris = meshlet_tris(icount, packed);
     if tris == 0 {
         return None;
     }
-    let head = first_bytes(ib, PRINT_BYTES);
-    let seen = Seen { print: print(&head), whole: meshlet_header_whole(&head) };
+    // SAFETY: `readable_len` found `first` mapped, readable bytes at `ib`.
+    let head = unsafe { std::slice::from_raw_parts(ib as *const u8, first as usize) };
+    let seen = Seen { print: print(head), whole: meshlet_header_whole(head) };
     let read = LateRead::MeshletIb { ib: ib_va, tris, vertex_count, flip, seen };
     let at = place(stage, read.len());
     late.push((at, read));
@@ -275,6 +292,34 @@ mod tests {
         assert_eq!(meshlet_tris(300, 11), 0);
         // A count not a multiple of 3 drops its last partial triangle.
         assert_eq!(meshlet_tris(301, u64::MAX), 100);
+    }
+
+    /// One ask for the longest length gives what each ask alone gives, wherever the mapping
+    /// ends: on memory of ours with its last page given back.
+    #[test]
+    fn one_question_answers_the_three_it_stands_for() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: memory of our own, reserved and committed here, its second page decommitted.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualFree((base + 4096) as *mut _, 4096, MEM_DECOMMIT) }, 0);
+        // Asks that end before the mapping's end, at it and past it, from places near it.
+        for back in [4096u64, 300, 64, 40, 12, 5, 1] {
+            let at = base + 4096 - back;
+            for packed in [16u64, 60, 64, 200, 5000] {
+                let lens = [12, packed, PRINT_BYTES];
+                let alone = lens.map(|len| readable_len(at, len));
+                let once = asked_once(readable_len(at, packed.max(PRINT_BYTES)), lens);
+                assert_eq!(once, alone, "{back} bytes before the end, packed {packed}");
+                assert_eq!(first_bytes(at, PRINT_BYTES).len() as u64, once[2]);
+                assert_eq!(title_readable(at, 12), once[0] >= 12);
+            }
+        }
+        // Nothing mapped at all.
+        assert_eq!(asked_once(readable_len(base + 4096, 64), [12, 16, 64]), [0, 0, 0]);
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]
