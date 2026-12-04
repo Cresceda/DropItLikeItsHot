@@ -4601,8 +4601,11 @@ impl RelayBack {
             }
         }
         land::spent(land::stat::BACK, merging);
-        for ((_, from, to), written) in self.work.iter().zip(written) {
+        for ((shadow, from, to), written) in self.work.iter().zip(written) {
             copy_back(1, written);
+            if crate::rebar::kinds::on() {
+                crate::rebar::kinds::copied_back(shadow.split_class(), written);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written as usize);
             let _ = (from, to);
@@ -5024,6 +5027,9 @@ fn hand_back(back: &[Declared]) {
         for ((shadow, from, to), found) in work.iter().zip(found) {
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             copy_back(1, written as u64);
+            if crate::rebar::kinds::on() {
+                crate::rebar::kinds::copied_back(shadow.split_class(), written as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(*from, to - from, written);
         }
@@ -5056,6 +5062,9 @@ fn hand_back(back: &[Declared]) {
         for (from, to) in spans {
             let written = shadow.copy_back(from, to - from);
             copy_back(1, written as u64);
+            if crate::rebar::kinds::on() {
+                crate::rebar::kinds::copied_back(shadow.split_class(), written as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::compared(from, to - from, written);
         }
@@ -9571,6 +9580,15 @@ impl HostList {
             };
             us += started.elapsed();
             bytes += copied as u64;
+            if crate::rebar::kinds::on() {
+                let which = match step {
+                    Step::Copy(..) => crate::rebar::kinds::StepKind::Copy,
+                    Step::Fill(..) => crate::rebar::kinds::StepKind::Fill,
+                    Step::Placed(_) => crate::rebar::kinds::StepKind::Placed,
+                    _ => crate::rebar::kinds::StepKind::Other,
+                };
+                crate::rebar::kinds::step(which, copied as u64, started.elapsed().as_nanos() as u64);
+            }
         }
         digest::ran(&deferred, covered, over);
         drop(deferred);
@@ -10598,6 +10616,9 @@ impl Batch {
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
+        if crate::rebar::kinds::on() {
+            crate::rebar::kinds::refreshed(shadow.split_class(), copied as u64, started.elapsed().as_nanos() as u64);
+        }
         preparing(0, us);
         preparing(1, copied as u64);
         copied
@@ -11952,6 +11973,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         crate::live::frame();
+        crate::shadow::bar_copies_let_go();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -12099,6 +12121,7 @@ impl Meter {
             let [passes, pieces, compares, compared] =
                 [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             crate::rebar::line(frames);
+            crate::rebar::kinds::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             // (Pieces of 64 KiB, in MB.)
             let compared_mb = compared * 0.065_536;

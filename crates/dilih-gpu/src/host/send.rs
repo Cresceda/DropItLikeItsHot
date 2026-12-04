@@ -148,7 +148,7 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept.
 ///
 /// (memory audit item 2) `DILIH_SEND_SPARE_MB=<n>`: at most n MiB
 /// kept. A/B candidate on a 32 GB PC: 128 (a submission sends 73-93 MB a
@@ -164,19 +164,7 @@ fn kept() -> u64 {
         mb.map(|mb| mb << 20)
     });
     // (#167) Unset: 256 MB on a PC of 32 GB or less (`crate::memplan`).
-    most.unwrap_or_else(|| crate::memplan::send_spare(if on_card() { 256 << 20 } else { 768 << 20 }, crate::memplan::ram_aware()))
-}
-
-/// Whether the memory lies in the card's memory, written by the CPU through
-/// the bus (`DILIH_SEND_BAR=1`): the copies on the card's drawing queue, which
-/// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
-/// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
-/// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
-/// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
-fn on_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_SEND_BAR").is_some_and(|v| v == "1"))
+    most.unwrap_or_else(|| crate::memplan::send_spare(768 << 20, crate::memplan::ram_aware()))
 }
 
 /// The first submission that sends makes one buffer of n MiB (at most 512) and puts it with
@@ -238,13 +226,12 @@ fn made_size(size: u64) -> u64 {
     crate::growth::stepped(size, 8 << 20)
 }
 
-/// A send buffer of `size` bytes, made now.
+/// A send buffer of `size` bytes, made now, in upload memory. (Card memory the CPU maps,
+/// `DILIH_SEND_BAR=1`, was removed on 2026-12-03: it saved the card 5 of 5.4 ms of copies in
+/// a captured frame, but filling it took the submitting thread 8-9 ms a frame instead of 3,
+/// 73-93 MB, runs card-3 against card-1: stores through the bus cost more.)
 fn made(host: &Host, size: u64) -> Option<Memory> {
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
+    let (buffer, data) = host.upload_buffer(size)?;
     vidbook::kind(&buffer, vidbook::Kind::Send);
     name(&buffer, || "bytes a submission sends up".into());
     ALIVE[0].fetch_add(1, Ordering::Relaxed);

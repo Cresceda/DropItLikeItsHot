@@ -235,6 +235,12 @@ impl HostList {
         let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
             return false;
         };
+        // (`DILIH_REBAR`) One copy in card memory the CPU maps: what the card wrote there could not
+        // come back, so the copy is done at submission, on the CPU, into title memory.
+        if to.bar_copy() {
+            crate::rebar::copy_kept_off_card();
+            return false;
+        }
         let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,

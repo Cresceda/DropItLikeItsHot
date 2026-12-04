@@ -146,6 +146,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
+| `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes |
 | `DILIH_KEEP_LEAN`, `DILIH_PLACED_CACHE`, `DILIH_VIEW_CACHE`, `DILIH_HOSTED_LEAN`, `DILIH_FOUND_LOOSE` (list translation, below) | per slot made, placed view, view, texture or window asked for (each ask stands alone; what a thread keeps is checked at every use, on or off before) |
 | `DILIH_HW_RT_POINTER_TLAS_SKIP`, `DILIH_HW_RT_AABB_STRIDE`, `DILIH_HW_RT_COPY_MODES` (ray tracing checks, below) | per structure build or copy the title records (a structure built before keeps what it was given until the title builds it again) |
 | `DILIH_COMPOSE_NAN` (picture options, below) | per two-plane compose (a root constant of the pass) |
@@ -447,16 +448,29 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   title buffer in write-combined memory that shaders cannot write (made without unordered access) gets one copy
   there instead of a buffer in the PC's memory or two sides: refreshes store into it through the bus, nothing
   is sent on the card or compared. Write-combined buffers shaders write keep their copy-back (their results,
-  exposure among them, can be what the title reads); `DILIH_WC_BAR=1` (or `smart`) is this rule alone, and
-  `DILIH_WC_BAR=all` takes every one as `=1` did before (run AO96: the picture washed white, then black, only
-  the HUD left). Card writes into a one-copy buffer (only copies can write those) are not copied back: a warning
-  names the first buffer, and the 5 s line counts them (0 expected) and the MB refreshed over them. `DILIH_REBAR=scratch` or `=copies` turns on one of the two. Nothing
+  exposure among them, can be what the title reads); `DILIH_WC_BAR=1` (or `smart`) is this rule alone. (Every
+  write-combined buffer, the old `DILIH_WC_BAR=all`, was removed: run AO96's picture washed white, then black.)
+  The title's descriptors need not follow the unordered-access flag (run AO146: a 4 KiB buffer was written at
+  the load): card writes into a one-copy buffer are not copied back, a warning names the first buffer, the 5 s
+  line counts them and the MB refreshed over them, and the copy is let go at the frame's end and made again with
+  two sides, so later writes come back. Title copies into such a buffer that `DILIH_COPIES_IN_PLACE` or
+  `DILIH_CARD_STEPS` would do on the card are done on the CPU instead (counted on the same line).
+  `DILIH_REBAR=scratch` or `=copies` turns on one of the two. Nothing
   of ours reads that memory back. Without Resizable BAR (or GPU upload heaps: Windows 11 24H2 and a recent
   driver) nothing changes and the start's line says why. Lines: `ReBAR (DILIH_REBAR=1, Darner's way)` once at
   the start, and every 5 s what went there per frame (MB of scratch written, chunks, write-combined copies and
   the MB and ms of refreshes into them, writes left on the card, what fell back). From Darner
   (`DARNER_SCRATCH_CARD`, `DARNER_WC_BAR=3`). Card memory: the scratch the lists hold and at most 192 MiB spare;
   the copies count with the card copies of title buffers and their limit; the PC's memory they took is saved.
+  Send buffers in card memory (`DILIH_SEND_BAR`) were removed: filling them took the submitting thread 8-9 ms a
+  frame instead of 3 (stores through the bus cost more than stores into the PC's memory).
+- Copies by title memory (`DILIH_COPY_KINDS=1`, live; off by default): every 5 s, per frame, the MB and ms of
+  the submitting thread's refreshes of host copies and the MB of shaders' writes put back into title memory,
+  split by the kind of title memory (graphics heap; GPU-only pages, with `DILIH_PAGE_KINDS`/`DILIH_GPU_ONLY` or
+  the lock meter; write-combined; cached), by holder (title buffer or window) and by place (the PC's memory, two
+  sides, one copy or a window in card memory the CPU maps, in place). Line: `copies by title memory per frame
+  (DILIH_COPY_KINDS)`. It sizes what a design without a copy could save: only title memory the title's CPU
+  never reads (GPU-only pages, write-combined memory) could live in card memory the CPU maps with no copy.
 - Compile admission (`DILIH_COMPILE_ADMIT`, on; `=0` turns it off): a driver compile starts beside others only
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
