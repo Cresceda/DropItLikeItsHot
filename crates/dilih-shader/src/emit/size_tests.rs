@@ -14,7 +14,17 @@ use crate::{ShaderError, io, ir, resource, structure};
 /// Lowers a wave32 compute program of one thread with the table of views at
 /// s0 and the view heap at s1; `srv`: the dwords and the stride of the used
 /// resource at the table's first entry (the third is a raw UAV).
-fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+pub(super) fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
+    build_as(words, ResourceType::Srv, srv)
+}
+
+/// [`build`] with the table's first entry used as `first` (a texture the
+/// program writes is a UAV).
+pub(super) fn build_as(
+    words: &[u32],
+    first: ResourceType,
+    srv: (u8, u32),
+) -> Result<HostShader, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -39,7 +49,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         vgprs: 32,
         layout: vec![param(RootType::Table, 0), param(RootType::ResourceHeap, 1)],
         used: vec![
-            range(ResourceType::Srv, 0, srv.0, srv.1),
+            range(first, 0, srv.0, srv.1),
             range(ResourceType::Uav, 16, 4, 0),
         ],
         io: StageIo::Cs(ComputeIo {
@@ -87,7 +97,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
 }
 
 /// The table at s[2:3], its raw UAV's descriptor in s[20:23].
-const TABLE: &[u32] = &[
+pub(super) const TABLE: &[u32] = &[
     0xBE82_0300, // s_mov_b32 s2, s0
     0xBE83_0380, // s_mov_b32 s3, 0
     0xF408_0501, // s_load_dwordx4 s[20:23], s[2:3], 64
@@ -95,7 +105,7 @@ const TABLE: &[u32] = &[
 ];
 
 /// Stores s4 and s5 at bytes 0 and 4 of the UAV.
-const STORE: &[u32] = &[
+pub(super) const STORE: &[u32] = &[
     0x7E08_0204, // v_mov_b32 v4, s4
     0x7E0A_0205, // v_mov_b32 v5, s5
     0xE070_0000, // buffer_store_dword v4, off, s[20:23], 0
