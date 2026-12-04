@@ -17,6 +17,9 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+mod meshfall;
+pub(crate) use meshfall::Fallback;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -539,6 +542,10 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// (`crate::meshfall`) A mesh pipeline drawn without mesh shaders: the mesh program's
+    /// compute pipeline, which writes what this pipeline's vertex program reads. Then this
+    /// pipeline's stages are the pixel stage alone.
+    pub(crate) fallback: Option<Box<Fallback>>,
 }
 
 /// `DILIH_LINK_STAGES` (on by default; `=0` turns it off): every pipeline of a vertex or mesh program and a pixel program gets
@@ -550,6 +557,156 @@ pub(crate) struct HostPipeline {
 fn link_stages_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_LINK_STAGES").is_none_or(|v| v != "0"))
+}
+
+/// The root parameters and static samplers of one stage of a host pipeline, as the bindings
+/// of its translated shader define them, added to `params` (with the ranges table parameters
+/// point at in `ranges`, alive until the root signature is made) and `samplers`; and where
+/// each went. `None` if the shader does not translate.
+// The ranges are boxed for their addresses: a table parameter holds a pointer to its range,
+// which must stay where it is while the list grows.
+#[allow(clippy::vec_box)]
+fn stage_bindings(
+    shader: &Arc<Shader>,
+    visibility: D3D12_SHADER_VISIBILITY,
+    aniso_point_mip_supported: bool,
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+    samplers: &mut Vec<D3D12_STATIC_SAMPLER_DESC>,
+) -> Option<Stage> {
+    let t = &shader.translated()?.host;
+    let mut stage = Stage {
+        shader: shader.clone(),
+        user_data: None,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+    };
+    let dwords = t.user_data_dwords();
+    if dwords > 0 {
+        stage.user_data = Some((params.len() as u32, dwords));
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: USER_DATA_SPACE,
+                    Num32BitValues: dwords,
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+    }
+    for (slots, kind, out) in [
+        (
+            &t.root_cbvs,
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            &mut stage.root_cbvs,
+        ),
+        (
+            &t.root_srvs,
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            &mut stage.root_srvs,
+        ),
+        (
+            &t.root_uavs,
+            D3D12_ROOT_PARAMETER_TYPE_UAV,
+            &mut stage.root_uavs,
+        ),
+    ] {
+        for &slot in slots {
+            let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+            // Ours, not the title's, stay root descriptors: the
+            // table of strides, the directory of title memory by
+            // address and its fault notes.
+            let ours = if uav {
+                slot == dilih_shader::emit::SLOT_FAULTS
+                    || slot == dilih_shader::emit::SLOT_WALK
+                    || slot == dilih_shader::emit::SLOT_NAN
+            } else {
+                slot == dilih_shader::emit::SLOT_STRIDES
+                    || slot == dilih_shader::emit::SLOT_TABLE_STRIDES
+                    || slot == dilih_shader::emit::SLOT_MEMORY
+                    || slot == dilih_shader::emit::SLOT_DXR_TLAS
+                    || slot == dilih_shader::emit::SLOT_DXR_TRIS
+                    || slot == dilih_shader::emit::SLOT_DXR_TLAS_B
+                    || slot == dilih_shader::emit::SLOT_DXR_TLAS_C
+                    || slot == dilih_shader::emit::SLOT_DXR_NODES
+                    || slot == dilih_shader::emit::SLOT_DXR_MAP
+                    || slot == dilih_shader::emit::SLOT_DXR_MAP_B
+                    // (`DILIH_RT_NATIVE`) A lifted query's structure is bound as a root
+                    // acceleration-structure SRV (`draw.rs`), never a one-view table.
+                    || dilih_shader::emit::is_tlas_slot(slot)
+            };
+            if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                // A one-view table: the view's size bounds the
+                // reads (and a root UAV's writes), which a root
+                // descriptor leaves unbounded.
+                // (Our own table of strides stays a descriptor.)
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: if uav {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                    } else {
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                    },
+                    NumDescriptors: 1,
+                    BaseShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                out.push((slot, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                continue;
+            }
+            out.push((slot, params.len() as u32));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(slot),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+    }
+    for (n, s) in t.static_samplers.iter().enumerate() {
+        // (The bias the title's shader asked for: what `DILIH_LOD_BIAS` adds comes after.)
+        crate::cullwatch::immediate_sampler(s.mip_lod_bias);
+        // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.
+        // The root signature's bytes are in the pipeline's name in the library, so
+        // pipelines made with other settings are other pipelines there.)
+        samplers.push(crate::texfilter::fixed(D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+            MipLODBias: s.mip_lod_bias,
+            MaxAnisotropy: s.max_anisotropy,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+            BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+            MinLOD: s.min_lod,
+            MaxLOD: s.max_lod,
+            ShaderRegister: n as u32,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: visibility,
+        }));
+    }
+    Some(stage)
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -564,6 +721,13 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// The stages of the title's pipeline this stands for: its own and, where it is drawn
+    /// without mesh shaders ([`HostPipeline::fallback`]), the mesh stage, which is its
+    /// compute pipeline's.
+    pub(crate) fn title_stages(&self) -> impl Iterator<Item = &Stage> {
+        self.stages.iter().chain(self.fallback.iter().flat_map(|f| f.expand.stages.iter()))
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
@@ -598,8 +762,15 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+        // (`crate::meshfall`) On a card without mesh shaders, or with `DILIH_MESH_FALLBACK=1`,
+        // a mesh pipeline is made the fallback's way (below); with the fallback off such a
+        // card gets none, as before.
+        let fallback = mesh.is_some() && crate::meshfall::on(host()?.mesh_shaders());
+        if mesh.is_some() && !fallback && !host()?.mesh_shaders() {
+            return refuse(
+                "the host GPU has no mesh shaders (or no shader model 6.6) and the mesh fallback is off (DILIH_MESH_FALLBACK=0)",
+                shaders,
+            );
         }
         for (s, _) in &stages {
             s.translated()?;
@@ -619,6 +790,14 @@ impl HostPipeline {
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool();
 
+        // (`crate::meshfall`) The mesh program as a compute pipeline and a draw of what it wrote.
+        if fallback {
+            let Some(g) = g else {
+                return refuse("graphics state not kept (plain description)", shaders);
+            };
+            return meshfall::make(shaders, stages[0].0, stages.get(1).map(|s| s.0), g, aniso_point_mip_supported);
+        }
+
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
         // The ranges table parameters point at, alive until the root
@@ -627,139 +806,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
-            let t = &shader.translated()?.host;
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: None,
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-            };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        Constants: D3D12_ROOT_CONSTANTS {
-                            ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
-                            Num32BitValues: dwords,
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            for (slots, kind, out) in [
-                (
-                    &t.root_cbvs,
-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    &mut stage.root_cbvs,
-                ),
-                (
-                    &t.root_srvs,
-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    &mut stage.root_srvs,
-                ),
-                (
-                    &t.root_uavs,
-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    &mut stage.root_uavs,
-                ),
-            ] {
-                for &slot in slots {
-                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // Ours, not the title's, stay root descriptors: the
-                    // table of strides, the directory of title memory by
-                    // address and its fault notes.
-                    let ours = if uav {
-                        slot == dilih_shader::emit::SLOT_FAULTS
-                            || slot == dilih_shader::emit::SLOT_WALK
-                            || slot == dilih_shader::emit::SLOT_NAN
-                    } else {
-                        slot == dilih_shader::emit::SLOT_STRIDES
-                            || slot == dilih_shader::emit::SLOT_TABLE_STRIDES
-                            || slot == dilih_shader::emit::SLOT_MEMORY
-                            || slot == dilih_shader::emit::SLOT_DXR_TLAS
-                            || slot == dilih_shader::emit::SLOT_DXR_TRIS
-                            || slot == dilih_shader::emit::SLOT_DXR_TLAS_B
-                            || slot == dilih_shader::emit::SLOT_DXR_TLAS_C
-                            || slot == dilih_shader::emit::SLOT_DXR_NODES
-                            || slot == dilih_shader::emit::SLOT_DXR_MAP
-                            || slot == dilih_shader::emit::SLOT_DXR_MAP_B
-                            // (`DILIH_RT_NATIVE`) A lifted query's structure is bound as a root
-                            // acceleration-structure SRV (`draw.rs`), never a one-view table.
-                            || dilih_shader::emit::is_tlas_slot(slot)
-                    };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
-                        // A one-view table: the view's size bounds the
-                        // reads (and a root UAV's writes), which a root
-                        // descriptor leaves unbounded.
-                        // (Our own table of strides stays a descriptor.)
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: if uav {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                            } else {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                            },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                            OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                        out.push((slot, params.len() as u32));
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                                    NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
-                                },
-                            },
-                            ShaderVisibility: visibility,
-                        });
-                        continue;
-                    }
-                    out.push((slot, params.len() as u32));
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                            },
-                        },
-                        ShaderVisibility: visibility,
-                    });
-                }
-            }
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                // (The bias the title's shader asked for: what `DILIH_LOD_BIAS` adds comes after.)
-                crate::cullwatch::immediate_sampler(s.mip_lod_bias);
-                // (`DILIH_ANISO`, `DILIH_LOD_BIAS`: surface samplers as asked, `crate::texfilter`.
-                // The root signature's bytes are in the pipeline's name in the library, so
-                // pipelines made with other settings are other pipelines there.)
-                samplers.push(crate::texfilter::fixed(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                }));
-            }
-            bound.push(stage);
+            bound.push(stage_bindings(shader, visibility, aniso_point_mip_supported, &mut params, &mut ranges, &mut samplers)?);
         }
         // (`DILIH_SAMPLERS_FIXED`) The samplers written down get their places first, in one
         // order in every process; this root signature's are written down for the next run.
@@ -854,26 +901,13 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                fallback: None,
             });
         }
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
-        let depth_bounds = if g.depth_bounds {
-            if host.depth_bounds() {
-                true
-            } else {
-                static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                    tracing::warn!(
-                        "a pipeline enables the depth bounds test, which the host GPU does not support: its draws pass at every depth"
-                    );
-                }
-                false
-            }
-        } else {
-            false
-        };
+        let depth_bounds = depth_bounds_of(g, host);
         let state = g.describe();
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
@@ -907,6 +941,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                fallback: None,
             });
         }
 
@@ -1055,8 +1090,27 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
+            fallback: None,
         })
     }
+}
+
+/// Whether a pipeline of the state `g` gets the depth bounds test: the title asks for it and
+/// the host GPU has it (said a few times where it has not).
+fn depth_bounds_of(g: &GraphicsState, host: &crate::host::Host) -> bool {
+    if !g.depth_bounds {
+        return false;
+    }
+    if host.depth_bounds() {
+        return true;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        tracing::warn!(
+            "a pipeline enables the depth bounds test, which the host GPU does not support: its draws pass at every depth"
+        );
+    }
+    false
 }
 
 /// A stream subobject: its type, then its description, pointer-aligned.

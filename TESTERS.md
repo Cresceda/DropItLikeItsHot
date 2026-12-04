@@ -59,5 +59,13 @@ log; just send it.
   find out why: please send the log of such a run, then try `DILIH_LOW_VRAM=tight`, and then RTX Off.
 - With ray tracing on, the game uses about 30 GB of RAM plus page file. Keep 20 GB or more free on the system
   drive and let Windows manage the page file size.
+- **Cards without mesh shaders** (GTX 10 series, GTX 16 series on old drivers, RX 5000, Vega) drew no world
+  before this build. Now the layer draws it another way (its "mesh fallback", on by itself on such a card; the
+  launcher says when your card is one). This has not been run on such a card yet: expect it to be slow, and
+  please send the log and a screenshot whatever you see. To try the same path on a newer card, add
+  `MESH_FALLBACK=1` under "Further switches" (the picture should not change; it gets slower).
+- **6 GB cards** get a stricter memory profile ("minimal": fewer textures on the card, the largest ones a level
+  softer). Ray tracing does not fit such a card: leave RAY TRACING on RTX Off. Not yet run on a 6 GB card either:
+  the log is what we need.
 - DLSS Frame Generation needs an RTX 40 card or newer, and it takes 1.5-2 GB of the card's memory. Turn it off
   while testing ray tracing on a small card.

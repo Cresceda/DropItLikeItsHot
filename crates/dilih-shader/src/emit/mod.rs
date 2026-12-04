@@ -75,7 +75,10 @@
 //!   console numbers groups in x only: the draw path passes the title's
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
-//!   console never exports them).
+//!   console never exports them). For a card without mesh shaders the same
+//!   program is given as a compute program that stores its outputs to a
+//!   buffer, with a vertex program of ours that reads them back
+//!   ([`mesh_fallback`]).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
@@ -83,6 +86,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+pub mod barrier_loops;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
@@ -101,6 +105,9 @@ pub use hdr_max::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, huge_threshold};
 mod levers;
 mod link;
 mod lower;
+mod mesh_fallback;
+#[cfg(all(test, windows))]
+mod mesh_fallback_tests;
 pub(crate) use lower::half_permute::on as half_permute;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -190,6 +197,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use link::{link_mesh, link_stages, mesh_fits};
+pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, mesh_fallback};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
 pub use levers::{program_loop_limit, program_loop_limits, programs_named_by_hash, with_container};
@@ -893,6 +901,7 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    barrier_loops::forget();
     // (with the choices made for the program by what its container carries, `DILIH_UNFOLD`)
     with_container(container, || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -1023,6 +1032,57 @@ fn permutes_outside_sections(p: &ir::Program) -> bool {
 
 /// [`emit`] of `p` as it is.
 fn emit_any(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // (`DILIH_BARRIER_LOOPS`, #92) the forms below are checked for a group barrier in a loop
+    // that the two host waves of a console wave may leave at different rounds (`emit_program`);
+    // once one has it, only the exact forms are taken (paired, then folded), in which one host
+    // wave goes round as the console wave does. Neither: the forms as before.
+    let outer = barrier_loops::begin();
+    let r = emit_any_checked(c, native, p, st, io, res);
+    let r = match barrier_loops::found() {
+        Some(found) => {
+            let why = std::env::var_os("DILIH_WAVE_WHY").is_some();
+            if why {
+                eprintln!(
+                    "BARRIER-LOOPS {}: barrier B{}, loop B{}, decided at B{}",
+                    found.why.text(),
+                    found.barrier,
+                    found.header,
+                    found.at
+                );
+            }
+            let route = |form| barrier_loops::note(barrier_loops::Route { why: found.why, form });
+            match r {
+                Ok(shader) => {
+                    route(barrier_loops::last_form());
+                    Ok(shader)
+                }
+                Err(_) => match folded(c, native, why) {
+                    Ok((shader, _)) => {
+                        route(barrier_loops::Form::Folded);
+                        Ok(shader)
+                    }
+                    Err(_) => {
+                        route(barrier_loops::Form::Kept);
+                        barrier_loops::unchecked(|| emit_any_checked(c, native, p, st, io, res))
+                    }
+                },
+            }
+        }
+        None => r,
+    };
+    barrier_loops::end(outer);
+    r
+}
+
+/// [`emit_any`] with the check of `DILIH_BARRIER_LOOPS` as it stands.
+fn emit_any_checked(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -1983,6 +2043,20 @@ fn emit_program(
         mesh_stride,
     })?;
     let wave_size = l.wave_size;
+    // (`DILIH_BARRIER_LOOPS`) a form whose host waves each carry half a console wave, with a
+    // group barrier in a loop they may leave at different rounds: refused
+    let split = native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && !lower::exact_form()
+        && wave_size != Some(64);
+    if barrier_loops::applies(split) && barrier_loops::check(p, st, &l.met, l.local_waves).is_err() {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: barrier_loops::REFUSED,
+        });
+    }
+    barrier_loops::lowered(lower::exact_form_now());
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,

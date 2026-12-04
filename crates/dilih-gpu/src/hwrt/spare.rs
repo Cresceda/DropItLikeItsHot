@@ -47,13 +47,15 @@ pub(super) fn idle_ms() -> Option<u64> {
 
 /// [`most`] for a `DILIH_RT_LEASE_SPARE_MB` of `given` on a card of `tier`: 256 MB unset (as
 /// before); a number of MB (16 at least: one piece of the largest power-of-two size); `tier`:
-/// 256, 128 or 64 MB by the tier. Anything else: as unset.
+/// 256, 128 or 64 MB by the tier (64 in the tight and minimal tiers). Anything else: as unset.
 pub(crate) fn most_of(given: Option<&str>, tier: Tier) -> u64 {
     match given.map(str::trim) {
         Some("tier") => match tier {
             Tier::Normal => super::LEASE_SPARE,
             Tier::Low => super::LEASE_SPARE / 2,
             Tier::Tight => super::LEASE_SPARE / 4,
+            // (the minimal tier's ray tracing is off by default; asked for, as tight)
+            Tier::Minimal => super::LEASE_SPARE / 4,
         },
         Some(mb) => mb.parse::<u64>().map_or(super::LEASE_SPARE, |mb| mb.max(16) << 20),
         None => super::LEASE_SPARE,
@@ -95,13 +97,14 @@ mod tests {
 
     #[test]
     fn the_bound_is_as_before_unless_given_and_follows_the_tier_when_asked() {
-        for tier in [Tier::Normal, Tier::Low, Tier::Tight] {
+        for tier in [Tier::Normal, Tier::Low, Tier::Tight, Tier::Minimal] {
             assert_eq!(most_of(None, tier), 256 * MB, "as before");
             assert_eq!(most_of(Some("what"), tier), 256 * MB);
         }
         assert_eq!(most_of(Some("tier"), Tier::Normal), 256 * MB);
         assert_eq!(most_of(Some(" tier "), Tier::Low), 128 * MB);
         assert_eq!(most_of(Some("tier"), Tier::Tight), 64 * MB);
+        assert_eq!(most_of(Some("tier"), Tier::Minimal), 64 * MB);
         assert_eq!(most_of(Some("512"), Tier::Tight), 512 * MB);
         assert_eq!(most_of(Some("0"), Tier::Normal), 16 * MB);
     }

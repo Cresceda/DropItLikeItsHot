@@ -25,11 +25,11 @@ pub(crate) fn fsr_instead_of(dlss_asked: bool, dlss_available: bool, no_nvidia: 
     dlss_asked && !dlss_available && no_nvidia && fsr_path.is_none_or(|v| v.trim() != "0")
 }
 
-/// The PCI vendors of the PC's hardware cards (software adapters left out),
-/// listed once.
-pub(crate) fn vendors() -> &'static [u32] {
-    static VENDORS: OnceLock<Vec<u32>> = OnceLock::new();
-    VENDORS.get_or_init(|| {
+/// The PC's hardware cards (software adapters left out): their PCI vendor and whether their
+/// name says RTX (`crate::hostcaps::dlss_card`), listed once.
+pub(crate) fn cards() -> &'static [(u32, bool)] {
+    static CARDS: OnceLock<Vec<(u32, bool)>> = OnceLock::new();
+    CARDS.get_or_init(|| {
         use windows::Win32::Graphics::Dxgi::*;
         let mut out = Vec::new();
         // SAFETY: plain DXGI queries on objects of our own.
@@ -39,7 +39,8 @@ pub(crate) fn vendors() -> &'static [u32] {
                 let Ok(adapter) = factory.EnumAdapters1(index) else { break };
                 let Ok(desc) = adapter.GetDesc1() else { continue };
                 if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
-                    out.push(desc.VendorId);
+                    let name = crate::hostcaps::utf16_name(&desc.Description);
+                    out.push((desc.VendorId, crate::hostcaps::dlss_card(desc.VendorId, &name)));
                 }
             }
         }
@@ -47,16 +48,33 @@ pub(crate) fn vendors() -> &'static [u32] {
     })
 }
 
+/// The PCI vendors of the PC's hardware cards.
+pub(crate) fn vendors() -> Vec<u32> {
+    cards().iter().map(|&(v, _)| v).collect()
+}
+
+/// Whether Streamline's DLSS is worth asking for on a PC with these `cards` (vendor, an RTX
+/// card): one is an NVIDIA RTX card, or none could be listed (tried, as before). A GeForce
+/// GTX (GTX 10 and 16 series, TITAN Xp) has no tensor cores: Streamline would refuse it.
+pub(crate) fn dlss_worth(cards: &[(u32, bool)]) -> bool {
+    cards.is_empty() || cards.iter().any(|&(v, rtx)| v == NVIDIA && rtx)
+}
+
 /// Whether the PC has hardware cards and none of them is NVIDIA's.
 pub fn no_nvidia_card() -> bool {
-    let v = vendors();
-    !worth_loading(v)
+    !worth_loading(&vendors())
+}
+
+/// Whether no card of the PC runs DLSS: none is an NVIDIA RTX card (an AMD or Intel card, a
+/// GeForce GTX), or `DILIH_PRETEND_GPU=pascal` takes this one for a GTX 1080 Ti.
+pub fn no_dlss_card() -> bool {
+    crate::hostcaps::pretend_pascal() || !dlss_worth(cards())
 }
 
 /// What `dilih run` does with an upscaling Streamline could not give: whether
 /// the title's own FidelityFX path is to run at the scale asked for.
 pub fn fsr_instead(dlss_asked: bool, dlss_available: bool) -> bool {
-    fsr_instead_of(dlss_asked, dlss_available, no_nvidia_card(), std::env::var("DILIH_FSR_PATH").ok().as_deref())
+    fsr_instead_of(dlss_asked, dlss_available, no_dlss_card(), std::env::var("DILIH_FSR_PATH").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -72,6 +90,15 @@ mod tests {
         assert!(!worth_loading(&[0x1002]), "an AMD card alone");
         assert!(!worth_loading(&[0x8086, 0x1002]));
         assert!(worth_loading(&[]), "nothing listed: tried, as before");
+    }
+
+    #[test]
+    fn dlss_is_asked_for_only_with_an_nvidia_rtx_card() {
+        assert!(dlss_worth(&[(NVIDIA, true)]));
+        assert!(dlss_worth(&[(0x8086, false), (NVIDIA, true)]), "a laptop");
+        assert!(!dlss_worth(&[(NVIDIA, false)]), "a GeForce GTX 1080 Ti");
+        assert!(!dlss_worth(&[(0x1002, false)]));
+        assert!(dlss_worth(&[]), "nothing listed: tried, as before");
     }
 
     #[test]

@@ -241,10 +241,10 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "LOW-VRAM PROFILE",
         when: When::NextStart,
         kept: Kept::Switch("DILIH_LOW_VRAM"),
-        choices: &[c("", "AUTO"), c("0", "OFF"), c("1", "ON"), c("tight", "TIGHT")],
+        choices: &[c("", "AUTO"), c("0", "OFF"), c("1", "ON"), c("tight", "TIGHT"), c("min", "MINIMAL")],
         clears: &[],
         hint: "SMALLER TEXTURE POOLS AND RAY TRACING STRUCTURES, MEMORY GIVEN BACK PAST THE CARD'S BUDGET \
-               (DILIH_LOW_VRAM). AUTO: CHOSEN BY THE CARD'S MEMORY.",
+               (DILIH_LOW_VRAM). AUTO: CHOSEN BY THE CARD'S MEMORY (MINIMAL: 6 GB CARDS AND LESS).",
     },
     Setting {
         id: Id::MotionBlur,
@@ -503,6 +503,7 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
             "0" | "off" | "no" => 1,
             "1" | "on" | "yes" | "low" => 2,
             "2" | "tight" => 3,
+            "3" | "min" | "minimal" => 4,
             _ => 0,
         }),
         Id::MotionBlur => Some(usize::from(v == "0")),
@@ -639,6 +640,7 @@ mod tests {
         assert_eq!(choice_of(s(Id::LodScale), "0.27"), Some(3));
         assert_eq!(choice_of(s(Id::LodScale), "stock"), Some(0));
         assert_eq!(choice_of(s(Id::LowVram), "TIGHT"), Some(3));
+        assert_eq!(choice_of(s(Id::LowVram), "min"), Some(4));
         assert_eq!(choice_of(s(Id::LowVram), "whatever"), Some(0));
         assert_eq!(choice_of(s(Id::MotionBlur), "1"), Some(0));
         assert_eq!(choice_of(s(Id::Overlay), "1"), Some(1));

@@ -184,17 +184,22 @@ pub(crate) fn park_max() -> u64 {
 }
 
 /// Frames a title slot must have gone without a draw's table showing it
-/// before it may be released (`DILIH_SLOT_RELEASE_FRAMES`, default 900, at
+/// before it may be released (`DILIH_SLOT_RELEASE_FRAMES`, default 900, 480
+/// with the low-VRAM profile's minimal tier, `crate::lowvram`; at
 /// least 240: a slot shown within the last 240 frames still counts as a
 /// table's for the queue of textures picked by index).
 pub(crate) fn release_frames() -> u64 {
     static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FRAMES.get_or_init(|| {
-        std::env::var("DILIH_SLOT_RELEASE_FRAMES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(900, |frames| frames.max(240))
+        let given = std::env::var("DILIH_SLOT_RELEASE_FRAMES").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        release_frames_of(given, crate::lowvram::caps().slot_release_frames)
     })
+}
+
+/// [`release_frames`] for a switch `given` or not and the profile's `default`: at least 240
+/// either way.
+fn release_frames_of(given: Option<u64>, default: u64) -> u64 {
+    given.unwrap_or(default).max(240)
 }
 
 /// Milliseconds a copy must have gone unasked for before its slots are
@@ -424,6 +429,17 @@ mod tests {
         assert_eq!(line_of(2 * GB, 4 * GB, None), GB);
         // An explicit ceiling over what the margin leaves changes nothing.
         assert_eq!(line_of(budget, 512 * MB, Some(98)), 10_496 * MB);
+    }
+
+    /// An unshown slot is kept 900 frames, 480 on a card of the minimal low-VRAM tier, what
+    /// the switch says when given, and never fewer than 240.
+    #[test]
+    fn slots_are_released_sooner_on_a_minimal_card() {
+        assert_eq!(release_frames_of(None, 900), 900);
+        assert_eq!(release_frames_of(None, crate::lowvram::caps_of(crate::lowvram::Tier::Minimal, false).slot_release_frames), 480);
+        assert_eq!(release_frames_of(Some(1200), 480), 1200, "given, it wins");
+        assert_eq!(release_frames_of(Some(100), 900), 240);
+        assert_eq!(release_frames_of(None, 100), 240);
     }
 
     #[test]

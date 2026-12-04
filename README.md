@@ -81,7 +81,9 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-WatchTitleAt` | Write-watches title memory reserved at a fixed address, so its copies refresh only written pages (`DILIH_WATCH_TITLE_AT`). |
 | `-SubmitSplit` | Prepares the next submission while a thread of its own sends this one (`DILIH_SUBMIT_SPLIT`). |
 | `-VramGovernor` | The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, see below), with its ten-second log line. |
-| `-LowVram auto\|0\|1\|tight` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
+| `-LowVram auto\|0\|1\|tight\|min` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
+| `-MeshFallback auto\|0\|1` | Mesh draws without mesh shaders (`DILIH_MESH_FALLBACK`, see below); `auto` by default: only on a card that has none. |
+| `-PretendGpu pascal` | Takes this PC's card for a GeForce GTX 1080 Ti (`DILIH_PRETEND_GPU`, see below): no mesh shaders, ray-tracing hardware, DLSS, VRS or GPU upload heaps, an 11 GB budget. |
 | `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 **Threads by the PC (`DILIH_THREADS_AUTO=1`, off for now).** Off, every pool keeps its fixed size. On, the pools
@@ -137,6 +139,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
+| `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 
@@ -274,7 +277,7 @@ Nothing changes unless one of these is set:
 | `DILIH_DLSS_RR=1` | NVIDIA DLSS Ray Reconstruction (RTX) in place of Super Resolution. Needs `DILIH_DLSS=1` and ray tracing (`DILIH_RT_NATIVE=1` or `DILIH_DXR=1`; the start command's `-RayReconstruction` sets it with DLSS), and `sl.dlss_d.dll` and `nvngx_dlssd.dll` in the Streamline folder (both are in the SDK's `bin\x64`). Its guides (diffuse and specular albedo, normals, roughness) come from the title's G-buffer; the title's own denoisers still run. Experimental: falls back to Super Resolution, with a line in the log, when anything is missing. |
 | `DILIH_DLSS_RR_PRESET` | `default`, `d`, `e`, `f`: the ray reconstruction model. |
 | `DILIH_DLSS_RR_GBUFFER` | Which G-buffer target holds which guide and how. Default `albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth`, the title's layout as read from its G-buffer shaders and pipelines (targets RGBA8 sRGB, RGBA8, RGBA8, RGBA8, RG16F motion vectors, RGBA8): diffuse albedo in target 0; smoothness in target 1's red and a 24-bit octahedral normal in its green, blue and alpha; specular F0 in target 2 as `sqrt(1 - sqrt(1 - F0))`. A small compute pass decodes normals, roughness and specular albedo before ray reconstruction. Slots are 0 to 3 and 5; codes: normals `oct24`, `unorm`, `raw`; specular `sqrt`, `raw`; roughness `<slot>[r\|g\|b\|a]` or `a` (the normals' alpha), `/smooth` for `1 - x`. Read from code, not yet checked in a frame. |
-| `DILIH_RAY_TILE_SORT` | The title's sort of its fog and cloud tiles (`CS_SortRayTiles`), which only sets the order they are marched in. On cards whose waves have 32 lanes (NVIDIA) the translated sort loses tiles at some list lengths, which short lists (DLSS) meet often: sky-coloured rectangles of the shot before stay on walls, heads and trees. Unset: left out where DLSS does the upscaling, run otherwise; `0`: always left out; `1`: always run. The log says once which, then `ray tiles (DILIH_RAY_TILE_SORT): sorts ... left out per frame: N`; a live change is said again. Live. |
+| `DILIH_RAY_TILE_SORT` | The title's sort of its fog and cloud tiles (`CS_SortRayTiles`), which only sets the order they are marched in. On cards whose waves have 32 lanes (NVIDIA) the translated sort loses tiles at some list lengths, which short lists (DLSS) meet often: sky-coloured rectangles of the shot before stay on walls, heads and trees. Unset: left out where DLSS does the upscaling, run otherwise; `0`: always left out; `1`: always run. The log says once which, then `ray tiles (DILIH_RAY_TILE_SORT): sorts ... left out per frame: N`. With `DILIH_BARRIER_LOOPS` (on) the translated sort keeps every tile on the card; `1` runs it again (not yet tested in the game). A live change is said again in the log. Live. |
 | `DILIH_DLSS_CAMERA=1` | The title's own camera for DLSS (Super Resolution, Ray Reconstruction, Frame Generation), off by default: at each upscaling the matrices of this frame and the last one are read from the title's 480-byte view constants (the buffer whose projection has the upscaling's jitter and shape) and given to Streamline without jitter, with the history reset at a camera cut. Where they are not found the placeholders are given, as without the switch. Every 5 s the log says `DLSS camera: the title's own found at X % of N upscalings ...`: resets, and by how many pixels `clipToPrevClip` differs from the camera of the frame before. Not tested in the game yet. |
 | `DILIH_RR_CAMERA_LOG=1` | Diagnostics for ray reconstruction, off by default: about three times a second, at its evaluation, logs the title's constant buffers that hold what can be a world-to-clip matrix (where bound, the values, c13 and c22 to c25, the same from the frame before, the jitter, how far the view turned). Changes nothing on screen; costs time on the frames it looks at, so no fps from such a run. |
 | `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
@@ -302,9 +305,9 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   not for `DILIH_SLOT_RELEASE_FRAMES` (900) frames are released and the idle copies only they showed let go;
   slots only shaders pick by index are never released. Its line in the log (`dilih_gpu::governor`, every
   10 s): budget, in use, line, parked textures and MB, released slots.
-- The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight`, #48), chosen once from the card's budget
+- The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight|min`, #48), chosen once from the card's budget
   at the start: 10,240 MB or more normal (the layer as before), under that low (10-11 GB cards), under 8,704 MB
-  tight (8 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6
+  tight (8 GB), under 6,656 MB minimal (6 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6
   (`DILIH_TEXTURE_SPARE_BLOCKS`, 64 before), new texture blocks under 92 / 88 % of the budget (`DILIH_POOL_CAP`,
   `DILIH_POOL_RAW_PCT`), 768 / 1024 MB kept free (`DILIH_VRAM_KEEP_FREE_MB`), BLAS budget 8 % up to 768 MB /
   6 % up to 448 MB (`DILIH_BLAS_BUDGET_SHARE`, `_LEAST_MB`, `_MB`), staging spares 4 / 2
@@ -313,6 +316,31 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   caps the pipeline library at 1024 MB (`DILIH_PSO_LIBRARY_MB`) and parked textures at 3072 MB. Low RAM:
   parked at most 2048 MB, staging spares 2, library 1024 MB. A switch given wins. Its line in the log
   (`dilih_gpu::lowvram`) says the tier and each cap, and warns when ray tracing is on in the low or tight tier.
+  Minimal (6 GB cards; not yet run on one): the tight caps, and 2 empty texture blocks, new blocks under 84 % of
+  the budget, BLAS budget 5 % up to 256 MB, slots no draw shows released after 480 frames instead of 900
+  (`DILIH_SLOT_RELEASE_FRAMES`), host copies of textures of 2,048 texels or more one level further down
+  (`DILIH_TEXTURE_MIP_DROP_BIG`); the start command gives such a card 768 MB
+  of card copies of title buffers. Ray tracing has no room there: off, the profile's line says so; asked for, it
+  warns that the card cannot hold it, as the launcher and the start command do.
+- Mesh draws on a card without mesh shaders (`DILIH_MESH_FALLBACK=auto|1|0`; GTX 10 series, GTX 16 series on
+  old drivers, RX 5000, Vega). The title draws most of its world with mesh shaders, and such a card got no
+  pipeline for any of them: every mesh draw was dropped. With `auto` (the default) such a card runs each mesh
+  program as a compute program that writes its vertices and primitives to a buffer of ours (128 MB,
+  `DILIH_MESH_FALLBACK_MB`), then draws that buffer with a vertex program of ours and the title's pixel program
+  (`dilih_shader::emit::mesh_fallback`, `crate::meshfall`). `1` takes that path on a card that has mesh shaders
+  (to test it: the picture should be the same, slower); `0` drops the mesh draws as before. Not yet run in
+  the game: the translation is tested against the mesh pipeline's picture on the development card and on
+  WARP. Every mesh draw costs a dispatch, a wait and a draw; an indirect mesh draw of several records or
+  with a count buffer is not drawn (the title has none), and a draw of more groups than half the buffer holds
+  is cut to those (reckoned: 2,180 groups of about the largest records D3D12's 32 KiB of mesh outputs allow in
+  64 MB; the most one record asked for in the runs so far was 2,124). Its line in the log every 600 frames:
+  `dilih_gpu::meshfall`.
+- What the card lacks (`crate::hostcaps`): at the start one line lists every feature the layer asks of the card,
+  then one warning a missing one, "this card lacks X: Y" (mesh shaders: the mesh fallback; ray-tracing hardware,
+  where a GeForce GTX's driver only emulates DXR: native ray tracing refused; DLSS, which needs an NVIDIA RTX card:
+  the title's own FidelityFX; VRS, GPU upload heaps, enhanced barriers: done without). `DILIH_PRETEND_GPU=pascal`
+  takes this PC's card for a GeForce GTX 1080 Ti (Pascal, 11 GB) to try those ways here: it hides those features
+  and holds the card's budget to 10,496 MB (the low-VRAM profile's low tier); not the card's speed.
 - Past the card's budget (`DILIH_VRAM_EVICT`, on; `=0` off): once the card's use passes its budget the pools keep
   only two empty blocks, the BLAS budget is cut to four fifths of what is alive (least recently named go),
   again every 5 s still over (three steps at most), until the use is under 95 % of the budget; each change is
@@ -617,6 +645,17 @@ game run. Each names what turns it off.
   disagreement, which must be 0 before `=1`. A line every five seconds, `range memo`, gives the looks it found clean,
   the bytes it spared, the ranges it holds and an estimate of the milliseconds saved (or, with `=verify`, what it
   compared, its disagreements and what it would save). 2 KiB of memory per copy while on.
+- `DILIH_ASK_AHEAD=1` (off, live, to be measured): the next submission's write-watch asking is made on a thread of
+  its own (`dilih-ask-ahead`) while this submission's lists' steps run, and that submission takes it up instead of
+  asking on the submitting thread. The ranges are those of the next submissions in the line that are free to go
+  (no unmet wait before them, lists translated). It is taken up only by a submission whose title lists were all among
+  them and that waited for or settled no flights first; our writes into title memory meanwhile (landings, copies) are
+  noted as written when it is taken up, and a step of ours that wrote title memory where is not known lets it go. What
+  of the submission's ranges it does not hold is asked then, as before. In the pan (AO114) the asking was 7.5 ms of a
+  usual frame and 11-16 of a long one on the submitting thread; `DILIH_ASK_FIRST` (which this replaces while on) moved
+  it but waited for it at once. A title write made after the title gave the lists is seen by the next submission's
+  asking, as a write during a submission's preparing is now. A line every 5 s, `asking ahead`, counts askings begun,
+  taken up, let go and why, waits for one not done, and the time on its thread.
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the
@@ -645,6 +684,13 @@ Code:
   and searched the views again (163,000 a frame in run AO73). The read-back buffers of textures copied back
   are used again (`DILIH_TEXBACK_POOL`, was off): one committed buffer made per copy before. Unmapping title
   memory lets go of the ray-tracing structures there by address range, not by looking at every one (no switch).
+- NaN scrub (`DILIH_NAN_SCRUB`, on by default for two programs): the bent cones pass
+  (`CS_ScreenSpaceBentConesCheckerboard_d66945e6`, code tag `3649a39b3480b6a4`) and the trail decals' pixel program
+  (`PS_Trail_Static_Geo_1f38d2c5`) made NaNs where they normalise a zero vector (`0 * inf` in a multiply-add). In
+  those programs a NaN result becomes 0 where it is made, and a multiply-add that gives NaN keeps its addend, so a
+  `0 * inf` term adds nothing. Numbers are unchanged. A bent-cones store that is still NaN holds 0.5, the empty-pixel
+  value, not 0 (a dark cone) (`DILIH_NAN_SCRUB_NEUTRAL`, on with the scrub). `DILIH_NAN_SCRUB=<code tag or name>,...`
+  names other programs; `=0` turns it off. Only the named programs translate differently.
 - Heap hooks with the graphics heap as private memory (`DILIH_HEAP_TWIN`, on by default), both off unless set:
   the view heap then lies in no view, so its hooked stores never find "a way to our view" and go to the title's
   address, which is right, but each asked again through the stubs' slow call (123,000 a frame in run AO81).
@@ -654,6 +700,17 @@ Code:
   `DILIH_HEAP_HOOKS_MISSED=1` (a diagnostic; what is read is as before) counts, of the heap's records found changed,
   those that only the kernel's write watch saw written and no hook noted (the line `what the write watch saw that no
   hook noted`): the heap is not guarded then, so the watch is the only thing that sees a writer the hooks miss.
+
+- Group barriers in loops on 32-lane cards (`DILIH_BARRIER_LOOPS`, #92; on, for one release cycle `0` gives the
+  forms before): a console wave64 compute program runs as two host waves, and where a loop holds a group barrier
+  (the title's, or one the translation adds to order shared memory between the halves) a half whose lanes all left
+  the loop runs fewer barriers than the other and meets barriers of earlier rounds. Such forms are refused and the
+  program takes the exact paired form (one host wave a console wave), else the folded one; a program neither takes
+  keeps its form. The fog and cloud tile sort (`CS_SortRayTiles`, see `DILIH_RAY_TILE_SORT`) is one: on the card it
+  loses no tile at any list length now. The translation logs one line per program it routes, `barrier loops
+  (DILIH_BARRIER_LOOPS): <name> <hash>: <why>, <form>; <totals>`, and `dilih shaders` prints the totals. The
+  paired form costs card time in the programs it takes (each thread does two lanes' work; branches are taken by the
+  whole wave). A translator change: the shader cache is translated again.
 
 Launcher defaults (`scripts\dilih.ps1`):
 - `DILIH_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.

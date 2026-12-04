@@ -112,23 +112,10 @@ fn link(
     ps_container: &[u8],
     ps: &HostShader,
 ) -> Result<Option<(HostShader, HostShader, usize)>, ShaderError> {
-    let named = |e: &Element| (e.name.clone(), e.index);
-    let inputs = elements(&ps.dxil, FourCC::ISG1)?;
-    let read = |e: &Element| {
-        inputs
-            .iter()
-            .any(|i| i.arbitrary() && i.used != 0 && i.name.eq_ignore_ascii_case(&e.name) && i.index == e.index)
-    };
-    let outputs: Vec<(String, u32)> = elements(&ms.dxil, FourCC::OSG1)?
-        .iter()
-        .filter(|e| e.arbitrary() && !read(e))
-        .map(named)
-        .collect();
-    if outputs.is_empty() {
+    let Some((outputs, unread)) = unread(&ms.dxil, &ps.dxil)? else {
         return Ok(None);
-    }
+    };
     let cut = outputs.len();
-    let unread: Vec<(String, u32)> = inputs.iter().filter(|i| i.arbitrary() && i.used == 0).map(named).collect();
     let linked_ms = with_linked(
         Linked {
             inputs: Vec::new(),
@@ -153,6 +140,39 @@ fn link(
         return Ok(None);
     }
     Ok(Some((linked_ms, linked_ps, cut)))
+}
+
+/// What linking leaves out of the two emitted programs of a pipeline, by name and index: the
+/// arbitrary output elements of `first` (a vertex or mesh program) that the pixel program
+/// `ps` never reads, and the arbitrary inputs `ps` never reads. `None` when the pixel
+/// program reads every output: nothing to link.
+pub(super) fn unread(first: &[u8], ps: &[u8]) -> Result<Option<(Names, Names)>, ShaderError> {
+    let named = |e: &Element| (e.name.clone(), e.index);
+    let inputs = elements(ps, FourCC::ISG1)?;
+    let read = |e: &Element| {
+        inputs
+            .iter()
+            .any(|i| i.arbitrary() && i.used != 0 && i.name.eq_ignore_ascii_case(&e.name) && i.index == e.index)
+    };
+    let outputs: Vec<(String, u32)> = elements(first, FourCC::OSG1)?
+        .iter()
+        .filter(|e| e.arbitrary() && !read(e))
+        .map(named)
+        .collect();
+    if outputs.is_empty() {
+        return Ok(None);
+    }
+    let unread = inputs.iter().filter(|i| i.arbitrary() && i.used == 0).map(named).collect();
+    Ok(Some((outputs, unread)))
+}
+
+/// Signature elements of arbitrary semantics, by name and index.
+pub(super) type Names = Vec<(String, u32)>;
+
+/// The arbitrary output elements of the emitted program `first`, by name and index: what a
+/// pipeline without a pixel program reads none of (`mesh_fallback`).
+pub(super) fn arbitrary_outputs(first: &[u8]) -> Result<Names, ShaderError> {
+    Ok(elements(first, FourCC::OSG1)?.iter().filter(|e| e.arbitrary()).map(|e| (e.name.clone(), e.index)).collect())
 }
 
 /// Whether an emitted mesh program's outputs fit D3D12's 32 KiB (a program of another stage

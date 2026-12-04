@@ -1163,6 +1163,8 @@ fn create() -> windows::core::Result<Host> {
             dilih_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
             dilih_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
+        // What the card lacks of what the layer uses, and what it does instead (`DILIH_PRETEND_GPU`).
+        crate::hostcaps::say(&device);
         // (#127 DXR-0) `DILIH_DXR=1`: what ray tracing the card has, said once; nothing uses it yet.
         if crate::switch::on("DILIH_DXR") {
             let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -4745,6 +4747,8 @@ pub(crate) mod upcheck;
 pub(crate) mod bench; // the submit bench (DILIH_SUBMIT_RECORD, `dilih replay-bench`)
 /// (`DILIH_PREP_SPLIT`) The submitting thread's turn split per frame, wall and processor.
 pub(crate) mod prepsplit;
+/// (`DILIH_ASK_AHEAD`) The next submission's asking made beside this one's steps.
+mod askahead;
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 #[cfg(feature = "diagnostics")]
 mod stamps;
@@ -5061,7 +5065,8 @@ impl Host {
             };
             let mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+                && !crate::hostcaps::pretend_pascal();
             tracing::info!(mesh, "host mesh shader support");
             mesh
         })
@@ -6905,7 +6910,7 @@ impl Host {
         // (`DILIH_ASK_FIRST=1`) The submission's one asking begun now, on a thread of its
         // own, beside the steps done on the card and the wait for flights; waited for before
         // the sweep, and made again whole if flights were waited for meanwhile.
-        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| crate::watch::ask_first(ask_spans(runs)));
+        let asked_first = (late && crate::watch::first() && !upcheck::on() && !askahead::on()).then(|| crate::watch::ask_first(ask_spans(runs)));
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
@@ -7045,13 +7050,18 @@ impl Host {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                None => crate::watch::ask_once(&ranges),
+                // (`DILIH_ASK_AHEAD`) The asking made beside the submission before, if it serves.
+                None => askahead::ask(this_submission, late && !upcheck::on(), runs, own.as_ref().map(|o| o.list()), waited_for_flights || settled_for_sweep, &ranges),
             }
             // (Coder W, `DILIH_ASK_ONCE_GUARDS`) The guarded copies' spans, which that asking leaves out.
             if crate::watch::ask_once_guards() != 0 {
                 crate::watch::ask_once_guarded(&digest::spans(runs, crate::shadow::Shadow::is_guarded));
             }
             split.part(0);
+            // (`DILIH_ASK_AHEAD`) The next submissions' asking, beside this one's steps.
+            if late && !upcheck::on() {
+                askahead::launch(this_submission);
+            }
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -9456,6 +9466,7 @@ impl HostList {
                     // and the graphics heap mirror's next pass is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::watch::askahead::forget();
                         crate::heap_twin::ours(0, usize::MAX);
                     }
                     #[cfg(feature = "diagnostics")]
@@ -11921,6 +11932,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::shadow::unwatched_line(frames);
         crate::shadow::range_memo_line(frames);
+        askahead::line();
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
@@ -12932,7 +12944,7 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        Some([crate::hostcaps::budget(own.Budget), own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// The card this host runs on ([`card_of`]).
@@ -12946,7 +12958,7 @@ impl Host {
         let adapter = self.adapter.as_ref()?;
         // SAFETY: a plain query that fills a structure of its own.
         let desc = unsafe { adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()? };
-        Some(desc.DedicatedVideoMemory as u64)
+        Some(crate::hostcaps::card_bytes(desc.DedicatedVideoMemory as u64))
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
@@ -12966,6 +12978,7 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        own.Budget = crate::hostcaps::budget(own.Budget);
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
@@ -13090,7 +13103,7 @@ impl Host {
                     )
                     .is_ok()
             };
-            let supported = ok && options.GPUUploadHeapSupported.as_bool();
+            let supported = ok && options.GPUUploadHeapSupported.as_bool() && !crate::hostcaps::pretend_pascal();
             tracing::info!(supported, "card memory the CPU maps");
             crate::rebar::said_at_start(supported, self.video_memory().map(|[budget, ..]| budget));
             supported

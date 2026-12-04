@@ -40,6 +40,9 @@ mod halves;
 /// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
 #[path = "colour_guard.rs"]
 mod colour_guard;
+/// `DILIH_NAN_SCRUB`: NaN results stopped where they are made, in the programs it names.
+#[path = "nan_scrub.rs"]
+pub(super) mod nan_scrub;
 #[path = "hdr_watch.rs"]
 mod hdr_watch;
 /// Compares, `v_div_fixup_f32`, float-to-int conversions and scalar SCC as RDNA 2 gives them.
@@ -140,6 +143,10 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// IR blocks with a group barrier that waits ([`super::barrier_loops`]), and whether each
+    /// host wave was lowered as a wave of its own ([`with_local_waves`]).
+    pub met: Vec<usize>,
+    pub local_waves: bool,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -580,6 +587,9 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// IR blocks holding a group barrier that waits for the group (the title's or one the
+    /// translation adds; not the entry's), for [`super::barrier_loops`].
+    met: Vec<usize>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -1167,6 +1177,23 @@ pub(super) fn with_loose_lds<R>(f: impl FnOnce() -> R) -> R {
 // host is taken to run a wave's threads in step where they all go the same way (as for the
 // console's 32-lane programs that share LDS within a wave), the fences only keeping its
 // compiler from moving one thread's accesses past each other.
+/// Whether the program is being lowered in one of the forms in which one host wave carries a
+/// whole console wave ([`with_paired_lanes`], [`with_folded`]).
+pub(super) fn exact_form() -> bool {
+    PAIRED.get() || FOLDED.get()
+}
+
+/// [`exact_form`]: the paired form (`Some(true)`), the folded one (`Some(false)`) or neither.
+pub(super) fn exact_form_now() -> Option<bool> {
+    if PAIRED.get() {
+        Some(true)
+    } else if FOLDED.get() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 pub(super) fn with_paired_lanes<R>(f: impl FnOnce() -> R) -> R {
     let was = PAIRED.replace(true);
     let r = f();
@@ -2031,6 +2058,7 @@ impl<'a> Lower<'a> {
                 })
                 .collect(),
             cur_ir: 0,
+            met: Vec::new(),
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
@@ -2930,6 +2958,8 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
+            met: std::mem::take(&mut self.met),
+            local_waves: self.local,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -4845,7 +4875,24 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
+    /// Notes the IR block of a group barrier made in host block `at` with `mode`, if it waits
+    /// for the group and is not the entry's ([`Self::met`]).
+    fn note_meeting(&mut self, at: usize, mode: u32) {
+        if mode & 1 == 0 || at == self.s.entry {
+            return;
+        }
+        let b = if at == self.cur {
+            self.cur_ir
+        } else {
+            self.tail.iter().position(|t| *t == Some(at)).unwrap_or(self.cur_ir)
+        };
+        if !self.met.contains(&b) {
+            self.met.push(b);
+        }
+    }
+
     fn group_sync(&mut self, block: usize) {
+        self.note_meeting(block, meeting_mode());
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -5213,6 +5260,7 @@ impl<'a> Lower<'a> {
         if v.clamp {
             f = self.unary(7, f);
         }
+        f = self.scrub_result(inst.name(), f);
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -6327,6 +6375,7 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            self.note_meeting(self.cur, meeting_mode());
             let mode = self.s.m.i32(meeting_mode());
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -6369,6 +6418,7 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
+                self.note_meeting(self.cur, mode);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -6540,6 +6590,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        self.note_meeting(self.cur, meeting_mode());
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -9470,6 +9521,7 @@ impl<'a> Lower<'a> {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = self.fmad(a, bb, cc);
+                let r = self.scrub_sum(r, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -9601,6 +9653,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
+                let r = self.scrub_sum(r, acc);
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
@@ -9611,6 +9664,7 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                let r = self.scrub_sum(r, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -11978,7 +12032,7 @@ impl<'a> Lower<'a> {
                 self.nan_meter(v, guard, if float { 0 } else { 1 });
             }
             // (`DILIH_NAN_GUARD_STORES=1` only)
-            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
+            let vals: Vec<V> = vals.into_iter().zip(origin).map(|(v, fl)| { let v = self.scrub_store(v, fl); let v = self.hdr_max_of(v, fl); self.nan_guard(v, false) }).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];

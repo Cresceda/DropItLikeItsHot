@@ -173,7 +173,7 @@ pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList)
                 size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
             )
         };
-        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
+        known.is_ok() && o.EnhancedBarriersSupported.as_bool() && !crate::hostcaps::pretend_pascal()
     });
     // SAFETY: the caller's.
     unsafe {
