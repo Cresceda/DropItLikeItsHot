@@ -438,6 +438,15 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// ray reconstruction was on, since the last line.
 pub(crate) static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FELL_BACK: AtomicU64 = AtomicU64::new(0);
+/// The frame of the last upscaling by ray reconstruction, plus one (0: none yet).
+pub(crate) static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether ray reconstruction did one of the last few frames' upscaling
+/// (`crate::rrdenoise` leaves the title's denoisers out only then).
+pub(crate) fn active() -> bool {
+    let last = LAST_FRAME.load(Relaxed);
+    last > 0 && crate::frame::current() < last + 4
+}
 
 pub(crate) fn watch(on: bool) {
     WATCHING.store(on, Release);

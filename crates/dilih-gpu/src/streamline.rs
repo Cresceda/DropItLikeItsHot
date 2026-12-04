@@ -1589,6 +1589,7 @@ fn record(
     };
     if reconstructed {
         rr::RECONSTRUCTED.fetch_add(1, Relaxed);
+        rr::LAST_FRAME.store(crate::frame::current() + 1, Relaxed);
     } else {
         if plan.rr {
             rr::FELL_BACK.fetch_add(u64::from(guides.is_some()), Relaxed);

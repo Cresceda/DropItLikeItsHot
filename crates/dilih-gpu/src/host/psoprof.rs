@@ -447,6 +447,10 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("  runs of the title's copies, clears and waits and of the layer's own work, by name: {}", each.join("; "));
     }
     let mut by: Vec<(&(Class, Arc<str>), &Took)> = sums.by.iter().collect();
+    // (`DILIH_RR_SKIP_DENOISE`) The title's denoisers' time, for the time their leaving out saves.
+    for ((_, name), t) in &by {
+        crate::rrdenoise::measured(name, ms(t.ticks));
+    }
     by.sort_by(|a, b| b.1.ticks.cmp(&a.1.ticks).then_with(|| a.0.1.cmp(&b.0.1)));
     for (rank, ((class, name), t)) in by.iter().take(TOP).enumerate() {
         tracing::info!(
