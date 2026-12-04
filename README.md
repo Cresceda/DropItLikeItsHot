@@ -143,6 +143,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
+| `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 
 Every other switch is read once. The harness side (`ab_live.sh`, `abstat.py`) cycles the settings every
 25 s for some rounds while the character walks and pans, and pairs each round's stretches.
@@ -391,7 +392,32 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   heaps, the process heap and the driver's memory from the frame log's last walk), what of the video memory
   lies in the PC's RAM (buffer copies, upload memory by use, parked textures), the card by owner (textures
   with what their blocks hold free, targets and how much of them lies several to one title address, buffers,
-  ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did.
+  ray tracing as asked and as the card gives it, what is not ours) and what the commit guard did. At its end the
+  shared-memory switches' figures (below). The video memory line ends with each pool's bytes by maker
+  ("by maker"): buffer copies as windows, CPU sides, card sides in the PC, one-sided buffers, arenas, views and
+  fetch; upload as staging blocks, send, list scratch, texture staging, RT decode, descriptors, list uploads,
+  mirror ring, frame generation, menu; and the raw allocations of the RT builds, `hwrt`, page moves and the
+  tiled image, which stood in "not ours" before. "not named" in each pool is what still has no name. Then the
+  eight largest allocations of ours of 256 MB or more, each with its maker and pool.
+- Less memory shared with the card (Task Manager's "Shared GPU memory"; all off by default, read at the start):
+  - `DILIH_WINDOWS_BAR_RESERVE=1` (or `=<MB>` for a cap other than 4096): room on the card kept for windows of
+    title memory in card memory the CPU maps (`DILIH_WINDOWS_BAR_MB`). What of that cap no window has taken yet
+    counts as used for textures (the queue of textures picked by index, the room rule that lets idle copies
+    go, the governor's slot release; not the growth of texture blocks, so no texture is parked in the PC's
+    memory for it), and a window may be made up to 97 % of the card's budget instead of 80 %. Saves the windows
+    that otherwise went whole to the PC's memory once textures filled the card (about 0.9 GB in run AO116);
+    textures have that much less room. The owners line says the room kept and the windows turned down from the
+    BAR for room and for its cap.
+  - `DILIH_CPU_SIDE_PLAIN=1`: the CPU's sides of title copies with two sides (and of arenas found by address)
+    are plain memory of the process instead of buffers in the PC's memory the card could read. With
+    `DILIH_SEND_OWN` (on; plain sides stay off with it off) nothing on the card reads them: what changed goes
+    up through send buffers, and with plain sides a send never falls back to copying out of the CPU side (it
+    waits for memory of another kind, and stops the process with a message after 2 s). Same bytes and commit,
+    about 0.8 GB less counted as shared. The owners line counts them.
+  - `DILIH_SHARED_LEAN=1`: both where the switch of its own is not given (`DILIH_WINDOWS_BAR_RESERVE=1`,
+    `DILIH_CPU_SIDE_PLAIN=1`). The spare caps of step A (`DILIH_SEND_SPARE_MB=64`, `DILIH_STAGING_SPARE_BLOCKS=1`,
+    `DILIH_TRIM_IDLE=1`) and `DILIH_REBAR=scratch` are not part of it: run AO126 had them, shared memory stayed at
+    3.86 GB and the stutter grew (buffers made inside frames).
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect
@@ -557,6 +583,20 @@ game run. Each names what turns it off.
   switch on or off (`dilih_gpu::host::standby::lanepress`), gives per lane the asks served ready and made by the asker
   (ms, the longest), what was made ahead and its cost, the ms the askers were spared, and how often pressure held a
   fill back.
+- `DILIH_WS_FLOOR` (off unless set, to be measured; a live switch, `DILIH_LIVE_FILE`): a hard minimum working set
+  (`SetProcessWorkingSetSizeEx`, `QUOTA_LIMITS_HARDWS_MIN_ENABLE`), so that while the PC is short of RAM Windows
+  trims other processes and the file cache's standby pages before ours. In the pan benches free RAM falls under 1 GB
+  and Windows trims our working set (AO116: 18.0 to 13.0 GB while our commit grew); the trimmed pages fault back,
+  thousands a frame, some from the page file. `=1` (or `follow`): the floor follows the working set up in 256 MB
+  steps, never down while on, up to `DILIH_WS_FLOOR_MOST_PCT` % of the PC's RAM (50 unless set, 10 to 80);
+  `=<MB>` (256 or more): that floor, held to the same most; `0`: the process's own limits again (the soft maximum
+  stays). Nothing is read in or locked; pages above the floor and memory we let go leave as before. A floor Windows
+  refuses is asked 1 GB lower (down to 1 GB), and not raised again for 30 s. A line every 5 s while the switch or a
+  live file is set (log target `dilih_gpu::wsfloor`): the floor, the working set and the MB it fell between frames,
+  the whole PC's transition (pages back from the standby or modified lists), demand-zero and hard faults and pages
+  written out, our faults, free RAM, and since the start per second with a floor and without, with the faults and MB
+  the floor kept (the difference of the rates, an estimate for stretches of the same scene). The frame log's
+  `faults:` field now also gives the whole PC's transition and demand-zero faults of each frame.
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)

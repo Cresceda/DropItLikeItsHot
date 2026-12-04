@@ -126,7 +126,9 @@ struct Sprite {
 impl Sprite {
     fn new(host: &Host, width: u32, height: u32) -> Option<Sprite> {
         let bytes = (width * height * 4) as usize;
-        let uploads = (0..RING).map(|_| host.upload_buffer(bytes as u64)).collect::<Option<Vec<_>>>()?;
+        let uploads = (0..RING)
+            .map(|_| host.upload_buffer(bytes as u64).inspect(|(b, _)| crate::host::vidbook::kind(b, crate::host::vidbook::Kind::Menu)))
+            .collect::<Option<Vec<_>>>()?;
         Some(Sprite { uploads, bytes, width, height, turn: 0, filled: false })
     }
 

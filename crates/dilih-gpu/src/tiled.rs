@@ -1127,6 +1127,7 @@ impl State {
                 )
                 .ok()?;
             let r = r?;
+            crate::host::vidbook::book(&self.dev, &r, crate::host::vidbook::Kind::Tiled);
             let mut p = std::ptr::null_mut();
             r.Map(0, None, Some(&mut p)).ok()?;
             Some((r, p.cast()))
@@ -1155,6 +1156,7 @@ impl State {
                 )
                 .ok()?;
             let r = r?;
+            crate::host::vidbook::book(&self.dev, &r, crate::host::vidbook::Kind::Tiled);
             let mut p = std::ptr::null_mut();
             r.Map(0, None, Some(&mut p)).ok()?;
             Some((r, p.cast()))
@@ -1175,6 +1177,9 @@ impl State {
                     &mut r,
                 )
                 .ok()?;
+        }
+        if let Some(r) = &r {
+            crate::host::vidbook::book(&self.dev, r, crate::host::vidbook::Kind::Tiled);
         }
         r
     }

@@ -280,7 +280,11 @@ pub(crate) fn tick(video: Option<[u64; 4]>) {
         return;
     }
     let spawned = std::thread::Builder::new().name("dilih-memory-owners".into()).spawn(move || {
-        tracing::info!("{}", text(&figures(video)));
+        // (`crate::sharedlean`) The shared-memory switches' figures, behind the line.
+        let (kept, refused) = crate::shadow::windows_bar_figures();
+        let plain = (crate::shadow::plain::usable(), crate::shadow::plain::alive());
+        let lean = crate::sharedlean::text(crate::sharedlean::lean(), kept, refused, plain);
+        tracing::info!("{}; {lean}", text(&figures(video)));
         BUSY.store(false, Relaxed);
     });
     if spawned.is_err() {

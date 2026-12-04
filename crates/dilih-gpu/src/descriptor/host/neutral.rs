@@ -158,6 +158,7 @@ fn make(kind: Kind) -> Option<ID3D12Resource> {
     let host = host()?;
     let device = &host.device;
     let (from, data) = host.upload_buffer(256)?;
+    crate::host::vidbook::kind(&from, crate::host::vidbook::Kind::Descriptors);
     // SAFETY: the buffer's mapping; plain creation and recording, waited for before what
     // it names goes.
     unsafe {

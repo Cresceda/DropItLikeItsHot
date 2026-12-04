@@ -357,6 +357,9 @@ pub(crate) extern "system" fn wait(
         // The smoothness line counts the same frames (`DILIH_SMOOTH_LINE`).
         #[cfg(windows)]
         crate::smooth::frame();
+        // (`DILIH_WS_FLOOR`) The working-set floor steered, its line every 5 s.
+        #[cfg(windows)]
+        crate::wsfloor::frame();
         // From the first frame on, a stall of the frames is reported (`DILIH_HANG_WATCH_S`).
         crate::hangwatch::start();
         if !token.is_null() {

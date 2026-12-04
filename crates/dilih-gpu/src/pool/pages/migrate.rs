@@ -549,7 +549,7 @@ fn one(
             )
         }
         .ok()?;
-        made
+        made.inspect(|m| crate::host::vidbook::book(device, m, crate::host::vidbook::Kind::Migrate))
     };
     let checks = if verify { Some((readback(())?, readback(())?)) } else { None };
     let scratch = scratch_buffer(device, bytes)?;
@@ -659,7 +659,7 @@ fn scratch_buffer(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
         )
     }
     .ok()?;
-    made
+    made.inspect(|m| crate::host::vidbook::book(device, m, crate::host::vidbook::Kind::Migrate))
 }
 
 /// For the pages line (empty when off).
