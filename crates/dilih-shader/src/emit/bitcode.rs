@@ -436,6 +436,16 @@ impl Module {
         }
     }
 
+    /// Whether `v` can be used at the end of `block` because it is a constant or an
+    /// instruction of that block.
+    pub fn made_in(&self, block: usize, v: V) -> bool {
+        match v {
+            V::Const(_) => true,
+            V::Inst(i) => self.blocks[block].body.contains(&i) || self.blocks[block].phis.contains(&i),
+            _ => false,
+        }
+    }
+
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });

@@ -177,6 +177,31 @@ thread_local! {
     pub(crate) static PLACED_OFFSET_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `DILIH_PLACED_LEAN=1` (off by default; only with `DILIH_PLACED_OFFSET=1`): the same
+/// reads through the host's placed words with less work for the card (`lower/placed.rs`).
+/// The words of a slot are read once a program, in its first block, wherever the slot's
+/// index is known there (a table's pointer in the user data, the usual case), not once a
+/// block; a dword is kept by one compare with a limit made beside the words (the title's
+/// view's bytes less the dword's last byte, 0 where there are too few), not by the bytes
+/// left from the address on; and handles of unordered views read no words at all: the
+/// host serves only shader views from whole copies, so their words are always zero, and
+/// stores and atomics are as without `DILIH_PLACED_OFFSET` (one call, not one a dword).
+/// Every read gives the same value as without it. Part of the translation.
+pub fn placed_lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLACED_LEAN_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PLACED_LEAN").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`placed_lean`] for the tests of one thread.
+    pub(crate) static PLACED_LEAN_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// (`DILIH_PLACED_OFFSET`) Raw buffer handles of table views the lowering made outside the
 /// code that adds the host's offset, since the start: must stay 0 (the host says it).
 pub static PLACED_UNBASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

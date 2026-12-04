@@ -690,6 +690,7 @@ pub(crate) fn line(frames: f64) {
     crate::tablerepeat::line(frames);
     crate::descriptor::host::view_reuse::line(frames);
     crate::descriptor::host::placed_offset::line(frames);
+    crate::shadow::find_span_line(frames);
     crate::descriptor::host::list_keep::line(frames);
 }
 

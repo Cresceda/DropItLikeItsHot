@@ -5,7 +5,9 @@
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::{HostShader, PLACED_OFFSET_FOR_TESTS, PLACED_WORDS_AT, SLOT_TABLE_STRIDES, lower, validator};
+use super::{
+    HostShader, PLACED_LEAN_FOR_TESTS, PLACED_OFFSET_FOR_TESTS, PLACED_WORDS_AT, SLOT_TABLE_STRIDES, lower, validator,
+};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -14,8 +16,10 @@ use crate::{io, ir, resource, structure};
 /// The table at s[2:3]; its first entry's descriptor (a buffer of dwords) in s[8:11], its
 /// third's (a raw UAV) in s[20:23]. Then, each stored to the UAV a dword after the other:
 /// four dwords of one load from the buffer's byte 8, the dword at its byte 0, four dwords
-/// of a scalar load from byte 4, and the dword of element 1.
-fn program() -> Vec<u32> {
+/// of a scalar load from byte 4, and the dword of element 1. `branch` 1: the last two loads
+/// and the stores in a block of their own (after a branch to the next instruction); 2: every
+/// load and store in a block after the one that loads the descriptors.
+fn program(branch: u8) -> Vec<u32> {
     let mut words = vec![
         0xBE82_0300u32, // s_mov_b32 s2, s0
         0xBE83_0380,    // s_mov_b32 s3, 0
@@ -23,10 +27,20 @@ fn program() -> Vec<u32> {
         0xFA00_0040,
         0xF408_0201, // s_load_dwordx4 s[8:11], s[2:3], 0
         0xFA00_0000,
+    ];
+    if branch == 2 {
+        words.push(0xBF82_0000); // s_branch to the next instruction
+    }
+    words.extend([
         0xE038_0008, // buffer_load_dwordx4 v[4:7], off, s[8:11], 0 offset:8
         0x8002_0400,
         0xE030_0000, // buffer_load_dword v8, off, s[8:11], 0
         0x8002_0800,
+    ]);
+    if branch == 1 {
+        words.push(0xBF82_0000); // s_branch to the next instruction
+    }
+    words.extend([
         0xF428_0604, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x4
         0xFA00_0004,
         0x7E12_0218, // v_mov_b32 v9, s24
@@ -36,7 +50,7 @@ fn program() -> Vec<u32> {
         0x7E06_0281, // v_mov_b32 v3, 1
         0xE030_2000, // buffer_load_dword v13, v3, s[8:11], 0 idxen
         0x8002_0D03,
-    ];
+    ]);
     for k in 0..10u32 {
         // buffer_store_dword v<4 + k>, off, s[20:23], 0 offset:4k
         words.extend([0xE070_0000 | (4 * k), 0x8005_0000 | ((4 + k) << 8)]);
@@ -47,7 +61,14 @@ fn program() -> Vec<u32> {
 
 /// [`program`] lowered with the switch as `on`.
 fn build(on: bool) -> HostShader {
+    build_with(on, false, 0)
+}
+
+/// [`program`] (with a `branch` or not) lowered with `DILIH_PLACED_OFFSET` as `on` and
+/// `DILIH_PLACED_LEAN` as `lean`.
+fn build_with(on: bool, lean: bool, branch: u8) -> HostShader {
     PLACED_OFFSET_FOR_TESTS.with(|s| s.set(Some(on)));
+    PLACED_LEAN_FOR_TESTS.with(|s| s.set(Some(lean)));
     let param = RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -76,7 +97,7 @@ fn build(on: bool) -> HostShader {
             rsrc2: 1 << 1,
             threads: [1, 1, 1],
         }),
-        code: program().iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: program(branch).iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
@@ -94,6 +115,7 @@ fn build(on: bool) -> HostShader {
         mesh_stride: 0,
     });
     PLACED_OFFSET_FOR_TESTS.with(|s| s.set(None));
+    PLACED_LEAN_FOR_TESTS.with(|s| s.set(None));
     let lowered = lowered.expect("translates");
     let shader = HostShader {
         stage: HwStage::Cs,
@@ -208,5 +230,104 @@ fn stores_through_placed_words_stay_inside_the_titles_view() {
     // The UAV's title view: its dwords 2 and 3. The stores at bytes 0 and 4 land there.
     for (label, got) in run(&on, &views, &[(2, 8, 8)]) {
         assert_eq!(got, [0, 0, 102, 103, 0, 0, 0, 0, 0, 0], "{label}");
+    }
+}
+
+/// `DILIH_PLACED_LEAN` changes nothing without `DILIH_PLACED_OFFSET`, and with it the
+/// translation is another, shorter one that still reads the placed words.
+#[test]
+fn lean_is_another_translation_only_with_the_switch() {
+    for branch in [0, 1, 2] {
+        let (off, off_lean) = (build_with(false, false, branch), build_with(false, true, branch));
+        assert_eq!(off.dxil, off_lean.dxil, "nothing of it without DILIH_PLACED_OFFSET");
+        let (on, lean) = (build_with(true, false, branch), build_with(true, true, branch));
+        assert!(lean.root_srvs.contains(&SLOT_TABLE_STRIDES));
+        assert_ne!(on.dxil, lean.dxil);
+        assert!(lean.dxil.len() < on.dxil.len(), "branch {branch}: {} against {}", lean.dxil.len(), on.dxil.len());
+    }
+    assert_eq!(super::PLACED_UNBASED.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// With `DILIH_PLACED_LEAN` every read through placed words gives what it gives without:
+/// the cases of [`a_whole_view_with_placed_words_reads_as_the_views_own`], in one block
+/// and in two (the words read once, in the first), and the title's view at many places
+/// and of many lengths (a dword, less than a load, bytes that are no whole dwords, none,
+/// the buffer's end), where the two translations must read the same ten dwords.
+#[test]
+fn lean_reads_what_the_placed_words_read() {
+    let data: Vec<u32> = (100..164).collect();
+    let texel = [[0.0; 4]; 1];
+    let raw = |data| View::Buffer { data, stride: Stride::Raw };
+    let own = [raw(&data[8..12]), View::Texture(1, 1, &texel), View::RawUav(10)];
+    let whole = [raw(&data[..]), View::Texture(1, 1, &texel), View::RawUav(10)];
+    let want = [110, 111, 0, 0, 108, 109, 110, 111, 0, 109];
+    let on = build_with(true, false, 0);
+    for branch in [0, 1, 2] {
+        let lean = build_with(true, true, branch);
+        for (label, got) in run(&lean, &own, &[]) {
+            assert_eq!(got, want, "{label}, branch {branch}: the view's own, no words");
+        }
+        for (label, got) in run(&lean, &whole, &[(0, 32, 16)]) {
+            assert_eq!(got, want, "{label}, branch {branch}: the whole view with words");
+        }
+        for (label, got) in run(&lean, &whole, &[]) {
+            assert_eq!(got, [102, 103, 104, 105, 100, 101, 102, 103, 104, 101], "{label}, branch {branch}");
+        }
+        for (label, got) in run(&lean, &whole, &[(0, 4 * 62, 8)]) {
+            assert_eq!(got, [0, 0, 0, 0, 162, 163, 0, 0, 0, 163], "{label}, branch {branch}");
+        }
+    }
+    let lean = build_with(true, true, 2);
+    let places = [
+        (0, 4),
+        (0, 8),
+        (0, 12),
+        (0, 16),
+        (0, 20),
+        (0, 24),
+        (0, 28),
+        (16, 6),
+        (16, 7),
+        (16, 11),
+        (16, 3),
+        (16, 1),
+        (16, 0),
+        (4 * 60, 16),
+        (4 * 61, 12),
+        (4 * 63, 4),
+        (4 * 64, 4),
+        (8, u32::MAX),
+        (0, u32::MAX - 3),
+        (0, 0x8000_0000),
+    ];
+    for (base, bytes) in places {
+        let words = [(0, base, bytes)];
+        let (plain, got) = (run(&on, &whole, &words), run(&lean, &whole, &words));
+        assert_eq!(plain.len(), got.len());
+        for ((label, plain), (_, got)) in plain.into_iter().zip(got) {
+            assert_eq!(got, plain, "{label}: words ({base}, {bytes})");
+        }
+    }
+}
+
+/// With `DILIH_PLACED_LEAN` a handle of an unordered view reads no words (the host gives
+/// such a slot none: it serves shader views only): its stores land as without
+/// `DILIH_PLACED_OFFSET` whatever the slot's words say, while the reads of the shader
+/// view beside it still go by theirs.
+#[test]
+fn lean_stores_through_unordered_views_read_no_words() {
+    let data: Vec<u32> = (100..164).collect();
+    let texel = [[0.0; 4]; 1];
+    let views = [View::Buffer { data: &data, stride: Stride::Raw }, View::Texture(1, 1, &texel), View::RawUav(10)];
+    let want = [110, 111, 0, 0, 108, 109, 110, 111, 0, 109];
+    for branch in [0, 1, 2] {
+        let lean = build_with(true, true, branch);
+        for (label, got) in run(&lean, &views, &[(0, 32, 16)]) {
+            assert_eq!(got, want, "{label}, branch {branch}");
+        }
+        // (Words the host never writes for such a slot: not read.)
+        for (label, got) in run(&lean, &views, &[(0, 32, 16), (2, 8, 8)]) {
+            assert_eq!(got, want, "{label}, branch {branch}: the unordered slot's words are not read");
+        }
     }
 }
