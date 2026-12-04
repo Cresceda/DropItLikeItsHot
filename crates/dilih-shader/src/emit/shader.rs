@@ -50,6 +50,18 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// (`DILIH_PLACED_OFFSET`) The dword of the [`SLOT_TABLE_STRIDES`] buffer where the placed
+/// words begin, two a heap slot: the bytes the title's view begins at in the view the host
+/// put in the slot, then the complement of the title's view's bytes (so zeros, a slot the
+/// host wrote none for, say "at 0, of any length": the slot's own view bounds its reads as
+/// before). The buffer is then three times [`SLOT_STRIDES_COUNT`] dwords.
+pub const PLACED_WORDS_AT: u32 = SLOT_STRIDES_COUNT;
+/// (`DILIH_PLACED_OFFSET`) The byte a store or an atomic outside the title's view goes to,
+/// and the walk of a ray-tracing structure outside it reads from: past every view the host
+/// makes for placed words ([`PLACED_VIEW_BYTES`]), with room for what a walk adds to it.
+pub const PLACED_OUTSIDE: u32 = 0xF000_0000;
+/// (`DILIH_PLACED_OFFSET`) The most bytes of a host copy its one view shows.
+pub const PLACED_VIEW_BYTES: u64 = 0xE000_0000;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,

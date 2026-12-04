@@ -34,6 +34,9 @@ pub(crate) struct Shadow {
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    /// (`DILIH_PLACED_OFFSET`) The one view of the whole of `buffer`, once asked
+    /// ([`Shadow::whole`]; `None` in it: there was none to be had).
+    whole: std::sync::OnceLock<Option<Arc<crate::descriptor::host::placed_offset::Whole>>>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -4459,6 +4462,15 @@ impl Shadow {
     }
 
     /// The bytes of the host buffer.
+    /// (`DILIH_PLACED_OFFSET`) The one view of the whole buffer, made by `make` the first
+    /// time it is asked for and kept with the copy.
+    pub(crate) fn whole(
+        &self,
+        make: impl FnOnce() -> Option<Arc<crate::descriptor::host::placed_offset::Whole>>,
+    ) -> Option<Arc<crate::descriptor::host::placed_offset::Whole>> {
+        self.whole.get_or_init(make).clone()
+    }
+
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
@@ -4472,6 +4484,7 @@ impl Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
+            whole: Default::default(),
             buffer,
             data,
             gpu,

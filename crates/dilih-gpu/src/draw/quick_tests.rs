@@ -248,6 +248,42 @@ fn views_copied_from_earlier_lists_are_the_ones_made() {
     }
 }
 
+/// (`DILIH_PLACED_OFFSET`) Placed buffer views served from their copies' whole views do
+/// the same draws: the same changes of the list, the same steps queued, as many
+/// descriptors in the same tables (those served are other descriptors: the whole
+/// views'); at `verify` the descriptors too, and no difference found.
+#[test]
+fn placed_views_served_from_whole_views_do_the_same_draws() {
+    use crate::descriptor::host::placed_offset::{TEST_MODE, counts};
+    let mode = |m: Option<u8>| TEST_MODE.with(|t| t.set(m));
+    mode(Some(0));
+    let Some((old, _)) = run([Mode::Off; 3]) else {
+        mode(None);
+        return;
+    };
+    let old_quick = run([Mode::On; 3]).unwrap().0;
+    mode(Some(1));
+    let before = counts();
+    let on = run([Mode::Off; 3]).unwrap().0;
+    let served = counts();
+    assert!(served.0 > before.0, "on: {before:?} to {served:?}");
+    let on_quick = run([Mode::On; 3]).unwrap().0;
+    mode(Some(2));
+    let before = counts();
+    let verified = run([Mode::Off; 3]).unwrap().0;
+    let checked = counts();
+    assert!(checked.1 > before.1, "verify: {before:?} to {checked:?}");
+    assert_eq!(checked.2, 0, "verify: placed words that give another address than the copy");
+    mode(None);
+    assert_eq!(verified, old, "verify");
+    for (name, new, was) in [("on", &on, &old), ("on, quick", &on_quick, &old_quick)] {
+        assert_eq!(new.len(), was.len(), "{name}");
+        for (i, (n, o)) in new.iter().zip(was.iter()).enumerate() {
+            assert_eq!((n.0, n.1, n.2, n.3.len()), (o.0, o.1, o.2, o.3.len()), "{name}, call {i}");
+        }
+    }
+}
+
 /// (`DILIH_TABLE_REPEAT_COUNT`) The count of rebuilt tables changes nothing:
 /// the same changes of the list, the same steps queued, the same descriptors
 /// in the same tables, with the quick ways off and on; and tables are counted.

@@ -235,11 +235,20 @@ impl<'a> Lower<'a> {
                     .get(&(site, false))
                     .copied()
                     .ok_or("an untracked ray-tracing structure")?;
-                let handle = self.handle(site, src, false, (11, 0))?;
+                self.placed_scope += 1;
+                let handle = self.handle(site, src, false, (11, 0));
+                self.placed_scope -= 1;
+                let handle = handle?;
                 // (pointer >> 3) << 6 from the buffer's start.
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
+                // (`DILIH_PLACED_OFFSET`) A table's view: the node at the host's offset; one
+                // that begins outside the title's view reads past every view (zeros).
+                let byte = match self.placed(handle) {
+                    Some(p) => self.placed_store_at(p, byte),
+                    None => byte,
+                };
                 NodeAt::Buffer { handle, byte }
             }
             BvhNodes::Memory { .. } => {

@@ -112,6 +112,8 @@ pub(crate) use lower::half_permute::on as half_permute;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+#[cfg(all(test, windows))]
+mod placed_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -152,6 +154,32 @@ thread_local! {
     /// [`twin_offset`] for the tests of one thread.
     pub(crate) static TWIN_OFFSET_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// `DILIH_PLACED_OFFSET=1` (off by default): raw reads and writes of a buffer
+/// through a view of a descriptor table add the bytes the host says the title's view begins
+/// at in the view the slot holds, and end where the title's view does
+/// ([`PLACED_WORDS_AT`]: two dwords a heap slot behind the strides of [`SLOT_TABLE_STRIDES`]).
+/// The host can then put one view of a whole host copy in the slot of every view of placed
+/// memory the copy holds, and make none for a draw. A slot the host gives no words (zeros)
+/// reads as before. Part of the translation.
+pub fn placed_offset() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLACED_OFFSET_FOR_TESTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PLACED_OFFSET").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`placed_offset`] for the tests of one thread.
+    pub(crate) static PLACED_OFFSET_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// (`DILIH_PLACED_OFFSET`) Raw buffer handles of table views the lowering made outside the
+/// code that adds the host's offset, since the start: must stay 0 (the host says it).
+pub static PLACED_UNBASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -215,7 +243,7 @@ pub use shader::{
     SLOT_HW_TLAS_FIRST, SLOT_HW_TLAS_LAST, is_tlas_slot,
     SLOT_HW_RT_RECORDS_FIRST, SLOT_HW_RT_VERTS, hw_rt_records_slot, hw_rt_records_tlas_slot,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, PLACED_WORDS_AT, PLACED_OUTSIDE, PLACED_VIEW_BYTES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
