@@ -1,9 +1,9 @@
 //! The heaps' records asked for at the title's submit
-//! (`DILIH_HEAP_SYNC_AT_SUBMIT=1`, off by default).
+//! (`DILIH_HEAP_SYNC_AT_SUBMIT=1`, live; off by default).
 //!
 //! There the submitting lane waited 4.5-5.2 ms a frame for the heaps'
 //! records, and port 7 took 2.4 ms off the lane. Here it waited 2.7-5.8 ms a
-//! frame (release run 233354).
+//! frame (release run 233354), and 7.0 with `DILIH_HEAP_WAIT_NEED` (AO185).
 //!
 //! A round of the heap-sync thread (`crate::descriptor::sync_heaps`) is asked
 //! for when the title submits ([`round_after`]), so it runs while the
@@ -24,13 +24,33 @@
 //! the round begun at the preparing did. What changes: a record the title
 //! writes for a submission after submitting it is left to a later round (the
 //! console's card could miss it as well).
+//!
+//! **Live.** The switch is read twice a submission: where the title submits
+//! ([`mark_at_submit`]: with it on the round is asked for there) and where
+//! our thread prepares it ([`needed`]: with it on the mark is used; off, a
+//! round is asked for at the preparing, as before). The marks themselves are
+//! kept whatever it says: a submission's mark, its queue's floors and
+//! [`PREP_FLOOR`] always name a round that begins after what they stand for
+//! (off: the first round not asked for yet, [`crate::descriptor::round_mark`],
+//! which nobody is woken for). So a submission put in the line under one
+//! value and prepared under the other has a mark that holds, or none and the
+//! round of the old way: a frame half under each value is as good as either.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Whether the switch is on.
+static S: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_SYNC_AT_SUBMIT", crate::live::set_not_zero);
+
+/// Whether the switch is on now.
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_HEAP_SYNC_AT_SUBMIT"))
+    S.on()
+}
+
+/// The mark of a submission the title puts in the line now, or of a wait
+/// that goes now: a round that begins after this call. With the switch on it
+/// is asked for here (it runs while the submission waits in the line); off,
+/// it is the first round nobody asked for yet, and nobody is woken.
+pub(crate) fn mark_at_submit() -> u64 {
+    if on() { crate::descriptor::round_after_now() } else { crate::descriptor::round_mark() }
 }
 
 /// With rounds `asked` asked for and `done` done (one runs at a time, in
@@ -63,10 +83,20 @@ static PREP_FLOOR: AtomicU64 = AtomicU64::new(0);
 /// A step of the submission being prepared wrote, or may have written, title
 /// memory of a heap of descriptors: every submission prepared after it waits
 /// for a round begun after now.
-#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
+///
+/// Called after the bytes are in, whatever the switch says: the floor is
+/// then right for a submission prepared after a change of it.
 pub(crate) fn prep_wrote() {
     PREP_FLOOR.fetch_max(crate::descriptor::round_mark(), Relaxed);
     STATS[PREP_WRITES].fetch_add(1, Relaxed);
+}
+
+/// [`prep_wrote`] if `[at, at + len)` touches a heap of descriptors' title
+/// memory.
+pub(crate) fn prep_wrote_at(at: usize, len: usize) {
+    if crate::descriptor::in_shader_heap(at, len) {
+        prep_wrote();
+    }
 }
 
 /// The round the submission about to be prepared needs (its mark, at least
@@ -99,14 +129,12 @@ const NO_MARK: usize = 5;
 pub(crate) const LATE_ROUNDS: usize = 6;
 
 /// The submitting thread waited `ns` for the heaps' records.
-#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn heaps_waited(ns: u64) {
     STATS[HEAPS_NS].fetch_add(ns, Relaxed);
     STATS[HEAPS].fetch_add(1, Relaxed);
 }
 
 /// The frame line's, per frame.
-#[allow(dead_code)] // with DILIH_HEAP_SYNC_AT_SUBMIT, no caller wired yet
 pub(crate) fn line(frames: f64) {
     let s: [f64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64);
     if !on() {
@@ -114,9 +142,9 @@ pub(crate) fn line(frames: f64) {
     }
     let f = frames.max(1.0);
     tracing::info!(
-        "the heaps' records asked for at the title's submit, per frame (DILIH_HEAP_SYNC_AT_SUBMIT=1): the submitting thread \
-         waited {:.2} ms in {:.1} preparings; {:.1} rounds asked for at a submit, {:.1} preparings found theirs asked earlier, \
-         {:.1} asked it at the preparing, {:.1} had no mark; {:.1} preparings wrote a heap's memory",
+        "the heaps' records asked for at the title's submit, per frame (DILIH_HEAP_SYNC_AT_SUBMIT=1, live): the submitting thread \
+         waited {:.2} ms in {:.1} waits for them; {:.1} rounds asked for at a submit, {:.1} preparings found theirs asked earlier, \
+         {:.1} asked it at the preparing, {:.1} had no mark; {:.1} steps of ours wrote a heap's memory (or may have)",
         s[HEAPS_NS] / 1e6 / f,
         s[HEAPS] / f,
         s[ROUNDS_ASKED] / f,
@@ -145,6 +173,35 @@ mod tests {
         assert_eq!(round_after(4, 2), (4, false));
         // Everything done: ask anew.
         assert_eq!(round_after(7, 7), (8, true));
+    }
+
+    /// The switch is read where a submission is prepared: off, no mark is
+    /// used, whatever was taken for it; on, its mark, and no less than the
+    /// floor a step of ours left; a submission with no mark goes the old way.
+    #[test]
+    fn the_mark_is_used_only_with_the_switch_on_and_a_change_between_is_safe() {
+        crate::live::set_for_test("DILIH_HEAP_SYNC_AT_SUBMIT", None);
+        let floor = PREP_FLOOR.load(Relaxed);
+        // Put in the line with the switch on, prepared with it off: the old way.
+        set_mark(floor + 7);
+        assert_eq!(needed(), 0);
+        // Put in the line with it off (the mark is taken all the same),
+        // prepared with it on: the mark holds.
+        crate::live::set_for_test("DILIH_HEAP_SYNC_AT_SUBMIT", Some("1"));
+        assert_eq!(needed(), floor + 7);
+        // A step of ours wrote a heap's memory since: no round before it.
+        PREP_FLOOR.fetch_max(floor + 9, Relaxed);
+        assert_eq!(needed(), floor + 9);
+        set_mark(floor + 12);
+        assert_eq!(needed(), floor + 12);
+        // No mark (the rounds' thread was not there yet): the old way.
+        set_mark(0);
+        assert_eq!(needed(), 0);
+        crate::live::set_for_test("DILIH_HEAP_SYNC_AT_SUBMIT", Some("0"));
+        set_mark(floor + 20);
+        assert_eq!(needed(), 0);
+        set_mark(0);
+        crate::live::set_for_test("DILIH_HEAP_SYNC_AT_SUBMIT", None);
     }
 
     /// A simulation of the rounds' thread: whatever the times of asking,
