@@ -4427,6 +4427,9 @@ impl Shadow {
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
+        // (`DILIH_LETGO_BOUNDS`) Before it is in any table: a change of mapping outside what
+        // was ever placed has nothing to let go.
+        crate::inplace::letgo::placed(start, len);
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
         // title wrote there.
