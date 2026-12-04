@@ -77,6 +77,11 @@ pub enum S {
     DiskRepeats,
     DiskRepeatBytes,
     DiskCached,
+    /// (`DILIH_DSTORAGE_ZERO_COPY`) Raw requests from title memory written
+    /// from their source in place instead of through a buffer, and the bytes
+    /// so not copied.
+    DiskInPlace,
+    DiskInPlaceBytes,
     Count,
 }
 
@@ -205,6 +210,9 @@ pub(crate) struct Totals {
     pub disk_repeats: u64,
     pub disk_repeat_bytes: u64,
     pub disk_cached: u64,
+    /// [`S::DiskInPlace`].
+    pub disk_in_place: u64,
+    pub disk_in_place_bytes: u64,
     pub file_read_bytes: u64,
     pub map_calls: u64,
     pub map_us: u64,
@@ -277,7 +285,7 @@ impl Totals {
         }
         minus!(
             disk_requests, disk_file_bytes, disk_written_bytes, disk_ns, disk_queued_us, disk_wait_us, disk_held_us,
-            disk_decode_ns, disk_repeats, disk_repeat_bytes, disk_cached, file_read_bytes, map_calls, map_us, map_notes_ns,
+            disk_decode_ns, disk_repeats, disk_repeat_bytes, disk_cached, disk_in_place, disk_in_place_bytes, file_read_bytes, map_calls, map_us, map_notes_ns,
             mapped_bytes, unmapped_bytes, uploads, picked, picked_bytes, same, refresh_us, copies_made, let_go, let_go_bytes,
             stand_ins, made_null, parked, held_back, given_back, watch, views_moved, arrays_held_back, array_views_moved,
             no_copy, tabled, taken_over, part_again, audit, pipelines_made,
@@ -316,7 +324,7 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
         "streaming, last {seconds:.1} s ({frames} frames): disk {:.1} MB read in {} requests ({:.1} MB written, workers {:.0} ms), \
          the title's own reads {:.1} MB; requests from submit to done {:.1} ms mean (most {:.0}), to start {:.1} ms mean, \
          held for late frames {:.0} ms, inflating and unpacking {:.0} ms, sources decompressed again {} ({:.1} MB), \
-         from the cache {} | memory: {} mapping calls {:.1} ms ({:.1} ms our notes), {:.1} MB mapped, {:.1} MB unmapped | \
+         from the cache {}, read in place {} ({:.1} MB not copied) | memory: {} mapping calls {:.1} ms ({:.1} ms our notes), {:.1} MB mapped, {:.1} MB unmapped | \
          textures: {} uploads ({} picked by index, {:.1} MB), {} left as the same, {:.0} ms reading and detiling (all threads); copies made {}, \
          let go {} ({:.1} MB); stand-ins shown {}, slots made null {}, parked {} ({} textures {} MB in the PC's memory now) | \
          queue: {slots} slots, {new_due} new and due (the oldest {oldest} frames, {oldest_s:.1} s), {again_due} due again, \
@@ -337,6 +345,8 @@ pub(crate) fn text(d: &Totals, now: &Now, seconds: f64, frames: u64) -> String {
         d.disk_repeats,
         mb(d.disk_repeat_bytes),
         d.disk_cached,
+        d.disk_in_place,
+        mb(d.disk_in_place_bytes),
         d.map_calls,
         d.map_us as f64 / 1e3,
         d.map_notes_ns as f64 / 1e6,
@@ -400,6 +410,8 @@ fn totals() -> Totals {
         disk_repeats: fed(S::DiskRepeats),
         disk_repeat_bytes: fed(S::DiskRepeatBytes),
         disk_cached: fed(S::DiskCached),
+        disk_in_place: fed(S::DiskInPlace),
+        disk_in_place_bytes: fed(S::DiskInPlaceBytes),
         file_read_bytes: fed(S::FileReadBytes),
         map_calls: crate::framelog::total(T::Remaps),
         map_us: crate::framelog::total(T::RemapUs),
@@ -547,6 +559,8 @@ mod tests {
             disk_repeats: 4,
             disk_repeat_bytes: 1 << 20,
             disk_cached: 2,
+            disk_in_place: 3,
+            disk_in_place_bytes: 3 << 19,
             file_read_bytes: 1 << 19,
             map_calls: 320,
             map_us: 4100,
@@ -592,7 +606,7 @@ mod tests {
             text(&d, &now, 1.0, 20),
             "streaming, last 1.0 s (20 frames): disk 12.0 MB read in 45 requests (38.0 MB written, workers 210 ms), \
              the title's own reads 0.5 MB; requests from submit to done 10.0 ms mean (most 61), to start 2.0 ms mean, \
-             held for late frames 12 ms, inflating and unpacking 150 ms, sources decompressed again 4 (1.0 MB), from the cache 2 | memory: 320 mapping calls 4.1 ms (1.2 ms our notes), 18.0 MB mapped, 6.0 MB unmapped | \
+             held for late frames 12 ms, inflating and unpacking 150 ms, sources decompressed again 4 (1.0 MB), from the cache 2, read in place 3 (1.5 MB not copied) | memory: 320 mapping calls 4.1 ms (1.2 ms our notes), 18.0 MB mapped, 6.0 MB unmapped | \
              textures: 412 uploads (380 picked by index, 41.0 MB), 95 left as the same, 80 ms reading and detiling (all threads); copies made 120, \
              let go 3 (1.5 MB); stand-ins shown 60, slots made null 1, parked 2 (0 textures 0 MB in the PC's memory now) | \
              queue: 5100 slots, 120 new and due (the oldest 14 frames, 0.7 s), 110 due again, \

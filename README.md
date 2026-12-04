@@ -620,6 +620,13 @@ game run. Each names what turns it off.
   for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
   mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
   requests whose source was decompressed in the last 30 to 60 s already, and those served from the cache.
+  - `DILIH_DSTORAGE_ZERO_COPY=1` (off; not through a game run yet): a raw (uncompressed) request whose source is
+    title memory and whose destination is physical pages that are not one run is written from the source where it
+    lies, not first copied into a buffer: one copy instead of two. Compressed sources in memory are already inflated
+    and unpacked where they lie, switch or not. The buffer was no snapshot: the title keeps a source unchanged until
+    its request completes, and a retry read it again anyway. The bytes are read with the same plain loads as before,
+    so a guard on the source page meets them as it did. A source that is itself a view of the destination's pages
+    still goes through the buffer. The streaming line counts `read in place N (M MB not copied)`.
 - `DILIH_BURY_PACE=<ms>` (on by default since 2026-12-03 at 2 ms, tested in AO113/AO114; `=0` turns it off): what the
   title let go of while a submission could still use it (texture copies, copies of title memory, resources slots
   showed, ray-tracing buffers) is dropped by a thread of ours ("dilih-bury") once that submission and the usual lag
