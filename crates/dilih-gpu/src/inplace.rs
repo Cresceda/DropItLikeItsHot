@@ -194,8 +194,196 @@ pub fn title_memory_freeing(at: usize, len: usize) {
     if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
         return;
     }
+    let mode = letgo::mode();
+    if mode != letgo::OFF && !letgo::touches(at as u64, len as u64) {
+        letgo::N[letgo::SPARED].fetch_add(1, Ordering::Relaxed);
+        if mode == letgo::VERIFY {
+            // As before, and what the bounds would have left in the tables counted.
+            let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
+            STATS[7].fetch_add(gone, Ordering::Relaxed);
+            letgo::missed(at, len, gone);
+        }
+        letgo::line();
+        return;
+    }
+    letgo::N[letgo::WALKED].fetch_add(1, Ordering::Relaxed);
     let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
     STATS[7].fetch_add(gone, Ordering::Relaxed);
+    letgo::line();
+}
+
+/// `DILIH_LETGO_BOUNDS` (live; off unless set; `1` on, `verify`): the title's
+/// mapping calls no longer walk the copies' tables for memory nothing was
+/// ever placed in.
+///
+/// **Why.** Once anything is in place (in AO170 one region of renderer port
+/// 1, 174 MB at `0x3c580000`), every note of a mapping change, twice a page
+/// (unmapping, then mapped), went through `crate::shadow::in_place_let_go`:
+/// the windows' table taken for writing, the buffers' table taken for
+/// writing and 256 of its entries walked. Both takes also count the table as
+/// changed, so every thread forgets what it had found in them (`FOUND`,
+/// `DILIH_FOUND_LOOSE`) and looks up again. The submitting thread holds
+/// those tables while it prepares, so the title's thread waited: AO170,
+/// 776,189 such walks, 2.9 s of the 19.9 s in mapping calls; in one copy of
+/// 1,812 pages while panning 56.7 of its 66.7 ms. None of them found
+/// anything: the title remaps view memory, and nothing is placed there.
+///
+/// **What it does.** The lowest and highest address anything was ever placed
+/// at ([`placed`], told by `Shadow::placed` before the copy is in a table;
+/// they only widen). A change of mapping outside them lets nothing go and
+/// takes no lock. Inside them: as before.
+///
+/// **Why it is the same.** `in_place_let_go` takes out only copies whose
+/// `place` is set and that overlap the range; each of those was made by
+/// `Shadow::placed` with its own range, which is inside the bounds from
+/// before it could be found. `verify` does the walk as before and counts
+/// what it let go outside the bounds (must stay 0; a warning names the
+/// first).
+pub(crate) mod letgo {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+
+    pub(super) const OFF: u64 = 0;
+    pub(super) const VERIFY: u64 = 2;
+
+    fn read(text: Option<&str>) -> u64 {
+        match text.map(str::trim) {
+            Some("1" | "on") => 1,
+            Some("verify") => VERIFY,
+            _ => OFF,
+        }
+    }
+
+    static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_LETGO_BOUNDS", read);
+
+    pub(super) fn mode() -> u64 {
+        SWITCH.get()
+    }
+
+    /// The lowest start and the highest end of anything placed so far.
+    static BOUNDS: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(0)];
+
+    /// Title memory `[start, start + len)` is in place from now on.
+    pub(crate) fn placed(start: u64, len: u64) {
+        BOUNDS[0].fetch_min(start, SeqCst);
+        BOUNDS[1].fetch_max(start.saturating_add(len.max(1)), SeqCst);
+    }
+
+    /// Whether `[at, at + len)` reaches into the bounds.
+    pub(super) fn touches(at: u64, len: u64) -> bool {
+        touches_in(at, len, BOUNDS[0].load(SeqCst), BOUNDS[1].load(SeqCst))
+    }
+
+    pub(super) fn touches_in(at: u64, len: u64, lo: u64, hi: u64) -> bool {
+        at < hi && at.saturating_add(len) > lo
+    }
+
+    /// Since the last line: changes spared the walk, changes that walked;
+    /// since the start: copies `verify` found let go outside the bounds.
+    pub(super) static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    pub(super) const SPARED: usize = 0;
+    pub(super) const WALKED: usize = 1;
+    const MISSED: usize = 2;
+
+    /// `verify`: the walk let `gone` copies go for a range outside the bounds.
+    pub(super) fn missed(at: usize, len: usize, gone: u64) {
+        if gone != 0 && N[MISSED].fetch_add(gone, Relaxed) == 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                len,
+                gone,
+                lo = format_args!("{:#x}", BOUNDS[0].load(SeqCst)),
+                hi = format_args!("{:#x}", BOUNDS[1].load(SeqCst)),
+                "DILIH_LETGO_BOUNDS=verify: a copy in place was let go outside the bounds (the switch would have kept it)"
+            );
+        }
+    }
+
+    pub(super) fn text(n: [u64; 3], mode: u64, lo: u64, hi: u64) -> String {
+        format!(
+            "in place let go (DILIH_LETGO_BOUNDS={}), last 10 s: {} changes of mapping outside what was ever placed ({}), {} inside it (the tables walked); placed between {:#x} and {:#x}; verify: {} copies let go outside the bounds since the start (must be 0)",
+            match mode {
+                OFF => "0",
+                VERIFY => "verify",
+                _ => "1",
+            },
+            n[SPARED],
+            match mode {
+                OFF => "walked all the same: the switch is off",
+                VERIFY => "walked all the same, to compare",
+                _ => "no table taken",
+            },
+            n[WALKED],
+            if lo == u64::MAX { 0 } else { lo },
+            hi,
+            n[MISSED]
+        )
+    }
+
+    /// The line, every ten seconds while changes come (a clock read every 1,024th).
+    pub(super) fn line() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        if !CALLS.fetch_add(1, Relaxed).is_multiple_of(1024) {
+            return;
+        }
+        let now = crate::host::now_ms();
+        let last = LAST.load(Relaxed);
+        if now < last + 10_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        let n = [N[SPARED].swap(0, Relaxed), N[WALKED].swap(0, Relaxed), N[MISSED].load(Relaxed)];
+        tracing::info!("{}", text(n, mode(), BOUNDS[0].load(SeqCst), BOUNDS[1].load(SeqCst)));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_switch_reads_off_on_and_verify() {
+            assert_eq!(read(None), OFF);
+            assert_eq!(read(Some("0")), OFF);
+            assert_eq!(read(Some(" 1 ")), 1);
+            assert_eq!(read(Some("verify")), VERIFY);
+            assert_eq!(read(Some("2")), OFF);
+        }
+
+        /// A range touches the bounds exactly when it overlaps them; with
+        /// nothing placed nothing does.
+        #[test]
+        fn a_range_touches_only_what_overlaps_the_bounds() {
+            assert!(!touches_in(0x1000, 0x1000, u64::MAX, 0), "nothing placed");
+            let (lo, hi) = (0x3c58_0000, 0x3c58_0000 + 182_452_224);
+            assert!(!touches_in(0x7_8f80_0000, 1812 << 16, lo, hi), "AO170's copy of mappings");
+            assert!(!touches_in(lo - 0x1_0000, 0x1_0000, lo, hi), "ends where the bounds begin");
+            assert!(touches_in(lo - 0x1_0000, 0x1_0001, lo, hi));
+            assert!(touches_in(hi - 1, 0x1_0000, lo, hi));
+            assert!(!touches_in(hi, 0x1_0000, lo, hi));
+            assert!(touches_in(0, u64::MAX, lo, hi), "a change of everything");
+        }
+
+        /// The bounds only widen, and hold every range told.
+        #[test]
+        fn the_bounds_hold_everything_ever_placed() {
+            let ranges = [(0x5_0000_0000u64, 0x1_0000u64), (0x4_0000_0000, 0x20_0000), (0x6_0000_0000, 0)];
+            for (start, len) in ranges {
+                placed(start, len);
+                assert!(touches(start, len.max(1)));
+            }
+            for (start, len) in ranges {
+                assert!(touches(start, len.max(1)), "{start:#x} still inside after later ones");
+            }
+            assert!(BOUNDS[0].load(SeqCst) <= 0x4_0000_0000 && BOUNDS[1].load(SeqCst) > 0x6_0000_0000);
+        }
+
+        #[test]
+        fn the_line_says_what_was_spared() {
+            let line = text([775_000, 12, 0], 1, 0x3c58_0000, 0x4738_0000);
+            assert!(line.contains("(DILIH_LETGO_BOUNDS=1), last 10 s: 775000 changes of mapping outside what was ever placed (no table taken), 12 inside it"), "{line}");
+            assert!(line.contains("placed between 0x3c580000 and 0x47380000"), "{line}");
+            assert!(text([5, 0, 3], VERIFY, u64::MAX, 0).contains("walked all the same, to compare"));
+        }
+    }
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.

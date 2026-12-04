@@ -150,6 +150,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
+| `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
 | `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
@@ -689,6 +690,14 @@ game run. Each names what turns it off.
   holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
   resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
   title's is under way; `=N`: N pages a hold. The same pages are discarded under the same checks.
+- `DILIH_LETGO_BOUNDS` (off unless set, to be measured; a live switch; `1`, `verify`): once any title memory is in
+  place (one region of renderer port 1 is enough), every note of a mapping change took the windows' and the buffers'
+  tables for writing and walked 256 buffers to let go what is in place there, twice a page, and each take made every
+  thread forget what it had found in those tables. AO170: 776,189 such walks, 2.9 s, none of which found anything; one
+  copy of 1,812 pages while panning spent 56.7 of its 66.7 ms there, waiting for the submitting thread. With `1` a
+  change outside the lowest and highest address anything was ever placed at takes no lock; inside them as before.
+  `verify` walks as before and counts copies let go outside the bounds (must be 0). Line every 10 s (log target
+  `dilih_gpu::inplace`); the mapping calls' line (`DILIH_MAP_SPLIT`) shows it as "in place let go".
 - Storage requests (DirectStorage) are read, inflated (zlib) and unpacked (BCPack) by a pool of workers. While the
   camera pans (run AO97) that is about 3,450 requests a second (32 KB read, 67 KB written each on average) and 63 ms of
   processor time a frame on the workers. Each worker keeps its buffers (source, inflated stream, BCPack's records)
