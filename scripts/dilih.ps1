@@ -16,7 +16,6 @@ param(
     # pipeline-library saves, table re-reads, spare blocks by headroom, helpers at normal priority,
     # a 16 ms texture stage, 8 spare staging blocks. -NoWhip leaves them all out.
     [switch]$NoWhip,
-    [switch]$NoWcBar,
     [switch]$NoTiled,
     [switch]$Tiled,
     # (mem step 2) The write-combined pool mirrored on the card, kept by region (DILIH_POOL_MIRROR=1), and the
@@ -321,9 +320,6 @@ $set = [ordered]@{
     DILIH_VIEW_KNOWN           = '0'    # skip redundant kernel checks on known guarded view memory
     DILIH_ARM_SPAN             = '0'    # coalesce VirtualProtect TLB shootdowns across small clean gaps
     DILIH_CAS                  = $Cas.ToString([System.Globalization.CultureInfo]::InvariantCulture)
-}
-if ($NoWcBar) {
-    $set.Remove('DILIH_WC_BAR')
 }
 # Only when given: without it the layer leaves no level out on cards of 12 GB or more, one on smaller cards.
 if ($MipDrop -ge 0) {
