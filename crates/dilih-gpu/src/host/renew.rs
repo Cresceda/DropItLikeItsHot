@@ -20,14 +20,16 @@ impl Deferred {
         // on and takes its uploads out of the count, as before), a new one in
         // its place; then the emptied containers back.
         let mut old = std::mem::take(self);
-        empty_vec(&mut old.copies, MOST);
-        empty_vec(&mut old.kept, MOST);
-        empty_set(&mut old.bound, MOST);
-        empty_set(&mut old.refreshed, MOST);
-        empty_set(&mut old.gpu_written, MOST);
-        empty_map(&mut old.filled, MOST);
-        empty_set(&mut old.textures, MOST);
-        empty_map(&mut old.texture_aliases, MOST);
+        // (`DILIH_LIST_REUSE_MOST`, live: read here, between recordings.)
+        let most = crate::listreuse::most(MOST);
+        empty_vec(&mut old.copies, most);
+        empty_vec(&mut old.kept, most);
+        empty_set(&mut old.bound, most);
+        empty_set(&mut old.refreshed, most);
+        empty_set(&mut old.gpu_written, most);
+        empty_map(&mut old.filled, most);
+        empty_set(&mut old.textures, most);
+        empty_map(&mut old.texture_aliases, most);
         old.digest.clear();
         macro_rules! keep {
             ($($field:ident),*) => { $(self.$field = std::mem::take(&mut old.$field);)* };

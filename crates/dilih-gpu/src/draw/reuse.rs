@@ -23,18 +23,24 @@ impl State {
     /// and vectors kept.
     pub(super) fn reset_kept(&mut self) {
         self.spare_readers();
+        // (`DILIH_LIST_REUSE_MOST`, live: read here, between recordings.)
+        let most = crate::listreuse::most(MOST);
         // Emptied here, before the old state is dropped: what they held is
         // let go of now, as the drop would have let it go.
-        empty_map(&mut self.entry_memo, MOST);
-        empty_map(&mut self.fresh_tables, MOST);
-        empty_map(&mut self.view_memo, MOST);
-        empty_map(&mut self.root_srv_slots, MOST);
-        empty_map(&mut self.root_uav_slots, MOST);
+        empty_map(&mut self.entry_memo, most);
+        empty_map(&mut self.fresh_tables, most);
+        empty_map(&mut self.view_memo, most);
+        empty_map(&mut self.root_srv_slots, most);
+        empty_map(&mut self.root_uav_slots, most);
         empty_vec(&mut self.graphics, 256);
         empty_vec(&mut self.compute, 256);
         empty_vec(&mut self.given[0], 256);
         empty_vec(&mut self.given[1], 256);
-        empty_vec(&mut self.group_bytes, MOST);
+        empty_vec(&mut self.group_bytes, most);
+        crate::listreuse::kept_bytes(
+            self.entry_memo.capacity() * size_of::<(super::EntryKey, super::Remembered)>()
+                + self.fresh_tables.capacity() * size_of::<((u64, u32, u64), FreshTable)>(),
+        );
         self.groups.clear();
         self.copy_batch.empty();
         // The old state whole, a new one in its place; then the emptied
@@ -153,6 +159,15 @@ mod tests {
         }
         kept.reset(std::ptr::null());
         assert_eq!(kept.view_memo.capacity(), 0);
+        // (`DILIH_LIST_REUSE_MOST`) Unless the limit is raised past it: kept, and empty.
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", Some("65536"));
+        for i in 0..3 * MOST as u64 {
+            kept.view_memo.insert((i, 0), (1, None));
+        }
+        let room = kept.view_memo.capacity();
+        kept.reset(std::ptr::null());
+        assert!(kept.view_memo.is_empty() && kept.view_memo.capacity() == room);
+        crate::live::set_for_test("DILIH_LIST_REUSE_MOST", None);
         crate::live::set_for_test("DILIH_LIST_REUSE", None);
     }
 }

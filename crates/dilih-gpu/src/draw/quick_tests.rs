@@ -193,6 +193,10 @@ fn a_reset_that_keeps_its_memory_does_the_same() {
     crate::live::set_for_test("DILIH_LIST_REUSE", Some("1"));
     let kept = run([Mode::Off; 3]).unwrap().0;
     let kept_quick = run([Mode::On; 3]).unwrap().0;
+    // (`DILIH_LIST_REUSE_MOST`) With the limit raised: only more room kept.
+    crate::live::set_for_test("DILIH_LIST_REUSE_MOST", Some("65536"));
+    let kept_more = run([Mode::On; 3]).unwrap().0;
+    crate::live::set_for_test("DILIH_LIST_REUSE_MOST", None);
     // Changed in the middle: the first resets the old way, the later ones kept.
     crate::live::set_for_test("DILIH_LIST_REUSE", Some("0"));
     FLIP_AT_RESET.set(true);
@@ -200,7 +204,7 @@ fn a_reset_that_keeps_its_memory_does_the_same() {
     FLIP_AT_RESET.set(false);
     crate::live::set_for_test("DILIH_LIST_REUSE", None);
     assert!(old.iter().any(|d| d.1 > 0) && old.iter().any(|d| !d.3.is_empty()));
-    for (name, new, was) in [("kept", &kept, &old), ("kept, quick", &kept_quick, &old_quick), ("flipped", &flipped, &old)] {
+    for (name, new, was) in [("kept", &kept, &old), ("kept, quick", &kept_quick, &old_quick), ("kept, more room", &kept_more, &old_quick), ("flipped", &flipped, &old)] {
         assert_eq!(new.len(), was.len(), "{name}");
         for (i, (n, o)) in new.iter().zip(was.iter()).enumerate() {
             assert_eq!(n, o, "{name}, call {i}");
