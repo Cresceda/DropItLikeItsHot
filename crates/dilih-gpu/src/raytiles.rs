@@ -18,6 +18,12 @@
 //!
 //! So with DLSS the sort is left out, which leaves the lists as the title classified them.
 //! `DILIH_RAY_TILE_SORT=1` always sorts (as before), `=0` never does.
+//!
+//! Live (`DILIH_LIVE_FILE`): read at each of the sort's dispatches. The sort only reorders the
+//! list in place, so a frame half with and half without it is no harm. Made live to tell, in one
+//! run, whether the soft black blobs at the top of native ray-traced frames (the roof edge in the
+//! cinematic house shot, AO71/AO120) are tiles this sort loses (research note
+//! 2026-12-03-cloud-shadow).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -31,10 +37,28 @@ pub(crate) fn is_sort(name: &str) -> bool {
 
 /// `DILIH_RAY_TILE_SORT`: the sort is left out with `0`, never with another value, and, unset,
 /// where DLSS does the title's upscaling.
+#[cfg(test)]
 fn leaves_out(value: Option<&str>, dlss: bool) -> bool {
+    decide(read(value), dlss)
+}
+
+/// The switch's text as a live value: [`UNSET`], [`OUT`] (`0`) or [`RUN`] (anything else).
+const UNSET: u64 = 0;
+const OUT: u64 = 1;
+const RUN: u64 = 2;
+
+fn read(value: Option<&str>) -> u64 {
     match value.map(str::trim) {
-        None | Some("") => dlss,
-        Some(v) => v == "0",
+        None | Some("") => UNSET,
+        Some("0") => OUT,
+        Some(_) => RUN,
+    }
+}
+
+fn decide(value: u64, dlss: bool) -> bool {
+    match value {
+        UNSET => dlss,
+        v => v == OUT,
     }
 }
 
@@ -45,12 +69,14 @@ pub(crate) fn left_out(p: &HostPipeline) -> bool {
     if !p.stages.first().is_some_and(|s| s.shader.ray_tile_sort) {
         return false;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        let on = leaves_out(std::env::var("DILIH_RAY_TILE_SORT").ok().as_deref(), crate::streamline::upscaling());
+    static SORT: crate::live::Switch = crate::live::Switch::new("DILIH_RAY_TILE_SORT", read);
+    static DLSS: OnceLock<bool> = OnceLock::new();
+    // The last decision logged, plus one (0: none yet), so that a live change is said once.
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let on = decide(SORT.get(), *DLSS.get_or_init(crate::streamline::upscaling));
+    if TOLD.swap(u64::from(on) + 1, Relaxed) != u64::from(on) + 1 {
         tracing::info!(left_out = on, "ray tiles (DILIH_RAY_TILE_SORT): the title's sort of its fog and cloud tiles is {}", if on { "left out" } else { "run" });
-        on
-    });
+    }
     if on {
         LEFT_OUT.fetch_add(1, Relaxed);
     }
@@ -84,6 +110,15 @@ mod tests {
     fn the_sort_is_told_by_its_name() {
         assert!(is_sort("CS_SortRayTiles_663796eb"));
         assert!(!is_sort("CS_ClassifyRayTiles_b9fc98e5"));
+    }
+
+    #[test]
+    fn the_live_value_decides_as_the_text_did() {
+        for dlss in [false, true] {
+            for text in [None, Some(""), Some("0"), Some(" 0 "), Some("1"), Some("x")] {
+                assert_eq!(decide(read(text), dlss), leaves_out(text, dlss));
+            }
+        }
     }
 
     #[test]
