@@ -43,6 +43,7 @@ mod quick_tests;
 mod sources;
 /// (`DILIH_LIST_REUSE`) A reset that keeps the state's memory.
 mod reuse;
+mod tablecount;
 use crate::pipeline::host::HostPipeline;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
@@ -7144,6 +7145,10 @@ impl State {
                 }
                 _ => upto::upto(n, &mut spare),
             };
+            // (`DILIH_TABLE_REPEAT_COUNT`, a count: how much of it an earlier table held.)
+            if crate::tablerepeat::on() {
+                self.count_rebuilt(heap, host.count(), table, group, &half, ks);
+            }
             self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, ks, &mut ts);
             // (`DILIH_TABLE_NAMED_ONLY=1`) The slots left as they are: of a
             // big table, a texture view's title slot is a table's all the
@@ -7168,6 +7173,16 @@ impl State {
         made
     }
 
+    /// The number of this recording of the list (never 0), given at its first
+    /// new table and until its tables are given back.
+    fn recording_id(&mut self) -> u64 {
+        if self.recording == 0 {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        self.recording
+    }
+
     /// The slots `ks` of the table at `table` made afresh at dynamic slot
     /// `first` (`State::tables`): views copied or made, and what the draw
     /// reads of them made readable.
@@ -7188,11 +7203,7 @@ impl State {
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] ts: &mut TableSplit,
     ) {
         let list_views = crate::descriptor::host::list_views();
-        if self.recording == 0 {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
-        }
-        let recording = self.recording;
+        let recording = self.recording_id();
         #[cfg(feature = "diagnostics")]
         ts.lap(4);
         let batching = crate::descriptor::host::list_batch() || crate::descriptor::host::list_hold();

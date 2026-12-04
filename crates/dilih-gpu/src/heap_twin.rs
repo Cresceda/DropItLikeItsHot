@@ -642,6 +642,21 @@ pub(crate) fn constants_gpu(address: u64, bytes: u64) -> Option<u64> {
     Some(gpu)
 }
 
+/// Why [`constants_gpu`] would answer as it does, without its note of a read
+/// (`crate::tablerepeat`, a count): 0 they bind in the mirror, 1 the address
+/// is not 256-byte placed, 2 not inside the mirror, 3 the mirror's own
+/// address is not 256-byte placed there.
+pub(crate) fn constants_why(address: u64, bytes: u64) -> u8 {
+    if !address.is_multiple_of(256) {
+        return 1;
+    }
+    match holding(address, bytes) {
+        None => 2,
+        Some(m) if !(m.gpu + (address - m.start as u64)).is_multiple_of(256) => 3,
+        Some(_) => 0,
+    }
+}
+
 /// [`constants_gpu`] with the buffer, for a constant buffer view.
 pub(crate) fn constants_at(address: u64, bytes: u64) -> Option<(ID3D12Resource, u64)> {
     let gpu = constants_gpu(address, bytes)?;
