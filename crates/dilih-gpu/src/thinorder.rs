@@ -36,6 +36,23 @@
 //! submitting thread lets go (room for staging, the texture pass's
 //! admission): what such a pass hands over late goes with the next
 //! submission, and the round is counted as late.
+//!
+//! **`DILIH_HEAP_WAIT_NEED=1`** (live, off unless `1`; [`WAIT_NEED`]): the
+//! wait above is for the pass of the round, whichever frame it is of. The
+//! line of submissions lies most of a frame behind the translation, so the
+//! pass a submission finds at work is nearly always the next frame's, which
+//! none of its lists can have left out; it waited all the same, about once a
+//! frame and for most of the pass (AO183: 68 waits and 580 ms in 5 s, 6.1 ms
+//! of every frame on the thread that sets the frame, counted there as
+//! "waiting for the submission lock"). With the switch a submission waits
+//! only for passes of a frame no later than the latest its lists left out
+//! (`crate::thinframes::Marks`, every pass for a list submitted again), and
+//! then takes everything handed over, as before. Unlike
+//! `DILIH_THIN_HEAP_FRAMES=1` nothing is taken by frame or left to a pass's
+//! own list: the same refreshes go in front of the same kind of submission,
+//! those of a pass still at work with the first submission after its end,
+//! not with the one that would have stood until then. A list that left a
+//! pass out is still never prepared before that pass's refreshes.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -184,6 +201,13 @@ impl<T> Gate<T> {
 
     pub(crate) fn hand(&self, item: T) {
         held(&self.work).push(item);
+    }
+
+    /// (`DILIH_HEAP_WAIT_NEED`) The work handed over so far, with no round closed and
+    /// no wait: a pass inside stays in the round the next [`Gate::drain`] closes, so a
+    /// drain after any number of these waits for all it would have without them.
+    pub(crate) fn take(&self) -> Vec<T> {
+        std::mem::take(&mut *held(&self.work))
     }
 
     /// Closes the current round, waits at most `limit` for its passes to
@@ -364,6 +388,28 @@ static REFRESHES: Gate<Refreshes> = Gate::new();
 /// ranges claimed by a submission, bytes of them, then the waits as above.
 static HEAP_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// (`DILIH_HEAP_WAIT_NEED=1`, live; off unless `1`) A submission waits only for the heap
+/// buffer passes its lists may have left out, by frame, and takes what the gate holds.
+/// Its reader: once per submission ([`drain_refreshes`]). A change between two
+/// submissions of a frame is no harm: passes are in the gate's round and among the
+/// passes by frame whatever its value ([`heap_entry`]), every list is noted as submitted
+/// whatever its value, and [`Gate::take`] closes no round, so either way of draining
+/// finds what it waits for after any number of drains the other way.
+pub(crate) static WAIT_NEED: crate::live::Switch = crate::live::Switch::new("DILIH_HEAP_WAIT_NEED", crate::live::one);
+
+/// Since the last line, with [`WAIT_NEED`] on: submissions drained that way, and those
+/// of them that found a pass of a later frame at work and went on.
+static NEED_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`WAIT_NEED`]'s drain: waits at most `limit` for the passes at work of a frame up
+/// to `needs` (0: none), then takes everything handed to `gate`. Also the passes of
+/// later frames found at work and not waited for.
+fn drain_needed<T, W>(gate: &Gate<T>, passes: &crate::thinframes::Passes<W>, needs: u64, limit: Duration) -> (Drained<T>, u64) {
+    let (waited, late, passed_by) = passes.wait(needs, limit);
+    // (After the wait: a pass hands its work to the gate before it ends among the passes.)
+    (Drained { work: gate.take(), waited, late }, passed_by)
+}
+
 /// Taken by the heap buffer pass before it marks the frame's pass done,
 /// held until its refreshes are handed over ([`hand_refreshes`]), on
 /// whatever thread does the pass (None when off).
@@ -376,7 +422,9 @@ pub(crate) fn heap_entry(frame: u64, list: usize) -> Option<HeapEntry> {
             crate::thinframes::Mode::Verify => {
                 HeapEntry::Both(REFRESHES.enter(false), crate::thinframes::HEAP.enter(frame, list))
             }
-            crate::thinframes::Mode::Off => HeapEntry::Round(REFRESHES.enter(false)),
+            // (Among the passes by frame too, with no work kept there: `DILIH_HEAP_WAIT_NEED`
+            // can come on at any submission and must find every pass at work.)
+            crate::thinframes::Mode::Off => HeapEntry::Round(REFRESHES.enter(false), crate::thinframes::HEAP.enter(frame, list)),
         }
     })
 }
@@ -384,7 +432,8 @@ pub(crate) fn heap_entry(frame: u64, list: usize) -> Option<HeapEntry> {
 /// A heap buffer pass inside the gate's round, or (`DILIH_THIN_HEAP_FRAMES`)
 /// at work by its frame.
 pub(crate) enum HeapEntry {
-    Round(Entry<'static, Refreshes>),
+    /// In the gate's round, and at work by its frame for [`WAIT_NEED`]'s wait.
+    Round(Entry<'static, Refreshes>, crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
     Frame(crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
     /// (`DILIH_THIN_HEAP_FRAMES=verify`) In both: the gate's way is used.
     Both(Entry<'static, Refreshes>, crate::thinframes::Pass<'static, crate::host::aside::Refresh>),
@@ -398,11 +447,13 @@ pub(crate) fn hand_refreshes(entry: HeapEntry, found: &[crate::host::aside::Refr
         HEAP_STATS[1].fetch_add(found.len() as u64, Relaxed);
     }
     match entry {
-        HeapEntry::Round(entry) => {
+        HeapEntry::Round(entry, pass) => {
             if !found.is_empty() {
                 REFRESHES.hand(found.to_vec());
             }
             drop(entry);
+            // (Ends by frame only now, with its work in the gate; none is kept by frame.)
+            drop(pass);
         }
         HeapEntry::Frame(pass) => pass.hand(found.to_vec()),
         HeapEntry::Both(entry, pass) => {
@@ -438,7 +489,19 @@ pub(crate) fn drain_refreshes(runs: &[&crate::host::HostList]) -> Refreshes {
             crate::thinframes::verify(&flat, &d, &marks, now);
             gate
         }
-        crate::thinframes::Mode::Off => REFRESHES.drain(wait_limit()),
+        crate::thinframes::Mode::Off => {
+            // (Whatever the switch says: a list is noted as submitted, so one submitted
+            // again is known as that when the switch comes on.)
+            let marks: Vec<crate::thinframes::Marks> = runs.iter().map(|list| list.heap_marks()).collect();
+            if WAIT_NEED.on() {
+                let (drained, passed_by) = drain_needed(&REFRESHES, &crate::thinframes::HEAP, crate::thinframes::needs(&marks), wait_limit());
+                NEED_STATS[0].fetch_add(1, Relaxed);
+                NEED_STATS[1].fetch_add(u64::from(passed_by != 0), Relaxed);
+                drained
+            } else {
+                REFRESHES.drain(wait_limit())
+            }
+        }
     };
     count_wait(&drained, &HEAP_STATS[4..]);
     let found: Refreshes = drained.work.into_iter().flatten().filter(|(_, from, to)| to > from).collect();
@@ -462,9 +525,28 @@ pub(crate) fn line() {
              submission ({:.1} MB); submissions waited for passes {waits} times, {wait_us} us in all, longest {longest} us, \
              {late} late rounds{}",
             bytes as f64 / 1e6,
-            if crate::thinframes::on() { crate::thinframes::line_part() } else { String::new() }
+            if crate::thinframes::on() {
+                crate::thinframes::line_part()
+            } else {
+                let [drained, passed_by] = NEED_STATS.each_ref().map(|s| s.swap(0, Relaxed));
+                need_text(WAIT_NEED.on(), drained, passed_by)
+            }
         );
     }
+}
+
+/// [`WAIT_NEED`]'s part of the heap order's line.
+fn need_text(on: bool, drained: u64, passed_by: u64) -> String {
+    if !on && drained == 0 {
+        return "; every submission waits for the pass at work, of whichever frame (DILIH_HEAP_WAIT_NEED=1: only for \
+                passes its lists left out)"
+            .to_string();
+    }
+    format!(
+        "; waiting only for passes a submission's lists left out (DILIH_HEAP_WAIT_NEED={}): {drained} submissions, \
+         {passed_by} of them went on past a pass of a later frame at work",
+        u8::from(on)
+    )
 }
 
 #[cfg(test)]
@@ -611,6 +693,112 @@ mod tests {
         pass.join().unwrap();
         assert!(!gate.drain(Duration::from_millis(10)).late);
         assert!(!gate.drain(Duration::from_millis(10)).late);
+    }
+
+    /// A pass as `heap_entry` enters it and `hand_refreshes` ends it.
+    fn pass_at_work(gate: &'static Gate<u8>, passes: &'static crate::thinframes::Passes<u8>, frame: u64) -> impl FnOnce(Option<u8>) + Send {
+        let (entry, pass) = (gate.enter(false), passes.enter(frame, 0xB0));
+        move |found| {
+            if let Some(found) = found {
+                gate.hand(found);
+            }
+            drop(entry);
+            drop(pass);
+        }
+    }
+
+    #[test]
+    fn wait_need_goes_past_a_later_frames_pass_and_takes_what_is_there() {
+        let gate: &'static Gate<u8> = Box::leak(Box::new(Gate::new()));
+        let passes: &'static crate::thinframes::Passes<u8> = Box::leak(Box::new(crate::thinframes::Passes::new()));
+        // Frame 10's pass is done; frame 11's is at work.
+        pass_at_work(gate, passes, 10)(Some(1));
+        let end = pass_at_work(gate, passes, 11);
+        // A submission of frame 10's lists: no wait, frame 10's refreshes in front.
+        let (d, passed_by) = drain_needed(gate, passes, 10, Duration::from_secs(5));
+        assert_eq!((d.work, d.late, passed_by), (vec![1], false, 1));
+        assert!(d.waited < Duration::from_secs(1));
+        // Lists that took no part in any pass: no wait either.
+        let (d, passed_by) = drain_needed(gate, passes, 0, Duration::from_secs(5));
+        assert_eq!((d.work, d.waited, d.late, passed_by), (vec![], Duration::ZERO, false, 1));
+        // The pass ends: the next submission, of whichever frame, takes its refreshes.
+        end(Some(2));
+        let (d, passed_by) = drain_needed(gate, passes, 10, Duration::from_secs(5));
+        assert_eq!((d.work, d.late, passed_by), (vec![2], false, 0));
+    }
+
+    #[test]
+    fn wait_need_waits_for_the_pass_a_list_left_out_and_gets_its_refreshes() {
+        let gate: &'static Gate<u8> = Box::leak(Box::new(Gate::new()));
+        let passes: &'static crate::thinframes::Passes<u8> = Box::leak(Box::new(crate::thinframes::Passes::new()));
+        let end = pass_at_work(gate, passes, 11);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            end(Some(7));
+        });
+        let (d, passed_by) = drain_needed(gate, passes, 11, Duration::from_secs(10));
+        assert!(!d.late);
+        assert!(d.waited >= Duration::from_millis(20));
+        assert_eq!((d.work, passed_by), (vec![7], 0));
+        worker.join().unwrap();
+        // A list submitted again needs every pass (`u64::MAX`); one stuck is late at the limit.
+        let end = pass_at_work(gate, passes, 12);
+        let (d, _) = drain_needed(gate, passes, u64::MAX, Duration::from_millis(15));
+        assert!(d.late);
+        assert!(d.work.is_empty());
+        // A pass that finds nothing ends too, and holds nobody up.
+        end(None);
+        assert!(!drain_needed(gate, passes, 12, Duration::from_millis(15)).0.late);
+    }
+
+    #[test]
+    fn the_gates_drain_after_wait_need_waits_for_every_pass_still_inside() {
+        // The switch turned off in the middle of a frame: the passes gone past are still
+        // in the round the first drain of the old way closes.
+        let gate: &'static Gate<u8> = Box::leak(Box::new(Gate::new()));
+        let passes: &'static crate::thinframes::Passes<u8> = Box::leak(Box::new(crate::thinframes::Passes::new()));
+        let end = pass_at_work(gate, passes, 11);
+        for _ in 0..3 {
+            let (d, passed_by) = drain_needed(gate, passes, 10, Duration::from_secs(5));
+            assert_eq!((d.late, passed_by), (false, 1));
+        }
+        assert!(gate.drain(Duration::from_millis(15)).late);
+        let end = {
+            end(None);
+            pass_at_work(gate, passes, 12)
+        };
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            end(Some(3));
+        });
+        // (Odd and even rounds: the pass entered after the late drain is in the next round.)
+        let drained = gate.drain(Duration::from_secs(10));
+        assert!(!drained.late);
+        assert_eq!(drained.work, vec![3]);
+        assert!(drained.waited >= Duration::from_millis(20));
+        worker.join().unwrap();
+        // And the other way round: a pass entered while the gate's way ran is found by frame.
+        let end = pass_at_work(gate, passes, 13);
+        assert!(drain_needed(gate, passes, 13, Duration::from_millis(15)).0.late);
+        end(None);
+    }
+
+    #[test]
+    fn the_switch_and_its_line() {
+        assert_eq!(crate::live::one(None), 0);
+        assert_eq!(crate::live::one(Some("0")), 0);
+        assert_eq!(crate::live::one(Some("1")), 1);
+        assert_eq!(
+            need_text(false, 0, 0),
+            "; every submission waits for the pass at work, of whichever frame (DILIH_HEAP_WAIT_NEED=1: only for passes its lists left out)"
+        );
+        assert_eq!(
+            need_text(true, 3800, 71),
+            "; waiting only for passes a submission's lists left out (DILIH_HEAP_WAIT_NEED=1): 3800 submissions, 71 of them went on \
+             past a pass of a later frame at work"
+        );
+        // The stretch in which it was turned off still shows what ran under it.
+        assert!(need_text(false, 12, 1).contains("DILIH_HEAP_WAIT_NEED=0): 12 submissions"));
     }
 
     #[test]
