@@ -155,6 +155,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
+| `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
@@ -504,6 +505,17 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     `DILIH_CPU_SIDE_PLAIN=1`). The spare caps of step A (`DILIH_SEND_SPARE_MB=64`, `DILIH_STAGING_SPARE_BLOCKS=1`,
     `DILIH_TRIM_IDLE=1`) and `DILIH_REBAR=scratch` are not part of it: run AO126 had them, shared memory stayed at
     3.86 GB and the stutter grew (buffers made inside frames).
+  - `DILIH_SCRATCH_HELD_KEEP=1` (live): a list's scratch chunk given back past the spare cap (128 MB on a PC of
+    32 GB) that something else still holds stays in the spare pool for the next list instead of being dropped. A
+    descriptor slot that shows a constant buffer in a chunk holds its buffer until the slot shows something else,
+    and what a slot lets go waits out the bury lag, so a dropped chunk's memory stayed in no pool while new chunks
+    were made: run AO219's video memory line counted 300-600 MB of list scratch in play against 100-200 MB in the
+    lists and the pool (2.6 GB against 0.18 GB at the load), the owners line's "other" upload memory. Once a second
+    spare chunks past the cap that nothing else holds go (16 at most, the oldest first). A line every 10 s,
+    `scratch chunks still held kept`, says what was kept, let go, and taken again instead of made ("MB saved"). The
+    owners line names the gap whatever the switch: "other N (list scratch let go that descriptor slots or
+    retirements still hold, or made ahead, N; descriptors N)". Taking a chunk a slot still shows is what the pool
+    does under its cap already, and on PCs of more than 32 GB with nearly every chunk (cap 1 GiB).
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect

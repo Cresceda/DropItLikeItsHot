@@ -116,6 +116,8 @@ pub(super) fn step(step: usize, memory: &mut Option<[u64; 4]>, carry: Option<&mu
             crate::list::let_go_idle_lists();
             // (`DILIH_SPARE_IDLE_S`) Spare send buffers and scratch chunks nothing took for a while.
             spareidle::sweep();
+            // (`DILIH_SCRATCH_HELD_KEEP`) Spare chunks past the cap that nothing else holds now.
+            heldscratch::sweep();
             // The housekeeping line, every five seconds.
             crate::resource::housekeeping();
         }
