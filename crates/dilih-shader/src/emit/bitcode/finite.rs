@@ -12,8 +12,8 @@
 //! an infinity is taken not to happen); and a loop's join of them ([`LOOPS`]). A lane read
 //! (another lane's copy) of a finite value is finite. What a title keeps in its buffers is
 //! numbers in practice; a texture or buffer that holds an infinity or no number gives no
-//! number where a factor is 0 instead of 0 (`DILIH_LEGACY_FINITE=0` brings back the proofs
-//! alone).
+//! number where a factor is 0 instead of 0. Off by default (proofs alone) since 2026-12-04:
+//! Darner (a3ac0c7) saw dark speckled road blotches with every bit that were gone with none.
 
 use super::{Bin, Cast, Module, Op, TypeDef, V};
 
@@ -34,9 +34,11 @@ pub(crate) const ALL: u32 = CBUF | TEXTURE | BUFFER | ARITH | LOOPS;
 /// branch at every step).
 const LOOKS: u32 = 64;
 
-/// `DILIH_LEGACY_FINITE`: a set of the bits above (decimal or `0x` hex); unset or
-/// unreadable [`ALL`], `0` or empty none. Part of the translation: the shader cache keys
-/// on the switch by name (`emit::switch_fingerprint`).
+/// `DILIH_LEGACY_FINITE`: a set of the bits above (decimal or `0x` hex); unset, `0` or empty
+/// none (the default), unreadable (`on`) [`ALL`]. Acts only where the host's zero sign is not
+/// kept (AMD RDNA hosts, `DILIH_HOST_FLOAT` without `ZERO_SIGN`) and with `DILIH_ZERO_UNSEEN`.
+/// Part of the translation: the shader cache keys on the switch by name
+/// (`emit::switch_fingerprint`).
 pub(crate) fn legacy_finite() -> u32 {
     // (Tests: none, so the forms other tests check stay those they were written for; this
     // file's tests ask with bits of their own.)
@@ -50,7 +52,7 @@ pub(crate) fn legacy_finite() -> u32 {
 /// `DILIH_LEGACY_FINITE`'s value. Pure, for testing.
 fn parse_legacy_finite(value: Option<&str>) -> u32 {
     match value.map(str::trim) {
-        Some("") => 0,
+        None | Some("") => 0,
         v => super::super::parse_set(v, ALL, ALL),
     }
 }
@@ -305,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_switch_parses_or_takes_every_bit() {
-        assert_eq!(parse_legacy_finite(None), ALL);
+        assert_eq!(parse_legacy_finite(None), 0, "off by default");
         assert_eq!(parse_legacy_finite(Some("")), 0);
         assert_eq!(parse_legacy_finite(Some(" 0 ")), 0);
         assert_eq!(parse_legacy_finite(Some("0x3")), CBUF | TEXTURE);

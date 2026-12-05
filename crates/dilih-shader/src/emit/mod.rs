@@ -101,6 +101,8 @@ mod rayquery_tests;
 pub mod host;
 mod idiom;
 mod hdr_max;
+/// `DILIH_SHADOW_RAYS_BLOCKED`: shadow rays blocked while no structure is built.
+mod shadow_rays;
 pub use hdr_max::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, huge_threshold};
 mod levers;
 mod link;
@@ -122,6 +124,8 @@ mod threading;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
+#[cfg(all(test, windows))]
+mod packed_store_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -550,6 +554,25 @@ pub fn probe_rays() -> bool {
 pub fn nan_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_NAN_METER").is_some_and(|v| v == "1"))
+}
+
+/// `DILIH_PACKED_STORE` (on unless `=0`): a typed image store of words integer or bit-field
+/// instructions made, packed light among them, is an integer store that keeps the words' bits
+/// (`emit/packed_store.rs`); off, every image store is a float store, which gives 0 on NVIDIA
+/// for a word whose bits read as a NaN. Part of the translation: the shader cache keys on it.
+pub fn packed_store() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACKED_STORE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`packed_store`], for its thread only.
+    pub(crate) static TEST_PACKED_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `DILIH_BVH_PAGE_REUSE=1`: the second 64 bytes of a 128-byte box node of a ray-tracing
@@ -1254,11 +1277,23 @@ pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
 /// per-program runs elsewhere) and was described with the last two names swapped.
 const EXACT64_DEFAULT: [&str; 2] = ["71883e40620a567a", "7168dd781ca7efb9"];
 
+/// `CS_TemporalResolve1_Alpha`, folded by default too with native RT (`DILIH_EXACT64_GLASS`,
+/// on unless `=0`): without it glass and window reflections vanish (Darner ca229e8, PR #71).
+const EXACT64_GLASS: &str = "34992f2b65a789a5";
+
+/// Whether [`EXACT64_GLASS`] joins the default list: native RT on and `DILIH_EXACT64_GLASS` not `0`.
+fn exact64_glass() -> bool {
+    hw_rt() && std::env::var_os("DILIH_EXACT64_GLASS").is_none_or(|v| v != "0")
+}
+
 /// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (`1`), the
-/// two temporal resolves when unset or empty (the default), else the hash prefixes it names
-/// (`,` or `+` between them).
-fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
-    let default = || Some(EXACT64_DEFAULT.iter().map(|h| (*h).to_owned()).collect());
+/// two temporal resolves when unset or empty (the default; with `glass`, [`EXACT64_GLASS`]
+/// too), else the hash prefixes it names (`,` or `+` between them).
+fn exact64_list(value: Option<&str>, glass: bool) -> Option<Vec<String>> {
+    let default = || {
+        let glass = glass.then_some(&EXACT64_GLASS);
+        Some(EXACT64_DEFAULT.iter().chain(glass).map(|h| (*h).to_owned()).collect())
+    };
     let Some(value) = value.map(str::trim) else {
         return default();
     };
@@ -1278,7 +1313,7 @@ fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
 
 fn exact64_switch() -> &'static Option<Vec<String>> {
     static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| exact64_list(std::env::var("DILIH_EXACT64").ok().as_deref()))
+    LIST.get_or_init(|| exact64_list(std::env::var("DILIH_EXACT64").ok().as_deref(), exact64_glass()))
 }
 
 /// Whether `DILIH_EXACT64` picks programs by hash: then the caller of [`translate`] names
@@ -1317,12 +1352,20 @@ thread_local! {
 #[test]
 fn exact64_values() {
     let two = Some(vec!["71883e40620a567a".to_owned(), "7168dd781ca7efb9".to_owned()]);
-    assert_eq!(exact64_list(None), two, "the two temporal resolves by default");
-    assert_eq!(exact64_list(Some("")), two);
-    assert_eq!(exact64_list(Some(" 0 ")), None);
-    assert_eq!(exact64_list(Some("1")), Some(Vec::new()));
+    assert_eq!(exact64_list(None, false), two, "the two temporal resolves by default");
+    assert_eq!(exact64_list(Some(""), false), two);
+    assert_eq!(exact64_list(Some(" 0 "), false), None);
+    assert_eq!(exact64_list(Some("1"), false), Some(Vec::new()));
+    // (`DILIH_EXACT64_GLASS`, native RT) the alpha resolve joins the default only.
+    let mut three = two.clone().unwrap();
+    three.push("34992f2b65a789a5".to_owned());
+    assert_eq!(exact64_list(None, true), Some(three.clone()));
+    assert_eq!(exact64_list(Some(""), true), Some(three));
+    assert_eq!(exact64_list(Some("0"), true), None);
+    assert_eq!(exact64_list(Some("1"), true), Some(Vec::new()));
+    assert_eq!(exact64_list(Some("71883e40"), true), Some(vec!["71883e40".to_owned()]));
     assert_eq!(
-        exact64_list(Some("71883E40, 7168dd78+34992f2b,")),
+        exact64_list(Some("71883E40, 7168dd78+34992f2b,"), false),
         Some(vec!["71883e40".to_owned(), "7168dd78".to_owned(), "34992f2b".to_owned()])
     );
 }
