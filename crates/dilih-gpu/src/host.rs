@@ -12163,6 +12163,7 @@ impl Meter {
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);
             crate::texture::blind::line(frames);
+            crate::texture::share::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             // (Pieces of 64 KiB, in MB.)
             let compared_mb = compared * 0.065_536;

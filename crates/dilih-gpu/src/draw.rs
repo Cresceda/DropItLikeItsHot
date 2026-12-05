@@ -5388,6 +5388,11 @@ impl State {
                         continue;
                     }
                 }
+                // (`DILIH_ALIAS_SHARE=1`) A placed view sharing the host copy of the
+                // texture it lies over: put in the read state once a frame, as its copy was.
+                if crate::texture::picked_alias_on() && crate::texture::share::on() && crate::resource::alias_of(resource).is_some() {
+                    crate::texture::note_picked_alias(resource);
+                }
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
