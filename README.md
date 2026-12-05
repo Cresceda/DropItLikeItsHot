@@ -1763,6 +1763,13 @@ Offline, `dilih translate <files> --list` with `DILIH_SHADER_CENSUS=<file>` coun
 instructions by kind; with `DILIH_HOST_WAVE=32 DILIH_HOST_NVIDIA=1` it translates as a run on an NVIDIA card
 does, and with `DILIH_ZERO_UNSEEN=1` it prints what the pass made of the legacy products it met.
 
+Picture fixes ported from OP-lite (off unless set; to be tried):
+
+| Switch | What it does |
+| --- | --- |
+| `DILIH_LOOPS_WAVE=1` | Changes translations (part of the shader cache's key: the first run with it translates every shader again). From foxhound 454ffea (`VICTORY_LOOPS_WAVE`, via OP-lite; `crates/dilih-shader/src/emit/loops_wave.rs`). The translation turns the console's wave loops into loops each lane leaves on its own and takes the code behind a loop as code the whole wave runs together; on NVIDIA the lanes that left a loop early run on as a wave of their own, so a ballot, first-lane read or exchange behind the loop sees part of the wave (foxhound: `CS_TransmissionVolumetrics_GenerateTiles`, tiles with local lights left out of the light list: dark rectangles on water; ours rewrites that one program already, `DILIH_WATER_TILE_APPEND`, on). With `1`, a console wave64 compute program on a host of 32-lane waves that comes out depending on the host's waves is translated once more with the branches that close or leave its loops taken by each host wave together (`waveAnyTrue`/`waveAllTrue`); that translation is used if it needs no wider waves, else the first. `2`: every compute program. A program that does not translate with it is translated without it. The paired form is not changed, and programs `DILIH_UNFOLD` names (e.g. `CS_ClusterLightsWorldSpace`) are left out so they keep going to it. `DILIH_WAVE_WHY=1` prints `WAVE-LOOPS ...` per program. |
+| `DILIH_CUT_TABLES=1` | From AnyXboxX a4f706a (`VICTORY_CUT_TABLES`, via OP-lite; `crates/dilih-gpu/src/draw/cut_tables.rs`). A list cut at a wait for a memory value goes on in another host list, and the descriptor tables made before the cut were taken again after it: their constant views are in the earlier host list's upload memory, which is used again once that part has run, maybe before the later part's wait is met (stale constants: torn or flung geometry, wrong light). With the switch the later part makes those tables again. Line every 5 s once a list was cut: `lists cut at waits per frame: .. cuts, .. tables made before a cut taken again after it, .. let go at cuts (DILIH_CUT_TABLES=..)` (the second count is the draws at risk with it off; 0 with it on). Costs table builds after each cut. |
+
 ### Submit bench (record once, replay without the game)
 
 To judge a change to the submitting thread's work with title memory (copies, refreshes, write-watch asks,

@@ -105,7 +105,7 @@ mod tests {
             state.root_srv_slots.insert((1, i), (i as u32, None));
             state.root_uav_slots.insert((1, i), (i as u32, None));
             let ready = if i % 2 == 0 { vec![((1, 2, false, 3), true)] } else { Vec::new() };
-            state.fresh_tables.insert((i, 4, i), FreshTable { first: i as u32, built: None, epoch: 5, ready });
+            state.fresh_tables.insert((i, 4, i), FreshTable { first: i as u32, part: 0, built: None, epoch: 5, ready });
         }
         state.group_bytes.extend([[1u64; 4]; 40]);
         state.memo_hits = 77;
@@ -149,7 +149,7 @@ mod tests {
         old_way.set_constants(false, 0, &[9], 0);
         assert!(matches!((&kept.graphics[..], &old_way.graphics[..]), ([Root::Constants(a)], [Root::Constants(b)]) if a[..] == b[..] && a[..] == [9]));
         // A fresh table's first reader takes a spare list.
-        let mut table = FreshTable { first: 0, built: None, epoch: 0, ready: Vec::new() };
+        let mut table = FreshTable { first: 0, part: 0, built: None, epoch: 0, ready: Vec::new() };
         State::spare_for(&mut kept.spare_ready, &mut table);
         assert!(table.ready.is_empty() && table.ready.capacity() > 0 && kept.spare_ready.len() == SPARES - 1);
 

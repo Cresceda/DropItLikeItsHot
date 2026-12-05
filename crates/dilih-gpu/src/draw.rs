@@ -54,6 +54,8 @@ pub(crate) use words::{inline_constants, tell as tell_inline_constants};
 use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
+/// (`DILIH_CUT_TABLES`) Tables made again in the part after a cut.
+pub(crate) mod cut_tables;
 mod passcap; // DILIH_TEXTURE_PASS_FRAME_MS (live): a frame's texture passes within a cap
 mod texprefetch; // DILIH_TEX_PASS_PREFETCH (live): the texture pass's askings of title memory ahead, on the view threads (OP-lite)
 /// (`DILIH_ELSEWHERE_LOOKS`) Textures written through another view looked at every frame or two.
@@ -621,6 +623,8 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// (`DILIH_CUT_TABLES`) Cuts at waits so far ([`State::replay_cut`]): the host list's part.
+    part: u32,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2816,6 +2820,15 @@ impl State {
         let mask = self.sample_mask?;
         let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
         (pixels != 0xf).then_some(pixels)
+    }
+
+    /// [`State::replay`] at a cut at a wait for a memory value (`crate::list::cut`): the part
+    /// after it begins. (`DILIH_CUT_TABLES=1`) The tables made before the cut are made again:
+    /// their constant views show the earlier host list's upload memory, which is used again
+    /// once that part has run, maybe before this part runs (it waits for a value).
+    pub(crate) fn replay_cut(&mut self, list: &HostList) {
+        cut_tables::cut(self);
+        self.replay(list);
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -7360,6 +7373,9 @@ impl State {
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
+                if known.part != self.part {
+                    cut_tables::COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                }
                 let first = known.first;
                 // Slots this program reads that the table was made without: made
                 // now (verify: only noted, the table has all).
@@ -7515,7 +7531,7 @@ impl State {
             };
             named_count(7, 1);
             // (Its slots are the list's already: `slab::Slab::take`.)
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), built });
+            self.fresh_tables.insert(key, FreshTable { first, part: self.part, epoch: 0, ready: Vec::new(), built });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -8927,6 +8943,8 @@ const GROUP_LOOKS: usize = 16;
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
+    /// (`DILIH_CUT_TABLES`) The part of the list it was made in ([`State::part`]).
+    part: u32,
     /// Its slots made, one bit each (verify: those named-only would
     /// have made); `None`: all.
     built: Option<Bits>,

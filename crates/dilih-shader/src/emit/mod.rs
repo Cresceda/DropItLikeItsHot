@@ -1075,7 +1075,12 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let r = emit_any(c, native, p, st, io, res);
+    let mut r = emit_any(c, native, p, st, io, res);
+    // (`DILIH_LOOPS_WAVE`) A program the loop branches left untranslated is tried once more
+    // without them, as before (foxhound #539, #570: the underwater picture's program).
+    if matches!(r, Err(ShaderError::Unsupported { .. })) && lower::loops_wave::on(native) {
+        r = lower::loops_wave::without(|| emit_any(c, native, p, st, io, res)).or(r);
+    }
     if r.is_ok() && (!permutes_outside_sections(p) || !base_switch("DILIH_WHOLE_SECTIONS")) {
         return r;
     }
@@ -2068,8 +2073,64 @@ fn paired(
     lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 
-/// The translated program, and the wave size it requires of the host.
+/// [`emit_program_plain`]; with `DILIH_LOOPS_WAVE` ([`lower::loops_wave`], foxhound 454ffea), a
+/// program that comes out depending on the host's waves is translated once more with the
+/// per-lane branches that close or leave its loops taken by each host wave together
+/// ([`structure::structure_wide_host`]), and that translation is the one given if it needs no
+/// wider waves. (The paired form takes every per-lane branch wave-wide already: no loop branch
+/// is left for it.)
 fn emit_program(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let first = emit_program_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave))) = &first else {
+        return first;
+    };
+    // (A program `DILIH_UNFOLD` names keeps its way to the paired form: a looped translation
+    // that needs no 64 lanes would no longer be one stuck at 64, [`emit_forms`].)
+    if !lower::loops_wave::on(native) || !st.host_wide.is_empty() || levers::unfolded_here() {
+        return first;
+    }
+    let loops = lower::loops_wave::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_plain(c, native, p, &st, io, &res)
+    });
+    let why = std::env::var_os("DILIH_WAVE_WHY").is_some();
+    match again {
+        Ok((shader, Some(w))) if w <= *wave => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
+            }
+            lower::take_needs();
+            lower::loops_wave::LOOPS_WAVE_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((shader, Some(w)))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches): {what}", loops.len());
+            }
+            lower::loops_wave::set_needs(needs);
+            first
+        }
+    }
+}
+
+/// The translated program, and the wave size it requires of the host.
+fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
