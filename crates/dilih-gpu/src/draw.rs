@@ -3746,6 +3746,30 @@ impl State {
                         }
                         continue;
                     }
+                    // (`DILIH_HW_RT_REAL_VERTS`) A lifted query's instance records (with its structure's
+                    // slot) and the vertex store, for its hits' real vertices.
+                    if srv
+                        && let Some(at) = crate::hwrt::real_verts_view(list, slot, crate::rtmiss::misses(p), |tlas_slot| {
+                            t.host
+                                .ray_queries
+                                .tlas_srvs
+                                .iter()
+                                .find(|&&(s, _, _)| s == tlas_slot)
+                                .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword))
+                        })
+                    {
+                        if !self.same_root(compute, param, GivenRoot::View(1, at)) {
+                            // SAFETY: an open list; the buffer is kept on it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, at);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, at);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // (#127, hit identity) Ours: the host bottom levels' triangles (0 before any), their
                     // title nodes, and the frame's maps from instance index to the title's leaf node.
                     let ours = match slot {

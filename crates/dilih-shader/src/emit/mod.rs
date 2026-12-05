@@ -426,8 +426,8 @@ thread_local! {
     pub(crate) static TEST_HW_RT_REAL_VERTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `DILIH_HW_RT_REAL_VERTS=1` (off by default until the host side lands: the host does not
-/// bind the store or the records yet, so this must stay off; with [`hw_rt`]): a lifted query's hit triangle
+/// `DILIH_HW_RT_REAL_VERTS=1` (off by default until the owner has seen it; the host side is
+/// `dilih-gpu` `hwrt/verts.rs`; with [`hw_rt`]): a lifted query's hit triangle
 /// has its real vertices. The title reads the three vertices of the triangle it hit out of the
 /// console structure's triangle node, which under RT v2 is never written; with this the lifted
 /// program reads them from the host's copy of the positions and indices its bottom level was

@@ -53,6 +53,7 @@ mod lean;
 mod real;
 mod spare;
 mod txspan;
+mod verts;
 // (`DILIH_HW_RT_SOFT_READS`, from Darner) RT inputs read as the GPU side reads them.
 pub(crate) mod softread;
 mod vamap;
@@ -62,6 +63,7 @@ use vamap::VaMap;
 // (`DILIH_HW_RT_FREED_GATHERED=1`) A page-mapping copy's unmapped ranges leave the tables once.
 pub(crate) use gather::unmapping as title_memory_unmapping;
 pub use gather::freed_gathered;
+pub(crate) use verts::root_view as real_verts_view;
 
 /// (DILIH) Native ray tracing: `DILIH_RT_NATIVE=1`, or its earlier names `DILIH_RT_V2=1` and
 /// `DILIH_HW_RT=1` (aliases).
@@ -1190,6 +1192,9 @@ struct BlasRefs {
     /// The console BLAS of each slot of the table (0: empty): what the
     /// card's marks of use ([`Feedback`]) name.
     slots: Vec<u64>,
+    /// (`DILIH_HW_RT_REAL_VERTS`) Their geometry tables in the vertex store.
+    #[allow(dead_code)]
+    verts: Vec<Arc<verts::Table>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -1855,7 +1860,11 @@ fn remap_lookup(entries: &[[u64; 2]], key: u64) -> Remap {
 /// probing hash table. Missing/zero BLASes get `InstanceMask = 0` and VA = 0
 /// so hardware traversal cleanly skips them without page faulting.
 const REMAP_HLSL: &str = r#"
+#ifdef REAL_VERTS
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#else
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+#endif
 
 cbuffer Params : register(b0) {
     uint num_instances;
@@ -1863,12 +1872,24 @@ cbuffer Params : register(b0) {
     uint src_bias;
     // This build's mark (never 0) in `g_used`, a word per table slot.
     uint stamp;
+#ifdef REAL_VERTS
+    // (`DILIH_HW_RT_REAL_VERTS`, `hwrt::verts`) The vertex store's bytes, and where in
+    // `g_table` each slot's geometry table (a word per slot) begins.
+    uint store_bytes;
+    uint tables_at;
+    uint pad0;
+    uint pad1;
+#endif
 };
 ByteAddressBuffer g_src : register(t0);
 ByteAddressBuffer g_table : register(t1);
 RWByteAddressBuffer g_dst : register(u0);
 RWByteAddressBuffer g_stats : register(u1);
 RWByteAddressBuffer g_used : register(u2);
+#ifdef REAL_VERTS
+// The instance records: instances, store bytes, then per instance its BLAS's table (0: none).
+RWByteAddressBuffer g_records : register(u3);
+#endif
 
 uint hash_u64(uint lo, uint hi) {
     uint h = lo ^ (hi * 0x9e3779b9u);
@@ -1906,6 +1927,7 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         uint h_hi = 0;
         bool found = false;
         bool not_ready = false;
+        uint table_at = 0;
 
         if ((c_lo | c_hi) != 0) {
             uint slot = hash_u64(c_lo, c_hi) & table_mask;
@@ -1923,6 +1945,9 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
                     g_used.Store(at * 4, stamp);
                     h_lo = entry.z;
                     h_hi = entry.w;
+#ifdef REAL_VERTS
+                    table_at = g_table.Load(tables_at + at * 4);
+#endif
                     // Host address 0: its build waits for a later frame
                     // (the per-frame budget): masked meanwhile.
                     found = (h_lo | h_hi) != 0;
@@ -1958,6 +1983,12 @@ void remap(uint3 tid : SV_DispatchThreadID, uint gtid : SV_GroupIndex) {
         g_dst.Store4(dst_off + 16, d1);
         g_dst.Store4(dst_off + 32, d2);
         g_dst.Store4(dst_off + 48, d3);
+#ifdef REAL_VERTS
+        g_records.Store(8 + idx * 4, found ? table_at : 0u);
+        if (idx == 0) {
+            g_records.Store2(0, uint2(num_instances, store_bytes));
+        }
+#endif
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -2053,6 +2084,8 @@ struct PreparedBlas<'a> {
     postbuild: &'a [(u64, u32)],
     /// (`DILIH_HW_RT_SAFE_REFIT`) The kept copies of an update request.
     keeping: Option<keep::Keeping>,
+    /// (`DILIH_HW_RT_REAL_VERTS`) What it puts in the vertex store.
+    verts: Option<verts::Pending>,
 }
 
 struct ReadyBlas<'a> {
@@ -2070,7 +2103,8 @@ struct ReadyBlas<'a> {
 
 impl HostAs {
     fn shown(&self) -> Shown {
-        Shown { gpu_va: self.gpu_va, buffer: self.buffer.clone(), memory: self.memory.clone() }
+        let verts = self.verts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Shown { gpu_va: self.gpu_va, buffer: self.buffer.clone(), memory: self.memory.clone(), verts }
     }
 }
 
@@ -2090,6 +2124,10 @@ struct HostAs {
     memory: Option<Arc<BlasMemory>>,
     /// A BLAS: refits since its last whole build, and [`REFIT_SETTLED`] ([`RefitRule`]).
     refit_state: std::sync::atomic::AtomicU32,
+    /// (`DILIH_HW_RT_REAL_VERTS`) A BLAS: its geometry table in the vertex store.
+    verts: Mutex<Option<Arc<verts::Table>>>,
+    /// (`DILIH_HW_RT_REAL_VERTS`) A TLAS: its instance records, written by its remap.
+    records: Mutex<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2108,6 +2146,12 @@ impl Drop for HostAs {
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             retire(refs);
+        }
+        if let Some(table) = self.verts.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            retire(table);
+        }
+        if let Some(records) = self.records.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            retire_resource(records);
         }
     }
 }
@@ -2130,6 +2174,8 @@ struct CachedBlasTable {
     version: u64,
     cap: u32,
     entries: Vec<[u64; 2]>,
+    /// (`DILIH_HW_RT_REAL_VERTS`) Per slot, its BLAS's geometry table in the vertex store (0: none).
+    tables: Vec<u32>,
     /// The buffers of the BLASes in `entries`.
     refs: Option<Arc<BlasRefs>>,
 }
@@ -2238,6 +2284,8 @@ struct Shown {
     gpu_va: u64,
     buffer: ID3D12Resource,
     memory: Option<Arc<BlasMemory>>,
+    /// (`DILIH_HW_RT_REAL_VERTS`) Its geometry table.
+    verts: Option<Arc<verts::Table>>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2817,6 +2865,8 @@ impl HwRtManager {
             refs: Mutex::new(None),
             memory: None,
             refit_state: std::sync::atomic::AtomicU32::new(0),
+            verts: Mutex::new(None),
+            records: Mutex::new(None),
         }))
     }
 
@@ -3140,6 +3190,8 @@ impl HwRtManager {
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(real::card_bytes(alloc_size), &LEDGER))),
             refit_state: std::sync::atomic::AtomicU32::new(0),
+            verts: Mutex::new(None),
+            records: Mutex::new(None),
         });
         {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3157,8 +3209,9 @@ impl HwRtManager {
     /// slots) with a linear-probing `console_blas_va -> host_blas_va` hash
     /// table. Rebuilds the table in cached CPU RAM only when `as_map_version`
     /// changes, then issues one sequential write-only `memcpy` into WC memory.
-    /// The BLASes the table names ([`BlasRefs`]).
-    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
+    /// The BLASes the table names ([`BlasRefs`]). (`DILIH_HW_RT_REAL_VERTS`) `tables_ptr`: `cap`
+    /// words for each slot's geometry table ([`verts::slot_tables`]).
+    fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2], tables_ptr: Option<*mut u32>) -> Arc<BlasRefs> {
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         if cached.version != ver
@@ -3187,12 +3240,19 @@ impl HwRtManager {
             let (entries, named) = table_entries(cap, &live, &waiting);
             let mut held = Vec::with_capacity(named.len());
             let mut memory = Vec::with_capacity(named.len());
+            let mut verts = Vec::new();
+            let mut table_of = HashMap::new();
             for i in named {
                 held.push(entries_of[i].buffer.clone());
                 if let Some(m) = &entries_of[i].memory {
                     memory.push(m.clone());
                 }
+                if let Some(t) = &entries_of[i].verts {
+                    table_of.insert(live[i].0, t.at());
+                    verts.push(t.clone());
+                }
             }
+            cached.tables = if verts::on() { verts::slot_tables(&entries, &table_of) } else { Vec::new() };
             drop(entries_of);
             drop(map);
             let slots = entries.iter().map(|e| e[0]).collect();
@@ -3201,13 +3261,22 @@ impl HwRtManager {
             cached.cap = cap;
             // The snapshot it replaces may still be held by TLASes: retired
             // with them.
-            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots })) {
+            if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held, memory, slots, verts })) {
                 retire(old);
             }
         }
         // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
+        }
+        if let Some(tables_ptr) = tables_ptr
+            && cached.tables.len() == cap as usize
+        {
+            // SAFETY: `tables_ptr` points to `cap` writable words from the same `plane_upload`.
+            unsafe { std::ptr::copy_nonoverlapping(cached.tables.as_ptr(), tables_ptr, cap as usize) };
+        } else if let Some(tables_ptr) = tables_ptr {
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(tables_ptr, 0, cap as usize) };
         }
         cached.refs.clone().unwrap_or_default()
     }
@@ -3225,7 +3294,7 @@ impl HwRtManager {
             {
                 let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
                 for (va, new) in &items {
-                    if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                    if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va && verts::same(&s.verts, &new.verts)) {
                         continue;
                     }
                     changed = true;
@@ -3248,7 +3317,7 @@ impl HwRtManager {
             let Some(mgr) = manager() else { return };
             let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
             let Some(new) = shown.get(&src).cloned() else { return };
-            if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
+            if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va && verts::same(&s.verts, &new.verts)) {
                 return;
             }
             let old = shown.insert(dest, new);
@@ -3460,6 +3529,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
+        bound: &mut bool,
     ) {
         if prepared.is_empty() {
             stage.clear();
@@ -3485,7 +3555,8 @@ impl HwRtManager {
             unsafe { list4.ResourceBarrier(&to_read) };
         }
         let late = std::mem::take(&mut work.late);
-        self.flush_blas_waves(list, list4, stage, late, prepared);
+        let store_read = verts::read_by_builds(&touched);
+        self.flush_blas_waves(list, list4, stage, late, prepared, bound, store_read);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -3502,6 +3573,7 @@ impl HwRtManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_blas_waves(
         &self,
         list: &HostList,
@@ -3509,6 +3581,8 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         late: late::Late,
         prepared: &mut Vec<PreparedBlas<'_>>,
+        bound: &mut bool,
+        store_read: bool,
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
@@ -3557,12 +3631,11 @@ impl HwRtManager {
         let mut wave: Vec<ReadyBlas<'_>> = Vec::with_capacity(prepared.len());
         let mut wave_scratch = 0u64;
 
-        for pb in prepared.drain(..) {
-            let mut host_geoms = pb.geoms;
-            if stage_base != 0 {
-                for (gi, kind) in pb.patches {
+        if stage_base != 0 {
+            for pb in prepared.iter_mut() {
+                for &(gi, kind) in &pb.patches {
                     // SAFETY: patched entries are always `TRIANGLES` descriptors.
-                    let tri = unsafe { &mut host_geoms[gi].Anonymous.Triangles };
+                    let tri = unsafe { &mut pb.geoms[gi].Anonymous.Triangles };
                     match kind {
                         1 => tri.VertexBuffer.StartAddress += stage_base,
                         2 => tri.IndexBuffer += stage_base,
@@ -3571,6 +3644,26 @@ impl HwRtManager {
                     }
                 }
             }
+        }
+        // (`DILIH_HW_RT_REAL_VERTS`) The builds' inputs are final: each one's geometry table.
+        let mut tables = if prepared.iter().any(|pb| pb.verts.is_some()) {
+            let builds = prepared
+                .iter_mut()
+                .map(|pb| {
+                    let pending = pb.verts.take();
+                    let pb: &PreparedBlas<'_> = pb;
+                    (pending, &pb.geoms[..], &pb.topology[..])
+                })
+                .collect();
+            verts::gather(self, list, list4, bound, store_read, builds)
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+
+        for pb in prepared.drain(..) {
+            let table = tables.next().flatten();
+            let host_geoms = pb.geoms;
             let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
             // so even a first-time fallback rebuild is refittable on subsequent frames.
@@ -3723,6 +3816,9 @@ impl HwRtManager {
             match pb.keeping {
                 Some(k) => k.store(pb.dest_va, dest_as.gpu_va),
                 None => keep::forget(pb.dest_va),
+            }
+            if verts::on() {
+                verts::attach(&dest_as, table);
             }
 
             let need_aligned = scratch_need.max(256).next_multiple_of(256);
@@ -4030,6 +4126,7 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
+        verts::before_batch(&list4);
 
         for b in builds {
             if b.dest_va == 0 || b.is_tlas {
@@ -4058,6 +4155,7 @@ impl HwRtManager {
                 lean::note_update(named, crate::frame::current());
             }
             let mut keeping = (was_update_req && keep::safe_refit()).then(|| keep::Keeping::begin(self, b));
+            let mut pending = verts::Pending::begin(self, b.dest_va, was_update_req, b.geometries.len());
 
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
@@ -4080,6 +4178,7 @@ impl HwRtManager {
                             &mut work,
                             was_update_req,
                             keeping.as_mut().map(|k| (k, gi)),
+                            pending.as_mut().map(|v| (v, gi)),
                         );
                         if given.is_some()
                             && let Some(k) = keeping.as_mut()
@@ -4099,6 +4198,9 @@ impl HwRtManager {
                                 topology.push(if indexed { index_buffer } else { 0 });
                             }
                             None => {
+                                if let Some(v) = pending.as_mut() {
+                                    v.forget(gi);
+                                }
                                 host_geoms.push(self.inactive_geometry(true, gflags));
                                 topology.push(0);
                             }
@@ -4128,15 +4230,16 @@ impl HwRtManager {
                     patches,
                     postbuild: &b.postbuild,
                     keeping,
+                    verts: pending,
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work, bound);
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work, bound);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -4195,6 +4298,7 @@ impl HwRtManager {
         work: &mut Work,
         was_update_req: bool,
         keeping: Option<(&mut keep::Keeping, usize)>,
+        mut verts: Option<(&mut verts::Pending, usize)>,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -4452,7 +4556,11 @@ impl HwRtManager {
                 if tris > SANITIZE_MOST {
                     return None;
                 }
-                let dst = self.work(list, work, u64::from(tris) * 12)?;
+                // (`DILIH_HW_RT_REAL_VERTS`) Into the vertex store, where lifted hits read them too.
+                let dst = match verts.as_mut().and_then(|(v, gi)| v.indices(list, work, *gi, tris)) {
+                    Some(dst) => dst,
+                    None => self.work(list, work, u64::from(tris) * 12)?,
+                };
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("native RT: index clamp, {tris} triangles, {eff_vc} vertices"));
                 self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
@@ -4486,7 +4594,11 @@ impl HwRtManager {
             let dst = match kept {
                 Some(dst) => dst,
                 None => {
-                    let dst = self.work(list, work, u64::from(vcount_eff) * 12)?;
+                    // (`DILIH_HW_RT_REAL_VERTS`) Into the vertex store, where lifted hits read them too.
+                    let dst = match verts.as_mut().and_then(|(v, gi)| v.positions(list, work, *gi, vcount_eff)) {
+                        Some(dst) => dst,
+                        None => self.work(list, work, u64::from(vcount_eff) * 12)?,
+                    };
                     self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
                     dst
                 }
@@ -4607,6 +4719,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
+            let mut records_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 && crate::hwrt_isolate::tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
@@ -4637,6 +4750,10 @@ impl HwRtManager {
                 let cap = ((approx_blas + 1024) * 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
                 let tlas_va = b.dest_va;
+                // (`DILIH_HW_RT_REAL_VERTS`) Its instance records, written with the instances; the
+                // remap table then carries each slot's geometry table after its entries.
+                let records = verts::records_for(self, list, tlas_va, n);
+                let with_tables = records.is_some();
                 // The marks of the BLASes its instances name (#3706): a
                 // word per slot, copied back, read when the list is reset.
                 let Some((used_buf, used_va)) = self.lease(list, u64::from(cap) * 4) else {
@@ -4647,10 +4764,12 @@ impl HwRtManager {
                 };
                 let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                 let given_fill = given.clone();
-                let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
+                let upload_bytes = table_bytes + if with_tables { u64::from(cap) * 4 } else { 0 };
+                let Some(table_buf) = list.plane_upload(upload_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
-                    let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2]);
+                    let tables_ptr = with_tables.then(|| (dst_ptr + table_bytes as usize) as *mut u32);
+                    let refs = mgr.fill_blas_table(cap, dst_ptr as *mut [u64; 2], tables_ptr);
                     *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
                     // The TLAS keeps the BLASes the table names until its
                     // next build (those its builds in flight name are
@@ -4700,12 +4819,22 @@ impl HwRtManager {
                         }),
                     },
                 };
+                // (`DILIH_HW_RT_REAL_VERTS`) The remap that writes the records too.
+                let with_records = records.as_ref().zip(verts::remap_pipeline());
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
-                    list4.SetComputeRootSignature(&self.remap_root);
-                    list4.SetPipelineState(&self.remap_pso);
-                    list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                    if let Some(((records, store_bytes), (root, pso))) = with_records {
+                        let params: [u32; 8] = [n, cap - 1, src_bias, stamp, *store_bytes, cap * 16, 0, 0];
+                        list4.SetComputeRootSignature(root);
+                        list4.SetPipelineState(pso);
+                        list4.SetComputeRoot32BitConstants(0, 8, params.as_ptr().cast(), 0);
+                        list4.SetComputeRootUnorderedAccessView(6, records.GetGPUVirtualAddress());
+                    } else {
+                        list4.SetComputeRootSignature(&self.remap_root);
+                        list4.SetPipelineState(&self.remap_pso);
+                        list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+                    }
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());
                     list4.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
@@ -4730,6 +4859,7 @@ impl HwRtManager {
                 }
                 *bound = true;
                 dst_inst_used = Some(dst_inst_buf);
+                records_used = records.map(|(r, _)| r);
             }
 
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -4761,6 +4891,9 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            if let Some(records) = records_used {
+                verts::keep_records(&dest_as, records);
+            }
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -4898,6 +5031,7 @@ impl HwRtManager {
                     remap_missed,
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
                     live_as = live,
+                    real_verts = %verts::line(),
                     instances = inputs.NumDescs,
                     dest_va = format_args!("{:#x}", b.dest_va),
                     "native RT: built TLAS"
