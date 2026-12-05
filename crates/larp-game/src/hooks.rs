@@ -295,9 +295,10 @@ pub struct Viewports {
     pub perspective: usize,
 }
 
-/// The title's two stores of render-target memory sized for the console
-/// it sees, each fixed at start and never grown, each ending the title at
-/// a break when a set of targets does not fit. Offsets in the image.
+/// The title's fixed-at-start render-target and back-buffer stores sized
+/// for the console it sees, each never grown and each ending the title at
+/// a break when its targets do not fit (or, for the back-buffer pool, when
+/// smaller back buffers leave more than 2 MiB unused). Offsets in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct Capacities {
     /// The write-combined heap's size (memtype 2) in the two rows of
@@ -320,6 +321,17 @@ pub struct Capacities {
     /// the alloc returns 0 when no range fits, the free takes no size.
     pub wc_heap_alloc: Function,
     pub wc_heap_free: Function,
+    /// The back-buffer bump pool's size in bytes, Series S then Series X:
+    /// the `mov eax, imm32` and `mov ecx, imm32` in the back-buffer creation
+    /// (`0x14247ad10`), each as `(rva, opcode, size)` (82 MiB on Series S
+    /// for 1080p main + 4K UI planes; 64 MiB on Series X for 4K main). Its
+    /// `XMemAlloc` hook breaks if the back buffers exceed the pool.
+    pub backbuffer_pool: [(usize, u8, u32); 2],
+    /// The `jbe +1; int3` (`76 01 CC`) at the end of back-buffer creation
+    /// that breaks when the back buffers leave more than `0x1FFFFF` bytes
+    /// (2 MiB - 1) of the pool unused: NOPped so smaller `resolution`
+    /// settings and the enlarged pool do not break.
+    pub backbuffer_waste_break: usize,
     /// The alias pool's count of 64 KiB pages, Series S then Series X: the
     /// instruction that loads it (`mov eax, imm32`, `mov esi, imm32`, in
     /// the pool's page allocation called from `rdev_graphics_init_q`), its
@@ -1693,6 +1705,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         // Three pushes and the frame's allocation.
         wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        backbuffer_pool: [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)],
+        backbuffer_waste_break: 0x247_AF2B,
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
         backbuffer_budget: [(0x247_AD45, 0xB8, 0x0520_0000), (0x247_AD4A, 0xB9, 0x0400_0000)],
         alias_page_table: 0x75E_AEE0,

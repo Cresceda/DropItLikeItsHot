@@ -192,6 +192,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, output: (u32, u32)) -> a
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
+/// The back-buffer bump pool's size given to the title in place of the
+/// console's (192 MiB): fits two 4K planes (double- or triple-buffered),
+/// while the waste break is NOPped so smaller resolutions do not trip it.
+const BACKBUFFER_POOL: u32 = 0x0C00_0000;
 /// The alias pool's pages given to the title in place of the console's
 /// (2 GiB): the title turns the count into bytes in 32 bits.
 const ALIAS_PAGES: u32 = 0x8000;
@@ -296,6 +300,45 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         "hook: write-combined heap of {WC_HEAP:#x} bytes in {heap} of {} rows of the title's sizes",
         c.wc_heap.len()
     );
+
+    // Back-buffer bump pool: remove the unused-space <= 2 MiB break first
+    // (otherwise enlarging the pool would trip it even at 4K), then raise
+    // both console models' pool sizes so higher resolutions fit on Series S
+    // (which allocates both a main plane and a 4K UI plane) and lower
+    // resolutions do not break on either model.
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `patch` compares the old bytes first, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + c.backbuffer_waste_break, &[0x76, 0x01, 0xCC], &[0x90, 0x90, 0x90]) } {
+        Ok(()) => {
+            let pools = c
+                .backbuffer_pool
+                .iter()
+                .filter(|&&(rva, opcode, size)| {
+                    let code = |n: u32| {
+                        let mut code = [opcode; 5];
+                        code[1..].copy_from_slice(&n.to_le_bytes());
+                        code
+                    };
+                    match unsafe { larp_loader::patch(base + rva, &code(size), &code(BACKBUFFER_POOL)) } {
+                        Ok(()) => true,
+                        Err(e) => {
+                            tracing::warn!("hook: back-buffer pool size at title+{rva:#x} not patched: {e}");
+                            false
+                        }
+                    }
+                })
+                .count();
+            tracing::debug!(
+                "hook: back-buffer pool of {BACKBUFFER_POOL:#x} bytes ({} MiB) in {pools} of {} console models' sizes, waste break removed",
+                BACKBUFFER_POOL >> 20,
+                c.backbuffer_pool.len()
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: back-buffer waste break at title+{:#x} not patched: {e}; back-buffer pool left at the console's size",
+            c.backbuffer_waste_break
+        ),
+    }
 
     let table = match larp_loader::near_data(base + c.alias_page_table, ALIAS_PAGES as usize * 8) {
         Ok(table) => table,
