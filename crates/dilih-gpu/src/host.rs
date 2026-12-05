@@ -12007,6 +12007,7 @@ impl Meter {
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
         crate::descriptor::host::queue_marks_line(frames);
+        crate::descriptor::host::due_index::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::queue_lock_line(frames);
         crate::draw::list_alias_line(frames);
