@@ -46,6 +46,43 @@ moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## DLSS Ray Reconstruction
+
+Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
+menu, or the launcher) makes DLSS Ray Reconstruction do the upscaling in
+place of DLSS Super Resolution, through the driver's NGX like DLSS itself.
+It needs `nvngx_dlssd.dll` in the DLSS model folder (`LARP_DLSS_PATH`; the
+launcher's `dlss` folder) and the title's camera hook. Its guides come from
+the title's G-buffer (diffuse albedo, normals with roughness, specular
+albedo), decoded by a small compute pass of ours. Where they or the camera
+are missing (menus, loading, the first frames) DLSS Super Resolution stands
+in; the F10 menu's upscaler line says why. `LARP_DLSS_RR_PRESET`: `default`
+(the default), `d`, `e` or `f`.
+
+Ray reconstruction is given what the title hands its upscaler: the lit scene
+after the title's own denoisers. Leaving those out is a separate opt-in, by
+the shader hashes `LARP_SKIP_PIPELINES` takes (comma-separated; each skips
+always, not only under ray reconstruction, and a skipped pass leaves its
+output as it was, so a group may freeze or smear its effect):
+
+| Group | Pass | Hash |
+|---|---|---|
+| reflections | `CS_SpatialFilterAlpha` | `0b922bb75dab88ed` |
+| reflections | `CS_VarianceFilterAlpha` | `5964b734c70b91eb` |
+| reflections | `CS_TemporalResolve2_Opaque` | `71883e40620a567a` |
+| reflections | `CS_TemporalResolve1_Alpha` | `34992f2b65a789a5` |
+| reflections | `CS_TemporalResolve2_Water` | `9a33a94e28209a2f` |
+| shadows | `CS_DenoiseShadowMaskLDSPacked` | `0ea6fac38d096770` |
+| diffuse | `CS_Primary_SpatialFilter` | `27eda70a9b51b1b7` |
+| diffuse | `CS_IrradianceCache_SpatialFilter` | `24da8a76ee9d2bda` |
+| diffuse | `CS_ScreenProbes_TemporalResolve` | `34fb51b8a0312e82` |
+| diffuse | `CS_ScreenProbes_RadianceSpatialFilter` | `8cb27ccf2d50c606` |
+| diffuse | `CS_ScreenProbes_ResponsivenessSpatialFilter` | `51b2cf55e244b3f5` |
+| history | `CS_Disocclusion` | `488b12f581b37bfc` |
+| history | `CS_UpdateHistory` | `6fad2980c2774c90` |
+
+The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

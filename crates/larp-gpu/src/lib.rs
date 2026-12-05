@@ -52,6 +52,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod gbuffer;
+mod rrdecode;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;

@@ -473,11 +473,11 @@ pub fn status() -> String {
         return format!("NVIDIA Image Scaling failed: {why}.");
     }
     match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
+        crate::dlss::DLSS | crate::dlss::DLSS_RR if LAST_DLSS.load(Relaxed) != 0 => {
             let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
             format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
         }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
+        crate::dlss::DLSS | crate::dlss::DLSS_RR => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
