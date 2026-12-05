@@ -32,9 +32,9 @@
 //! factors finite: the plain product. One finite: the test asks that one alone (a compare
 //! and a select). Neither: the test stays as it is.
 //!
-//! Exactness: with `DILIH_LEGACY_FINITE=0` the module gives what it gave before for every
-//! input, to the bit, in everything a store, an export or another thread can see. With the
-//! default bits it does so wherever the values the title reads from constant buffers,
+//! Exactness: with `DILIH_LEGACY_FINITE=0` (the default) the module gives what it gave before
+//! for every input, to the bit, in everything a store, an export or another thread can see.
+//! With bits set it does so wherever the values the title reads from constant buffers,
 //! textures and buffers are numbers and sums of them do not overflow, which is what the
 //! finite forms assume; unlike `DILIH_HOST_FLOAT=7` no -0 can reach a place that tells it
 //! from +0.

@@ -166,7 +166,10 @@ pub fn with_container<R>(container: &[u8], f: impl FnOnce() -> R) -> R {
     let bound_was = super::PROGRAM.with_borrow(|hash| super::hdr_max::enter(program_name(container), hash));
     // (`DILIH_NAN_SCRUB`) the program's name, for the programs it names by name.
     let scrub_was = super::lower::nan_scrub::enter(program_name(container));
+    // (`DILIH_SHADOW_RAYS_BLOCKED`) whether its rays are shadow rays.
+    let shadow_was = super::shadow_rays::enter(container);
     let r = f();
+    super::shadow_rays::leave(shadow_was);
     super::lower::nan_scrub::leave(scrub_was);
     super::hdr_max::leave(bound_was);
     UNFOLD.set(was);
