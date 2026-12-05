@@ -31,6 +31,9 @@ pub(crate) use pages::ready_on as pages_ready;
 pub(crate) use pages::adopt as pages_adopt;
 /// (`DILIH_POOL_SMALL`) Small textures at 4 KiB steps, in blocks of their own.
 mod small;
+/// (`DILIH_POOL_GROW_UNLOCKED`) New blocks made with the pool's lock let go.
+mod grow;
+pub(crate) use grow::line as grow_line;
 pub(crate) use small::note_card as note_small_card;
 
 /// Bytes of a block; pieces of more than half of one are not pooled (with
@@ -425,6 +428,8 @@ struct Pool<B> {
     /// (Darner ff585c0) The memory of blocks [`Pool::reclaim`] let go, released by
     /// [`unlock`] once the pool's lock is let go: each is a driver call others wait behind.
     retired: Vec<B>,
+    /// (`DILIH_POOL_GROW_UNLOCKED`) Blocks being made with the lock not held.
+    growing: usize,
 }
 
 impl<B: Clone> Pool<B> {
@@ -447,6 +452,7 @@ impl<B: Clone> Pool<B> {
             idle_freed: 0,
             kind: None,
             retired: Vec::new(),
+            growing: 0,
         }
     }
 
@@ -1026,7 +1032,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     pool.idle = crate::memplan::staging_idle_ms();
     pool.finished = crate::host::submissions().1;
     let blocks = pool.blocks() as u64;
-    let taken = pool.take(bytes, 512, now(), || {
+    let make = || {
         // (#165, `DILIH_STAGING_CAP_MB`) At the cap no block is made: the
         // upload takes a buffer of its own (the caller's way when none is
         // pooled), freed with its last list.
@@ -1045,7 +1051,15 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::StagingBlock);
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
-    });
+    };
+    // (`DILIH_POOL_GROW_UNLOCKED`) The block made with the lock let go.
+    let taken = if grow::on() {
+        let (back, taken) = grow::take(&STAGING, pool, &grow::STAGING_GROWN, || 0, |p, m| p.take(bytes, 512, now(), m), make);
+        pool = back;
+        taken
+    } else {
+        pool.take(bytes, 512, now(), make)
+    };
     unlock(pool);
     let (piece, memory, again) = taken?;
     let owned = StagingPiece(piece);
@@ -1804,7 +1818,7 @@ pub(crate) unsafe fn texture(
     // (`DILIH_VRAM_GOVERNOR`) A new block only while the card is under the
     // governor's line; a texture that fits no hole then is parked below.
     let governed = crate::governor::on();
-    let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let make = || {
         if governed && !card_may_grow() {
             return None;
         }
@@ -1828,7 +1842,27 @@ pub(crate) unsafe fn texture(
             return None;
         }
         heap
-    });
+    };
+    let (size, align) = (info.SizeInBytes, info.Alignment.max(1));
+    // (`DILIH_POOL_GROW_UNLOCKED`) Ripe as of the asking, each time it is asked.
+    let taken = if grow::on() {
+        let (back, taken) = grow::take(
+            &TEXTURES,
+            pool,
+            &grow::TEXTURES_GROWN,
+            || crate::host::submissions().0,
+            |p, m| {
+                // (Another thread's texture may have set its own kind while the lock was let go.)
+                p.kind = kind;
+                p.take_ripe(size, align, now(), Ripe::now(), m)
+            },
+            make,
+        );
+        pool = back;
+        taken
+    } else {
+        pool.take_ripe(size, align, now(), Ripe::now(), make)
+    };
     if let (Some(live), Some((piece, ..))) = (pool.live.as_mut(), &taken) {
         live.insert((piece.block, piece.start), (piece.len, now()));
     }

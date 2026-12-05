@@ -437,6 +437,15 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   block (VIctory-SandBar, RTX 4070 Ti SUPER) the prologue house's walls came out black. Read at the start.
   The 5 s housekeeping line ends with "small textures at 4 KiB steps N (MB, at least MB saved against 64 KiB
   steps), blocks of their own N"; the start says the mode once.
+- New texture and staging blocks with the pool's lock let go (`DILIH_POOL_GROW_UNLOCKED=1`, off by default,
+  read at the start; `crates/dilih-gpu/src/pool/grow.rs`; from OP-lite, after mandy's ProjectLeonida
+  `LEONIDA_POOL_GROW_UNLOCKED`): making a block (`CreateHeap` or a 64 MiB upload buffer, `MakeResident`, the
+  wait for its mapping) took up to 270 ms there, and every texture made or let go meanwhile waited on the
+  pool's lock. On, the pool decides as before, the block is made outside the lock (one at a time for want of
+  room; others wanting one wait for it) and added after. Gain: no texture or staging piece stalls behind a
+  block being made (pan stutter as the camera turns). Risk: a block made ahead of need can come a moment
+  later. The housekeeping line ends with "blocks made with the pool's lock let go (...) since the start: N,
+  ms making them, waits for another thread's block".
 - The card-memory governor (`DILIH_VRAM_GOVERNOR=1`, off until measured): the card's line is the live budget
   the system gives (read once a second) less `DILIH_VRAM_KEEP_FREE_MB` (512), and at most 80 % of the budget
   with frame generation (`DILIH_VRAM_CEILING_PERCENT` sets that share for every run). New texture blocks and
@@ -732,6 +741,19 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
   none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
+- Pipelines a draw waits for (from OP-lite; both off by default, read at the start;
+  `crates/dilih-gpu/src/pipeline/make/boost.rs`):
+  - `DILIH_PIPE_BOOST=1`: while a draw waits for its pipeline, the worker making it runs at normal priority
+    (the workers run at the lowest, below the title's threads), and workers beside the others, up to all
+    logical processors, make only what a draw asked for, only while one waits. With a worker per processor
+    already (the PC's free RAM allowing) there are no extra workers, only the raise. Gain: shorter waits on
+    pipelines a frame stands for. Risk: a raised compile takes processor time from the title's threads.
+  - `DILIH_PIPE_NO_WAIT_SLOW_MS=<ms>` (OP-lite used 5000): a draw does not wait for a pipeline that took at
+    least that long before (`slow-pipelines.txt`); its draws are dropped until it is made, instead of each
+    frame spending its wait budget on a compile of 20-40 s. Passes over the screen still wait. Risk: those
+    draws are missing for the compile's length.
+  - The pipelines line (diagnostics builds) ends with "DILIH_PIPE_BOOST: extra workers made N, makers raised
+    N; DILIH_PIPE_NO_WAIT_SLOW_MS=..: draws not waited for as known slow N" when either is on.
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 
