@@ -16,7 +16,9 @@ use crate::draw::State;
 use crate::host::HostList;
 use std::sync::MutexGuard;
 
-/// Whether pieces are translated so (`DILIH_THIN_DIRECT=1`; off by default).
+/// Whether pieces are translated so (`DILIH_THIN_DIRECT`; on by default since AO236, 2026-12-04: live 4-way, arm B
+/// against A: median frame 45.2 -> 39.8 ms, frames over 50 ms 196 -> 152, busy 39.2 -> 35.6 ms, preparing
+/// 32.6 -> 29.6 ms; picture clean. `=0` off).
 ///
 /// Live (`crate::live`): read once per piece, by the thread that translates
 /// it. A piece is translated whole one way or the other; both make the same
@@ -24,7 +26,7 @@ use std::sync::MutexGuard;
 /// value is the same recording. (Off with `DILIH_LIST_CALLS=1`: that meter
 /// times the per-call way.)
 pub(crate) fn on() -> bool {
-    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_DIRECT", crate::live::one);
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_DIRECT", crate::live::unless_zero);
     #[cfg(feature = "diagnostics")]
     if crate::copystep::list_meter() {
         return false;
