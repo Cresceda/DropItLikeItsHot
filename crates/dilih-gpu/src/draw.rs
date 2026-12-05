@@ -5796,6 +5796,9 @@ impl State {
         if crate::rrdenoise::left_out(p) {
             return;
         }
+        if crate::waterlight::left_out(p) {
+            return;
+        }
         if !self.bind(list, p, true) || (self.planes_due(list) && !self.bind(list, p, true)) {
             note_dropped(self.pipeline, true);
             // A stage of the structure builder that cannot be bound is a
@@ -8154,6 +8157,9 @@ impl State {
             return false;
         }
         if kind == DISPATCH && crate::rrdenoise::left_out(p) {
+            return false;
+        }
+        if kind == DISPATCH && crate::waterlight::left_out(p) {
             return false;
         }
         // Indirect rectangles (the title's tiled lighting, 256

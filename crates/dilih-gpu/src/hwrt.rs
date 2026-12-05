@@ -47,6 +47,7 @@ mod given;
 mod ibmemo;
 mod late;
 mod keep;
+mod lean;
 mod real;
 mod spare;
 mod txspan;
@@ -1297,6 +1298,8 @@ struct LiveBlas {
 struct BlasLru {
     keep: u64,
     last: VaMap<u64>,
+    /// (`lean`) The frame each was last named by a top level's instances (not asked).
+    named: VaMap<u64>,
     recipes: VaMap<OwnedBuild>,
     evicted: VaMap<OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
@@ -1313,6 +1316,7 @@ impl BlasLru {
         BlasLru {
             keep,
             last: VaMap::new(),
+            named: VaMap::new(),
             recipes: VaMap::new(),
             evicted: VaMap::new(),
             in_flight: std::collections::BTreeMap::new(),
@@ -1355,6 +1359,7 @@ impl BlasLru {
     /// looking at the range alone in the maps (a `retain` over each before).
     fn forget_range(&mut self, lo: u64, hi: u64) {
         drop(self.last.take_range(lo, hi));
+        drop(self.named.take_range(lo, hi));
         drop(self.recipes.take_range(lo, hi));
         drop(self.evicted.take_range(lo, hi));
         self.rebuilding.retain(|&k| !(lo <= k && k < hi));
@@ -1383,6 +1388,8 @@ impl BlasLru {
             }
             let last = self.last.or_insert(key, frame);
             *last = (*last).max(frame);
+            let named = self.named.or_insert(key, frame);
+            *named = (*named).max(frame);
             if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
                 self.wanted.push(key);
             }
@@ -2446,6 +2453,7 @@ pub(crate) fn report_line(frames: f64) {
         if fast_trace() { "on" } else { "off" },
         keep::report(),
     );
+    lean::line(frames);
     tracing::info!("{}", checks::report());
     crate::hwrt_tx::log_counts();
     keep::prune(|va| {
@@ -4008,6 +4016,12 @@ impl HwRtManager {
             } else if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, blas_refit_enabled());
             }
+            // (`DILIH_HW_RT_NO_COMPACT`, live) Never compacted here: built without the flag.
+            flags.0 = lean::build_flags(flags.0);
+            if was_update_req {
+                let named = self.lru.lock().unwrap_or_else(|e| e.into_inner()).named.get(&b.dest_va).copied();
+                lean::note_update(named, crate::frame::current());
+            }
             let mut keeping = (was_update_req && keep::safe_refit()).then(|| keep::Keeping::begin(self, b));
 
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
@@ -4544,6 +4558,7 @@ impl HwRtManager {
             if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, false);
             }
+            flags.0 = lean::build_flags(flags.0);
             let allow_update =
                 (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0;
 

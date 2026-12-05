@@ -239,6 +239,8 @@ mod rtmiss; // DILIH_RT_OFF_*: one group of ray-traced effects made to miss ever
 #[cfg(windows)]
 mod rrdenoise; // DILIH_RR_SKIP_DENOISE: the title's denoisers left out under DLSS Ray Reconstruction (live)
 #[cfg(windows)]
+mod waterlight; // DILIH_WATER_LIGHT_OFF: the water's tiled light left out (live; Darner WATER_LIGHT)
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
