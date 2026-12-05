@@ -6461,6 +6461,7 @@ impl State {
         if let Some(ran) = self.fallback_dispatch_mesh(list, x) {
             if !ran {
                 crate::meshfall::note(crate::meshfall::DROPPED);
+                list.taint_queries();
                 note_dropped(self.pipeline, false);
                 #[cfg(feature = "diagnostics")]
                 dropped(self.pipeline);
@@ -6498,6 +6499,7 @@ impl State {
                 Err(_) => false,
             };
         if !ran {
+            list.taint_queries();
             // (`crate::meshfall`) Counted where the fallback is on: a mesh pipeline it has not
             // made (yet), and so no draw.
             if crate::meshfall::active() {
@@ -7773,6 +7775,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
+            list.taint_queries();
             note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
@@ -7928,6 +7931,7 @@ impl State {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
+            list.taint_queries();
             note_dropped(self.pipeline, false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
