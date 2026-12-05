@@ -161,7 +161,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
-| `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
+| `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (`DILIH_MEMORY_MAP=6`: every 30 s; no walk if unset), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
@@ -470,7 +470,7 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
 - RAM: what is paged out, whose the private memory is, and three switches (all off by default, all live;
   `crates/dilih-gpu/src/holders/who.rs`, `host/spareidle.rs`; research note 2026-12-04-ram-cut):
-  - Always, with the address-space walk (every 30 s, `DILIH_MEMORY_MAP`): the line `memory map, where committed
+  - With the address-space walk (`DILIH_MEMORY_MAP=6`: every 30 s; since 2026-12-04 no walk if unset): the line `memory map, where committed
     private memory lies` gives, for the title's heaps, the process heaps, the driver's and other private memory and
     write-combined memory, the MB in the working set / trimmed but still in RAM (standby or modified: a touch is a
     soft fault) / in a page file (a touch is a hard fault) / never touched, from `QueryWorkingSetEx` for one page in

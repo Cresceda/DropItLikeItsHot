@@ -190,14 +190,13 @@ fn gone_with(resource: &ID3D12Resource, at: usize) {
 }
 
 /// Every how many memory lines (one each 5 s) the address space is walked
-/// for the memory map line ([`log_memory_map`]): `DILIH_MEMORY_MAP=<n>`, 6
-/// if unset (every 30 s, as before), `0` leaves the walk out.
+/// for the memory map line ([`log_memory_map`]): `DILIH_MEMORY_MAP=<n>` (6:
+/// every 30 s, the old default). Unset or `0`: no walk. Every bench sets the
+/// frame log, and a walk cost 1.24 ms a frame of `NtQueryVirtualMemory` on
+/// its thread (AO207), so it is a diagnostic now.
 fn memory_map() -> u64 {
     static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| match std::env::var("DILIH_MEMORY_MAP") {
-        Ok(v) => v.trim().parse().unwrap_or(6),
-        Err(_) => 6,
-    })
+    *EVERY.get_or_init(|| std::env::var("DILIH_MEMORY_MAP").map_or(0, |v| v.trim().parse().unwrap_or(6)))
 }
 
 /// The last walk ([`log_memory_map`]): the bytes committed by kind, and when it ended
