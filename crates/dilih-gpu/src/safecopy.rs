@@ -395,7 +395,12 @@ pub(crate) fn on() -> bool {
 /// # Safety
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
+#[track_caller]
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // (`DILIH_GARLIC_CARD`) A read of garlic memory on the card through the BAR: a bug, counted.
+    if crate::garlic::touches(src as usize, len) {
+        crate::garlic::layer_read(src as usize, len);
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { dilih_safe_copy(dst, src, len) != 0 }

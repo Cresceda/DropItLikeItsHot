@@ -91,6 +91,10 @@ const HOST_PROTECTION: u32 = 0x1ff;
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
 const ADDRESS_32BIT: u64 = 4;
+/// The engine's garlic heap as it asks for it: `XMemVirtualAlloc(0, 2,199 MB, 0x20003000, 0x283,
+/// 0x2404)` (`dilih_gpu::garlic`).
+const GARLIC_PROTECT: u32 = 0x2404;
+const GARLIC_FLAGS: u64 = 0x283;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
@@ -190,6 +194,28 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
         return base;
     }
+    // (`DILIH_GARLIC_CARD`) The engine's garlic heap (write-combined GPU memory, 2,199 MB): in the
+    // card's memory where it can be; else committed below as always.
+    if base.is_null()
+        && kind & MEM_COMMIT != 0
+        && protect == GARLIC_PROTECT
+        && flags == GARLIC_FLAGS
+        && dilih_gpu::garlic::on()
+    {
+        let (lowest, highest) = address_range(flags);
+        let align = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M { 2 * MIB } else { 0 };
+        if let Some(at) = dilih_gpu::garlic::commit(size, lowest, highest, align) {
+            dilih_gpu::title_memory_allocated(at, size);
+            note_protection(protect, kind, flags, at, size);
+            return at as *mut c_void;
+        }
+    }
+    // Inside it: answered without a host call (it would commit, reset or protect the driver's view).
+    if !base.is_null()
+        && let Some(yes) = dilih_gpu::garlic::title_alloc(base as usize, size, kind)
+    {
+        return if yes { base } else { std::ptr::null_mut() };
+    }
     // (V2, `DILIH_SOFT_VIEWS`) The host acts on what it has mapped there.
     if !base.is_null() {
         soft::title_asks(base as usize, size);
@@ -256,6 +282,8 @@ pub extern "system" fn XMemVirtualAlloc(
         // copies refresh only the written pages (a commit inside one keeps the reservation's).
         kind |= MEM_WRITE_WATCH;
     }
+    // (`DILIH_GARLIC_CARD`) Not inside a window that steers garlic memory's views (it holds all free space).
+    let _space = if constrained { dilih_gpu::garlic::address_space() } else { None };
     // (`DILIH_DLSS_WINDOW_HOLD`) Not while the window is held for NVIDIA's libraries.
     let window = if constrained { dilih_gpu::titlewindow::allocating() } else { None };
     let own = constrained
@@ -375,6 +403,8 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // (`DILIH_GARLIC_CARD`) Garlic memory on the card shown as the one commit it was given.
+        dilih_gpu::garlic::title_query(address as usize, &mut info.host);
         // (`DILIH_COMMIT_ON_TOUCH`) Committed as far as the title knows.
         if info.host.State != MEM_COMMIT && dilih_gpu::lazy::covers(address as usize) {
             info.host.State = MEM_COMMIT;
@@ -4940,6 +4970,10 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // (`DILIH_GARLIC_CARD`) Garlic memory on the card is never let go under the driver.
+    if let Some(ok) = dilih_gpu::garlic::title_free(address as usize, size, kind) {
+        return ok.into();
+    }
     // (`DILIH_HEAP_TWIN`) Splitting or joining the private graphics heap:
     // it is no placeholder, nothing to do.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {

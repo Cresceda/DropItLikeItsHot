@@ -113,6 +113,11 @@ pub(crate) fn wanted(at: u64, len: u64) -> bool {
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    // (`DILIH_GARLIC_CARD`) A slice of the garlic region's buffer: the title's bytes on the card.
+    if let Some(placed) = crate::garlic::place_for(start, len) {
+        crate::inplace::counted(window, len);
+        return Some(placed);
+    }
     if !wanted(start, len) {
         return None;
     }

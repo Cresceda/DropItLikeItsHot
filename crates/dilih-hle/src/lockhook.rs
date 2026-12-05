@@ -156,7 +156,8 @@ fn bytes(base: usize, rva: usize, n: usize) -> Vec<u8> {
 pub unsafe fn install(base: usize) {
     // (Coder J) `DILIH_KNOWN_WRITES` needs the lock windows too (ledger class (e)).
     // (Plan step 3) `DILIH_COHERENT_SET`: engine locks of ranges left on the card are sightings.
-    if !dilih_gpu::lockmeter::on() && !dilih_gpu::knownwrites::on() && !dilih_gpu::coherent::on() {
+    // (`DILIH_GARLIC_CARD`) The title's locks of garlic memory on the card are counted, its unlocks fence.
+    if !dilih_gpu::lockmeter::on() && !dilih_gpu::knownwrites::on() && !dilih_gpu::coherent::on() && !dilih_gpu::garlic::on() {
         return;
     }
     BASE.store(base, Ordering::Relaxed);

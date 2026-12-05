@@ -7914,6 +7914,11 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // (`DILIH_GARLIC_CARD`) Garlic memory on the card is the card's own already: a slice of it.
+    if let Some(placed) = crate::garlic::place_for(start, len) {
+        crate::inplace::counted(true, len);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+    }
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -8026,7 +8031,8 @@ fn note_window_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    // (`DILIH_GARLIC_CARD`) Cut at the edges of garlic memory on the card: no window holds both sides.
+    let named = crate::garlic::clip(address, end, window_of(address, end, if unsized_ask { WINDOW } else { window() }))?;
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| note_window_ask(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
@@ -8063,7 +8069,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = loose_write();
-    let (start, len) = pick(&map);
+    let (start, len) = crate::garlic::clip(address, end, pick(&map))?;
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());

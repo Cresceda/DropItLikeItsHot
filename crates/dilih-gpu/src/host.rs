@@ -4797,6 +4797,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     crate::port::log(frames);
+    crate::garlic::line(frames);
     crate::heap_twin::log(frames);
     crate::descriptor::host::slot_fast::line(frames);
     crate::picked::log(frames);

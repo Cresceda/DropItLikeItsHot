@@ -225,6 +225,7 @@ fn now() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub fn locked(object: u64, sub: u32, mode: u8, caller: u64, ok: bool, ptr: u64, pitch: u64, bytes: u64) {
     let _ = sub;
+    crate::garlic::title_mapped(ptr, bytes, mode, ok);
     crate::knownwrites::locked(object, mode, ok, ptr, bytes);
     // (Plan step 3, `DILIH_COHERENT_SET`) The CPU on a range whose shader writes were left on the card.
     crate::coherent::locked(ptr, bytes, ok);
@@ -271,6 +272,7 @@ pub fn locked(object: u64, sub: u32, mode: u8, caller: u64, ok: bool, ptr: u64, 
 
 /// The hle side: the unlock was entered with a copy of a lock record.
 pub fn unlocked(object: u64, ptr: u64) {
+    crate::garlic::title_unmapped(ptr);
     crate::knownwrites::unlocked(object, ptr);
     if !on() {
         return;

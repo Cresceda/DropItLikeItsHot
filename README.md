@@ -684,6 +684,24 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   the copies count with the card copies of title buffers and their limit; the PC's memory they took is saved.
   Send buffers in card memory (`DILIH_SEND_BAR`) were removed: filling them took the submitting thread 8-9 ms a
   frame instead of 3 (stores through the bus cost more than stores into the PC's memory).
+- The title's garlic heap in the card's memory (`DILIH_GARLIC_CARD=1`, read at the start; off by default; first
+  slice of the contributed `cardmem.rs`, see `CREDITS.md`): the engine's 2,199 MB write-combined commit
+  (`XMemVirtualAlloc` flags 0x283, protection 0x2404, at 0xd49400000 in our runs) is made of nine GPU upload
+  heaps of 256 MB whose CPU views are steered back to back to the title's address, under one reserved buffer
+  whose tiles lie in them. Title buffers and windows inside it are slices of that buffer (in place: no host
+  copy, no write watching, no refresh or copy-back); the title's CPU writes through the BAR, shaders read and
+  write the same bytes. Textures over it are read through the card (a copy into read-back memory), never
+  through the BAR (0.01 GB/s). Needs an exe without `HIGH_ENTROPY_VA`: `scripts\garlic-exe.ps1 -Exe <the arm's
+  build>\dilih.exe` (the default build keeps it; without it the start says so and nothing changes). Falls
+  back to the PC's memory, said once and counted, on a card that is not NVIDIA's, without GPU upload heaps or
+  tiled resources, when the region would pass 80 % of the card's budget at the commit, or when the steering,
+  tiling or first read misses. Card memory: +2,200 MB for the region, less the card sides of the host copies
+  of its buffers that are no longer made (~290 MB in run AO272); with the BAR windows' cap as it is
+  (`DILIH_WINDOWS_BAR_MB=4096`, full in AO272) the card holds ~1.9 GB more, so run the arm with
+  `DILIH_WINDOWS_BAR_MB=1900` to hold it level. Line every 5 s: `garlic memory on the card` (commits by where
+  they went, buffers and windows in place, the title's frees, allocations and queries there, reads through the
+  card, the title's locks by mode, and OUR CPU READS THROUGH THE BAR, which must be 0). Code:
+  `crates/dilih-gpu/src/garlic.rs`, `crates/dilih-gpu/src/garlic/`.
 - Texture reads by cause (`crates/dilih-gpu/src/texture/blind.rs`; the line is always written, the switch
   `DILIH_TEXTURE_BLIND_SKIP=1` is live and off by default): the frame line's "textures" (4.6-5.5 ms and 30-37 MB
   a frame in AO185) are textures read whole at a submission. One a write was noted in is read and detiled. One

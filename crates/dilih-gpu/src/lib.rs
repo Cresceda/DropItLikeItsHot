@@ -114,6 +114,9 @@ mod cullwatch;
 mod inplace;
 #[cfg(windows)]
 mod port;
+// The title's garlic heap in the card's memory (DILIH_GARLIC_CARD=1; off by default).
+#[cfg(windows)]
+pub mod garlic;
 // The graphics heap as private write-watched memory mirrored in card memory
 // (DILIH_HEAP_TWIN; DILIH_CBV_ALIGN on top of it), both on by default (`=0` turns each off).
 #[cfg(windows)]

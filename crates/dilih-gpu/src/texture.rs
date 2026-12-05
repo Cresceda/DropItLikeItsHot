@@ -679,7 +679,11 @@ fn through_copy() -> bool {
 /// there read as zeros. The bytes are those a read in place would see.
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     with_read(size, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        // (`DILIH_GARLIC_CARD`) Garlic memory on the card is copied out by the card (a CPU read
+        // through the BAR is 0.01 GB/s); everything else as before.
+        if !crate::garlic::read(memory as usize, read) {
+            crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        }
         f(read)
     })
 }
@@ -2195,7 +2199,8 @@ impl Staging {
         // bytes come from the pages, through the copy ([`with_title`]).
         // `mapped` is held: no view becomes one of those before the read
         // below is done.
-        if through_copy() || crate::watch::soft_any(start, size) {
+        // (`DILIH_GARLIC_CARD`) Garlic memory on the card: read through the card, never through the BAR.
+        if through_copy() || crate::watch::soft_any(start, size) || crate::garlic::covers(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 self.read_noted(READ_WHOLE);
