@@ -3,6 +3,7 @@
 mod cpu;
 mod perf;
 mod policy;
+mod posfetch;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +29,11 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Write the shader model 6.10 variants of the replacement shaders that
+    /// read hit triangles' positions from the layer's copies (`.views` with
+    /// `positions`): FROM is `<LARP_SHADERS_DIR>/replace`, TO
+    /// `<LARP_SHADERS_610_DIR>/replace` (`LARP_RT_POSITION_FETCH`).
+    Posfetch610 { from: PathBuf, to: PathBuf },
     /// Summarise a harness run folder: warm-part fps and frame ms, CPU
     /// breakdown, top GPU pipelines, RT, memory, switches, warnings.
     /// RUN is a folder or a tag fragment looked up under the harness runs
@@ -140,6 +146,7 @@ fn main() -> Result<()> {
             md,
             json,
         } => perf::trend(&runs, from_secs, perf::Format::pick(md, json)),
+        Cmd::Posfetch610 { from, to } => posfetch::run(&from, &to),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

@@ -26,6 +26,7 @@ mod barriers;
 mod byteviews;
 pub mod nvprofile;
 mod pix;
+mod posfetch;
 mod made;
 mod heaps;
 mod sparse;

@@ -1399,6 +1399,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Before any D3D12 call: the preview runtime for position fetch (`LARP_RT_POSITION_FETCH`).
+    crate::posfetch::before_device();
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -1452,6 +1454,7 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        crate::posfetch::after_device(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
         #[cfg(feature = "aftermath")]
@@ -12214,6 +12217,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::posfetch::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
