@@ -1187,6 +1187,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // (`DILIH_SAMPLERS_FIRST`) Before anything else has a static sampler.
+        crate::pipeline::samplers_at_device(&device);
         // (`DILIH_AMD_LOSS_GUARD`) Before anything reads the relay.
         crate::amdguard::decide(&device);
         // (`DILIH_POOL_SMALL=auto`) The card small textures' placement follows, before any is placed.

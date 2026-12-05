@@ -1118,6 +1118,11 @@ pub mod known;
 pub(crate) mod library;
 /// Static samplers in one order in every process (`DILIH_SAMPLERS_FIXED`).
 mod samplers;
+/// (`DILIH_SAMPLERS_FIRST`) The host device was made: static samplers get their places first.
+#[cfg(windows)]
+pub(crate) fn samplers_at_device(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    samplers::at_device(device);
+}
 /// (`DILIH_INDIRECT_BATCH=4`) Whether a shader's buffer stores all go through views its bind declares.
 #[cfg(windows)]
 mod storesbound;

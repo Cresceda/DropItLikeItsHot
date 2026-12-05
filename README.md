@@ -751,6 +751,11 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   clamp passes a frame to ~180, card -3.67 ms on an RTX 4060 Ti); `DILIH_BATCH_CHARGE_ONCE=1` (any level) reads
   a pass's job and budget at once and charges a one-group pass's records with one atomic (same records and
   budget). Line with 4: "indirect batches per frame (DILIH_INDIRECT_BATCH=4): kept open past ... ended by ...".
+- Static samplers placed when the device is made (`DILIH_SAMPLERS_FIRST=1`, off; with `DILIH_SAMPLERS_FIXED`):
+  the samplers written down get their places before Streamline or our own passes make any static sampler, so
+  their places are those of every process (the warm-up's too). The pipeline library and the warm-up's
+  fingerprint get keys of their own with it (one compile of the library's pipelines the first time). From
+  OP-lite's `VICTORY_SAMPLERS_KEEP` / VIctory-NVIDIA's `VICTORY_SAMPLER_ORDER`.
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 

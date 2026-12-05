@@ -43,6 +43,51 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("DILIH_SAMPLERS_FIXED").is_none_or(|v| v != "0"))
 }
 
+/// (`DILIH_SAMPLERS_FIRST=1`; off by default) The samplers written down get their places when
+/// the host device is made ([`at_device`]), before anything else of the process has a static
+/// sampler: Streamline (given the device right after, in a run with DLSS only), our own passes
+/// (the composer's, the tiles'). Else at the first root signature with static samplers, as
+/// before, and a static sampler made before that one moves every place in this process but not
+/// in a warm-up's. From OP-lite's `VICTORY_SAMPLERS_KEEP` / VIctory-NVIDIA's
+/// `VICTORY_SAMPLER_ORDER` (made "before Streamline has the device": made after it, a run there
+/// drew a white material black with the pipelines its warm-up compiled). The library and the
+/// warm-up's fingerprint then have keys of their own ([`library_key`], [`fingerprint_part`]):
+/// pipelines stored under the old timing are never loaded under the new one.
+pub(crate) fn first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var("DILIH_SAMPLERS_FIRST").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The host device was made ([`first`]).
+pub(crate) fn at_device(device: &ID3D12Device) {
+    if !first() {
+        return;
+    }
+    if super::library::folder().is_none() {
+        tracing::warn!("DILIH_SAMPLERS_FIRST: no pipeline folder yet when the device was made; static samplers get their places at the first root signature");
+        return;
+    }
+    register(device);
+}
+
+/// The pipeline library's key for translation `key` ([`first`] gives it another).
+pub(crate) fn library_key(key: [u8; 32]) -> [u8; 32] {
+    if !first() {
+        return key;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(&key);
+    h.update(FIRST_MARK);
+    *h.finalize().as_bytes()
+}
+
+/// What the warm-up's fingerprint adds ([`first`]; nothing without it).
+pub(crate) fn fingerprint_part() -> &'static [u8] {
+    if first() { FIRST_MARK } else { &[] }
+}
+
+const FIRST_MARK: &[u8] = b"static samplers given their places when the device is made";
+
 fn key(s: &D3D12_STATIC_SAMPLER_DESC) -> Key {
     let mut s = *s;
     s.ShaderRegister = 0;

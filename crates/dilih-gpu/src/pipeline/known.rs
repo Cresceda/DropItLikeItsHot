@@ -258,6 +258,8 @@ pub fn fingerprint() -> String {
     // (`DILIH_ANISO`, `DILIH_LOD_BIAS`) Pipelines whose static samplers the switches change are
     // other pipelines to the driver. Nothing is added without them (`crate::texfilter::key`).
     h.update(&crate::texfilter::key());
+    // (`DILIH_SAMPLERS_FIRST`) Static samplers in other places are other pipelines too.
+    h.update(super::samplers::fingerprint_part());
     h.finalize().to_hex()[..16].to_owned()
 }
 
