@@ -946,6 +946,7 @@ impl Lanes {
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
+                bcpack_avx2_mismatches = bcpack::avx2_mismatches(),
                 waiting,
                 submit_to_done_ms_mean = format_args!("{:.1}", ms(self.waited.0) / *requests as f64),
                 submit_to_done_ms_max = format_args!("{:.1}", ms(self.waited.1)),

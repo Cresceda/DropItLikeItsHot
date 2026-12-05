@@ -14,6 +14,10 @@
 
 use std::fmt;
 
+// shortcut: x86_64 only, like the rest of the workspace (rust-toolchain.toml); gate it if another target is ever built.
+mod avx2;
+pub use avx2::mismatches as avx2_mismatches;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
 
@@ -88,6 +92,8 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
     recip: [[u64; BUCKETS]; MODELS],
+    /// The same per model in one block, for the AVX2 lanes.
+    models: Box<[avx2::ModelTable; MODELS]>,
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -164,6 +170,7 @@ impl Tables {
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
         }
+        let models = avx2::models(&freq, &start);
         let rank1 = r.bytes();
         let rank3a = r.bytes();
         let rank3c = r.bytes();
@@ -236,6 +243,7 @@ impl Tables {
             start,
             bucket,
             recip,
+            models,
             rank1,
             rank3a,
             rank3c,
@@ -281,14 +289,33 @@ pub fn decode_into(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, records:
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
+    let n = blocks * stride;
+    let mode = avx2::mode();
     // Every record byte is written before the blocks read it: what a reused
-    // buffer held does not matter.
-    if records.len() < blocks * stride {
-        records.resize(blocks * stride, 0);
+    // buffer held does not matter. `verify` puts the scalar lanes' records
+    // after the AVX2 ones.
+    let want = if mode == avx2::VERIFY { 2 * n } else { n };
+    if records.len() < want {
+        records.resize(want, 0);
     }
-    let records = &mut records[..blocks * stride];
-    let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), records)?;
+    let (records, check) = records[..want].split_at_mut(n);
+    let scalar = |out: &mut [u8]| {
+        let mut next = src.iter().copied();
+        lanes(tables, widths, per, blocks, |_| next.next(), out)
+    };
+    match mode {
+        avx2::SCALAR => scalar(records)?,
+        avx2::ON => avx2::lanes(tables, widths, per, blocks, src, records)?,
+        _ => {
+            let fast = avx2::lanes(tables, widths, per, blocks, src, records);
+            let slow = scalar(check);
+            if fast != slow || (slow.is_ok() && records != check) {
+                avx2::mismatch();
+            }
+            slow?;
+            records.copy_from_slice(check);
+        }
+    }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -1828,6 +1855,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The AVX2 lanes give what the scalar lanes give, result and every
+    /// record byte, on every layout in our tables and the shipped ones:
+    /// valid streams (all model shapes, short and long fragments, resets),
+    /// the uniform-model ones, and the same with flipped bits, cut short,
+    /// or noise.
+    #[test]
+    fn avx2_lanes_are_the_scalar_lanes() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut rng = Rng(0x0dd5_eed5_a5a5_1234);
+        let (mut runs, mut errors) = (0, 0);
+        for (shipped, t) in [(false, Tables::parse(&tables()).unwrap()), (true, Tables::builtin().unwrap())] {
+            for (bc, widths, per) in LAYOUTS {
+                for blocks in [1, 2, 3, 17, 255, 256, 257, 1000, 3000] {
+                    let (src, records) = random_stream(&t, widths, per, blocks, shipped && bc == 7, &mut rng);
+                    let mut inputs = vec![src.clone(), stream(&t, widths, per, &random_records(widths, per, blocks, false))];
+                    for _ in 0..6 {
+                        let mut bad = src.clone();
+                        for _ in 0..=rng.below(3) {
+                            let k = rng.below(bad.len() as u64) as usize;
+                            bad[k] ^= 1 << rng.below(8);
+                        }
+                        inputs.push(bad);
+                    }
+                    inputs.push(src[..rng.below(src.len() as u64) as usize].to_vec());
+                    inputs.push((0..src.len()).map(|_| rng.next() as u8).collect());
+                    for (n, input) in inputs.iter().enumerate() {
+                        let (mut want, mut got) = (vec![0x5au8; records.len()], vec![0xa5u8; records.len()]);
+                        let mut next = input.iter().copied();
+                        let w = lanes(&t, widths, per, blocks, |_| next.next(), &mut want);
+                        let g = avx2::lanes(&t, widths, per, blocks, input, &mut got);
+                        assert_eq!(g, w, "BC{bc}, {blocks} blocks, input {n}");
+                        if w.is_ok() {
+                            assert!(got == want, "BC{bc}, {blocks} blocks, input {n}");
+                        } else {
+                            errors += 1;
+                        }
+                        if n == 0 {
+                            assert!(got == records, "BC{bc}, {blocks} blocks: the coded records");
+                        }
+                        runs += 1;
+                    }
+                }
+            }
+        }
+        // Both outcomes were exercised.
+        assert!(errors > 0 && errors < runs, "{errors} errors in {runs}");
+    }
+
+    /// Scalar against AVX2 lanes on synthetic streams (no game data):
+    /// `cargo test --release -p dilih-formats bcpack_avx2_speedup -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bcpack_avx2_speedup() {
+        assert!(std::is_x86_feature_detected!("avx2"));
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let shipped = Tables::builtin().unwrap();
+        let uniform = Tables::parse(&tables()).unwrap();
+        let (mut all_scalar, mut all_avx2) = (0.0, 0.0);
+        for (name, t) in [("shipped", &shipped), ("uniform", &uniform)] {
+            for (bc, widths, per) in LAYOUTS {
+                let blocks = 1 << 14;
+                let src = if name == "uniform" {
+                    stream(t, widths, per, &random_records(widths, per, blocks, false))
+                } else {
+                    random_stream(t, widths, per, blocks, bc == 7, &mut rng).0
+                };
+                let mut out = vec![0u8; blocks * widths.len() * per];
+                let runs = 40;
+                let mut time = |f: &mut dyn FnMut(&mut [u8])| {
+                    let mut best = f64::MAX;
+                    for _ in 0..runs {
+                        let started = std::time::Instant::now();
+                        f(std::hint::black_box(&mut out));
+                        best = best.min(started.elapsed().as_secs_f64());
+                    }
+                    best
+                };
+                let scalar = time(&mut |o| {
+                    let mut next = std::hint::black_box(&src).iter().copied();
+                    lanes(t, widths, per, blocks, |_| next.next(), o).unwrap();
+                });
+                let fast = time(&mut |o| avx2::lanes(t, widths, per, blocks, std::hint::black_box(&src), o).unwrap());
+                all_scalar += scalar;
+                all_avx2 += fast;
+                println!(
+                    "BC{bc} {name}: {blocks} blocks, {} input bytes; lanes scalar {:.1} ns/block, AVX2 {:.1} ns/block, {:.2}x",
+                    src.len(),
+                    scalar * 1e9 / blocks as f64,
+                    fast * 1e9 / blocks as f64,
+                    scalar / fast
+                );
+            }
+        }
+        println!("all layouts: {:.2}x", all_scalar / all_avx2);
     }
 
     /// Decode throughput on synthetic streams (no game data), in our uniform
