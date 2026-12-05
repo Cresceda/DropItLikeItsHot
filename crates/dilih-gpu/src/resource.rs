@@ -3790,6 +3790,14 @@ impl HostTexture {
     }
 }
 
+#[cfg(test)]
+impl HostTexture {
+    /// (Tests) A host texture over `texture`, in host state `state`.
+    pub(crate) fn for_tests(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        HostTexture::new(texture, state)
+    }
+}
+
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {

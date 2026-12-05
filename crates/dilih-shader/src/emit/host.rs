@@ -1005,6 +1005,9 @@ pub enum View<'a> {
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
     UintTextureUav(u32, u32),
+    /// A texture UAV of this format (width, height, format, dwords a
+    /// texel), zeroed.
+    FormatTextureUav(u32, u32, DXGI_FORMAT, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
     /// A typed buffer UAV pre-filled with `data` (`format`, bytes per element).
@@ -1111,19 +1114,19 @@ impl Host {
                 Flags: flags,
                 ..Default::default()
             };
-            // Texel words: 4 for RGBA32F, 1 for R32_UINT.
+            // Texel words: 4 for RGBA32F, 1 for R32_UINT (else as `format` says).
             let footprint_as =
-                |r: &ID3D12Resource, w: u32, h: u32, words: u32| D3D12_TEXTURE_COPY_LOCATION {
+                |r: &ID3D12Resource, w: u32, h: u32, words: u32, format: Option<DXGI_FORMAT>| D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(r),
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                         PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                             Offset: 0,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: if words == 1 {
-                                    DXGI_FORMAT_R32_UINT
-                                } else {
-                                    DXGI_FORMAT_R32G32B32A32_FLOAT
+                                Format: match format {
+                                    Some(f) => f,
+                                    None if words == 1 => DXGI_FORMAT_R32_UINT,
+                                    None => DXGI_FORMAT_R32G32B32A32_FLOAT,
                                 },
                                 Width: w,
                                 Height: h,
@@ -1133,7 +1136,7 @@ impl Host {
                         },
                     },
                 };
-            let footprint = |r: &ID3D12Resource, w: u32, h: u32| footprint_as(r, w, h, 4);
+            let footprint = |r: &ID3D12Resource, w: u32, h: u32| footprint_as(r, w, h, 4, None);
             let subresource = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(r),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1286,7 +1289,7 @@ impl Host {
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((b, None, n, rb));
+                        uavs.push((b, None, n, rb, None));
                     }
                     View::TypedUav {
                         data,
@@ -1326,7 +1329,7 @@ impl Host {
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((b, None, n, rb));
+                        uavs.push((b, None, n, rb, None));
                     }
                     View::TextureUav(w, h) => {
                         let t = make(
@@ -1341,7 +1344,7 @@ impl Host {
                             &buffer(u64::from(pitch * h), D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((t, Some((w, h)), 4, rb));
+                        uavs.push((t, Some((w, h)), 4, rb, None));
                     }
                     View::UintTextureUav(w, h) => {
                         let t = make(
@@ -1361,7 +1364,22 @@ impl Host {
                             &buffer(u64::from(pitch * h), D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
-                        uavs.push((t, Some((w, h)), 1, rb));
+                        uavs.push((t, Some((w, h)), 1, rb, None));
+                    }
+                    View::FormatTextureUav(w, h, format, words) => {
+                        let t = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &texture_as(w, h, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, format),
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )?;
+                        dev.CreateUnorderedAccessView(&t, None, None, at);
+                        let pitch = (w * 4 * words).next_multiple_of(256);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(u64::from(pitch * h), D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((t, Some((w, h)), words, rb, Some(format)));
                     }
                     View::Cbv(data) => {
                         let b = upload(data)?;
@@ -1459,7 +1477,7 @@ impl Host {
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
-            for (r, size, n, rb) in &uavs {
+            for (r, size, n, rb, format) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
                     r,
@@ -1468,7 +1486,7 @@ impl Host {
                 )]);
                 match size {
                     Some((w, h)) => list.CopyTextureRegion(
-                        &footprint_as(rb, *w, *h, *n),
+                        &footprint_as(rb, *w, *h, *n, *format),
                         0,
                         0,
                         0,
@@ -1489,7 +1507,7 @@ impl Host {
                 std::thread::yield_now();
             }
             let mut out = Vec::new();
-            for (_, size, n, rb) in &uavs {
+            for (_, size, n, rb, _) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
                 let words = match size {

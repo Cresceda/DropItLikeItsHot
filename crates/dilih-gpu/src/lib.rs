@@ -56,6 +56,7 @@ mod listrepeat; // DILIH_LIST_REPEAT_COUNT (live): how much of the title's list 
 mod tablerepeat; // DILIH_TABLE_REPEAT_COUNT (live): how much of a rebuilt descriptor table's view slots repeats (a count)
 mod listcpu; // DILIH_KEEP_LEAN, _PLACED_CACHE, _VIEW_CACHE, _HOSTED_LEAN, _FOUND_LOOSE (live): less list-translation CPU
 mod streambound; // DILIH_STREAM_BOUND (live): vertex streams up to the next texture in use
+mod rootreach; // DILIH_ROOT_REACH (live, on): root views near their cell's end read 2 MiB past it (Darner)
 mod addrset; // address sets for a submission's membership tests (card_take, card_record)
 pub mod dxgi;
 // DLSS/FSR work recorded into a title list in place of its FidelityFX upscaling
@@ -176,6 +177,7 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+pub mod ramspeed; // DILIH_RAM_CHECK: desktop memory under its sticks' speed (XMP/EXPO off), said at the start
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;

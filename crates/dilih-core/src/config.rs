@@ -143,8 +143,60 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set DILIH_CACHE_DIR and DILIH_DATA_DIR")?;
-    let dir = base.join("dilih").join(name);
-    Ok(migrate_old(&base.join(OLD_FOLDER).join(name), dir))
+    let root = home_root(&base);
+    if root != base.join("dilih") {
+        // (The old folder is in the place that cannot be written either: not moved.)
+        return Ok(root.join(name));
+    }
+    Ok(migrate_old(&base.join(OLD_FOLDER).join(name), root.join(name)))
+}
+
+/// `<base>\dilih`, unless it cannot be made or written in (os error 5 where Explorer can: a
+/// process at low integrity, started from a sandbox or some download managers, or a deny entry
+/// on the folder): then `%USERPROFILE%\AppData\LocalLow\dilih`, which such a process can write,
+/// said once. `DILIH_CACHE_DIR` and `DILIH_DATA_DIR` still win. (From Darner 8d03b9a.)
+fn home_root(base: &Path) -> PathBuf {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let low = cfg!(windows)
+            .then(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+            .flatten()
+            .map(|p| PathBuf::from(p).join("AppData").join("LocalLow").join("dilih"));
+        let (root, moved) = pick_root(base.join("dilih"), low);
+        if moved {
+            eprintln!(
+                "DILIH: {} cannot be written by this program (access denied), so its caches, logs and saves are kept in {} instead. \
+         Start DILIH normally (not from a sandbox or a download manager), or set DILIH_CACHE_DIR and DILIH_DATA_DIR.",
+                base.join("dilih").display(),
+                root.display()
+            );
+        }
+        root
+    })
+    .clone()
+}
+
+/// `usual` if it can be made and written in, else `fallback` if that can (and true: moved),
+/// else `usual` (whatever uses it says why it cannot).
+fn pick_root(usual: PathBuf, fallback: Option<PathBuf>) -> (PathBuf, bool) {
+    if writable(&usual) {
+        return (usual, false);
+    }
+    match fallback.filter(|f| writable(f)) {
+        Some(f) => (f, true),
+        None => (usual, false),
+    }
+}
+
+/// Whether `dir` can be made (or is there) and written in.
+fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".dilih-write-{}", std::process::id()));
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 /// The folder earlier builds kept their caches and saves in, under the same base.
@@ -191,6 +243,25 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         assert_eq!(migrate_old(&old, new.clone()), new);
         assert!(old.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder that cannot be made (a file stands at its path) gives way to the fallback, when
+    /// that one can be written.
+    #[test]
+    fn an_unwritable_home_falls_back_to_one_that_can_be_written() {
+        let root = std::env::temp_dir().join(format!("dilih-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (usual, low) = (root.join("local").join("dilih"), root.join("low").join("dilih"));
+        assert_eq!(pick_root(usual.clone(), Some(low.clone())), (usual.clone(), false));
+        let blocked = root.join("blocked");
+        std::fs::write(&blocked, b"a file, not a folder").unwrap();
+        let usual = blocked.join("dilih");
+        assert_eq!(pick_root(usual.clone(), Some(low.clone())), (low, true));
+        // No fallback, or one that cannot be written either: the usual one, to say why.
+        assert_eq!(pick_root(usual.clone(), None), (usual.clone(), false));
+        assert_eq!(pick_root(usual.clone(), Some(blocked.join("low"))), (usual, false));
         let _ = std::fs::remove_dir_all(&root);
     }
 

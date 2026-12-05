@@ -1,7 +1,8 @@
 # The tester package, in one command (#70): dilih.exe (release, without this PC's paths in it), the launcher,
 # scripts\dilih.ps1 (the launcher's base switches), README.txt / README.md / CREDITS.md / LICENSE / TESTERS.md,
 # a BUILD.txt naming the branch and commit, and a package.ini the launcher applies once (RTX On = native ray
-# tracing, full log, no DILIH_LOW_VRAM left in Further switches so the layer's low-VRAM profile is auto).
+# tracing, full log, fullscreen borderless, no DILIH_LOW_VRAM left in Further switches so the layer's low-VRAM
+# profile is auto). No resolution there: the launcher's own default (1440p; 1080p class on small cards) applies.
 # No game files, no NVIDIA DLLs (Streamline / DLSS are fetched by each tester; NVIDIA's licence): the script
 # refuses to zip a folder holding any.
 #
@@ -9,14 +10,14 @@
 #       builds dilih.exe from the checked-out commit (cargo build --release --locked -p dilih into
 #       target\package) and the launcher, then makes target\testers\DILIH-testers-<branch>-<commit>\ and its .zip
 #   -Exe <path>       package an already built dilih.exe instead of building one (no cargo run)
-#   -RayTracing on|legacy|off
+#   -RayTracing on|off
 #                     the launcher's Ray tracing for the package (default on: RTX On, native ray tracing)
 #   -AllowDirty       package with uncommitted changes (BUILD.txt then says so)
 #
 # Do not run it while dilih.exe runs or another cargo build is going: a release build takes several GB of RAM.
 param(
     [string]$Exe = '',
-    [ValidateSet('on', 'legacy', 'off')][string]$RayTracing = 'on',
+    [ValidateSet('on', 'off')][string]$RayTracing = 'on',
     [switch]$AllowDirty
 )
 $ErrorActionPreference = 'Stop'
@@ -73,14 +74,15 @@ $id = "$branch-$commit-$(Get-Date -Format 'yyyyMMddHHmm')"
     "package_id=$id"
     "raytracing=$RayTracing"
     'log=full'
+    'screen=borderless'
     'extra_drop=DILIH_LOW_VRAM'
 ) | Set-Content -Path (Join-Path $dir 'package.ini') -Encoding ASCII
-$rtText = @{ on = 'RTX On (native ray tracing, DILIH_RT_NATIVE=1)'; legacy = 'Legacy DXR'; off = 'RTX Off' }[$RayTracing]
+$rtText = @{ on = 'RTX On (native ray tracing, DILIH_RT_NATIVE=1)'; off = 'RTX Off' }[$RayTracing]
 @(
     "DILIH tester package $name"
     "Built $stamp from branch $branch, commit $commit$(if ($dirty) { ' with uncommitted changes' })."
     "dilih.exe: $(if ($Exe) { "given ($Exe)" } else { 'cargo build --release --locked -p dilih' })"
-    "Launcher defaults (package.ini, applied once): Ray tracing $rtText, Log full, low-VRAM profile auto."
+    "Launcher defaults (package.ini, applied once): Ray tracing $rtText, Log full, Window fullscreen borderless, low-VRAM profile auto. Resolution: the launcher's default, 1440p."
     'No game files and no NVIDIA files are included. See TESTERS.md.'
 ) | Set-Content -Path (Join-Path $dir 'BUILD.txt') -Encoding ASCII
 

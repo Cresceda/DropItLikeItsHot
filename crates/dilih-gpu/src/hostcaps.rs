@@ -347,7 +347,9 @@ pub(crate) fn lacks(f: &Facts, mesh_fallback: bool) -> Vec<String> {
     if !f.stencil_ref {
         lack(
             "a pixel program's stencil reference output",
-            "the pipelines of title pixel programs that write it are refused (their draws are dropped)",
+            // (Said at the start from the card's bit alone: no pipeline has been refused yet.)
+            "a title pixel program that writes it would have its pipeline refused (then a \"host pipeline \
+             refused\" line, its draws in \"whose pipeline's creation failed\")",
         );
     }
     if !(f.atomic64_typed && f.atomic64_heap) {

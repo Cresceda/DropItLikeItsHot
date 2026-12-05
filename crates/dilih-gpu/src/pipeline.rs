@@ -84,6 +84,13 @@ pub(crate) struct Shader {
     pub(crate) cull: crate::cullwatch::Role,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// (`DILIH_SAMPLE_MASK`) Translated for draws under the console's sample mask
+    /// (`dilih_shader::emit::with_pixel_mask`), and that twin of this pixel shader once asked
+    /// for ([`Shader::masked`]).
+    #[cfg(windows)]
+    pub(crate) masked: bool,
+    #[cfg(windows)]
+    masked_twin: OnceLock<Arc<Shader>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -155,6 +162,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 },
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
             })
         })
         .clone()
@@ -185,7 +196,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let done = translate(&self.container, self.masked);
                 // `DILIH_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("DILIH_SHADER_SAVE") {
@@ -224,6 +235,30 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// (`DILIH_SAMPLE_MASK`) This pixel shader as translated for draws under the console's sample
+    /// mask: another shader to pipelines and the pipeline library (its hash ends in "-mask").
+    pub(crate) fn masked(&self) -> Arc<Shader> {
+        self.masked_twin
+            .get_or_init(|| {
+                Arc::new(Shader {
+                    stage: self.stage,
+                    hash: format!("{}-mask", self.hash),
+                    container: self.container.clone(),
+                    ambient: self.ambient,
+                    sky_miss: self.sky_miss,
+                    ray_tile_sort: self.ray_tile_sort,
+                    rt_group: self.rt_group,
+                    rr_denoise: self.rr_denoise,
+                    page_write: self.page_write,
+                    cull: self.cull,
+                    translated: OnceLock::new(),
+                    masked: true,
+                    masked_twin: OnceLock::new(),
+                })
+            })
+            .clone()
+    }
+
     /// The program's name as its container carries it (for log lines).
     #[cfg(windows)]
     pub(crate) fn program_name(&self) -> Option<String> {
@@ -240,7 +275,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     use dilih_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -249,7 +284,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => dilih_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if masked { crate::shader_cache::host_shader_masked(container)? } else { crate::shader_cache::host_shader(container)? };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         dilih_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -587,6 +622,13 @@ struct Pipeline {
     /// Its part in the title's culling on the card: its first program's that has one.
     #[cfg(windows)]
     cull: crate::cullwatch::Role,
+    /// (`DILIH_SAMPLE_MASK`) What the host pipeline for draws under the console's sample mask is
+    /// made from ([`host_pipeline_masked`]); `None` without a pixel shader. And whether a draw
+    /// asked for it yet (noted for the next run once).
+    #[cfg(windows)]
+    masked: OnceLock<Option<Arc<make::Pending>>>,
+    #[cfg(windows)]
+    masked_noted: std::sync::atomic::AtomicBool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -640,6 +682,61 @@ pub(crate) fn host_pipeline_for<'a>(this: This, bound: &host::TargetFormats) -> 
         return make::for_formats(p, bound);
     }
     make::ready(p)
+}
+
+/// `DILIH_SAMPLE_MASK=1` (off by default): draws under the console's sample mask
+/// (`OMSetSampleMaskX`, list method 0x470; the title's fades between levels of detail) take a
+/// pipeline whose pixel shader discards the pixels the mask leaves out, once it is made
+/// ([`host_pipeline_masked`]); off, the mask is ignored and those draws cover every pixel.
+pub(crate) fn sample_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("DILIH_SAMPLE_MASK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("draws under the console's sample mask discard the pixels it leaves out (DILIH_SAMPLE_MASK=1)");
+        }
+        on
+    })
+}
+
+/// (`DILIH_SAMPLE_MASK`) The host pipeline of a title pipeline for a draw under the console's
+/// sample mask into views of the formats `bound`: its pixel shader discards the pixels the mask
+/// leaves out (`dilih_shader::emit::with_pixel_mask`). `None` while it is being made (its first
+/// use starts that, without waiting) or when there is none; the draw then takes
+/// [`host_pipeline_for`].
+#[cfg(windows)]
+pub(crate) fn host_pipeline_masked<'a>(this: This, bound: &host::TargetFormats) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let masked = pipeline(this).masked_pending(true)?;
+    make::made_or_start(masked, bound)
+}
+
+#[cfg(windows)]
+impl Pipeline {
+    /// The sample-mask variant's pending host pipeline (`None` without a pixel shader, or when
+    /// the plain one is left out). `drawn`: asked for by a draw, which notes it for the next run
+    /// ([`make::masked_drawn`]).
+    fn masked_pending(&self, drawn: bool) -> Option<&Arc<make::Pending>> {
+        let masked = self
+            .masked
+            .get_or_init(|| {
+                let ps = self.shaders.iter().position(|s| s.stage == "pixel")?;
+                if make::is_left_out(&self.host) {
+                    return None;
+                }
+                let mut shaders = self.shaders.clone();
+                shaders[ps] = shaders[ps].masked();
+                let graphics = self.host.graphics.as_deref().map(|g| Box::new(g.with_formats(&g.formats())));
+                Some(Arc::new(make::Pending::new(shaders, graphics)))
+            })
+            .as_ref();
+        if drawn && masked.is_some() && !self.masked_noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            make::masked_drawn(&self.host);
+        }
+        masked
+    }
 }
 
 /// (#75) Whether the host pipeline of `this` (or a variant of it) is still being made.
@@ -823,9 +920,21 @@ fn hand_out(
         tracer,
         #[cfg(windows)]
         cull,
+        #[cfg(windows)]
+        masked: OnceLock::new(),
+        #[cfg(windows)]
+        masked_noted: std::sync::atomic::AtomicBool::new(false),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    // (`DILIH_SAMPLE_MASK`) Drawn under a sample mask in an earlier run: its masked variant is
+    // started now too (made at its first masked draw it took ~440 ms there; Darner ee0136e).
+    #[cfg(windows)]
+    if make::masked_wanted(&pipeline.host)
+        && let Some(masked) = pipeline.masked_pending(false)
+    {
+        make::early(masked);
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 

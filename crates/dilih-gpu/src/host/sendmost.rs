@@ -19,6 +19,10 @@
 //! `DILIH_TAKE_BLOCKS=verify` (they look at the sends from the submission's list), or when a
 //! piece's memory cannot be had (then the whole goes as before; what went is sent again).
 //!
+//! With `DILIH_SUBMIT_SPLIT` the submissions published and not sent yet are waited for first
+//! (`wait_sent`), so the pieces never overtake an earlier submission's sends; the pieces' lists
+//! make no hashes and leave nothing in a read state.
+//!
 //! The wait: this thread waits for the card to reach each piece, behind everything queued.
 //! Nothing queued waits on the card for this thread (the title's waits are met on the CPU by
 //! the submitting thread). A wait over 1 s is said.
@@ -142,6 +146,9 @@ pub(super) fn take(host: &Host, dirty: &Dirty) -> (Option<send::Own>, Option<Dir
     }
     let mut pieces = cut(dirty, budget, send::short);
     let Some(last) = pieces.pop().filter(|_| !pieces.is_empty()) else { return whole() };
+    // (`DILIH_SUBMIT_SPLIT`) Submissions published and not sent yet go to the queue first: the
+    // pieces must not overtake their sends. (The caller holds the submission lock.)
+    super::wait_sent();
     let mut guard = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
     let Some(ahead) = guard.get_or_insert_with(|| make_ahead(host)).as_mut() else { return whole() };
     let mut waited = std::time::Duration::ZERO;
@@ -154,7 +161,7 @@ pub(super) fn take(host: &Host, dirty: &Dirty) -> (Option<send::Own>, Option<Dir
             (|| -> windows::core::Result<()> {
                 ahead.allocator.Reset()?;
                 ahead.list.Reset(&ahead.allocator, None)?;
-                own.record(host, &ahead.list, piece, |_| false);
+                own.record(host, &ahead.list, piece, |_| false, |_| false);
                 ahead.list.Close()?;
                 host.queue.ExecuteCommandLists(&[Some(ahead.list.cast()?)]);
                 ahead.value += 1;

@@ -1959,6 +1959,11 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
+/// Whether `key` is on the early list itself (`DILIH_EARLY_ALL` aside).
+pub(crate) fn listed(key: &str) -> bool {
+    used().as_ref().is_some_and(|s| s.contains(key))
+}
+
 /// Beside the early list: the render target formats each title pipeline
 /// was drawn into that it does not declare (one line each: its key, then
 /// the nine formats as `make::variant` has them), so that the next run
