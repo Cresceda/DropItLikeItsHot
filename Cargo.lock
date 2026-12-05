@@ -186,6 +186,7 @@ dependencies = [
  "dilih-shader",
  "memchr",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

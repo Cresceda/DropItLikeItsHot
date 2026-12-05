@@ -2681,6 +2681,10 @@ namespace Dilih
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             Button shortcut = Theme.Button("Desktop shortcut", ButtonKind.Ghost);
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
+            // (NVIDIA cards) The driver's shader heap at 2 GiB: asked first, never on its own (ShaderHeap).
+            Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
+            heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
+            heap.Visible = card.Nvidia;
             Section folders = new Section("Folders");
             gameBox = PathRow(folders, "Game folder", pad, 38, w, PickGame);
             streamlineBox = PathRow(folders, "Streamline folder", pad, 38 + 34, w, PickStreamline);
@@ -2751,12 +2755,14 @@ namespace Dilih
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
+            heap.Click += delegate { ShaderHeap(); };
+            heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: raises the driver's shader heap for the game from 512 MiB to 2 GiB in a driver profile of its own. With ray tracing the card was lost (device removed) once the heap filled. Asks first, then Windows asks for administrator rights."); };
             recommend.Enter += delegate { panel.Help.Set("Recommended settings", "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."); };
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); ShowNotice(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, notice, rtOff, status, play, quit, shortcut, logs, recommend });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, notice, rtOff, status, play, quit, shortcut, heap, logs, recommend });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -2772,6 +2778,40 @@ namespace Dilih
             ShowPaths();
             panel.Fill();
             ShowNotice();
+        }
+
+        // "Shader heap" (NVIDIA): NVIDIA's driver keeps compiled shaders in a 512 MiB heap; with ray tracing the card
+        // was lost (0x887A0005) once it filled, and 1-2 GiB (driver setting 0x001ABC0F) stopped that on testers' PCs
+        // (Darner 86c393e). Asks, then runs `dilih.exe nv-profile` elevated (Windows' administrator prompt), then
+        // shows what the driver applies now (`nv-profile --status`, no rights needed). Never runs on its own.
+        void ShaderHeap()
+        {
+            if (!File.Exists(DILIH)) { status.Text = "dilih.exe is not beside this launcher."; return; }
+            string ask = "NVIDIA's driver keeps the game's compiled shaders in a heap of 512 MiB. With ray tracing the card was lost " +
+                "(device removed, 0x887A0005) once that heap filled; 1 to 2 GiB stopped it on testers' PCs.\n\n" +
+                "This writes a driver profile \"DILIH (shader heap)\" for dilih.exe with the shader heap at 2 GiB (setting 0x001ABC0F). " +
+                "Nothing else changes. Windows will ask for administrator rights. To undo it: dilih.exe nv-profile --remove " +
+                "from an administrator prompt.\n\nSet the shader heap to 2 GiB?";
+            if (MessageBox.Show(this, ask, "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            int code;
+            try
+            {
+                ProcessStartInfo i = new ProcessStartInfo(DILIH, "nv-profile --mb 2048");
+                i.UseShellExecute = true; i.Verb = "runas"; i.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process p = Process.Start(i)) { p.WaitForExit(60000); code = p.HasExited ? p.ExitCode : -1; }
+            }
+            catch (System.ComponentModel.Win32Exception) { status.Text = "Shader heap: not changed (administrator rights were not given)."; return; }
+            string now = "";
+            try
+            {
+                ProcessStartInfo i = new ProcessStartInfo(DILIH, "nv-profile --status");
+                i.UseShellExecute = false; i.CreateNoWindow = true; i.RedirectStandardOutput = true; i.RedirectStandardError = true;
+                using (Process p = Process.Start(i)) { now = p.StandardOutput.ReadToEnd().Trim(); p.WaitForExit(30000); }
+            }
+            catch (Exception) { }
+            status.Text = code == 0 ? "Shader heap: set to 2 GiB (applies from the next start of the game)." : "Shader heap: the driver profile could not be written (code " + code + ").";
+            MessageBox.Show(this, (code == 0 ? "Done." : "Not done (code " + code + ").") + (now.Length > 0 ? "\n\nWhat the driver applies now:\n" + now : ""), "Shader heap",
+                MessageBoxButtons.OK, code == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
         }
 
         // The notice under the settings for the settings now: RTX On's known issue (with RTX Off beside it), and

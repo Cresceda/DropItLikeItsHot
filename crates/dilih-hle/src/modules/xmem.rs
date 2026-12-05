@@ -36,6 +36,8 @@ const MIB: usize = 1 << 20;
 
 // (`DILIH_UNMAP_RUNS`) Runs of a scatter call's unmappings as one.
 mod notejoin;
+// (`DILIH_XMEM_OWN_SEARCH`) Reservations placed by our own walk of the window.
+mod ownsearch;
 mod unmapruns;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -133,18 +135,15 @@ fn private_heap(size: usize) -> Option<usize> {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    // SAFETY: a new allocation at an address of the host's choice; the
-    // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
-        VirtualAlloc2(
-            GetCurrentProcess(),
-            std::ptr::null(),
-            size,
-            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
-            PAGE_READWRITE,
-            &mut parameter,
-            1,
-        )
+    let kind = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+    let at = {
+        // (`DILIH_DLSS_WINDOW_HOLD`) Not while the window is held for NVIDIA's libraries.
+        let _window = dilih_gpu::titlewindow::allocating();
+        ownsearch::reserve(0x1_0000, u32::MAX as usize, size, 0, kind, PAGE_READWRITE).unwrap_or_else(|| {
+            // SAFETY: a new allocation at an address of the host's choice; the
+            // parameter points at `requirements`, which outlives the call.
+            unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, kind, PAGE_READWRITE, &mut parameter, 1) }
+        })
     } as usize;
     if at == 0 {
         tracing::warn!(
@@ -255,9 +254,14 @@ pub extern "system" fn XMemVirtualAlloc(
         // copies refresh only the written pages (a commit inside one keeps the reservation's).
         kind |= MEM_WRITE_WATCH;
     }
+    // (`DILIH_DLSS_WINDOW_HOLD`) Not while the window is held for NVIDIA's libraries.
+    let window = if constrained { dilih_gpu::titlewindow::allocating() } else { None };
+    let own = constrained
+        .then(|| ownsearch::reserve(lowest, highest, size, requirements.Alignment, kind, protect))
+        .flatten();
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = own.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -271,7 +275,8 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
+    drop(window);
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {

@@ -715,6 +715,27 @@ game run. Each names what turns it off.
   `dilih_hle::modules::xmem::unmapruns`, not in the default filter: add `dilih_hle::modules::xmem=info`), counts the
   scatter calls and their time, their unmappings, the runs the switch joins (or would join), and of every unmapping
   the views it cut and their pages mapped again: with the switch off, many pages mapped again means it has work to do.
+- `DILIH_XMEM_OWN_SEARCH` (on by default; `=0`: the system's search, as before; Darner's): the title's reservations at
+  an address of the layer's choice are placed at the first room a walk of the window finds (`VirtualQueryEx`), and
+  that address is given to the system. The system's own search for the title's 3.9 GB placeholder once ran 27 s in
+  the kernel holding the address-space lock, and the whole PC froze. Said once at the start (log target
+  `dilih_hle::modules::xmem::ownsearch`).
+- `DILIH_DLSS_WINDOW_HOLD=1` (off, to be tested; Darner's, on in its play mode): while DLSS loads (`slSetD3DDevice`),
+  every free run of [4, 128) GiB is reserved for a moment, so NGX's and CUDA's 36 GB and 20 GB reservations go
+  elsewhere; the title's reservations wait for that moment. Without it the window's largest free run fell from 53 to
+  4 GB in Darner, and smaller PCs had 2.2-2.5 GB requests refused. Two lines (`dilih_gpu::titlewindow`): held, and
+  given back with the window's largest free run.
+- `DILIH_AMD_LOSS_GUARD` (AMD cards only; `split` when unset, `relay0`, `off`; Darner's): `split` turns the relay off
+  (stage 0, about half the frame rate) on an AMD card without GPU upload heaps (Resizable BAR off) and keeps it with
+  them; `relay0` turns it off on every AMD card; `off` leaves `DILIH_RELAY` as set. Darner's players' AMD runs lost the
+  card 4.8 times an hour at stage 2 with Resizable BAR and 16 without. It wins over the launcher's `DILIH_RELAY=2`;
+  NVIDIA cards are untouched. One line at the start (`dilih_gpu::amdguard`).
+- `DILIH_AMD_GLASS_PREPASS=1` (AMD cards only): keeps the breakable glass's alpha prepass (pixel cad3ecfdcdcf2a7d),
+  otherwise left out on AMD: AMD's compiler faulted building it in Darner's AMD crash reports.
+- `dilih nv-profile` (NVIDIA; never automatic; the launcher's Shader heap button asks first): the driver's shader heap
+  for dilih.exe at 2 GiB (`--mb 1024`) in a driver profile "DILIH (shader heap)" (setting 0x001ABC0F). With ray
+  tracing the card was lost (0x887A0005) once the 512 MiB heap filled. Needs an administrator prompt; `--status`
+  shows what applies, `--remove` deletes the profile.
 - `DILIH_MAP_JOIN=1` (off, to be measured): the notes a change of title memory's mapping makes to the GPU side
   (guards, views, descriptor ranges, RT structures; each takes the guards' lock that the submit thread holds while it
   makes memory read-only) are made once per run of pages the change touches instead of once per page, still before
