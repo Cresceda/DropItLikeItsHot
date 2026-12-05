@@ -122,7 +122,7 @@ if ($Shaders -eq 'include') {
     foreach ($src in Get-ChildItem -File (Join-Path $replaceSrc '*.hlsl')) {
         $base = [IO.Path]::GetFileNameWithoutExtension($src.Name)
         $dxil = Join-Path $compiled "$base.dxil"
-        if (-not (Test-Path $dxil)) { throw "no $dxil: build larp with LARP_SHADERS_DIR=$env:LARP_SHADERS_DIR" }
+        if (-not (Test-Path $dxil)) { throw "no ${dxil}: build larp with LARP_SHADERS_DIR=$env:LARP_SHADERS_DIR" }
         Copy-Item $dxil (Join-Path $bin 'shader-replace')
         foreach ($ext in '.views', '.interface') {
             if (Test-Path (Join-Path $replaceSrc "$base$ext")) { Copy-Item (Join-Path $compiled "$base$ext") (Join-Path $bin 'shader-replace') }
