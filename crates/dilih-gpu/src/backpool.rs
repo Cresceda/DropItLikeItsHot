@@ -120,7 +120,8 @@ pub(crate) fn take(host: &crate::host::Host, size: u64) -> Option<Back> {
             return Some(Back { buffer, size, landed: AtomicBool::new(false) });
         }
     }
-    let buffer = host.read_back_buffer(size)?;
+    // (`DILIH_PLACED_BUFFERS`) The copy writes what is read; pooled ones are reused anyway.
+    let buffer = crate::placed::read_back(host, size)?;
     let made = COUNTS[1].fetch_add(1, Relaxed) + 1;
     if on() && made.is_power_of_two() {
         let [taken, _, given, let_go] = COUNTS.each_ref().map(|c| c.load(Relaxed));

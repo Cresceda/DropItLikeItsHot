@@ -75,7 +75,9 @@ pub(super) fn take(host: &Host, size: u64) -> Option<ID3D12Resource> {
         }
     }
     STATS[1].fetch_add(1, Ordering::Relaxed);
-    host.uav_buffer(size)
+    // (`DILIH_PLACED_BUFFERS`) Each is written before it is read in every recording (above).
+    let (state, flags) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    crate::placed::place(&host.device, crate::placed::Kind::Card, size, state, flags).or_else(|| host.uav_buffer(size))
 }
 
 /// A list is done with `buffers` (each with its width, as [`take`] was asked): kept for the

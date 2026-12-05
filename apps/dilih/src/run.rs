@@ -321,7 +321,7 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { dilih_loader::write_sites::apply_asked(&image_name, image.base(), size) };
         // The title's engine settings asked for (DILIH_LOD_SCALE, DILIH_SMALL_CULL,
-        // DILIH_VEHICLE_LOD_BIAS, DILIH_LOW_SHADOWS, DILIH_LOW_VOLUMETRIC; each off without it),
+        // DILIH_VEHICLE_LOD_BIAS, DILIH_LOW_SHADOWS, DILIH_LOW_VOLUMETRIC, DILIH_TITLE_ASYNC_COMPUTE_OFF; each off without it),
         // each site compared byte for byte first: another build of the title is left alone.
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { dilih_loader::engine::apply_asked(image.base(), size) };

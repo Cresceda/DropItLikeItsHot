@@ -2649,7 +2649,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 
 /// A new scratch chunk of `size` bytes, waited for on the calling thread.
 fn new_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    let (buffer, data) = host.upload_buffer(size)?;
+    // (`DILIH_PLACED_BUFFERS`) Chunks are reused by later lists ([`SPARE`]): no taker reads what it did not write.
+    let (buffer, data) = crate::placed::upload(host, size)?;
     vidbook::kind(&buffer, vidbook::Kind::Scratch);
     name(&buffer, || "list scratch".into());
     Some(Chunk {
@@ -9074,7 +9075,8 @@ impl HostList {
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        // (`DILIH_PLACED_BUFFERS`) Every caller fills all `size` bytes (a fill step, or zeros).
+        let (buffer, data) = if card_steps::stage() > 1 { crate::placed::shared(host, size)? } else { crate::placed::upload(host, size)? };
         vidbook::kind(&buffer, vidbook::Kind::ListUpload);
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
@@ -9105,7 +9107,8 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            // (`DILIH_PLACED_BUFFERS`) As a chunk: scratch takers write what they use.
+            let (buffer, data) = crate::placed::upload(host, len)?;
             vidbook::kind(&buffer, vidbook::Kind::Scratch);
             name(&buffer, || format!("list scratch {len:#x}"));
             self.deferred().hold_upload(buffer.clone(), len);
@@ -12173,6 +12176,7 @@ impl Meter {
         crate::pipeline::library::samplers_line();
         crate::descriptor::host::queue_marks_line(frames);
         crate::descriptor::host::due_index::line();
+        crate::placed::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::queue_lock_line(frames);
         crate::draw::list_alias_line(frames);

@@ -243,7 +243,8 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     }
     let buffer = match take_idle(total) {
         Some(b) => b,
-        None => host.read_back_buffer(total)?,
+        // (`DILIH_PLACED_BUFFERS`) The copies fill what is read; idle ones are reused anyway.
+        None => crate::placed::read_back(host, total)?,
     };
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {

@@ -2593,6 +2593,19 @@ pub(crate) fn report_line(frames: f64) {
     );
 }
 
+/// [`create_default_buffer`], placed in a card heap of `crate::placed` with
+/// `DILIH_PLACED_BUFFERS=1` (not zeroed: only for a taker that writes every byte it reads).
+fn placed_default_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    flags: D3D12_RESOURCE_FLAGS,
+    state: D3D12_RESOURCE_STATES,
+) -> windows::core::Result<ID3D12Resource> {
+    let width = bytes.max(256).next_multiple_of(256);
+    crate::placed::place(device, crate::placed::Kind::Card, width, state, flags)
+        .map_or_else(|| create_default_buffer(device, bytes, flags, state), Ok)
+}
+
 fn create_default_buffer(
     device: &ID3D12Device,
     bytes: u64,
@@ -2893,7 +2906,9 @@ impl HwRtManager {
         let buffer = match spare {
             Some(buffer) => buffer,
             None => {
-                let made = create_default_buffer(
+                // (`DILIH_PLACED_BUFFERS`) A build uses its scratch as it likes; the instance
+                // remap writes the output it reads; a lease is reused across lists anyway.
+                let made = placed_default_buffer(
                     &self.device,
                     bucket,
                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -2918,6 +2933,17 @@ impl HwRtManager {
     fn readback(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
         let bucket = LeasePool::<ID3D12Resource>::bucket(bytes);
         if let Some(buffer) = self.readbacks.lock().unwrap_or_else(|e| e.into_inner()).take(bucket) {
+            return Some((buffer, bucket));
+        }
+        // (`DILIH_PLACED_BUFFERS`) A copy fills what [`Feedback`] reads; these are reused anyway.
+        let placed = crate::placed::place(
+            &self.device,
+            crate::placed::Kind::ReadBack,
+            bucket,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_FLAG_NONE,
+        );
+        if let Some(buffer) = placed {
             return Some((buffer, bucket));
         }
         let mut res: Option<ID3D12Resource> = None;
