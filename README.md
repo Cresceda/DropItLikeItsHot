@@ -52,10 +52,11 @@ Add these to the start command.
 | Option | What it does |
 |---|---|
 | `-Console series-x` | Runs the title as an Xbox Series X: better picture, more work for the card. The default is Series S. The optimisations work in both; on a higher-end GPU choose Series X. |
+| `-TitleOutput` | Keeps the title's own output size (not recommended). Without it the start command gives the Series X profile a native 2560x1440 output (`DILIH_NATIVE_1440P=1`), the default; the Series S profile keeps its own 1080p output for now (native 1440p stops it about 2 s in; a fix is under way). |
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
 | `-MipDrop N` | Top levels left out of large textures (0 to 3; `DILIH_TEXTURE_MIP_DROP`). Not given, the layer decides by the card's memory: full detail (`0`) with 12 GB or more, `1` on smaller cards. |
 | `-RayTracing` | Native ray tracing, DILIH's main ray tracing (`DILIH_RT_NATIVE=1`, with `DILIH_HEAP_HOOKS=1` and `DILIH_BARRIER_MERGE=1`): the card's ray-tracing hardware traces the title's rays against structures built from its real geometry. Needs DirectX Raytracing 1.1. |
-| `-Dxr` | Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each frame (`DILIH_DXR`, `DILIH_BVH_BUILDER`, the `DILIH_DXR_SPLICE` / `DILIH_DXR_STREAM` / `DILIH_DXR_DECODE` / `DILIH_RT_INJECT` set). Wins over `-RayTracing`. |
+| `-Dxr` | Kept for old command lines: the same as `-RayTracing`, with a warning. Legacy DXR is no longer a start option (its `DILIH_DXR*` switches still work set by hand). |
 | `-Raycast` | The title's own ray casting (`DILIH_BVH_BUILDER=1`): its builder and software walk on the card, much slower. For a card without DirectX Raytracing 1.1. |
 | `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
@@ -63,6 +64,11 @@ Add these to the start command.
 | `-Borderless`, `-Sharpen 0.5`, `-Aniso 16` (`-AnisoTiled`), `-LodBias -0.5`, `-AmbientOcclusion 0.6`, `-ReflectFilter 0.5` | The picture options (below), each off unless given: `DILIH_DISPLAY=borderless`, `DILIH_SHARPEN=cas:0.5`, `DILIH_ANISO=16` (`16,tiled`), `DILIH_LOD_BIAS=-0.5`, `DILIH_AMBIENT_OCCLUSION=0.6` (without ray tracing), `DILIH_RT_REFLECT_FILTER=0.5` (with `-RayTracing`). |
 
 Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `F3` (the stats panel), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+
+Mouse look: the mouse turns the stand-in pad's right stick. `DILIH_MOUSE_LOOK` unset, `1` or `on`: on at 0.075 (stick
+travel per pixel a poll); a number: that sensitivity; `0`: off. The launcher and the F1 menu offer ten steps, all on:
+1 to 10 = 0.03, 0.04, 0.05, 0.06, **0.075** (5, the default), 0.09, 0.11, 0.13, 0.16, 0.2. `DILIH_MOUSE_INVERT_Y=1`:
+the mouse moved up turns the camera down. The F1 menu's CONTROLS page changes both while playing.
 
 The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
 to build, fat LTO) and `target\release\dilih.exe`.
@@ -84,7 +90,6 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-LowVram auto\|0\|1\|tight\|min` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-MeshFallback auto\|0\|1` | Mesh draws without mesh shaders (`DILIH_MESH_FALLBACK`, see below); `auto` by default: only on a card that has none. |
 | `-PretendGpu pascal` | Takes this PC's card for a GeForce GTX 1080 Ti (`DILIH_PRETEND_GPU`, see below): no mesh shaders, ray-tracing hardware, DLSS, VRS or GPU upload heaps, an 11 GB budget. |
-| `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 **Threads by the PC (`DILIH_THREADS_AUTO=1`, off for now).** Off, every pool keeps its fixed size. On, the pools
 are sized from the PC's cores (`crates/dilih-core/src/cpu_budget.rs`): one fast core is kept for the submitting
@@ -141,7 +146,11 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_THIN_MORE=N` | per submission, by the thread that submits (which starts the threads the first time), and by each of those threads before it takes a recording (it only says how many threads take recordings from the translating threads' line; a recording is one thread's to its end and every recording is translated either way) |
 | `DILIH_HEAP_WAIT_NEED` | per submission, by the thread that prepares it, ahead of its steps (it only says which heap buffer passes that submission waits for; passes are noted in the gate's round and by frame whatever it says, every list is noted as submitted whatever it says, and taking the refreshes its way closes no round of the gate, so a frame half under each value waits for all either value would) |
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
-| `DILIH_DSTORAGE_LATE_DECODERS` | per request, as it asks for its place (`DILIH_DSTORAGE_LATE_MS` / `_HOLD_MS` as the run starts) |
+| `DILIH_DSTORAGE_LATE_DECODERS`, `DILIH_DSTORAGE_LATE_MS`, `DILIH_DSTORAGE_LATE_HOLD_MS` | per request, as it asks for its place (all three live since the camera-turn work; the usual frame with DLSS Quality and ray reconstruction is 35-46 ms, past the 34 ms default) |
+| `DILIH_TEXTURE_PASS_FRAME_MS=N` | (off unless set) per texture pass on a list's thread, as its span is set: all of a frame's passes together within N ms (a bake's pass never cut; what is left waits for the next frame, as past `DILIH_TEXTURE_STAGE_MS`, which is per pass). From Darner's `DARNER_TEXSPK_PASS_MS` (8 there). AO232 turning: the pass on the lists' threads 5.2 -> 11-17 ms a frame. Line every 5 s (`dilih_gpu::draw::passcap`): passes cut short of all, and the passes' ms a frame |
+| `DILIH_LONG_OVER_MS=N` | (off unless set; a measurement) per frame log reading (`DILIH_FRAME_LOG=1`): a frame over N ms is a `long frame` line with its causes whatever the usual frame (the usual rule, half as long again and at least 40 ms more, lists only frames over 77-86 ms at a 35-46 ms usual frame), up to 64 a reading. `=50` for the turns' frames over 50 ms |
+| `DILIH_DSTORAGE_SAME=1` | (off unless set) per compressed storage request: a repeat of a piece (same file object, offset, sizes, options) into the same destination (an address or one run of pages) whose bytes still hash (BLAKE3) to what its last read left completes at once, not read nor decompressed; what a write tells (guards, the write noted) is still told. 77-96 % of the turns' requests are such repeats (AO232/AO236/AO237). From foxhound's `VICTORY_DSTORAGE_SAME`. Line every 10 s (`dilih_hle::modules::dstorage::same`) |
+| `DILIH_TITLE_PRIORITY_MAX=n` | (-1 to 2; off unless set) per title `SetThreadPriority`, and with the live file every half second for the title threads that asked above normal (each kept by thread id): they are given `min(asked, n)`, time critical kept. From Darner's `DARNER_TITLE_PRIORITY_MAX` (ten title job threads ask for highest and spin while they wait, above our submitting thread and translators). Lines (`dilih_hle::modules::titleprio`): each value the title asks for, once; `title threads above normal (...)` every 10 s; `title threads given the new priority cap` on a change |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
 | `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
 | `DILIH_CHECK_SPLIT` (a measurement) | at each place it counts (a piece begun before a change is not counted) |
@@ -153,22 +162,48 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RR_SKIP_DENOISE` (`all`, or groups `reflect`, `shadow`, `gi`, `history`, pass names or hashes; `rrdenoise.rs`) | per dispatch of a listed denoiser pass (a pass left out keeps its last output, so a half frame is a half-stale effect for one frame) |
+| `DILIH_RR_AS_SR` | per upscaling (`1`: DLSS Super Resolution in place of Ray Reconstruction, which stays loaded; the history is reset when the feature changes) |
+| `DILIH_DLSS_CAMERA` | per upscaling (the title's view constants are kept from the change on and found from the next frame; the history is reset when the camera given changes) |
+| `DILIH_AMBIENT_CHROMA_SCRUB` | per raise of the ambient stand-in (`1`: acid green, cyan and magenta in the light the title left are cleared first; Darner's) |
+| `DILIH_AMBIENT_RT_RAISE` | per resolve (`0`: with `DILIH_AMBIENT_RT` set at the start, the band's raise left out, the title's light as it was) |
+| `DILIH_AMBIENT_RT_BAND` (`<least>,<most>`) | per resolve (the band's bounds in place of `DILIH_AMBIENT_RT`'s; only with the band on from the start) |
+| `DILIH_RT_REFLECT_FILTER` (`<strength>[,<spark>]`) | per miss-program dispatch (the reflection smoothing and spark bound; its passes are made at first use) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
+| `DILIH_SLOT_LET_GO` (`1`; off by default; `crates/dilih-gpu/src/descriptor/host/slot_let_go.rs`) | per range of dynamic slots a list gives back (slots made while off keep their hold until made again; a slot is made null only while its list still owns it) |
+| `DILIH_LIST_SHRINK` (`1`; off by default; `crates/dilih-gpu/src/host/renew.rs`) | once per reset of a list (only how much room its refresh digest keeps) |
+| `DILIH_CPU_SIDE_AGES` (`1`; off by default; counts only; `crates/dilih-gpu/src/shadow/sideages.rs`) | every 30 s, on the owners line's thread (the time of each CPU side's last change is noted whatever it says) |
+| `DILIH_CARD_CPU_FILE` (`1`; off by default; with `DILIH_CPU_SIDE_PLAIN`; `crates/dilih-gpu/src/shadow/fileback.rs`; after Darner's `fileback.rs`) | per plain CPU side made (sides made before keep what they are) |
+| `DILIH_HW_RT_BLAS_HEAPS` (`1`; off by default; `crates/dilih-gpu/src/hwrt/blasheap.rs`; after Darner fa0b1fc) | per BLAS buffer made (placed and committed buffers live side by side; a placed one's units go back when its last holder lets it go) |
+| `DILIH_SEND_MOST_MB` (MiB, at least 8; unset or 0: off; `crates/dilih-gpu/src/host/sendmost.rs`; after Darner c772fc6) | per submission's sends (each submission is cut or not as a whole) |
+| `DILIH_LIBRARY_TRIM_PIECES` (`1`; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | at the library's trim (once after each burst of loads; pieces' pages read again come back from the file cache) |
+| `DILIH_NOT_ZEROED` (`1`, `2`; 0 unless given; `crates/dilih-gpu/src/notzeroed.rs`; after Darner's `DARNER_NOT_ZEROED`) | per texture, texture block or page heap made |
+| `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
+| `DILIH_CARD_STEPS_ASIDE` (`1`; off by default; `crates/dilih-gpu/src/host/stepsaside.rs`, after foxhound e922ac0) | per submission, as its list of steps done on the card is recorded (the submission keeps the answer and waits for its own recording before it is sent, so a change between submissions is harmless) |
+| `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
+| `DILIH_THIN_RUSH` (`1`) | each time the submit line stands at a wait (it only reorders the translating threads' line; every recording is translated either way) |
+| `DILIH_RELAY_COPY` (`1`; the launcher's default) | per fetch of the thread that lands flights (a fetch is whole on one queue, and what it ran behind is worked out for that queue) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
 | `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
+| `DILIH_MAP_ONCE` (`1`; off by default; `crates/dilih-hle/src/modules/xmem/maponce.rs`, `crates/dilih-gpu/src/descriptor/host/remap_gather.rs`) | once per page-mapping copy of many ranges (`CopyPageMappingsBatchX`), as it begins (a call is done wholly one way; both leave the same mappings, views and notes, and the gathered notes are in the texture pass's list before the call lets go of the change of mapping) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
 | `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes; each row's time is split in asking the write watch, walking the copy's pages, taking the bytes and the rest |
 | `DILIH_TEXTURE_BLIND_SKIP` (`1`; off by default) | once per texture refresh, by the thread that makes it (a frame half under each value hashes some unwritten textures and not others, which either value alone may do: the staging buffer keeps what it holds, as in the seven frames of eight between two hashes today). With `1` a guarded texture no write was noted in is not read and hashed when all of it is mapped, no page of it lies in a view kept in the books alone, no page of it is shown at another address, and no hash ever found it changed unseen. The line `texture reads per frame by cause` (every 5 s, whatever the switch says) counts the hashes by class and how many found a change: its "hashes of textures alone in their pages that found a change, since the start" must be 0 for `=1` to leave the picture as it is |
 | `DILIH_TEXTURE_GUARD_SKIP` (on since AO206; `=0` off) | once per texture refresh, by the thread that makes it (as `DILIH_TEXTURE_BLIND_SKIP`: a frame half under each value hashes some unwritten textures and not others, which either value alone may do). With `1` a guarded texture no write was noted in is not read and hashed either when its pages are shown at other addresses or lie in views kept in the books alone, provided the guards hold all those views together: `DILIH_VIEW_GUARD` is on (the default), no page of it is shown at more than 64 addresses, all of it is mapped, and no hash ever found it changed unseen. Those are all the hashed textures in the game (34-47 MB a frame, AO186-AO199; none found a change). The line `texture reads per frame by cause` ends, whatever the switch says, with these hashes and "such hashes that found a change, since the start", which must be 0 for `=1` to leave the picture as it is: with the switch off the line is its verify mode |
 | `DILIH_HW_RT_IB_MEMO` (on since AO206; `=0` off, `verify`; `crates/dilih-gpu/src/hwrt/ibmemo.rs`) | once per meshlet index buffer of a native RT BLAS build, as its list is submitted (`DILIH_HW_RT_INPUTS_AT_SUBMIT`, on). What is kept under one value is checked against the buffer's bytes before any use, so a change at any moment needs nothing. With `1` the decode of a meshlet index buffer is kept by the buffer's address, counts and winding with a 128-bit digest of the bytes it read; the next decode of the same buffer (a dynamic mesh is built again every frame, with the same index buffer: about 220 a frame in AO199) asks once whether those bytes are mapped, digests them and copies the kept indices instead of decoding. Exact: the kept indices are decoded from a copy of the bytes whose digest is kept, and nothing is kept of a decode that named an index past the mapping. `verify` decodes all the same, uses the decode and counts kept indices that differ. Line (with the native RT lines): `native RT meshlet index memo ...`: decodes copied and made, why made, "differences (must be 0)", buffers and MB kept (64 MB at most) |
+| `DILIH_HEAP_PENDING_BITS` (`1`, `verify`; off; perf/cpu-4, `draw/pending_bits.rs`) | once per heap buffer pass, on the pass's thread (off or a pass of another kind lets the bits go; the next pass on makes them again from the waiting slots). With `1` the written slots waiting for a later pass are told from new writes by a bit per slot kept from pass to pass, not a SipHash set of all of them made every pass (AO207: 7.4 of the pass's 13.5 ms a frame; the pass is what the turn's "waiting for the submission lock" waits for). Exact: same slots, same order. Line: `heap buffer passes' written slots waiting ...`, "differences (must be 0)" in `verify` |
+| `DILIH_PRESENT_NO_ROUND` (`1`; off; perf/cpu-4, `host/present_round.rs`) | once per present list sent ahead. With `1` the host's present list (copy to the swap chain, composer, sharpening, menu, FSR prepare; all with heaps of their own) goes without a round of the heaps' records and without a heap mirror pass: it had no mark and asked a round of its own every frame ("1.0 had no mark", "anew at the preparing 1.2 (1.6-2.8 ms)" in AO236). Line: `the host's present lists per frame ...` |
+| `DILIH_HW_RT_SOFT_READS` (`1`; off; perf/cpu-4, from Darner's `DARNER_HW_RT_SOFT_READS`; `hwrt/softread.rs`) | once per native RT input read. With `1` the meshlet memo's hit check and the transforms (kept with a request, staged by a build, counted when given) are read as the GPU side reads title memory (`host::read_into`), not through `title_readable` (books-only views made real, then `VirtualQuery`); a read that fails goes the old way. Line: `native RT inputs read as the GPU side reads them ...` |
+| `DILIH_TABLE_MEMO_DIRECT` (`1`; off; perf/cpu-4, after Darner's `SameEntryCache`; `draw/memo_table.rs`) | once per table entry (the two ways keep apart; an entry of either is only found under the list's epoch, which is new at every change). With `1` the table memo is a fixed table of 4,096 slots a translating thread, keyed by the entry, in place of each list's growing map (AO207: growth 2.1, probes 2.2, inserts 0.6 ms a frame). A slot two entries share keeps the later: a miss, never a wrong hit. Line: `table memo kept in a fixed table a thread ...` (share found) with the table memo's own line |
+| `DILIH_LOCK_FLAGS` (`1`; off; perf/cpu-4, after a Darner audit; `lockflags.rs`) | per call (the flags are kept whatever the switch says). With `1` `HostList::twins_written` and a copy's "ranges under flights' writes" (`writes_pending`, `writes_pending_in`, the looks of `nothing_new`) skip their lock when a flag kept under that lock says there is nothing. Line: `locks skipped on a clear flag per frame ...` |
+| `DILIH_RETIRE_SHARDS` (`1`; off; perf/cpu-4, after Darner's sharded `RETIRED`; `host/retireshards.rs`) | per retirement (every bury empties the queues of what is due whatever the switch says). With `1` retired objects go to 16 queues, one per group of threads, each kept in order of the number they wait for, and a bury takes each queue's due prefix: no one lock for 20,000 retirements a frame, no window scan for out-of-order numbers. Line: `retired objects in 16 queues in order ...` with the bury line |
 | `DILIH_HEAP_SYNC_SELF` (on since AO214; `=0` off; `crates/dilih-gpu/src/descriptor/rounds.rs`) | once per wait of the submitting thread for a round of the heaps' records. With `1`, where it would wait for a round that no thread has begun, it makes the round itself; rounds stay one at a time and in order (the claim is taken under the rounds' lock), and a round made so begins after every call that was given its number, as one the `dilih-heap-sync` thread began at that moment would. What a round does is unchanged. The line `the heaps' records' rounds per frame` (every 5 s, always) counts the rounds made by each thread, a round's wall clock and processor time and its parts, how late a round begins, and the submitting thread's waits by what it found (its round done, running, asked for and not begun, behind other rounds) and by why the round was asked for |
 | `DILIH_SYNC_ALONE` (`1`; off by default; same file) | once per piece of a round's work. With `1` a round of the heaps' records is done on the thread that makes it and not shared with the `dilih-records` threads: the same calls, in order. A round is about 0.3 ms of processor time (AO187); shared, it ends only when the last helper woken has had a processor. Same line as above ("standing") |
 | `DILIH_SHAPE_MEMO` (on since AO215; `=0` off, `verify`; `crates/dilih-gpu/src/descriptor/shape_memo.rs`) | once per view of placed memory the title writes, on the title's own thread (a number is the same from either way, so a change at any moment needs nothing). The title writes about 2,900 such views a frame; each one's shape (both descriptions without the address, 116 bytes) was looked up in a shared tree under the table of views' lock: 1.74 ms a frame of the title's threads in the tree's search alone (AO187), on the lock the recording threads read for every slot. With `1` the number comes from a table of the writing thread's own (256 places, the whole shape compared); anything not there asks the shared table as before and is kept. Exact: shapes are only ever added, so a shape's number never changes. `verify` asks the shared table every time, uses its answer and counts kept numbers that differ. Line at the frame lines (when on, or used): `placed view shapes (DILIH_SHAPE_MEMO=...)` with the views written, those that asked the shared table, and verify's "differences (must be 0)" |
@@ -198,6 +233,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_PRESSURE_RELATIVE` (`1`; off by default; `residency.rs`; foxhound 804431e) | at the once-a-second memory sample and per pass. Host memory pressure by the PC's own sizes: entered at max(3 GB, 8 % of the commit limit) of commit left or 6 % of RAM free, left at 1.5 times / 10 % (fixed: 3/4 GB in, 5/6 GB out, which our 32 GB PC is under most of a run), and under it the pass halves instead of 64 MiB |
 | `DILIH_SMALL_PAST_CAP` (`1`; off by default; `residency.rs`, `draw.rs`; from Leila V2 `LEILA_SMALL_UPLOAD_KB` / `LEILA_SMALL_UPLOAD_ROOM_MB`) | once per texture pass. When host-RAM pressure cut the pass (64 MiB a frame, or half with `DILIH_PRESSURE_RELATIVE`), textures of at most 512 KiB still go once that is spent, up to 192 MiB more (never past the uncut budget); larger ones stay due for the next pass. Not under the critical 16 MiB clause or the staging guard, not for slots handed back by `DILIH_HEAP_TEXTURES_ASIDE`. Counted in the `texture budget switches` line (small textures past the cut, larger ones left) |
 | `DILIH_FLIP_REQUEUE` (`1`; off by default; `crates/dilih-gpu/src/descriptor/host/flip_requeue.rs`; from Leila V2 `LEILA_FLIP_REQUEUE`) | per late flip (`DILIH_SHOW_AFTER`) that finds its texture's memory unmapped. On, the slot goes back in the texture queue, due now, instead of staying on the neutral texture until the title writes it again. Counted in the `slots shown after their texture's upload` line (`queued again`) |
+| `DILIH_DUE_INDEX` (`1`, `verify`; off by default; `crates/dilih-gpu/src/descriptor/host/due_index.rs`; from Darner `DARNER_DUE_INDEX`) | once per texture pass, under the texture queue's lock. On, the queue's entries are also kept by (due frame, slot), so a pass taking the slots due walks only those due instead of all 25,000-33,000 (Darner, RTX 3060: the lock held taking the slots due 75 -> 41 ms median per 5 s, longest frame 640 -> 269 ms); the census's other counts are kept as entries change. The index is built from the queue under its lock by the first pass that finds the switch on (a few ms, once) and dropped by the first that finds it off; while it exists every change of an entry keeps it under the same lock, so both ways give the same slots and the served order (made from the write numbers) is the same. With it on the order is made after the lock is let go, as with `DILIH_QUEUE_MARKS=1`. `verify`: the index answers and the full walk is made and compared too. Line every 5 s once it was on in the run (`due index (DILIH_DUE_INDEX=...) per texture pass`): entries and due slots per pass, ms a pass by the index and by the full walk, and verify passes whose answers differed (must be 0) |
 | `DILIH_LET_GO_ASIDE` (`1`; off by default; `crates/dilih-gpu/src/queue/behind.rs`; from Leila V2 `let_go`) | per submission unfolded in the submit line (`DILIH_ASYNC_SUBMIT`). On, its recordings are freed on a thread of their own, `dilih-let-go`, instead of under the line's lock (the line's `unfolding` ms) |
 | `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
 | `DILIH_PLAY_WAIT_MS` (`<ms>`; unset: off), `DILIH_WAIT_ONCE` (`1`; off by default; `pipeline::playwait`) | per wait for a host pipeline being made, as it begins (each wait takes the budget it read; a pipeline marked as having outlasted a wait is skipped only while `DILIH_WAIT_ONCE` is on) |
@@ -211,8 +247,9 @@ What was called "RT v2" (or "hardware RT") is now **native ray tracing**, DILIH'
 `DILIH_RT_NATIVE=1`. Its earlier names `DILIH_RT_V2=1` and `DILIH_HW_RT=1` still work, with the same effect,
 and share its translated shaders. The older path that decodes the title's console structures
 (`DILIH_DXR_SPLICE`, `DILIH_DXR_STREAM`, `DILIH_DXR_DECODE`, `DILIH_RT_INJECT`, ...), once called "native DXR"
-or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is native ray tracing and
-"Legacy DXR" the older path; on a card without DirectX Raytracing 1.1 both are the title's own ray casting.
+or "RTX On", is now **legacy DXR**; it is no longer a choice in the launcher, the F1 menu, the start command or
+a tester package (a saved `raytracing=legacy` is read as on). In the launcher, Ray tracing "RTX On" is native ray
+tracing; on a card without DirectX Raytracing 1.1 it is the title's own ray casting.
 
 ### Ray tracing light (off unless set, except where noted)
 
@@ -263,11 +300,13 @@ elease\DILIH-Launcher.exe
 ```
 
 It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
-choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
+choices (resolution and console profile, 1440p on the Series X profile by default, DLSS, frame generation, texture detail, water, dark areas, frame rate,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
 in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`. The picture options above have a window of their own
-there (the "Picture options" button of the settings): Window, Sharpening, Texture filtering, Texture detail,
-Shade (RTX Off) and Reflections (RTX On), all off until chosen.
+there (the "Picture and mouse" button of the settings): Window (fullscreen borderless by default, so the
+picture is shown at the monitor's size pixel for pixel; "With a caption" stays a choice), Sharpening, Texture
+filtering, Texture detail, Shade (RTX Off) and Reflections (RTX On), all off until chosen, then Mouse sensitivity (1 to 10, 5 the default:
+`DILIH_MOUSE_LOOK`, see above) and Invert mouse Y (`DILIH_MOUSE_INVERT_Y=1`).
 
 A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
 
@@ -280,7 +319,7 @@ It builds `dilih.exe` (release, `--locked`, without this PC's paths) and the lau
 commit) and a `package.ini` the launcher applies once (Ray tracing RTX On = native ray tracing, Log full, no
 `DILIH_LOW_VRAM` left in Further switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
 DLLs: it refuses to zip anything else. `-Exe <path>` packages an already built `dilih.exe`; `-RayTracing
-legacy|off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
+off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
 
 ## F1 menu
 
@@ -292,13 +331,15 @@ those keys are let go); F1 never reaches the game.
 
 | Page | Lines |
 |---|---|
-| PICTURE | Ray tracing (Off, Native DXR, Legacy DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
+| PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: fullscreen borderless, the default with nothing saved, or with a caption), LOD scale (`DILIH_LOD_SCALE`) |
 | PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| CONTROLS | Mouse sensitivity (**live**; `DILIH_MOUSE_LOOK`: steps 1 to 10, 5 = 0.075 the default; mouse look stays on at every step), Invert mouse Y (**live**; `DILIH_MOUSE_INVERT_Y`) |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
-(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
+(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, `mouse_sens` and `mouse_invert`, which it turns into
+`DILIH_MOUSE_LOOK=<step>` and `DILIH_MOUSE_INVERT_Y=1`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
 Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
 Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL`, and for sharpening
 `DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
@@ -328,6 +369,8 @@ game, and works with the menu open or closed. In the top left corner (under the 
 | RAM FREE, OURS | the PC's free memory (amber under 2 GB) and our commit |
 | VRAM | the card's memory in use against the budget Windows gives (amber at 100 %) |
 | GOVERNOR | the card-memory governor's line and whether it releases (`DILIH_VRAM_GOVERNOR`) |
+| LIMIT | what holds the frame rate (from Darner's advisor): N BUILDS (host pipelines still being made), THE CARD (busy 85 % of the frame, or waited on while busy half of it), else THE CPU |
+| WARN / RAM | the most pressing memory warning: COMMIT LOW (under 2 GB left), SHARED MEMORY (90 % of Windows' budget for memory shared with the card), else desktop RAM under its sticks' speed (`DILIH_RAM_CHECK`); NO MEMORY WARNINGS otherwise |
 
 A dash is a number not given yet (the 5-second lines' first). The panel computes nothing of its own: the log's
 lines note their figures as they make them (a lock a second each, panel shown or not), and its picture is painted
@@ -348,14 +391,17 @@ Nothing changes unless one of these is set:
 | `DILIH_RR_SKIP_DENOISE` | Off unless set; live. While DLSS Ray Reconstruction does the upscaling, the title's own ray-tracing denoiser passes are left out so ray reconstruction gets the noisier signal and the card skips their time: `all`, or a list of groups (`reflect`: `CS_SpatialFilter_Std`, `CS_SpatialFilterAlpha`, `CS_VarianceFilterAlpha`, `CS_TemporalResolve2_Opaque`, `CS_TemporalResolve1_Alpha`, `CS_TemporalResolve2_Water`; `shadow`: `CS_DenoiseShadowMaskLDSPacked`; `gi`: the screen probes' and irradiance cache's spatial and temporal filters; `history`: `CS_Disocclusion`, `CS_UpdateHistory`), pass names or shader hashes. Experimental: a pass left out writes nothing, so its output keeps its last contents (nothing is copied forward); check the screenshots. Asked for without ray reconstruction running, the log says so once and everything runs. Frame line: `rr skip denoise (DILIH_RR_SKIP_DENOISE): ... left out per frame`, with each pass's card time from `DILIH_PSO_PROF` when it last ran. |
 | `DILIH_DLSS_RR_GBUFFER` | Which G-buffer target holds which guide and how. Default `albedo=0,specular=2/sqrt,normals=1/oct24,roughness=1r/smooth`, the title's layout as read from its G-buffer shaders and pipelines (targets RGBA8 sRGB, RGBA8, RGBA8, RGBA8, RG16F motion vectors, RGBA8): diffuse albedo in target 0; smoothness in target 1's red and a 24-bit octahedral normal in its green, blue and alpha; specular F0 in target 2 as `sqrt(1 - sqrt(1 - F0))`. A small compute pass decodes normals, roughness and specular albedo before ray reconstruction. Slots are 0 to 3 and 5; codes: normals `oct24`, `unorm`, `raw`; specular `sqrt`, `raw`; roughness `<slot>[r\|g\|b\|a]` or `a` (the normals' alpha), `/smooth` for `1 - x`. Read from code, not yet checked in a frame. |
 | `DILIH_RAY_TILE_SORT` | The title's sort of its fog and cloud tiles (`CS_SortRayTiles`), which only sets the order they are marched in. On cards whose waves have 32 lanes (NVIDIA) the translated sort loses tiles at some list lengths, which short lists (DLSS) meet often: sky-coloured rectangles of the shot before stay on walls, heads and trees. Unset: left out where DLSS does the upscaling, run otherwise; `0`: always left out; `1`: always run. The log says once which, then `ray tiles (DILIH_RAY_TILE_SORT): sorts ... left out per frame: N`. With `DILIH_BARRIER_LOOPS` (on) the translated sort keeps every tile on the card; `1` runs it again (not yet tested in the game). |
-| `DILIH_DLSS_CAMERA=1` | The title's own camera for DLSS (Super Resolution, Ray Reconstruction, Frame Generation), off by default: at each upscaling the matrices of this frame and the last one are read from the title's 480-byte view constants (the buffer whose projection has the upscaling's jitter and shape) and given to Streamline without jitter, with the history reset at a camera cut. Where they are not found the placeholders are given, as without the switch. Every 5 s the log says `DLSS camera: the title's own found at X % of N upscalings ...`: resets, and by how many pixels `clipToPrevClip` differs from the camera of the frame before. Not tested in the game yet. |
+| `DILIH_DLSS_CAMERA=1` | The title's own camera for DLSS (Super Resolution, Ray Reconstruction, Frame Generation), off by default, live: at each upscaling the matrices of this frame and the last one are read from the title's 480-byte view constants (the buffer whose projection has the upscaling's jitter and shape) and given to Streamline without jitter, with the history reset at a camera cut. Where they are not found the placeholders are given, as without the switch. Every 5 s the log says `DLSS camera: the title's own found at X % of N upscalings ...`: resets, and by how many pixels `clipToPrevClip` differs from the camera of the frame before. Not tested in the game yet. |
 | `DILIH_MOTION_PROBE=1` | The motion check reads back the motion vectors DLSS is given, off by default (two barriers and 64 one-texel copies a frame): an 8x8 grid of them after each DLSS upscaling. The check's line (always, every 5 s, log target `dilih_gpu::motionline`, `motion check, ...`) says per frame the native RT structures in use the title updates or builds again (skinned and deforming meshes): how many were built in their own frame, how many waited for a later one with their instances masked, the updates late; the top levels built and how many sampled instance transforms changed; the upscalings asked, recorded, refused with no motion vectors or otherwise, failed. With the switch it adds how many texels move (over 1/20 of a render pixel) while the title's camera moves (`DILIH_DLSS_CAMERA=1`), stands still, or is not known. |
 | `DILIH_RR_CAMERA_LOG=1` | Diagnostics for ray reconstruction, off by default: about three times a second, at its evaluation, logs the title's constant buffers that hold what can be a world-to-clip matrix (where bound, the values, c13 and c22 to c25, the same from the frame before, the jitter, how far the view turned). Changes nothing on screen; costs time on the frames it looks at, so no fps from such a run. |
 | `DILIH_FRAMEGEN=1` | DLSS Frame Generation (RTX 40 or later) through Streamline's swap chain. Needs `DILIH_ASYNC_SUBMIT=1` (the start command sets it) or `DILIH_THIN=1`. |
-| `DILIH_FRAMEGEN_FRAMES` | Frames shown for each rendered one: `2` (default), `3` or `4` (DLSS Multi Frame Generation, RTX 50). The start command's `-FrameGen -FrameGenFrames 4` sets it with DLSS. Needs hardware-accelerated GPU scheduling and the game's window in front (no generated frame is shown for a window without focus). Every 5 s the log says `frame generation: base fps X, presented fps Y, generated per present Z, status ...`. |
+| `DILIH_FRAMEGEN_FRAMES` | Frames shown for each rendered one: `2` (default), `3` or `4` (DLSS Multi Frame Generation, RTX 50). The start command's `-FrameGen -FrameGenFrames 4` sets it with DLSS. Needs hardware-accelerated GPU scheduling and the game's window in front (no generated frame is shown for a window without focus). Every 5 s the log says `frame generation: base fps X, presented fps Y, generated per present Z (...), fed by U, status ...`, U the upscaler whose depth, motion vectors and camera it reads: frame generation works with DLSS Super Resolution and with Ray Reconstruction (`DILIH_DLSS_RR=1`; AO241: 1.00 generated per present with the window in front). In a menu or a pause no upscaling runs and frame generation is off (`presents with it on 0`): judge it from in-game stretches with the window in front. |
 | `DILIH_FRAMEGEN_SLEEP=0` / `DILIH_FRAMEGEN_TEARING=0` | Frame generation without Reflex's sleep at each frame's start / with its swap chain not allowing tearing (both on by default). |
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
-| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D`) about 2 s in. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output, the default of the launcher and of the start command on the Series X profile (`-TitleOutput` and the launcher's "Title's own output" leave it out; not recommended). On Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB; that stops the title about 2 s in for now, so the launcher and the start command leave Series S at its own output until the fix lands. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, its render-target pool takes the Series X size (1277 to 2199 MiB: about 0.9 GB more memory), and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D` about 2 s in, then at `+0x2219650`, the render-target pool out of room, while the world loaded). |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, its render-target pool and page budget take the Series X sizes (1277 to 2199 MiB and 297 to 710 MiB: about 1.3 GB more memory), and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D` about 2 s in, then at `+0x2219650`, the render-target pool out of room, while the world loaded, and at `+0x2473E88`, over the page budget, 4 s after the first present). |
 | `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, or run `powershell -ExecutionPolicy Bypass -File .\scripts\get-nvidia-dlss.ps1`, which downloads that release from NVIDIA's GitHub, checks the archive's SHA-256 against the digest GitHub publishes, keeps only what DILIH loads (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.dlss_d.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) with NVIDIA's licence texts in `%LOCALAPPDATA%\dilih\streamline\v2.14.16`, checks each file's size and NVIDIA signature, writes their SHA-256 to `SHA256SUMS.txt` there and prints how to set this switch. `-DryRun` prints the URL and the folder only; `-Verify` checks a fetched folder again; `-To <folder>` another folder (never inside the repository). |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
@@ -550,6 +596,56 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     owners line names the gap whatever the switch: "other N (list scratch let go that descriptor slots or
     retirements still hold, or made ahead, N; descriptors N)". Taking a chunk a slot still shows is what the pool
     does under its cap already, and on PCs of more than 32 GB with nearly every chunk (cap 1 GiB).
+  - `DILIH_SLOT_LET_GO=1` (live; 2026-12-04, branch `mem/ram-cut-3`): the real fix for that gap. When a list
+    gives its descriptor slots back (its submission has run), each slot that shows a constant buffer in its
+    scratch gets a null constant buffer view (and a null raw twin) and lets go of the chunk then, retired behind
+    the submissions running and the bury lag, instead of when the search for free slots next comes round to it.
+    A stale read of the slot reads zeros, not freed memory (session n02's page fault). AO232 without it: "list
+    scratch let go that descriptor slots or retirements still hold" median 73 MB, p90 307, most 416 (shared
+    with the card and in the private working set). Cost: a descriptor written per such slot, on the thread that
+    gives the slots back (the submitting thread for lists run at once); a line every 10 s, `slots let go of list
+    scratch when given back`, says how many a second and the ms a second. Bench by hand:
+    `cargo test --release -p dilih-gpu --lib slot_let_go -- --ignored --nocapture --test-threads=1`.
+  - `DILIH_LIST_SHRINK=1` (live): a reused host list's refresh digest (`DILIH_STEP_DIGEST`, on) lets go of its
+    room past `DILIH_LIST_REUSE_MOST` (4,096) copies at the list's reset, as the list's other containers already
+    did; it kept all it ever had. AO216's heap sites: its spans and table grew from about 25 to about 140 MB over
+    8 min (the spans counted under a folded `grow_one` of another type of the same size). The owners line's
+    "the process heap" is the figure to watch.
+  - `DILIH_CPU_SIDE_AGES=1` (live, counts only): every 30 s the CPU sides of copies with two sides (1,068 MB of
+    shared memory in AO232, each byte on the card too) by the age of their last change: in the last 30 s, 30 s
+    to 2 min, longer, never since made; copies and MB, shared and plain. What does not change for minutes is what a
+    CPU side kept only while it changes (a hash per piece otherwise) would let go: one run says what that is worth
+    before it is built.
+  - `DILIH_CARD_CPU_FILE=1` (live, with `DILIH_CPU_SIDE_PLAIN=1`; after Darner's `fileback.rs`, on in darner.exe):
+    a plain CPU side is a view of a temporary file (`cpu-sides` in `DILIH_DATA_DIR`, deleted on close; leftovers of
+    a PC reset removed at the first use) instead of private memory. The same bytes, still in RAM while used, but no
+    private commit and not in the private working set (file pages); under pressure Windows writes them to that file
+    instead of the page file. With `DILIH_CPU_SIDE_PLAIN` the CPU sides (1,068 MB in AO232) leave "Shared GPU
+    memory" and with this the private working set too. Honest reading: a change of how Windows counts and pages
+    them, not fewer bytes in RAM; the system's writer may write dirty pages to the disk. Owners thread line every
+    5 s: `CPU sides in temporary files`.
+  - `DILIH_SEND_MOST_MB=<MiB>` (live; try 256; after Darner c772fc6): a submission whose sends plan more goes in
+    pieces through send memory of about that size (each piece but the last on a list of its own, waited for; the
+    submission's list hashes every range again). For world loads (1.2-3.4 GB of upload memory in one buffer with
+    0.1 GB RAM free in Darner's and VIctory's runs); a frame in play sends 46-93 MB and is never cut. Line at each
+    cut: `submission sends in pieces`.
+  - `DILIH_NOT_ZEROED=1|2` (live; after Darner): card memory the title overwrites made without the system's zeros
+    (1: texture blocks, page heaps and committed textures the title fills; 2: targets and depth too; never
+    unordered access, never buffers). For creation stalls, not a memory cut. Line: `card memory made without zeros`.
+- The pipeline library's files are mapped read-only (`DILIH_LIBRARY_MAP`, on): no commit, not private. The owners
+  line's "the pipeline library's files N" (3,223 MB in AO239, 2,330 pieces after a full warm; 584 in AO232) was
+  printed among "ours in the process heap" though it is neither; it says so now. What it does cost is working set
+  (shareable, not Task Manager's Memory column): the pages each load reads stay until Windows trims them. The
+  library's trim let the main file's pages go after each burst of loads, not the pieces'; `DILIH_LIBRARY_TRIM_PIECES=1`
+  (live) lets the pieces' go too. The blobs cannot be closed while their libraries live (a load reads them), and
+  closing a library means the next load of its pipelines compiles.
+- Native RT (`DILIH_RT_NATIVE=1`, the `hwrt` path our runs take): `DILIH_HW_RT_BLAS_HEAPS=1` (live; after Darner
+  fa0b1fc): BLAS buffers up to 16 MB placed in shared 64 MB heaps instead of a committed buffer each (Darner: 2.6
+  against 225-310 us to make, 0.6 against 135-160 us to release, on the thread recording the list). Same card memory
+  per BLAS (whole 64 KiB units either way); heaps are kept for the run. Line with the native RT lines: `native RT
+  BLAS buffers`. Darner's meshlet arena is not ported: with `DILIH_HW_RT_INPUTS_AT_SUBMIT` (on) our decoded meshlet
+  indices go into the submission's staging, not into a buffer each (AO232: "meshlet index cache: 0 buffers"); the
+  builds' scratch is already leased per list (`LeasePool`).
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect
@@ -623,6 +719,46 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
   none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
 
+### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
+
+- `dilih warm` (the launcher's "Compiling pipelines") makes every pipeline the title created (the pipeline book:
+  93,656 on the development PC, 2026-12-04), those earlier runs drew with first. `DILIH_WARM_USED_ONLY=1` (a
+  further switch, off): the launcher passes `--used`, only those earlier runs drew with (about 4,000; the rest are
+  compiled when first drawn, which can stutter). Within each group the pipelines `slow-pipelines.txt` has a time
+  for go first, the longest first (`DILIH_WARM_SLOW_FIRST`, on; `=0`: by key, as before). Before it starts it
+  prints an estimate (`estimate: about N min ... and about X GB more in the graphics driver's cache`: recorded
+  times of the slow ones, the last warm-up's mean for the others, `warm-pace.txt`, else 60 ms; 85 KB a
+  pipeline, as the host pipeline library measured); the launcher shows it. A warm-up that stopped (Skip,
+  Cancel) leaves `warm-running.txt`; the next one says `resuming:` and goes on from `warm-done.txt` as before.
+- `dilih shaders` leaves out title files an earlier pass finished cleanly under the same translations
+  (`DILIH_SHADER_SKIP_DONE`, on; `=0` reads every file): `precompiled-<key>.txt` in the shader cache folder.
+- CPU-load presets and Pause: the launcher's loading window has "CPU: all / most / half / low" (100, 75, 50, 25 %
+  of the step's threads) and Pause / Resume, written to the file `DILIH_PRELOAD_GATE` names; `dilih shaders`
+  and `dilih warm` ask it before new work (work under way finishes; a paused warm process says `paused` every
+  second so it is not taken for hung). Without the switch: all threads, as before.
+- LOD fades (`DILIH_SAMPLE_MASK=1`, off by default): the title fades between levels of detail by drawing the old
+  and the new object under complementary console sample masks (`OMSetSampleMaskX`, list method 0x470, ignored
+  before). With the switch a draw under a mask that leaves pixels out takes a second pipeline whose pixel shader
+  is translated to discard those pixels (by their place in each 2x2 quad, from a user-data dword the host sets),
+  once it is made; meanwhile, and without the switch, the plain one draws every pixel. The masked translation is
+  cached under its own key; a pipeline an earlier run drew masked has its masked variant started at creation
+  (`DILIH_MASKED_EARLY`, on with the switch; `=0`: at its first masked draw, ~440 ms there).
+- RAM speed (`DILIH_RAM_CHECK`, on; `=0` off): desktop DDR4/DDR5 running 200 MT/s or more under the speed its
+  sticks are made for (part number, or the speed they report; SMBIOS) is said in the log at the start, on the F3
+  panel and in the launcher: turn on XMP or EXPO in the BIOS. Laptops and mixed kits are left alone.
+- Archives (`DILIH_ARCHIVE_CHECK`, on; `=0` off): before the start the launcher (`dilih checks <game folder>`)
+  and the run's log name the game's `.rpf` archives missing beside the executable (with a look-alike such as
+  `appdata0 (1).rpf`) and those that do not start as RPF9 archives (only their first four bytes are read).
+  Only told; never stops a start.
+- Update check: at its start the launcher asks GitHub's public API for the newest release of
+  RicerBoy/DropItLikeItsHot and, when one was published after this build's commit and does not name it, says
+  so with the releases page. Nothing is downloaded. Off: `update_check=0` in `launcher.ini`, or
+  `DILIH_UPDATE_CHECK=0` in the environment or the further switches.
+- Smart App Control: a start Windows refuses (error 4551 or 1260 at the launcher's start of `dilih.exe`, 4551
+  at the load of the game's code copy) says so plainly. A `%LOCALAPPDATA%\dilih` that cannot be written (access
+  denied) moves `dilih.exe`'s caches and saves to `%USERPROFILE%\AppData\LocalLow\dilih` and says so;
+  `DILIH_CACHE_DIR` / `DILIH_DATA_DIR` still win.
+
 ## Streaming
 
 What the title streams in while playing (textures, the memory they lie in, pipelines, audio) and what the layer does
@@ -686,6 +822,19 @@ game run. Each names what turns it off.
   `DILIH_PART_RECHECK=1` a texture mapped in part is found again once its memory holds other bytes. Two more lines
   of the kind: an upload of the texture pass whose list was reset without having been submitted (its copy never ran,
   its slot is out of the queue of due slots), and a slot whose flip to its texture went with such a list.
+- `DILIH_ROOT_REACH` (on by default, live; `=0` off; or a reach in KiB, a multiple of 64 up to 4096; `rootreach.rs`;
+  from Darner's `DARNER_WINDOW_REACH_KB`): a root shader resource view gives no length, so its window of title memory
+  ended with its 4 MiB cell, and a mesh's vertex block bound that way that begins near the cell's end read zeros for
+  its later streams (triangles to the origin, no normals or texture coordinates: untextured or missing car bodies;
+  Darner: a van's 1.1 MB block began 128 KiB below the line). A view with less than 2 MiB left in its cell now asks
+  with 2 MiB, so its window runs into the next cell; views inside title buffers ask as before. Line: `root views near
+  their 4 MiB cell's end given ... reach`. The cost: more memory copied per frame, memory past the line in two windows.
+- `DILIH_ELSEWHERE_LOOKS=1` (off, live; `draw/elsewhere.rs`): a texture picked by index whose pages the title shows
+  at another address too is looked at 1, 1, 2, 4, 8, 16, 40, 120 and 400 frames after its upload instead of 4, 12,
+  40, 120 and 400. The title fills such textures through the other address with nothing to tell of it: 249 of the 252
+  "changed after its upload with nothing to tell of it" lines of drives AO218, AO233 and AO238 were of such textures,
+  found 4 to 576 frames late, and a car's body stayed unseen meanwhile (AO218, 298.4 s). Line: `textures shown
+  elsewhere looked at densely`; the found ones' `frames_after_upload` should fall to 1 or 2.
 - `DILIH_RECHECK_ON=1` (off, to be tried; or a number of frames from 60 on): a texture picked by index is looked at
   five times after its upload (4, 12, 40, 120 and 400 frames apart) for a title that fills its memory after writing
   its view, and then never again; with the switch it is looked at every 600 frames from then on, and a look reads all
@@ -830,6 +979,16 @@ game run. Each names what turns it off.
   on (`dilih_gpu::commitahead`): commit left, requests, refused, growth that did not stay, MB grown, cushion.
 - `DILIH_MAP_DEFER=1` is now a live switch (`DILIH_LIVE_FILE`), for an A/B of unmappings applied on the `dilih-map`
   thread against in the call.
+- `DILIH_MAP_ONCE=1` (off unless set; a live switch; after readmet3xt-lab/foxhound 9d16e4d, itself after
+  VIctory-NVIDIA 59605c93): a page-mapping copy of many ranges done one page after the other (`DILIH_MAP_THREADS=1`,
+  soft copies, `DILIH_MAP_RUNS`) took the page table and the change of mapping (which waits for every read of title
+  memory in place) once a range, and every note for the texture pass took that list's lock, which DirectStorage's
+  workers take for every request. With `1` the call takes the page table and the change once and its notes go into
+  the list at its end under one take, before the change is let go; side by side (the default threads) each group of
+  64 pages gathers its notes the same way. Aimed at the frame log's "remapping: N calls X ms" (10-37 ms in long frames
+  while the camera turns); its "calls" count falls with it. Cost: readers in place wait for the whole call. Line every
+  10 s (`dilih_hle::modules::xmem::maponce`): `page-mapping copies the once-per-call way ...` with the calls and
+  ranges done once, the lock takes saved, the groups gathered, and the texture-pass notes' ranges against takes.
 - `DILIH_MAP_DISCARD_YIELD` (off unless set, to be measured; a live switch): the pool discard (`DILIH_POOL_DISCARD`)
   holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
   resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
@@ -922,6 +1081,45 @@ game run. Each names what turns it off.
   is the number of a slot with a texture view. Costs a lock at every mapping call and, at the frame looked at, a read
   of up to 128 MB of texture memory: not for a run that measures frame rate.
 
+- `DILIH_THIN_RUSH=1` (off, to be tried; live): when the thread that takes the title's submissions out of the line
+  stands at a wait (a memory value, a fence) while another queue's submission, which may meet it, still has lists
+  being translated, those lists go to the very front of the translating threads' line, ahead of the other submitted
+  ones (which come later in the title's order and may stand behind the same wait). AO245: that thread stood 10.3 ms a
+  frame at memory values, all of it with another queue's lists still being translated (lists 18 ms behind their
+  submission, the 6 translating threads 82-86 % busy). Line: `recordings rushed to the very front ...
+  (DILIH_THIN_RUSH=..)`; the time stood is on `our thread stood, per frame ... at a memory value`.
+- `DILIH_ASYNC_PRELUDES=1` (off, to be tried; live): each list's prelude (the barriers that move its textures to
+  the states the list starts in, the twins' copies, the uploads copied ahead) is planned by the submitting thread
+  in the lists' order, as before, and recorded into its list by a thread of its own (`dilih-prelude`; two or more
+  waiting side by side on helpers) while the submitting thread goes on with the next lists' steps, the fills, the
+  last refreshes, the snapshots and the take of copies in the card's memory; it waits for them before the lists are
+  put together. Line with the frame-rate line: `preludes per frame (DILIH_ASYNC_PRELUDES=..)`: preludes, ms planned
+  on the submitting thread, ms recorded on the worker and on the submitting thread, ms the submitting thread waited
+  for the worker. Expect 1.5-2 ms of the submitting thread's frame off (AO207: preludes 2.25 ms, 1.41 in the driver).
+  Not with `DILIH_REFRESH_OVERLAP=1`. After Darner's `DARNER_ASYNC_PRELUDES` (c655878).
+- `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs, which is no longer
+  `DILIH_RELAY_COPY`: with it off the relay's fetches go to the drawing queue behind what the sender has put there): the split of preparing and sending
+- `DILIH_CARD_STEPS_ASIDE=1` (off, to be tried; live; with `DILIH_CARD_STEPS`): the copies and barriers of the
+  list of steps done on the card (2,000-3,000 commands a submission in a camera turn) are recorded by a thread of
+  ours (`dilih-card-steps`) while the submitting thread goes on with the lists' steps, the fills, the last
+  refreshes, the snapshots and the take of copies in the card's memory. The submitting thread plans the steps and
+  hands the helper its own references to the command list and the buffers; it does not touch that command list
+  until it has waited for the helper, then closes the list itself, before the lists are put together. A panic on
+  the helper stops the run with its reason, never a wait without end. Line with the steps-on-the-card line:
+  `steps on the card recorded aside per frame (DILIH_CARD_STEPS_ASIDE=..)`: lists, copies recorded on the helper,
+  ms on the helper, ms the submitting thread waited for it. foxhound measured steps on the card 5.2 -> 3.3 ms and
+  the submitting thread 4.5 ms shorter at the median, 10.5 ms at the 99th percentile (8 cores). After foxhound's
+  `VICTORY_CARD_STEPS_ASIDE` (PR #404 by leixner, e922ac0).
+- `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs): the split of preparing and sending
+  (`-SubmitSplit`, `=1`) with four rules after Darner's mode 2, each for a way `=1` can show a wrong frame: the slots
+  steps on the card fill are written by the preparing thread, never left to the sender (with `DILIH_OFF_LINE=1`); a
+  submission with bytes to send and no send memory of its own is recorded and sent by the preparing thread; one
+  that uses memory the card owns mapped on the queue (`DILIH_POOL_MIRROR`, `DILIH_WINDOWS_TILED`) is sent by the
+  preparing thread; the sender's record of a take reads the copies' hashes as the take saw them. Line with the
+  frame-rate line: `DILIH_SUBMIT_SPLIT=.. per frame`: submissions prepared, sends moved to the sender, kept on the
+  preparing thread by reason, reads of hashes made after their take; with `=1` the same counts say how often a rule
+  would have held (each a possible wrong frame). Darner: preparing 43.4 -> 27.3 ms a frame, frames over 50 ms 8.5/s
+  -> 2.2/s; expect 5-7 ms of the submitting thread's frame off here. `src/host/split2.rs` says why each rule.
 - `DILIH_REFRESH_OVERLAP=1` (off, to be tried; `=verify` first): the refreshes a submission does in front of its
   lists' steps (buffer copies and textures, on the kept `dilih-wide` threads) go on while the thread that prepares
   the submission goes over the steps, and are joined before the first step that needs the copies' bytes (a title

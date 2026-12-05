@@ -184,7 +184,7 @@ mod tests {
             menu.press(NEXT);
         }
         // every choice of every setting, picked and pending
-        for page in [Page::Picture, Page::Performance] {
+        for page in [Page::Picture, Page::Performance, Page::Controls] {
             while menu.page() != page {
                 menu.press(NEXT);
             }
@@ -221,6 +221,7 @@ mod tests {
         }
         let run: Vec<String> = SETTINGS
             .iter()
+            .filter(|s| s.page != Page::Controls)
             .map(|s| format!("{} {}", s.label, s.choices.iter().map(|c| c.label).max_by_key(|l| l.len()).unwrap()))
             .collect();
         // the longest the INFO page gets on a usual PC (`super::super::info`)

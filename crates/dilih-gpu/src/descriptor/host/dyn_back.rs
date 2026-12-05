@@ -47,8 +47,10 @@ impl HostHeap {
     /// Gives back the dynamic slot ranges `ranges` (first, count: indices
     /// [`HostHeap::dynamic`] returned) under one hold of the lock, as
     /// [`HostHeap::release`] for each.
-    pub(crate) fn release_all(&self, ranges: impl IntoIterator<Item = (u32, u32)>) {
+    pub(crate) fn release_all(&self, ranges: impl IntoIterator<Item = (u32, u32)> + Clone) {
         use std::sync::atomic::Ordering::Relaxed;
+        // (`DILIH_SLOT_LET_GO`) Before they are free: what their constant slots hold goes.
+        self.let_go_constants(ranges.clone());
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (given, any) = give_back(&mut guard.1, self.count, self.dynamic, ranges);
         if any {

@@ -20,6 +20,7 @@ pub(crate) mod blind;
 pub(crate) mod cause;
 pub(crate) mod delta;
 pub(crate) mod direct;
+pub(crate) mod share;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -299,6 +300,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // (`DILIH_ALIAS_SHARE=1`) One host copy for both: nothing to copy; the
+    // caller's barrier for `placed` moves that one texture.
+    if share::same_copy(placed, source) {
+        return true;
+    }
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
     // (C3) The card writes its host copy: no delta record of it.
@@ -438,6 +444,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !new_source && before.is_none() {
         return true;
     }
+    share::copied();
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {

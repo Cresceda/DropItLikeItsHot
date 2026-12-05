@@ -26,18 +26,28 @@ What it does
   "Further switches" (one NAME=value a line) override everything.
 - Shaders prepared automatically: before the start, behind a loading screen, the title's shaders are
   translated whenever this build of dilih.exe, the game folder or the switches changed (a few
-  minutes, once), and the pipelines earlier runs asked for are compiled (seconds; minutes after an
-  update of DILIH or of the graphics driver; "Skip" starts at once). Without this the first scenes
-  run slowly with objects missing while their pipelines compile.
+  minutes, once), and every pipeline the title created is compiled, those earlier runs drew with
+  first and the slow ones first (seconds; up to an hour or more after an update of DILIH or of the
+  graphics driver: the window shows an estimate of the time and disk first; "Skip" starts at once,
+  and the next start goes on from where it stopped). DILIH_WARM_USED_ONLY=1 in Further switches:
+  only those earlier runs drew with. "CPU: all / most / half / low" and "Pause" in that window
+  leave the processor to other programs. Without this the first scenes run slowly with objects
+  missing while their pipelines compile.
+- Before a start (Checks.cs), in the notice under the settings: desktop RAM running under the speed
+  its sticks are made for (turn on XMP or EXPO in the BIOS), the game's archives missing or damaged
+  (only names and the first bytes of each .rpf are read; DILIH_ARCHIVE_CHECK=0 off), and a newer
+  DILIH release on GitHub (nothing is downloaded; update_check=0 in launcher.ini or
+  DILIH_UPDATE_CHECK=0 turns it off). A start that Windows' Smart App Control refuses, or a
+  %LOCALAPPDATA%\dilih that cannot be written, is said plainly.
 - Ray tracing: RTX On by default: native ray tracing (DILIH_RT_NATIVE=1, once called "RT v2"), the
   card's ray-tracing hardware tracing the title's rays against structures built from its real geometry.
-  Legacy DXR: the earlier path (once called "native DXR"), which decodes the title's console structures
-  on the card each frame (DILIH_DXR_SPLICE, DILIH_DXR_STREAM, DILIH_DXR_DECODE, DILIH_RT_INJECT, ...).
-  On a card without DirectX Raytracing 1.1 both are the title's own ray casting (a software walk on the
+  (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
+  On a card without DirectX Raytracing 1.1 RTX On is the title's own ray casting (a software walk on the
   card, slow). RTX Off: a lighting stand-in, the lightest.
-- Resolution: 1080p class (Series S profile), 1440p (Series X profile with a native 2560x1440 output),
-  1440p on the Series S profile (its output reservation grown from 82 to 94 MB for 1440p buffers; not
-  tested on the development PC), 4K (Series X profile's stock output).
+- Resolution: 1440p, the default (Series X profile with a native 2560x1440 output), 1080p class (Series S
+  profile; recommended under 10 GB of card memory), 1440p on the Series S profile (for now at the
+  profile's own 1080p output: native 1440p there stops the title about 2 s in; a fix is under way), and
+  the title's own output on the Series X profile (not recommended; never set by the recommendations).
 - DLSS (NVIDIA RTX): Off, DLAA, Quality, Balanced, Performance. Needs NVIDIA's Streamline SDK, which
   its licence does not let us ship: download streamline-sdk-v2.14.16.zip from
   https://github.com/NVIDIA-RTX/Streamline/releases, unpack it, and choose the folder in the launcher
@@ -47,15 +57,18 @@ What it does
   Scaling app you start yourself.
 - Texture loading (Auto: full detail from 12 GB of card memory), Water, Dark areas, Frame rate (the
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
-- Picture options (the button in the head of the settings): taste settings past the console's picture, in
-  a window of their own, all off until chosen and none set by the recommendations. Window
+- Picture and mouse (the button in the head of the settings): taste settings past the console's picture, in
+  a window of their own, none set by the recommendations. Window: Fullscreen borderless by default
   (DILIH_DISPLAY=borderless: no caption or borders, over the whole screen, so a picture of the monitor's
-  size is shown pixel for pixel instead of stretched into a smaller window), Sharpening
+  size is shown pixel for pixel, not scaled and composed by Windows every frame); "With a caption" is the
+  other choice. The rest are off until chosen: Sharpening
   (DILIH_SHARPEN=cas:<strength>; on the Series X profile in front of the title's interface), Texture
   filtering (DILIH_ANISO: 8x, 16x, or 16x with tiling textures too), Texture detail (DILIH_LOD_BIAS),
   Shade (DILIH_AMBIENT_OCCLUSION, only with RTX Off) and Reflections (DILIH_RT_REFLECT_FILTER, only with
   RTX On; experimental). Each takes effect at the next start; README.md, "Picture options", says what
-  each does and costs.
+  each does and costs. Under them the mouse's camera (mouse look is always on): Mouse sensitivity, steps
+  1 to 10 (DILIH_MOUSE_LOOK = 0.03, 0.04, 0.05, 0.06, 0.075, 0.09, 0.11, 0.13, 0.16, 0.2; 5, 0.075, is the
+  default), and Invert mouse Y (DILIH_MOUSE_INVERT_Y=1). F1 > CONTROLS in the game changes both at once.
 - "Recommended settings" checks the card, monitor, RAM and processor and proposes values (rules from
   one test PC, not measurements on yours).
 - First start and new hardware: the recommendations are set by themselves, but only for settings nobody
@@ -81,9 +94,9 @@ VRAM limit, keyboard and mouse Controls, and the Windows 10 Direct3D 12 runtime 
 
 In the game: F1 (or View and Menu held a second on a pad) opens DILIH's own settings menu over the
 picture: ray tracing, DLSS, ray reconstruction, frame generation, sharpening, detail distance, an FPS
-overlay, the low-VRAM profile, motion blur, an INFO page and TOOLS (logs and cache folders, a report
-bundle zipped onto the Desktop for bug reports). Each change is written into launcher.ini, so this
-window shows it when the game has ended; sharpening and the overlay change at once, the rest at the next
-start (README.md, "F1 menu").
+overlay, the low-VRAM profile, motion blur, mouse sensitivity and inverted mouse Y (CONTROLS), an INFO
+page and TOOLS (logs and cache folders, a report bundle zipped onto the Desktop for bug reports). Each
+change is written into launcher.ini, so this window shows it when the game has ended; sharpening, the
+overlay and the mouse change at once, the rest at the next start (README.md, "F1 menu").
 
 Settings: %LOCALAPPDATA%\dilih\launcher.ini. Logs: %LOCALAPPDATA%\dilih\logs.

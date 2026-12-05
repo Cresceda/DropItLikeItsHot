@@ -543,7 +543,9 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats, dr
                 super::library::note_variant(&p.key, bound);
             }
             let v = Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))));
-            if super::library::variants_on() {
+            // (A sample-mask variant is not booked: `dilih warm` would make it with the plain
+            // translation.)
+            if super::library::variants_on() && !v.shaders.iter().any(|s| s.masked) {
                 super::known::note(&v.key, &v.shaders, v.graphics.as_deref());
             }
             v
@@ -577,6 +579,56 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
+}
+
+/// (`DILIH_SAMPLE_MASK`) The host pipeline of `p`, or of its variant for the formats `bound`
+/// when they are not those `p` declares (as [`for_formats`]), if it is made; else it is started
+/// and `None` comes back at once: the draw takes the plain pipeline meanwhile (Darner's
+/// `made_or_start`).
+pub(crate) fn made_or_start<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
+    let p = match p.graphics.as_deref() {
+        Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
+            variant(p, g, &super::host::formats_for(&p.formats, bound), true)
+        }
+        _ => p,
+    };
+    if p.left_out.is_some() {
+        return None;
+    }
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    start(p, REQUESTED);
+    None
+}
+
+/// Whether `p` is left out on purpose (no host pipeline is made for it).
+pub(crate) fn is_left_out(p: &Pending) -> bool {
+    p.left_out.is_some()
+}
+
+/// (`DILIH_SAMPLE_MASK`) A draw under the console's sample mask asked for the masked variant of
+/// the title pipeline `plain` for the first time: noted on the early list under the plain
+/// pipeline's key, which is known when the title creates the pipeline (the variant's own is
+/// not, until a draw).
+pub(crate) fn masked_drawn(plain: &Pending) {
+    super::library::note_used(&masked_entry(&plain.key));
+}
+
+fn masked_entry(key: &str) -> String {
+    format!("{key}+mask")
+}
+
+/// (`DILIH_SAMPLE_MASK`) Whether an earlier run drew with the sample-mask variant of `plain`: it
+/// is made at the title's creation then, as the plain one is. Darner ee0136e (RTX 5080, after a
+/// full preload): plain pipelines ~6 ms in play, the masked ones ~440 ms each at their first
+/// draw. `DILIH_MASKED_EARLY=0`: made at the first masked draw only.
+pub(crate) fn masked_wanted(plain: &Pending) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    super::sample_mask_on()
+        && *ON.get_or_init(|| std::env::var_os("DILIH_MASKED_EARLY").is_none_or(|v| v != "0"))
+        && plain.left_out.is_none()
+        && super::library::listed(&masked_entry(&plain.key))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker

@@ -151,6 +151,18 @@ pub(crate) struct Said {
     /// The swap chain lets presents tear (vsync off without waiting).
     pub tearing: bool,
     pub hags: Hags,
+    /// The upscaler whose inputs frame generation is given ([`fed_by`]).
+    pub fed_by: &'static str,
+}
+
+/// Which upscaler hands frame generation its depth, motion vectors and
+/// camera: both DLSS kinds note the same inputs at the same place.
+pub(crate) fn fed_by(dlss: bool, rr: bool) -> &'static str {
+    match (dlss, rr) {
+        (true, true) => "DLSS Ray Reconstruction",
+        (true, false) => "DLSS Super Resolution",
+        (false, _) => "the title's FidelityFX (DLSS off)",
+    }
 }
 
 /// `DLSSGStatus` in words: "ok", or its failure bits.
@@ -218,10 +230,11 @@ pub(crate) fn line(p: &Period, secs: f64, s: &Said) -> String {
     let presented = (p.shown + p.off) as f64 / secs;
     let mut text = format!(
         "frame generation: base fps {base:.1}, presented fps {presented:.1}, generated per present {:.2} (asked {}, at most {}), \
-         status {}",
+         fed by {}, status {}",
         generated_per_present(p),
         s.asked,
         s.most,
+        s.fed_by,
         status_text(s.status)
     );
     if let Some(why) = diagnosis(p, s) {
@@ -358,7 +371,7 @@ mod tests {
     use super::*;
 
     fn said(asked: u32) -> Said {
-        Said { status: 0, vram: None, asked, most: 3, tearing: true, hags: Hags::On }
+        Said { status: 0, vram: None, asked, most: 3, tearing: true, hags: Hags::On, fed_by: fed_by(true, true) }
     }
 
     #[test]
@@ -418,6 +431,14 @@ mod tests {
         assert!(text.contains("estimated card memory 1536 MB"), "{text}");
         assert!(text.contains("window in front 50 %"), "{text}");
         assert!(text.contains("Reflex sleep 2.50 ms a frame (10 sleeps)"), "{text}");
+        assert!(text.contains("fed by DLSS Ray Reconstruction, status ok"), "{text}");
+    }
+
+    #[test]
+    fn the_line_names_the_upscaler_that_fed_it() {
+        assert_eq!(fed_by(true, true), "DLSS Ray Reconstruction");
+        assert_eq!(fed_by(true, false), "DLSS Super Resolution");
+        assert!(fed_by(false, true).contains("DLSS off"));
     }
 
     #[test]

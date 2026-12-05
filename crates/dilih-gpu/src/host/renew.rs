@@ -12,6 +12,10 @@ use crate::listreuse::{empty_map, empty_set, empty_vec};
 /// Entries past which a container is let go of at a reset.
 const MOST: usize = 4096;
 
+/// (`DILIH_LIST_SHRINK=1`, live; off unless given) The refresh digest's room is let go of
+/// past the same most, as the other containers' is.
+static SHRINK: crate::live::Switch = crate::live::Switch::new("DILIH_LIST_SHRINK", crate::live::one);
+
 impl Deferred {
     /// As `*self = Deferred::default()`, with the memory of the steps, of
     /// what is held and of the sets of ranges kept.
@@ -30,7 +34,13 @@ impl Deferred {
         empty_map(&mut old.filled, most);
         empty_set(&mut old.textures, most);
         empty_map(&mut old.texture_aliases, most);
-        old.digest.clear();
+        // (`DILIH_LIST_SHRINK=1`, live) The digest held to `most` too: AO216's heap sites
+        // grew by about 120 MB in it over 8 min (its spans and its table, all lists).
+        if SHRINK.on() {
+            old.digest.empty(most);
+        } else {
+            old.digest.clear();
+        }
         macro_rules! keep {
             ($($field:ident),*) => { $(self.$field = std::mem::take(&mut old.$field);)* };
         }

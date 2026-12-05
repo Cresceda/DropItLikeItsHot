@@ -383,6 +383,13 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// [`Pool::each`] on threads kept for recording preludes beside the submitting thread
+/// (`crate::host`'s `DILIH_ASYNC_PRELUDES`; 4 with the one that records them).
+pub(crate) fn each_prelude(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("dilih-prelude", 4)).each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`DILIH_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as

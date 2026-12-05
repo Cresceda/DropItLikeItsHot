@@ -104,6 +104,7 @@ pub(crate) fn line(frames: f64) {
     crate::raytiles::line(frames);
     crate::rtmiss::line(frames);
     crate::rrdenoise::line(frames);
+    crate::waterlight::line(frames);
     if !on() {
         return;
     }
