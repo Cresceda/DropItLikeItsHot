@@ -1523,6 +1523,7 @@ fn read_back(
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    crate::icache::back_recorded(data as usize);
     Ok(())
 }
 

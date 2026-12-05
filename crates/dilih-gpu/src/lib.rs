@@ -110,6 +110,9 @@ mod host;
 mod indirect;
 // The title's culling on the card and its level-of-detail inputs (DILIH_CULL_LINE, DILIH_CULL_FIRST).
 mod cullwatch;
+// The irradiance cache's cell lifecycle and the exposure watched (DILIH_ICACHE_TRACE), its passes fenced (DILIH_ICACHE_BARRIER).
+#[cfg(windows)]
+mod icache;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]

@@ -1616,7 +1616,7 @@ fn view_kind(view: &View) -> u32 {
 
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
-fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
+pub(crate) fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     const BUFFER: u32 = 1;
     let (words, unordered): (&[u32; 10], bool) = match view {
         View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),

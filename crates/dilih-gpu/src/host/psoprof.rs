@@ -86,6 +86,8 @@ struct Run {
     key: usize,
     class: Class,
     name: Arc<str>,
+    /// (`DILIH_ICACHE_TRACE`) Its pipeline's part in the irradiance cache, and the frame it was recorded in.
+    icache: (crate::icache::Role, u64),
 }
 
 /// A list's stamps.
@@ -156,18 +158,21 @@ pub(crate) fn mark(
         r.missed += 1;
         return;
     }
+    let none = (crate::icache::Role::None, 0);
     let run = if i + 1 == ROOM {
         Run {
             key: usize::MAX,
             class: Class::Overflow,
             name: Arc::from(format!("every run past the list's {ROOM}")),
+            icache: none,
         }
     } else {
-        Run {
-            key,
-            class,
-            name: name(),
-        }
+        let icache = if crate::icache::on() && matches!(class, Class::Compute | Class::Draw) {
+            (crate::pipeline::icache_role(key as crate::object::This), crate::frame::current())
+        } else {
+            none
+        };
+        Run { key, class, name: name(), icache }
     };
     // SAFETY: an open list and our heap.
     unsafe { list.EndQuery(&r.heap, D3D12_QUERY_TYPE_TIMESTAMP, i) };
@@ -302,6 +307,10 @@ pub(crate) fn reset(slot: &Slot) {
         sums.lists += 1;
         sums.spans += span;
         sums.longest_list = sums.longest_list.max(span);
+    }
+    if crate::icache::on() {
+        let chain = runs.iter().zip(&starts).filter(|(r, _)| r.icache.0 != crate::icache::Role::None);
+        crate::icache::stamps(chain.map(|(r, &at)| (r.icache.0, r.icache.1, at)));
     }
     let mut list_longest: (u64, Option<(Class, Arc<str>)>) = (0, None);
     let per_ms = ticks_per_ms();

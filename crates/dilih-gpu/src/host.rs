@@ -5082,6 +5082,7 @@ fn read_backs(list: &HostList) {
                 }
                 buffer.Unmap(0, None);
                 buffer.landed();
+                crate::icache::back_landed(*at);
             }
         }
     }
@@ -12107,6 +12108,7 @@ impl Meter {
         passtimes::line(frames);
         psoprof::line(frames);
         crate::cullwatch::line(frames);
+        crate::icache::line(frames);
         crate::query::line(frames);
         crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);

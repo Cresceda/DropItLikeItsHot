@@ -57,6 +57,8 @@ pub(crate) mod texaside;
 mod passcap; // DILIH_TEXTURE_PASS_FRAME_MS (live): a frame's texture passes within a cap
 /// (`DILIH_ELSEWHERE_LOOKS`) Textures written through another view looked at every frame or two.
 mod elsewhere;
+/// (`DILIH_ICACHE_TRACE`, `DILIH_ICACHE_BARRIER`) The irradiance cache's dispatches: views and barriers.
+mod icache_views;
 use crate::pipeline::host::HostPipeline;
 use texaside::{End, How};
 
@@ -3082,6 +3084,8 @@ impl State {
         // (`DILIH_CULL_LINE`) A draw of the culling chain (the pyramid's downsample), and what it draws into.
         let role = crate::pipeline::cull_role(self.pipeline as This);
         let _cull = crate::cullwatch::recorded(role);
+        // (`DILIH_ICACHE_TRACE`) The exposure's draws, counted.
+        crate::icache::drawn(self.pipeline);
         if role == crate::cullwatch::Role::Pyramid
             && let Some(&target) = self.targets.iter().find(|&&t| t != 0)
         {
@@ -5785,6 +5789,8 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // (`DILIH_CULL_LINE`) Counted by its part in the culling; its tables' textures noted under it.
         let _cull = crate::cullwatch::recorded(crate::pipeline::cull_role(self.pipeline as This));
+        // (`DILIH_ICACHE_TRACE`) Counted, and dropped unless it runs.
+        let watched = crate::icache::watch(self.pipeline, false);
         self.uav_clean = false;
         self.quiet_since_wait = false;
         // It may write the arguments a window holds clamped.
@@ -5927,8 +5933,14 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        let icache = crate::pipeline::icache_role(self.pipeline as This);
+        icache_views::fence(list, icache);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        icache_views::fence(list, icache);
+        if let Some(w) = watched {
+            w.ran(Some([x, y, z]), &self.icache_views(p));
+        }
         // (#127, `DILIH_DXR_SPLICE`) The host's top level of the same frame, right after the
         // title's top-level step; then the title's root signature and pipeline are set again.
         if dilih_shader::native::dxr_splice_on() && self.same_frame_top(list) {
@@ -8235,6 +8247,8 @@ impl State {
         // (`DILIH_BARRIER_MERGE`, `DILIH_QUIET_WAITS`) An indirect call may dispatch or store.
         self.uav_clean = false;
         self.quiet_since_wait = false;
+        // (`DILIH_ICACHE_TRACE`) A dispatch counted, and dropped unless it runs.
+        let watched = if kind == DISPATCH { crate::icache::watch(self.pipeline, true) } else { None };
         // (Coder W, diagnostics) Where a call's time goes (`crate::copystep::ei_split`).
         #[cfg(feature = "diagnostics")]
         let mut split = crate::copystep::EiSplit::begin();
@@ -8523,6 +8537,8 @@ impl State {
             },
             || crate::pipeline::label(self.pipeline as This),
         );
+        let icache = if kind == DISPATCH { crate::pipeline::icache_role(self.pipeline as This) } else { crate::icache::Role::None };
+        icache_views::fence(list, icache);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8535,6 +8551,10 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        icache_views::fence(list, icache);
+        if let Some(w) = watched {
+            w.ran(None, &self.icache_views(p));
+        }
         if let Some((_, param)) = wide {
             WIDE_INDIRECT[2].fetch_add(1, Ordering::Relaxed);
             // The signature set the word: the next bind sets it again (`DILIH_BIND_FILTER`).

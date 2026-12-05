@@ -82,6 +82,9 @@ pub(crate) struct Shader {
     /// Its part in the title's culling on the card (`crate::cullwatch`), by its program's name.
     #[cfg(windows)]
     pub(crate) cull: crate::cullwatch::Role,
+    /// Its part in the irradiance cache's cell lifecycle or the exposure (`crate::icache`), by its program's name.
+    #[cfg(windows)]
+    pub(crate) icache: crate::icache::Role,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// (`DILIH_SAMPLE_MASK`) Translated for draws under the console's sample mask
@@ -159,6 +162,12 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                     make::program_name(bytes).map_or(crate::cullwatch::Role::None, |n| crate::cullwatch::role_of(&n))
                 } else {
                     crate::cullwatch::Role::None
+                },
+                #[cfg(windows)]
+                icache: if matches!(stage, "compute" | "pixel") {
+                    make::program_name(bytes).map_or(crate::icache::Role::None, |n| crate::icache::role_of(&n))
+                } else {
+                    crate::icache::Role::None
                 },
                 #[cfg(windows)]
                 translated: OnceLock::new(),
@@ -251,6 +260,7 @@ impl Shader {
                     rr_denoise: self.rr_denoise,
                     page_write: self.page_write,
                     cull: self.cull,
+                    icache: self.icache,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -450,6 +460,12 @@ pub(crate) fn cull_role(this: This) -> crate::cullwatch::Role {
     if this.is_null() { crate::cullwatch::Role::None } else { pipeline(this).cull }
 }
 
+/// The part of the title's pipeline `this` in the irradiance cache's lifecycle or the exposure (`crate::icache`).
+#[cfg(windows)]
+pub(crate) fn icache_role(this: This) -> crate::icache::Role {
+    if this.is_null() { crate::icache::Role::None } else { pipeline(this).icache }
+}
+
 /// (#127) Counts a dispatch of the title's pipeline `this` if it traces.
 #[cfg(windows)]
 pub(crate) fn note_trace(this: This) {
@@ -622,6 +638,9 @@ struct Pipeline {
     /// Its part in the title's culling on the card: its first program's that has one.
     #[cfg(windows)]
     cull: crate::cullwatch::Role,
+    /// Its part in the irradiance cache's cell lifecycle or the exposure (`crate::icache`).
+    #[cfg(windows)]
+    icache: crate::icache::Role,
     /// (`DILIH_SAMPLE_MASK`) What the host pipeline for draws under the console's sample mask is
     /// made from ([`host_pipeline_masked`]); `None` without a pixel shader. And whether a draw
     /// asked for it yet (noted for the next run once).
@@ -909,6 +928,8 @@ fn hand_out(
     let tracer = tracer(&shaders);
     #[cfg(windows)]
     let cull = shaders.iter().map(|s| s.cull).find(|r| *r != crate::cullwatch::Role::None).unwrap_or(crate::cullwatch::Role::None);
+    #[cfg(windows)]
+    let icache = shaders.iter().map(|s| s.icache).find(|r| *r != crate::icache::Role::None).unwrap_or(crate::icache::Role::None);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -920,6 +941,8 @@ fn hand_out(
         tracer,
         #[cfg(windows)]
         cull,
+        #[cfg(windows)]
+        icache,
         #[cfg(windows)]
         masked: OnceLock::new(),
         #[cfg(windows)]
