@@ -333,6 +333,12 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    /// (`DILIH_TABLES_EARLY`) The dynamic slots of this list's tables, taken for the caller to give back (the card
+    /// has run it); the rest of its tables is let go at its landing, as before.
+    pub(crate) fn take_dynamic(&mut self) -> Vec<(usize, u32, u32)> {
+        self._state.take_dynamic()
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

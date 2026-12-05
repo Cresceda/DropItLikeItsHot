@@ -3738,6 +3738,8 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`cross`]: what the flights being landed declared they write.
+    landing_back: Vec<Declared>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3754,6 +3756,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    landing_back: Vec::new(),
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4572,6 +4575,9 @@ fn relay_worker() {
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
                 }
+                if cross::on() {
+                    line.landing_back = cross::landing_back(&items);
+                }
                 break Ok(items);
             }
         };
@@ -4705,6 +4711,8 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    cross::line_stats(frames);
+    tables_early::line_stats(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -4824,6 +4832,8 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod constdedup; // (`DILIH_CONST_DEDUP`) table constant views of one range share one fill
+mod cross; // (`DILIH_CROSS_COPY`, after OP-lite/mandy) refreshes crossing a flight's writes mended on the card
+pub(crate) mod tables_early; // (`DILIH_TABLES_EARLY`, after OP-lite/mandy) table slots of flights the card has run given back at once
 mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
 mod digest;
 pub(crate) mod inair;
@@ -6274,8 +6284,9 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        tables_early::release_flown(&mut items);
         let mut stage = crate::timeline::span("landing: what is to be looked through");
         {
             let flights: Vec<&Flight> = items
@@ -6386,11 +6397,13 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                landing_back,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
+            landing_back.clear();
             // What is still in the air, from the flights that are.
             written.clear();
             *lists = 0;
@@ -7273,6 +7286,19 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        // (`DILIH_CROSS_COPY`) Refreshes crossing a flight's writes through another copy: mended on the card
+        // behind the sends ([`cross`]); where the writers' merges cannot be done the flights are settled.
+        let crossing_found = if behind && !publish && cross::on() && crate::shadow::cards() { cross::find(runs) } else { Vec::new() };
+        let mut crossing = cross::usable(&crossing_found);
+        if !crossing.is_empty() {
+            cross::STATS[0].fetch_add(1, Ordering::Relaxed);
+            if !cross::merge_writers(&crossing) {
+                let settling = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_STALE);
+                settled += settling.elapsed();
+                crossing.clear();
+            }
+        }
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
@@ -7437,6 +7463,9 @@ impl Host {
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
+        if let Some(plan) = card.as_mut().filter(|_| !crossing.is_empty()) {
+            cross::send(self, plan, &crossing);
+        }
         if let Some(take) = take.as_mut() {
             split2::note_befores(take);
         }
