@@ -4849,6 +4849,7 @@ pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod passtimes;
 pub(crate) mod psoprof;
+pub(crate) mod async_compute; // (`DILIH_ASYNC_COMPUTE`) what a compute card queue could overlap
 #[cfg(feature = "diagnostics")]
 pub(crate) mod walk;
 #[cfg(feature = "diagnostics")]
@@ -7473,6 +7474,7 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        async_compute::prepared(own.is_some(), card.is_some() || take.is_some(), lists.len(), runs.len());
         if publish {
             split2::add(split2::stat::PUBLISHED, 1);
             // Its fence value now, under the lock: what is sent later, by any thread, signals a

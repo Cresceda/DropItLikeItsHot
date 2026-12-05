@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 
 use super::This;
 use super::lead;
+use crate::host::async_compute;
 
 /// One thing in the line: what it stands at, if it does, and what it does.
 pub(super) trait Work: Send {
@@ -120,6 +121,8 @@ pub(super) trait Work: Send {
     fn counts_overlap() -> bool {
         false
     }
+    /// (`DILIH_ASYNC_COMPUTE`) It goes now, from `queue`, met (not forced).
+    fn passes(&self, _queue: usize) {}
 }
 
 /// What our thread stood at while the line had nothing free to go, for its
@@ -443,6 +446,7 @@ impl<W: Work> Lane<W> {
             let compute = W::compute(head.1);
             let both = heads.iter().any(|h| h.4 && W::compute(h.1) != compute && h.2.as_ref().is_none_or(W::met));
             self.went[usize::from(both)].fetch_add(1, Relaxed);
+            FREE_BESIDE.store(both, Relaxed);
         }
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
@@ -548,6 +552,9 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+        }
+        if !forced {
+            entry.what.passes(entry.queue);
         }
         entry.what.go(forced);
         {
@@ -689,11 +696,23 @@ impl Work for Job {
     }
 
     fn compute(queue: usize) -> bool {
-        queue != 0 && queue == COMPUTE_QUEUE.load(Relaxed)
+        queue != 0 && COMPUTE_QUEUES.iter().any(|q| q.load(Relaxed) == queue)
     }
 
     fn counts_overlap() -> bool {
-        card_idle_on()
+        card_idle_on() || async_compute::on()
+    }
+
+    fn passes(&self, queue: usize) {
+        if !async_compute::on() {
+            return;
+        }
+        let pass = match self {
+            &Job::Wait(fence, value) => async_compute::Pass::Fence(fence, value),
+            Job::Value(wait) => async_compute::Pass::Value(wait.met()),
+            _ => return,
+        };
+        async_compute::passed(queue, Self::compute(queue), pass);
     }
 
     fn stands_at(ask: &Ask) -> usize {
@@ -760,6 +779,9 @@ impl Work for Job {
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
+        if let Job::Run(queue, ..) | Job::Joined(queue, ..) = *self {
+            next.passes(queue);
+        }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
             Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
@@ -810,20 +832,24 @@ impl Work for Job {
             }
             // (A folded one is unfolded, never done.)
             Job::Lists(..) | Job::Value(..) => {}
-            Job::Run(_queue, lists, order) => {
+            Job::Run(queue, lists, order) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(_queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
+                let _going = async_compute::on()
+                    .then(|| async_compute::going(Self::compute(queue), FREE_BESIDE.load(Relaxed), order.iter().map(|&i| lists[i].host())));
                 match crate::host::host() {
                     Some(host) => host.execute_late(lists, order),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(_queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals) => {
                 #[cfg(feature = "diagnostics")]
-                crate::capture::op(_queue, || {
+                crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())
                 });
+                let _going = async_compute::on()
+                    .then(|| async_compute::going(Self::compute(queue), FREE_BESIDE.load(Relaxed), order.iter().map(|&i| lists[i].host())));
                 match crate::host::host() {
                     Some(host) => host.execute_parts(lists, order, &parts),
                     None => drop(lists),
@@ -874,9 +900,14 @@ pub(crate) fn card_idle_on() -> bool {
     *ON.get_or_init(|| std::env::var("DILIH_CARD_IDLE").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// (`DILIH_CARD_IDLE`) The title's compute queue (list type 2), as seen at its
-/// submissions; 0 before.
-static COMPUTE_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// (`DILIH_CARD_IDLE`, `DILIH_ASYNC_COMPUTE`) The title's compute queues (list type 2), as seen
+/// at their submissions; 0: none yet.
+/// shortcut: four at most, more count as graphics; the title makes one.
+static COMPUTE_QUEUES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// (`DILIH_ASYNC_COMPUTE`) Whether, as the submission going now was taken, the other side had one
+/// free to go in the line too (only our line's thread sets and reads it).
+static FREE_BESIDE: AtomicBool = AtomicBool::new(false);
 
 /// Our thread's time with nothing in the line (the title had not submitted
 /// its next work): microseconds so far, and since when now
@@ -1191,8 +1222,9 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
-    if card_idle_on() && super::queue(this).kind == 2 {
-        COMPUTE_QUEUE.store(queue, Relaxed);
+    if (card_idle_on() || async_compute::on()) && super::queue(this).kind == 2 && !Job::compute(queue) {
+        // (A slot taken meanwhile by another queue is passed over.)
+        let _ = COMPUTE_QUEUES.iter().find(|q| q.compare_exchange(0, queue, Relaxed, Relaxed).is_ok());
     }
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
@@ -1273,6 +1305,9 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
+    if async_compute::on() {
+        async_compute::signalled(fence, this as usize);
+    }
     LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
@@ -1363,6 +1398,7 @@ pub(super) fn line(frames: f64) {
         );
     }
     lead::line(frames_most(), runs_most());
+    async_compute::line(frames);
 }
 
 #[cfg(test)]
