@@ -184,6 +184,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_CPU_SIDE_AGES` (`1`; off by default; counts only; `crates/dilih-gpu/src/shadow/sideages.rs`) | every 30 s, on the owners line's thread (the time of each CPU side's last change is noted whatever it says) |
 | `DILIH_CARD_CPU_FILE` (`1`; off by default; with `DILIH_CPU_SIDE_PLAIN`; `crates/dilih-gpu/src/shadow/fileback.rs`; after Darner's `fileback.rs`) | per plain CPU side made (sides made before keep what they are) |
 | `DILIH_HW_RT_BLAS_HEAPS` (`1`; off by default; `crates/dilih-gpu/src/hwrt/blasheap.rs`; after Darner fa0b1fc) | per BLAS buffer made (placed and committed buffers live side by side; a placed one's units go back when its last holder lets it go) |
+| `DILIH_PLACED_BUFFERS` (`1`; off by default; `crates/dilih-gpu/src/placed.rs`; ported from larp (a VIctory fork), `crates/larp-gpu/src/heaps.rs`, GPL-3.0-or-later) | per buffer made on the routed paths (placed and committed buffers live side by side; a piece goes back when its buffer's last holder lets it go) |
 | `DILIH_SEND_MOST_MB` (MiB, at least 8; unset or 0: off; `crates/dilih-gpu/src/host/sendmost.rs`; after Darner c772fc6) | per submission's sends (each submission is cut or not as a whole) |
 | `DILIH_LIBRARY_TRIM_PIECES` (`1`; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | at the library's trim (once after each burst of loads; pieces' pages read again come back from the file cache) |
 | `DILIH_NOT_ZEROED` (`1`, `2`; 0 unless given; `crates/dilih-gpu/src/notzeroed.rs`; after Darner's `DARNER_NOT_ZEROED`) | per texture, texture block or page heap made |
@@ -685,6 +686,26 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   BLAS buffers`. Darner's meshlet arena is not ported: with `DILIH_HW_RT_INPUTS_AT_SUBMIT` (on) our decoded meshlet
   indices go into the submission's staging, not into a buffer each (AO232: "meshlet index cache: 0 buffers"); the
   builds' scratch is already leased per list (`LeasePool`).
+- Placed buffers (`DILIH_PLACED_BUFFERS=1`, live; off by default; `crates/dilih-gpu/src/placed.rs`; ported from larp
+  (a VIctory fork), `crates/larp-gpu/src/heaps.rs:1-461`, GPL-3.0-or-later): our own buffers made on a miss in hot
+  paths are cut from 128 MB heaps per kind (card, upload, read-back, shared) made resident and mapped once, in 64 KiB
+  pieces (32 MB and larger stay committed), so the per-buffer `MakeResident` and the aside queue's round trip are
+  skipped. Placed memory is not zeroed, so only takers that write every byte they read are routed: list scratch
+  chunks and big scratch, list uploads, send buffers, read-back pools (texture copies, texture read-backs, native
+  RT feedback), the recycled card scratch (indirect arguments, budgets, batch places), native RT build/remap
+  leases and the safe-refit kept positions. Not the BLAS buffers: `DILIH_HW_RT_BLAS_HEAPS=1` cost AO296 8.4 ms of
+  card time against AO292, its 26 heaps of 64 MB held for 565 MB of structures took the card to 103 % of its budget
+  (RT structures 1,684 against 1,039 MB). Host copies of title memory stay committed. Card heaps are D3D12 `DEFAULT`
+  (upload, read-back and shared heaps the same kind as the committed buffers they stand for); an empty heap is
+  released unless it is its kind's only empty one, pieces go to the fullest heap with room, and no card heap is
+  made while the card's use plus a heap would pass its budget (committed instead). Line every 5 s:
+  `placed buffers (DILIH_PLACED_BUFFERS, after larp)`.
+- The title's async compute off (`DILIH_TITLE_ASYNC_COMPUTE_OFF=1`; off by default; read at start;
+  `crates/dilih-loader/src/engine.rs`; ported from larp (a VIctory fork), `crates/larp-game/src/subrender.rs:247`,
+  GPL-3.0-or-later): the title's `mov byte [async compute enabled],1` at title+0x19f4f78 stores 0, compared byte for
+  byte first (another build: left alone). The host has no compute queue on the card, so the title's async compute
+  only adds cross-queue waits (the submit thread stood ~10 ms a frame at one queue's memory-value waits met by the
+  other queue's lists not yet translated). Start line `engine         async compute switch off at title+0x19f4f78: Done`.
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect

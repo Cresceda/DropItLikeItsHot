@@ -25,6 +25,15 @@
 //!   `eax = 0`, fixing the map resolution (`+0x8551628`) to `128 << 0 = 128`
 //!   and mip count (`+0x855162c`) to `7 + 0 = 7` (instead of `256` / `8`).
 //!
+//! - **`DILIH_TITLE_ASYNC_COMPUTE_OFF`** (`1` = off; unset = stock): the
+//!   title's `mov byte [g_rdev_async_compute_enabled],1` at `+0x19f4f78`
+//!   stores 0 instead, so it records no async compute queue work. The host
+//!   has no compute queue on the card, so that work only adds cross-queue
+//!   waits (the submit thread stood ~10 ms a frame at one queue's memory-value
+//!   waits met by the other's lists not yet translated). Ported from larp (a
+//!   VIctory fork), `crates/larp-game/src/subrender.rs:247` (applied at
+//!   `apps/larp/src/subrender.rs:794`), GPL-3.0-or-later.
+//!
 //! Each setting is off by default and compared byte for byte before
 //! writing: another build of the title is left alone, said so in the log.
 //! `DILIH_ENGINE_PRESET` (`engine_preset`) names a set of them at once.
@@ -106,6 +115,12 @@ pub fn asked_low_volumetric() -> bool {
                 "1" | "on" | "low" | "128"
             )
         })
+}
+
+/// Reads `DILIH_TITLE_ASYNC_COMPUTE_OFF` (`1`/`on` = the title's async compute off).
+pub fn asked_async_compute_off() -> bool {
+    std::env::var("DILIH_TITLE_ASYNC_COMPUTE_OFF")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
 }
 
 /// Parses `DILIH_LOD_SCALE` (`0.05..=1.0`, stock Series S = `0.50`, Series X = `0.75`).
@@ -344,6 +359,22 @@ pub const VEHICLE_LOD_BIAS: Site = Site {
     ],
 };
 
+/// `+0x19f4f78` (`game_scarlett_master.exe` `1.0.2.1`): the title's
+/// `mov byte [rip+0x08f4e9da], 1` that turns its async compute on
+/// (larp `crates/larp-game/src/subrender.rs:247`, GPL-3.0-or-later).
+pub const ASYNC_COMPUTE: Site = Site {
+    at: 0x19f4f78,
+    what: "async compute switch",
+    bytes: &[0xc6, 0x05, 0xda, 0xe9, 0xf4, 0x08, 0x01],
+};
+
+/// Replacement bytes for [`ASYNC_COMPUTE`]: the same store of 0.
+pub fn async_compute_off_code() -> Vec<u8> {
+    let mut code = ASYNC_COMPUTE.bytes.to_vec();
+    code[6] = 0;
+    code
+}
+
 /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
 /// so `eax` remains `0`, fixing resolution to `128` and mip count to `7`.
 pub fn low_volumetric_code() -> Vec<u8> {
@@ -505,6 +536,24 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         );
     }
 
+    if asked_async_compute_off() {
+        let changes = [Change {
+            site: &ASYNC_COMPUTE,
+            code: async_compute_off_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::site_patch::apply_set(base, size, &changes) };
+        let offset = format!("{:#x}", ASYNC_COMPUTE.at);
+        match done {
+            Patched::Done => tracing::info!(site = %offset, "engine: title async compute off: applied"),
+            Patched::Differs => {
+                tracing::warn!(site = %offset, "engine: title async compute off: skipped (bytes differ; another build?)")
+            }
+            Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: title async compute off: skipped"),
+        }
+        println!("engine         {} off at title+{offset}: {done:?}", ASYNC_COMPUTE.what);
+    }
+
     if let Some(bias) = asked_vehicle_lod_bias() {
         let changes = [Change {
             site: &VEHICLE_LOD_BIAS,
@@ -664,6 +713,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn async_compute_site_and_replacement() {
+        // `mov byte [rip+disp32], imm8`: C6 05, disp, then the 1 that becomes 0.
+        assert_eq!(&ASYNC_COMPUTE.bytes[..2], &[0xc6, 0x05]);
+        assert_eq!(rip_target(&ASYNC_COMPUTE, 6) + 1, 0x19f4f78 + 7 + 0x08f4e9da);
+        let code = async_compute_off_code();
+        assert_eq!(&code[..6], &ASYNC_COMPUTE.bytes[..6]);
+        assert_eq!(code[6], 0);
+    }
+
+    /// The byte check: a site whose bytes differ is left alone; a matching one is written.
+    #[cfg(windows)]
+    #[test]
+    fn async_compute_patch_checks_bytes() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
+        let size = ASYNC_COMPUTE.at + 0x1000;
+        let changes = [Change { site: &ASYNC_COMPUTE, code: async_compute_off_code() }];
+        // SAFETY: a fresh private allocation, freed at the end.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, 0x40) as *mut u8;
+            assert!(!mem.is_null());
+            let at = mem.add(ASYNC_COMPUTE.at);
+            std::ptr::copy_nonoverlapping([0xc6u8, 0x05, 0xda, 0xe9, 0xf4, 0x08, 0x02].as_ptr(), at, 7);
+            assert_eq!(crate::site_patch::apply_set(mem as usize, size, &changes), Patched::Differs);
+            assert_eq!(*at.add(6), 0x02);
+            std::ptr::copy_nonoverlapping(ASYNC_COMPUTE.bytes.as_ptr(), at, 7);
+            assert_eq!(crate::site_patch::apply_set(mem as usize, size, &changes), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(at, 7), &[0xc6, 0x05, 0xda, 0xe9, 0xf4, 0x08, 0x00]);
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
     /// Optional golden check against a real title PE when `DILIH_TITLE_EXE`
     /// is set in the environment: confirms both sites match byte-for-byte.
     #[test]
@@ -696,6 +777,7 @@ mod tests {
             &LOD_SCALE,
             &SMALL_CULL,
             &VEHICLE_LOD_BIAS,
+            &ASYNC_COMPUTE,
         ] {
             let off = rva_to_off(site.at);
             assert_eq!(

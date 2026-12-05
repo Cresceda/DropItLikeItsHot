@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::{
-    AsKind, HwRtManager, OwnedBuild, OwnedGeometry, RefitRule, Work, create_default_buffer, refit_allowed, refit_rule,
+    AsKind, HwRtManager, OwnedBuild, OwnedGeometry, RefitRule, Work, placed_default_buffer, refit_allowed, refit_rule,
 };
 use crate::host::HostList;
 
@@ -151,7 +151,9 @@ impl KeptVb {
             KEEP[4].fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let buffer = create_default_buffer(
+        // (`DILIH_PLACED_BUFFERS`) A new copy is filled whole by the plain sanitising copy
+        // (`copy_vb_pso`, all `vertices`) before a build reads it.
+        let buffer = placed_default_buffer(
             device,
             bytes,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,

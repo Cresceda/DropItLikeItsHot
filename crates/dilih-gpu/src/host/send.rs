@@ -248,7 +248,8 @@ fn made_size(size: u64) -> u64 {
 /// a captured frame, but filling it took the submitting thread 8-9 ms a frame instead of 3,
 /// 73-93 MB, runs card-3 against card-1: stores through the bus cost more.)
 fn made(host: &Host, size: u64) -> Option<Memory> {
-    let (buffer, data) = host.upload_buffer(size)?;
+    // (`DILIH_PLACED_BUFFERS`) Sends copy only bytes written into them; spares are reused anyway.
+    let (buffer, data) = crate::placed::upload(host, size)?;
     vidbook::kind(&buffer, vidbook::Kind::Send);
     name(&buffer, || "bytes a submission sends up".into());
     ALIVE[0].fetch_add(1, Ordering::Relaxed);
