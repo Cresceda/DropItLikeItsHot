@@ -481,11 +481,32 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
+    let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+    let before = LAST.replace(Some((code, at, std::time::Instant::now())));
+    if FATAL.contains(&code) {
+        if REPORTING.get() {
+            // A fault inside our own report (AO273: the unwinder, over the same broken frame, faulted again and
+            // again, each round one report deeper until the stack was gone): said once, left to the system.
+            eprintln!("DILIH: {:#010x} at {} while this thread reported a fault: not reported again", code as u32, locate(at));
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        REPORTING.set(true);
+        PREVIOUS.set(before);
+        // SAFETY: as above. A first-chance fault may still be handled by the code that made it: its stack is
+        // scanned, not unwound (the unwinder can fault on a broken frame, and a fault here would end the process).
         unsafe { report("first-chance exception", info, false) };
+        REPORTING.set(false);
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+thread_local! {
+    /// This thread is inside [`report`]: a fault now is the report's own.
+    static REPORTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last exception this thread raised (any code: a C++ throw, a driver's error), and the one before the
+    /// fault being reported: a fault inside the system's own unwinding is one exception's dispatch going wrong.
+    static LAST: std::cell::Cell<Option<(i32, usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static PREVIOUS: std::cell::Cell<Option<(i32, usize, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -494,8 +515,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    if REPORTING.get() {
+        eprintln!("DILIH: the process ends on a fault inside its own crash report (the report above is the fault's)");
+        return;
+    }
+    REPORTING.set(true);
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    REPORTING.set(false);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -616,8 +643,23 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
-    for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+    if let Some((code, at, when)) = PREVIOUS.take() {
+        line(format!(
+            "  this thread's exception before it: {:#010x} at {}, {:.1} ms before",
+            code as u32,
+            locate(at),
+            when.elapsed().as_secs_f64() * 1e3
+        ));
+    }
+    if to_file {
+        for (i, pc) in unwind(*context).into_iter().enumerate() {
+            line(format!("  #{i:<2} {}", locate(pc as usize)));
+        }
+    } else {
+        line(format!("  #0  {} (then what the stack holds that points into a module, not unwound)", locate(context.Rip as usize)));
+        for pc in scan(context.Rsp as usize) {
+            line(format!("  ?   {}", locate(pc)));
+        }
     }
     if to_file {
         let said = title_output();
@@ -693,11 +735,38 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 )
             };
         }
-        if context.Rip == 0 {
+        // A frame unwound to nowhere, or off the stack: what follows would be read from garbage.
+        if !plausible_code(context.Rip) || (context.Rsp as usize) < rsp || context.Rsp as usize >= high {
             break;
         }
         frames.push(context.Rip);
     }
+}
+
+/// Words on this thread's stack from `rsp` up (at most 1,024) that point
+/// into a loaded module: likely return addresses, read without the unwinder
+/// (which can fault on a broken frame). At most `MAX_FRAMES`.
+fn scan(rsp: usize) -> Vec<usize> {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: writes the current thread's stack bounds.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    if rsp < low || rsp >= high {
+        return Vec::new();
+    }
+    let end = high.min(rsp + 8 * 1024);
+    (rsp & !7..end)
+        .step_by(8)
+        // SAFETY: inside this thread's stack, which is committed from rsp up.
+        .map(|at| unsafe { (at as *const usize).read() })
+        .filter(|&v| plausible_code(v as u64) && module_of(v).is_some())
+        .take(MAX_FRAMES)
+        .collect()
+}
+
+/// An address that can be code in a user-mode image: canonical, not in the
+/// first 64 KiB.
+fn plausible_code(at: u64) -> bool {
+    (0x10000..0x8000_0000_0000).contains(&at)
 }
 
 /// `module+rva`, or the bare address.
@@ -797,6 +866,35 @@ mod tests {
         // SAFETY: a non-null entry belongs to `image`, which the lookup wrote,
         // and `BeginAddress` is an offset into that image.
         Some(image + u64::from(unsafe { (*entry).BeginAddress }))
+    }
+
+    /// A fault while this thread reports one is not reported again (AO273: a
+    /// report per round of the unwinder faulting on the same frame, until the
+    /// stack was gone): the handler returns at once.
+    #[test]
+    fn a_fault_inside_a_report_is_not_reported_again() {
+        // SAFETY: zeroed records are valid; the handler only reads them.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+        REPORTING.set(true);
+        // SAFETY: valid pointers to the records above.
+        assert_eq!(unsafe { handler(&mut info) }, EXCEPTION_CONTINUE_SEARCH);
+        assert!(REPORTING.get(), "still the outer report's");
+        REPORTING.set(false);
+    }
+
+    /// The scan finds a return address put on the stack, and only words that
+    /// point into a module.
+    #[test]
+    fn the_scan_finds_code_on_the_stack() {
+        let marks = [0usize, 0x1234, scan as *const () as usize, usize::MAX];
+        let at = std::hint::black_box(&marks).as_ptr() as usize;
+        let found = scan(at);
+        assert!(found.contains(&(scan as *const () as usize)), "{found:?}");
+        assert!(!found.contains(&0x1234) && !found.contains(&usize::MAX), "{found:?}");
+        assert!(plausible_code(0x7ff6_0000_1000) && !plausible_code(0) && !plausible_code(0xffff_8000_0000_0000));
     }
 
     #[test]
