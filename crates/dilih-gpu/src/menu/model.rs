@@ -11,11 +11,12 @@ pub(crate) enum Page {
     /// The title's own detail settings, patched at the start (`dilih_loader::engine`'s detail
     /// switches, from JustCity): each STOCK unless picked.
     Detail,
+    Controls,
     Info,
     Tools,
 }
 
-pub(crate) const PAGES: [Page; 5] = [Page::Picture, Page::Performance, Page::Detail, Page::Info, Page::Tools];
+pub(crate) const PAGES: [Page; 6] = [Page::Picture, Page::Performance, Page::Detail, Page::Controls, Page::Info, Page::Tools];
 
 impl Page {
     pub(crate) fn name(self) -> &'static str {
@@ -23,6 +24,7 @@ impl Page {
             Page::Picture => "PICTURE",
             Page::Performance => "PERFORMANCE",
             Page::Detail => "DETAIL",
+            Page::Controls => "CONTROLS",
             Page::Info => "INFO",
             Page::Tools => "TOOLS",
         }
@@ -77,6 +79,8 @@ pub(crate) enum Id {
     MotionBlur,
     /// One of the title's detail switches ([`Page::Detail`]), by its name.
     Detail(&'static str),
+    MouseLook,
+    InvertY,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,10 +114,10 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "RAY TRACING",
         when: When::Restart,
         kept: Kept::Key("raytracing"),
-        choices: &[c("off", "OFF"), c("on", "NATIVE DXR"), c("legacy", "LEGACY DXR")],
+        choices: &[c("off", "OFF"), c("on", "NATIVE DXR")],
         clears: &[],
         hint: "NATIVE DXR: THE CARD'S RAY TRACING HARDWARE ON STRUCTURES BUILT FROM THE TITLE'S GEOMETRY. \
-               LEGACY DXR: THE EARLIER PATH. CHANGES HOW SHADERS ARE TRANSLATED: TAKES EFFECT AFTER A RESTART.",
+               CHANGES HOW SHADERS ARE TRANSLATED: TAKES EFFECT AFTER A RESTART.",
     },
     Setting {
         id: Id::Dlss,
@@ -205,9 +209,10 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "WINDOW",
         when: When::NextStart,
         kept: Kept::Key("screen"),
-        choices: &[c("window", "WITH A CAPTION"), c("borderless", "BORDERLESS")],
+        choices: &[c("window", "WITH A CAPTION"), c("borderless", "FULLSCREEN BORDERLESS")],
         clears: &["DILIH_DISPLAY"],
-        hint: "BORDERLESS (DILIH_DISPLAY): OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL FOR PIXEL. ALT+F4 CLOSES THE GAME.",
+        hint: "FULLSCREEN BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL \
+               FOR PIXEL, NOT SCALED AND COMPOSED BY WINDOWS EVERY FRAME. ALT+F4 CLOSES THE GAME.",
     },
     Setting {
         id: Id::LodScale,
@@ -284,6 +289,42 @@ pub(crate) const SETTINGS: &[Setting] = &[
         "A SUBSYSTEM'S ITERATION COUNTS AT THEIR LOWEST TIER (DILIH_ITER_TIER=0). EXPERIMENTAL."),
     detail("WORLD LOD DISTANCE", "DILIH_WORLD_DIST_SCALE", &[c("", "STOCK"), c("0.85", "0.85"), c("0.7", "0.70"), c("0.5", "0.50")],
         "THE DISTANCES THE WORLD'S DETAIL LEVELS CHANGE AT, SCALED (DILIH_WORLD_DIST_SCALE): LOWER POPS NEARER, LESS WORK."),
+    Setting {
+        id: Id::MouseLook,
+        page: Page::Controls,
+        label: "MOUSE SENSITIVITY",
+        when: When::Live,
+        kept: Kept::Key("mouse_sens"),
+        choices: &MOUSE_STEPS,
+        clears: &["DILIH_MOUSE_LOOK"],
+        hint: "HOW FAR THE CAMERA TURNS FOR THE MOUSE MOVED (DILIH_MOUSE_LOOK: STICK TRAVEL A PIXEL). \
+               5 IS THE DEFAULT (0.075); 1 ABOUT 0.4 OF IT, 10 ABOUT 2.5 TIMES.",
+    },
+    Setting {
+        id: Id::InvertY,
+        page: Page::Controls,
+        label: "INVERT MOUSE Y",
+        when: When::Live,
+        kept: Kept::Key("mouse_invert"),
+        choices: &[c("off", "OFF"), c("on", "ON")],
+        clears: &["DILIH_MOUSE_INVERT_Y"],
+        hint: "ON: THE MOUSE MOVED UP TURNS THE CAMERA DOWN (DILIH_MOUSE_INVERT_Y=1).",
+    },
+];
+
+/// Mouse look's ten steps (`DILIH_MOUSE_LOOK` values): 5 is the default,
+/// about 0.4x to 2.5x of it. None is off: mouse look stays on.
+pub(crate) const MOUSE_STEPS: [Choice; 10] = [
+    c("0.03", "1"),
+    c("0.04", "2"),
+    c("0.05", "3"),
+    c("0.06", "4"),
+    c("0.075", "5 (DEFAULT)"),
+    c("0.09", "6"),
+    c("0.11", "7"),
+    c("0.13", "8"),
+    c("0.16", "9"),
+    c("0.2", "10"),
 ];
 
 /// A row of [`Page::Detail`]: a switch line of its own, read at the next start.
@@ -497,8 +538,8 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
         })
     };
     exact.or_else(|| match setting.id {
-        // values earlier launchers saved: every one but off and legacy is on
-        Id::RayTracing => Some(if v == "off" { 0 } else if v == "legacy" { 2 } else { 1 }),
+        // values earlier launchers saved (auto, native, emulated, legacy): every one but off is on
+        Id::RayTracing => Some(if v == "off" { 0 } else { 1 }),
         Id::Sharpening => {
             let (kind, amount) = match (v.split_once(':'), number(&v)) {
                 (Some((kind, a)), _) => (kind, number(a).unwrap_or(0.5)),
@@ -549,7 +590,12 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
             _ => 0,
         }),
         Id::MotionBlur => Some(usize::from(v == "0")),
-        Id::Overlay | Id::Panel | Id::RayReconstruction => Some(usize::from(v == "1" || v == "on")),
+        // (`DILIH_MOUSE_LOOK`: unset, 1 or on is the default; 0 or off no step)
+        Id::MouseLook => match v.as_str() {
+            "" | "1" | "on" => Some(4),
+            other => number(other).filter(|n| *n > 0.0).and_then(|n| nearest(0..setting.choices.len(), n)),
+        },
+        Id::Overlay | Id::Panel | Id::RayReconstruction | Id::InvertY => Some(usize::from(v == "1" || v == "on")),
         Id::Dlss => (v == "ultraperformance").then_some(4),
         Id::FrameGeneration => None,
         // (the loader's own words for the title's own value)
@@ -635,16 +681,15 @@ mod tests {
         assert_eq!(m.pending_count(), 0, "the first choice stays the first");
         m.press(RIGHT);
         m.press(RIGHT);
-        m.press(RIGHT);
         let rt = index(Id::RayTracing);
-        assert_eq!(m.shown(rt), 2, "the last choice stays the last");
+        assert_eq!(m.shown(rt), 1, "the last choice stays the last");
         assert!(m.is_pending(rt));
         m.press(DOWN);
         m.press(RIGHT);
         m.press(LEFT);
         assert_eq!(m.pending_count(), 1, "back to the saved choice: nothing waits");
-        assert_eq!(m.press(OK), vec![Effect::Apply(vec![(rt, 2)])]);
-        assert_eq!((m.saved(rt), m.pending_count()), (2, 0));
+        assert_eq!(m.press(OK), vec![Effect::Apply(vec![(rt, 1)])]);
+        assert_eq!((m.saved(rt), m.pending_count()), (1, 0));
         assert_eq!(m.press(OK), vec![], "nothing more to apply");
     }
 
@@ -667,6 +712,7 @@ mod tests {
         let s = |id| &SETTINGS[index(id)];
         assert_eq!(choice_of(s(Id::RayTracing), "auto"), Some(1));
         assert_eq!(choice_of(s(Id::RayTracing), "native"), Some(1));
+        assert_eq!(choice_of(s(Id::RayTracing), "legacy"), Some(1), "legacy DXR is no choice now: native");
         assert_eq!(choice_of(s(Id::Dlss), "Quality"), Some(2));
         assert_eq!(choice_of(s(Id::FrameGeneration), "2"), None);
         assert_eq!(choice_of(s(Id::Sharpening), "cas:0.6"), Some(2));
@@ -688,5 +734,20 @@ mod tests {
         assert_eq!(choice_of(s(Id::LowVram), "whatever"), Some(0));
         assert_eq!(choice_of(s(Id::MotionBlur), "1"), Some(0));
         assert_eq!(choice_of(s(Id::Overlay), "1"), Some(1));
+        assert_eq!(choice_of(s(Id::MouseLook), ""), Some(4), "unset: step 5, 0.075");
+        assert_eq!(choice_of(s(Id::MouseLook), "on"), Some(4));
+        assert_eq!(choice_of(s(Id::MouseLook), "0.12"), Some(6), "a number of its own: the nearest step");
+        assert_eq!(choice_of(s(Id::MouseLook), "3"), Some(9));
+        assert_eq!(choice_of(s(Id::MouseLook), "0"), None, "off is no step");
+        assert_eq!(choice_of(s(Id::InvertY), "1"), Some(1));
+    }
+
+    #[test]
+    fn mouse_steps_run_from_slow_to_fast_round_the_default() {
+        let v: Vec<f32> = MOUSE_STEPS.iter().map(|c| c.value.parse().unwrap()).collect();
+        assert_eq!(v.len(), 10);
+        assert!(v.windows(2).all(|w| w[0] < w[1]) && v[0] > 0.0, "{v:?}");
+        assert_eq!(v[4], 0.075, "step 5 is mouse look's own default");
+        assert!(v[0] / v[4] > 0.35 && v[9] / v[4] < 2.7);
     }
 }

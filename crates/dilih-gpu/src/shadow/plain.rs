@@ -44,6 +44,8 @@ pub(crate) fn usable() -> bool {
 pub(crate) struct Plain {
     at: *mut u8,
     len: usize,
+    /// (`DILIH_CARD_CPU_FILE`, [`super::fileback`]) The temporary file `at` is a view of.
+    file: Option<std::fs::File>,
 }
 
 // SAFETY: memory of our own, freed once; who writes which bytes is the copy's business, as
@@ -57,6 +59,13 @@ impl Plain {
     pub(crate) fn new(len: u64) -> Option<Plain> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let len = usize::try_from(len.max(1)).ok()?;
+        if super::fileback::on()
+            && let Some((at, file)) = super::fileback::map(len)
+        {
+            ALIVE[0].fetch_add(1, Ordering::Relaxed);
+            ALIVE[1].fetch_add(len as u64, Ordering::Relaxed);
+            return Some(Plain { at, len, file: Some(file) });
+        }
         // SAFETY: a fresh allocation of ours.
         let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
         if at.is_null() {
@@ -65,7 +74,7 @@ impl Plain {
         }
         ALIVE[0].fetch_add(1, Ordering::Relaxed);
         ALIVE[1].fetch_add(len as u64, Ordering::Relaxed);
-        Some(Plain { at, len })
+        Some(Plain { at, len, file: None })
     }
 
     pub(crate) fn data(&self) -> *mut u8 {
@@ -76,8 +85,14 @@ impl Plain {
 impl Drop for Plain {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-        // SAFETY: our allocation, freed once.
-        unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+        if let Some(file) = self.file.take() {
+            // The view first; then the file closes, and is deleted.
+            super::fileback::unmap(self.at, self.len);
+            drop(file);
+        } else {
+            // SAFETY: our allocation, freed once.
+            unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+        }
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
         ALIVE[1].fetch_sub(self.len as u64, Ordering::Relaxed);
     }

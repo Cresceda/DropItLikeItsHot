@@ -3809,6 +3809,14 @@ impl HostTexture {
     }
 }
 
+#[cfg(test)]
+impl HostTexture {
+    /// (Tests) A host texture over `texture`, in host state `state`.
+    pub(crate) fn for_tests(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
+        HostTexture::new(texture, state)
+    }
+}
+
 #[cfg(windows)]
 impl Drop for HostTexture {
     fn drop(&mut self) {
@@ -4085,12 +4093,20 @@ fn host_texture_as(
             )
         }
     } else {
+        // (`DILIH_NOT_ZEROED`, after Darner) Never without zeros with unordered access.
+        let level = if fills(desc) {
+            1
+        } else if desc.flags & UNORDERED == 0 {
+            2
+        } else {
+            0
+        };
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::host::not_resident(),
+                crate::notzeroed::fresh(level),
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(
                     crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,

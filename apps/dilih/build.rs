@@ -12,6 +12,9 @@ fn git(args: &[&str]) -> Option<String> {
 fn main() {
     let commit = git(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=DILIH_COMMIT={commit}");
+    // (The launcher's update check: a release published after this commit is a newer one.)
+    let time = git(&["log", "-1", "--format=%ct", "HEAD"]).unwrap_or_else(|| "0".into());
+    println!("cargo:rustc-env=DILIH_COMMIT_TIME={time}");
     // `--cfg dilih_pgo` (`scripts\build-fast.ps1 -Pgo instrument`): the instrumented build, whose
     // counters `src/pgo.rs` writes while the title runs, into the folder the script names.
     println!("cargo:rustc-check-cfg=cfg(dilih_pgo)");

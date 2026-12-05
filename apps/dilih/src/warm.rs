@@ -118,6 +118,20 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    // Within those and within the rest, the ones an earlier pass or run found slow first, the
+    // longest first (from Darner's DARNER_PRELOAD_SCHEDULE): a slow one met last held the
+    // warm-up's tail on one process. `DILIH_WARM_SLOW_FIRST=0`: by key, as before.
+    let slow_text = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let slow_ms = recorded_ms(&slow_text);
+    if std::env::var_os("DILIH_WARM_SLOW_FIRST").is_none_or(|v| v != "0") {
+        let split = all.partition_point(|&n| early.contains(keys[n].as_str()));
+        let (head, tail) = all.split_at_mut(split);
+        let ms = |&n: &usize| slow_ms.get(keys[n].as_str()).copied();
+        let (a, b) = (slow_first(head, ms), slow_first(tail, ms));
+        if a + b > 0 {
+            println!("slow first: {a} of those earlier runs drew with and {b} others took 1 s or more before; they go first, the longest first");
+        }
+    }
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let cap = processes_most(known::host_vendor());
@@ -132,6 +146,25 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         bad.len(),
         all.len()
     );
+    // A warm-up of this translation and driver that stopped before its end (Skip, Cancel, a
+    // crash): this one goes on from what it made (`warm-done.txt`).
+    let running_file = dir.join("warm-running.txt");
+    if std::fs::read_to_string(&running_file).is_ok_and(|t| t.split_whitespace().next() == Some(fingerprint.as_str())) && !all.is_empty() {
+        println!("resuming: an earlier warm-up stopped before its end; this one goes on from where it stood ({} made before, {} left)", done.len(), all.len());
+    }
+    let _ = std::fs::write(&running_file, format!("{fingerprint} {}\n", all.len()));
+    let pace = std::fs::read_to_string(dir.join(PACE_FILE)).ok().and_then(|t| t.trim().parse::<f64>().ok());
+    let (minutes, mb) = estimate(&all, |n| slow_ms.get(keys[n].as_str()).copied(), pace, jobs);
+    if !all.is_empty() {
+        println!(
+            "estimate: about {minutes:.0} min on {jobs} processes and about {:.1} GB more in the graphics driver's cache{} (a guess: {} ms a pipeline that is not slow{}, {} KB a pipeline)",
+            mb / 1024.0,
+            if library { ", as much again in the host pipeline library" } else { "" },
+            pace.unwrap_or(DEFAULT_PACE_MS).round(),
+            if pace.is_some() { " as the last warm-up measured" } else { "" },
+            PIPELINE_KB
+        );
+    }
     // (`--library`) This warm-up's tag, in the names of the pieces its
     // processes write; the pipelines a host pipeline was made for; and the
     // pieces written (how many, their pipelines, their bytes).
@@ -146,6 +179,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     let pieces = Mutex::new((0usize, 0u64, 0u64));
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
+    let slot_next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -154,7 +188,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // (The launcher's CPU-load presets and pause, `crate::gate`.)
+                let slot = slot_next.fetch_add(1, Ordering::Relaxed);
+                while let Some(&chunk) = {
+                    crate::gate::wait_turn(slot, jobs);
+                    chunks.get(next.fetch_add(1, Ordering::Relaxed))
+                } {
                     let mut rest = chunk;
                     while !rest.is_empty() {
                         let each = |n: usize, ms: f64, there: bool| {
@@ -196,6 +235,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, l
         }
     });
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    // Ended: no longer one to resume; and the pace of the pipelines that were not slow, for the
+    // next estimate.
+    let _ = std::fs::remove_file(&running_file);
+    let fast: Vec<f64> = times.iter().copied().filter(|&ms| ms < SLOW_MS).collect();
+    if fast.len() >= 100 {
+        let _ = std::fs::write(dir.join(PACE_FILE), format!("{:.1}\n", fast.iter().sum::<f64>() / fast.len() as f64));
+    }
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
@@ -396,7 +442,13 @@ fn make(dir: &Path, started: &Started) -> Result<()> {
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
-            None => writeln!(out, "at {n}"),
+            None => {
+                // (Paused by the launcher: a line a second, so the warm-up's watch does not take it for hung.)
+                crate::gate::hold_while_paused(|| {
+                    let _ = writeln!(out, "paused").and_then(|()| out.flush());
+                });
+                writeln!(out, "at {n}")
+            }
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
         };
         if told.and_then(|()| out.flush()).is_err() {
@@ -427,6 +479,52 @@ fn make(dir: &Path, started: &Started) -> Result<()> {
     std::process::exit(0)
 }
 
+/// The last warm-up's mean ms for a pipeline that was not slow (one line).
+const PACE_FILE: &str = "warm-pace.txt";
+/// The estimate's ms for a pipeline that is not slow before any warm-up measured one.
+/// shortcut: a guess; the first warm-up on a PC writes the real figure into [`PACE_FILE`].
+const DEFAULT_PACE_MS: f64 = 60.0;
+/// The bytes a made pipeline takes on the disk, in KB: the host pipeline library measured
+/// 327,155,712 bytes for 3,867 pipelines (85 KB each, 2026-12-03); the driver's cache is taken to
+/// be as large.
+const PIPELINE_KB: f64 = 85.0;
+
+/// The milliseconds `slow-pipelines.txt` (`text`) holds for each key (lines `<key> <ms>`; a key
+/// may be there more than once: the longest counts). Lines that do not read are left out.
+fn recorded_ms(text: &str) -> std::collections::HashMap<&str, f64> {
+    let mut ms = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(key), Some(value)) = (words.next(), words.next()) else { continue };
+        let Ok(value) = value.parse::<f64>() else { continue };
+        if value.is_finite() {
+            let at = ms.entry(key).or_insert(value);
+            *at = at.max(value);
+        }
+    }
+    ms
+}
+
+/// Puts the items with a recorded time first, the longest first; the others keep their order
+/// after them, and so do items of the same time (a stable sort). How many have a time.
+fn slow_first<T>(items: &mut [T], ms: impl Fn(&T) -> Option<f64>) -> usize {
+    items.sort_by(|a, b| match (ms(a), ms(b)) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    items.iter().take_while(|item| ms(item).is_some()).count()
+}
+
+/// The warm-up of `all` on `jobs` processes, in minutes, and the disk it takes, in MB: each slow
+/// one as long as recorded (`slow`), the others `pace` ms each (else [`DEFAULT_PACE_MS`]).
+fn estimate(all: &[usize], slow: impl Fn(usize) -> Option<f64>, pace: Option<f64>, jobs: usize) -> (f64, f64) {
+    let pace = pace.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(DEFAULT_PACE_MS);
+    let ms: f64 = all.iter().map(|&n| slow(n).unwrap_or(pace)).sum();
+    (ms / jobs.max(1) as f64 / 60_000.0, all.len() as f64 * PIPELINE_KB / 1024.0)
+}
+
 /// Processes at once without `--jobs`: every logical core but two, which
 /// stay for the system and whatever else runs (each process compiles one
 /// pipeline at a time, at idle priority); at least one.
@@ -444,7 +542,42 @@ fn report_every(total: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_jobs, merged, numbers, processes, report_every};
+    use super::{default_jobs, estimate, merged, numbers, processes, recorded_ms, report_every, slow_first};
+
+    #[test]
+    fn recorded_times_keep_the_longest_and_skip_bad_lines() {
+        let ms = recorded_ms("\nab 1500\ncd 2000\nab 4000\nnot-a-time x\nlonely\nef nan\n");
+        assert_eq!(ms.len(), 2);
+        assert_eq!(ms["ab"], 4000.0);
+        assert_eq!(ms["cd"], 2000.0);
+    }
+
+    #[test]
+    fn known_slow_go_first_longest_first_and_the_rest_keep_their_order() {
+        let mut items = [("a", None), ("b", Some(2000.0)), ("c", None), ("d", Some(9000.0)), ("e", Some(2000.0)), ("f", Some(1000.0))];
+        assert_eq!(slow_first(&mut items, |i| i.1), 4);
+        let names: Vec<&str> = items.iter().map(|i| i.0).collect();
+        assert_eq!(names, ["d", "b", "e", "f", "a", "c"]);
+        let mut plain = [3, 1, 2];
+        assert_eq!(slow_first(&mut plain, |_| None), 0);
+        assert_eq!(plain, [3, 1, 2]);
+    }
+
+    #[test]
+    fn the_estimate_adds_the_slow_ones_and_the_pace_over_the_processes() {
+        // 2 slow ones of 30 s and 90 s, 998 others at 60 ms, on 2 processes: (120 + 59.88) / 2 s.
+        let all: Vec<usize> = (0..1000).collect();
+        let slow = |n: usize| match n {
+            0 => Some(30_000.0),
+            1 => Some(90_000.0),
+            _ => None,
+        };
+        let (minutes, mb) = estimate(&all, slow, Some(60.0), 2);
+        assert!((minutes - 179.88 / 2.0 / 60.0).abs() < 1e-9, "{minutes}");
+        assert!((mb - 1000.0 * 85.0 / 1024.0).abs() < 1e-9, "{mb}");
+        // No pace measured yet, a bad one, no processes: the default, at least one.
+        assert_eq!(estimate(&all[2..3], |_| None, None, 0).0, estimate(&all[2..3], |_| None, Some(f64::NAN), 1).0);
+    }
 
     /// A started process is given its pipelines on the command line, or in a
     /// file when they are many.

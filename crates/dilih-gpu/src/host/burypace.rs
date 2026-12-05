@@ -395,11 +395,12 @@ fn pacer() -> Option<&'static Pacer<Retired>> {
 /// [`super::bury`] with the switch: what is due at `finished` (the lag taken
 /// off) to the dropping thread. False if that thread does not run: the
 /// caller drops as before.
-pub(super) fn bury(retired: &Mutex<VecDeque<(u64, Retired)>>, finished: u64) -> bool {
+pub(super) fn bury(retired: &Mutex<VecDeque<(u64, Retired)>>, finished: u64, due: &mut Vec<(u64, Retired)>) -> bool {
     let Some(pacer) = pacer() else { return false };
+    // (`DILIH_RETIRE_SHARDS`) What the queues per group of threads had due goes first.
+    let mut done = std::mem::take(due);
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
     let began = Instant::now();
-    let mut done = Vec::new();
     let behind = {
         let mut queue = retired.lock().unwrap_or_else(|e| e.into_inner());
         select(&mut queue, finished, ORDER.reach(now_ms()), &mut done)
@@ -428,6 +429,7 @@ fn say() {
         return;
     }
     let taken = STATS.take();
+    super::retireshards::line();
     let order = [ORDER.below.swap(0, Relaxed), ORDER.deepest.swap(0, Relaxed)];
     let waiting = pacer_waiting();
     tracing::info!("{}", line(budget(), &taken, order, waiting));

@@ -141,18 +141,18 @@ fn stream_len(address: u64, next: impl Fn(u64, u64) -> Option<u64>) -> Option<u6
 
 /// The host copy a root shader resource view at `address` reads (`draw.rs` `root_view` and
 /// the root views made table slots): [`crate::shadow::find`] with the stream's length when the
-/// switch bounds it, else without one, as before.
+/// switch bounds it, else without one (or with `DILIH_ROOT_REACH`'s, near the cell's end).
 pub(crate) fn find(address: u64) -> Option<Arc<crate::shadow::Shadow>> {
     let mode = STREAM_BOUND.get();
     if mode == 0 || !crate::shadow::fine_grid() {
-        return crate::shadow::find(address, 1);
+        return crate::shadow::find(address, crate::rootreach::len(address));
     }
     COUNTS[0].fetch_add(1, Ordering::Relaxed);
     // (Inside a title buffer the copy is the buffer's whatever the length; a length past its
     // end would find a window instead.)
     let bound = stream_len(address, next_texture_after).filter(|_| crate::shadow::in_buffer(address, 1).is_none());
     let Some(len) = bound else {
-        return crate::shadow::find(address, 1);
+        return crate::shadow::find(address, crate::rootreach::len(address));
     };
     COUNTS[1].fetch_add(1, Ordering::Relaxed);
     let reach = (address & !(CELL - 1)) + CELL - address;

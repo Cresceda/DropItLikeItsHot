@@ -21,7 +21,7 @@ use super::font::{ACCENT, AMBER, DIM, GREEN, Line, Rgba, WHITE, fit};
 
 /// The panel's characters a line, and its lines.
 pub(crate) const COLUMNS: usize = 40;
-pub(crate) const LINES: usize = 12;
+pub(crate) const LINES: usize = 14;
 /// The right-hand column.
 const AT: usize = 21;
 const GB: f64 = (1u64 << 30) as f64;
@@ -171,6 +171,15 @@ pub(super) struct Machine {
     pub(super) commit: u64,
     /// The card's memory in use and its budget (bytes).
     pub(super) vram: Option<[u64; 2]>,
+    /// The PC's memory shared with the card: in use and Windows' budget for it (bytes).
+    pub(super) shared: Option<[u64; 2]>,
+    /// What Windows can still commit (RAM and page file, bytes).
+    pub(super) commit_left: Option<u64>,
+    /// Host pipelines queued and not made yet.
+    pub(super) making: u64,
+    /// Desktop memory under the speed its sticks are made for: (running, made for) in MT/s
+    /// (`crate::ramspeed`).
+    pub(super) ram_slow: Option<(u32, u32)>,
 }
 
 impl Machine {
@@ -179,8 +188,53 @@ impl Machine {
             ram_free: crate::host::available_physical_ram(),
             commit: crate::memline::process_memory().1,
             vram: host.video_memory().map(|[budget, used, ..]| [used, budget]),
+            shared: host.video_memory_groups().map(|[_, [budget, used, ..]]| [used, budget]),
+            commit_left: Some(crate::residency::commit_left_now()).filter(|&left| left > 0),
+            making: crate::pipeline::making(),
+            ram_slow: crate::ramspeed::below_rating(),
         }
     }
+}
+
+/// (From Darner's F2 advisor, ddab7ca and 9b562ed.) Under this much left to commit, Windows is
+/// near the point where an allocation fails ("Failed to allocate").
+const COMMIT_LEFT_LOW: u64 = 2 << 30;
+/// At this share of its budget the memory shared with the card is nearly full: on a 16 GB PC
+/// Windows gives it about 8 GB, and Darner's buffers there failed from 7.4 GB on.
+const SHARED_FULL: f64 = 0.9;
+
+/// What limits the frame rate now (Darner's advisor): host pipelines still being made, the card
+/// (busy most of the frame, or waited on while busy half of it or more: waits on an idle card
+/// are copies back, not a busy card), else the processor.
+fn limit(s: Option<Second>, making: u64) -> Line {
+    if making > 0 {
+        return row(format!("LIMIT: {making} BUILDS"), AMBER, "SHADERS BEING MADE", AMBER);
+    }
+    let Some(s) = s.filter(|s| s.ms > 0.0) else {
+        return row("LIMIT -", DIM, "", DIM);
+    };
+    let gpu_ms = s.ms * (s.card_busy / 100.0).clamp(0.0, 1.0);
+    let card = gpu_ms >= s.ms * 0.85 || (s.gpu_wait_ms >= s.ms * 0.25 && gpu_ms >= s.ms * 0.5);
+    if card {
+        row("LIMIT: THE CARD", AMBER, format!("BUSY {gpu_ms:.0} OF {:.0} MS", s.ms), WHITE)
+    } else {
+        row("LIMIT: THE CPU", AMBER, format!("CARD IDLE {:.0} OF {:.0}", (s.ms - gpu_ms).max(0.0), s.ms), WHITE)
+    }
+}
+
+/// The most pressing memory warning, or a note on slow RAM (Darner's advisor and RAM check).
+fn warning(m: &Machine) -> Line {
+    let gb = |b: u64| b as f64 / GB;
+    if let Some(left) = m.commit_left.filter(|&left| left < COMMIT_LEFT_LOW) {
+        return row("WARN: COMMIT LOW", AMBER, format!("{:.1} GB LEFT", gb(left)), AMBER);
+    }
+    if let Some([used, budget]) = m.shared.filter(|&[used, budget]| budget > 0 && used as f64 >= budget as f64 * SHARED_FULL) {
+        return row("WARN: SHARED MEMORY", AMBER, format!("{:.1}/{:.1} GB FULL", gb(used), gb(budget)), AMBER);
+    }
+    if let Some((running, made_for)) = m.ram_slow {
+        return row(format!("RAM {running} MT/S"), AMBER, format!("MADE FOR {made_for}: XMP"), AMBER);
+    }
+    row("NO MEMORY WARNINGS", DIM, "", DIM)
 }
 
 /// The panel's lines now.
@@ -266,6 +320,8 @@ fn lines(f: &Figures, m: &Machine) -> Vec<Line> {
         ),
         None => row("GOVERNOR OFF", DIM, "", DIM),
     });
+    out.push(limit(s, m.making));
+    out.push(warning(m));
     debug_assert_eq!(out.len(), LINES);
     out
 }
@@ -308,7 +364,7 @@ mod tests {
             cpu: Some([22.1, 31.0]),
             governor: Some((10 << 30, true)),
         };
-        let m = Machine { ram_free: Some(9 << 30), commit: 14 << 30, vram: Some([9 << 30, 11 << 30]) };
+        let m = Machine { ram_free: Some(9 << 30), commit: 14 << 30, vram: Some([9 << 30, 11 << 30]), ..Machine::default() };
         (f, m)
     }
 
@@ -324,11 +380,41 @@ mod tests {
         // the largest numbers are cut, never past the edge
         let huge = Second { fps: 99999.0, ms: 99999.0, prepare_ms: 99999.0, gpu_wait_ms: 99999.0, copy_ms: 99999.0, copy_mb: 99999.0, draws: 1e9, dropped: 1e9, card_busy: 100.0 };
         let f = Figures { second: Some(huge), smooth: Some([99999.0; 3]), cpu: Some([99999.0; 2]), framegen: Framegen::Dlss(4.0), ..f };
-        let m = Machine { ram_free: Some(1 << 50), commit: 1 << 50, vram: Some([1 << 50, 1 << 30]) };
+        let m = Machine {
+            ram_free: Some(1 << 50),
+            commit: 1 << 50,
+            vram: Some([1 << 50, 1 << 30]),
+            shared: Some([1 << 50, 1 << 30]),
+            commit_left: Some(1),
+            making: u64::MAX,
+            ram_slow: Some((u32::MAX, u32::MAX)),
+        };
         check(&lines(&f, &m));
         for framegen in [Framegen::Off, Framegen::Waiting, Framegen::fsr(30, 30), Framegen::fsr(0, 0)] {
             check(&lines(&Figures { framegen, ..f }, &m));
         }
+    }
+
+    /// (Darner's advisor) The limit line names shader builds, the card or the processor; the
+    /// warning line the most pressing memory trouble, then slow RAM.
+    #[test]
+    fn the_limit_and_the_warning_name_what_holds_the_frame_rate() {
+        let text = |l: Line| l.spans.iter().map(|(t, _)| t.as_str()).collect::<String>();
+        let second = |ms: f64, card_busy: f64, gpu_wait_ms: f64| Some(Second { ms, card_busy, gpu_wait_ms, ..Second::default() });
+        assert!(text(limit(second(33.0, 95.0, 0.0), 12)).starts_with(" LIMIT: 12 BUILDS"));
+        assert!(text(limit(second(33.0, 95.0, 0.0), 0)).starts_with(" LIMIT: THE CARD"));
+        // Waits on an idle card (copying back) are not a busy card.
+        assert!(text(limit(second(61.0, 30.0, 16.0), 0)).starts_with(" LIMIT: THE CPU"));
+        assert!(text(limit(second(30.0, 60.0, 10.0), 0)).starts_with(" LIMIT: THE CARD"));
+        assert!(text(limit(None, 0)).starts_with(" LIMIT -"));
+        let calm = Machine { commit_left: Some(20 << 30), shared: Some([1 << 30, 8 << 30]), ..Machine::default() };
+        assert!(text(warning(&calm)).starts_with(" NO MEMORY WARNINGS"));
+        let slow = Machine { ram_slow: Some((4800, 6000)), ..calm };
+        assert!(text(warning(&slow)).contains("MADE FOR 6000"));
+        let shared = Machine { shared: Some([(74 << 30) / 10, (79 << 30) / 10]), ..slow };
+        assert!(text(warning(&shared)).starts_with(" WARN: SHARED MEMORY"));
+        let commit = Machine { commit_left: Some(1 << 30), ..shared };
+        assert!(text(warning(&commit)).starts_with(" WARN: COMMIT LOW"));
     }
 
     #[test]
