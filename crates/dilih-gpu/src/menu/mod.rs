@@ -601,9 +601,7 @@ mod tests {
 
     #[test]
     fn mouse_sensitivity_round_trips_and_takes_over_a_further_switch() {
-        let mut ini = ini::Ini::parse("extra=DILIH_MOUSE_LOOK=0.3
-DILIH_MOUSE_INVERT_Y=1
-");
+        let mut ini = ini::Ini::parse("extra=DILIH_MOUSE_LOOK=0.3\\nDILIH_MOUSE_INVERT_Y=1\n");
         let sens = &SETTINGS[model::index(Id::MouseLook)];
         assert_eq!(saved_value(sens, &ini).and_then(|v| choice_of(sens, &v)), Some(9), "a further switch line is read first");
         for (step, choice) in sens.choices.iter().enumerate() {
@@ -635,10 +633,8 @@ DILIH_MOUSE_INVERT_Y=1
         let read = |text: &str| saved_value(window, &ini::Ini::parse(text)).and_then(|v| choice_of(window, &v));
         assert_eq!(read(""), Some(1), "nothing saved: the launcher's default");
         assert_eq!(window.choices[1].value, "borderless");
-        assert_eq!(read("screen=window
-"), Some(0), "a caption chosen stays");
-        assert_eq!(read("screen=borderless
-"), Some(1));
+        assert_eq!(read("screen=window\n"), Some(0), "a caption chosen stays");
+        assert_eq!(read("screen=borderless\n"), Some(1));
     }
 
     #[test]

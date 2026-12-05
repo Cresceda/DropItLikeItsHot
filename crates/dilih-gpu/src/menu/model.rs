@@ -205,7 +205,8 @@ pub(crate) const SETTINGS: &[Setting] = &[
         kept: Kept::Key("screen"),
         choices: &[c("window", "WITH A CAPTION"), c("borderless", "FULLSCREEN BORDERLESS")],
         clears: &["DILIH_DISPLAY"],
-        hint: "FULLSCREEN BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL                FOR PIXEL, NOT SCALED AND COMPOSED BY WINDOWS EVERY FRAME. ALT+F4 CLOSES THE GAME.",
+        hint: "FULLSCREEN BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL \
+               FOR PIXEL, NOT SCALED AND COMPOSED BY WINDOWS EVERY FRAME. ALT+F4 CLOSES THE GAME.",
     },
     Setting {
         id: Id::LodScale,
@@ -268,7 +269,8 @@ pub(crate) const SETTINGS: &[Setting] = &[
         kept: Kept::Key("mouse_sens"),
         choices: &MOUSE_STEPS,
         clears: &["DILIH_MOUSE_LOOK"],
-        hint: "HOW FAR THE CAMERA TURNS FOR THE MOUSE MOVED (DILIH_MOUSE_LOOK: STICK TRAVEL A PIXEL).                5 IS THE DEFAULT (0.075); 1 ABOUT 0.4 OF IT, 10 ABOUT 2.5 TIMES.",
+        hint: "HOW FAR THE CAMERA TURNS FOR THE MOUSE MOVED (DILIH_MOUSE_LOOK: STICK TRAVEL A PIXEL). \
+               5 IS THE DEFAULT (0.075); 1 ABOUT 0.4 OF IT, 10 ABOUT 2.5 TIMES.",
     },
     Setting {
         id: Id::InvertY,
