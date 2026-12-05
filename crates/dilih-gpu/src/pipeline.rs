@@ -1124,6 +1124,9 @@ mod playwait;
 /// (`DILIH_COMPILE_GUARD`; on by default on AMD cards).
 #[cfg(windows)]
 mod driver_guard;
+/// (Memory plan lead 2) Whether the driver gives a pipeline's memory back when it is let go.
+#[cfg(all(windows, test))]
+mod pso_probe;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

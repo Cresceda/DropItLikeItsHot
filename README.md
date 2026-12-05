@@ -169,6 +169,14 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
+| `DILIH_SLOT_LET_GO` (`1`; off by default; `crates/dilih-gpu/src/descriptor/host/slot_let_go.rs`) | per range of dynamic slots a list gives back (slots made while off keep their hold until made again; a slot is made null only while its list still owns it) |
+| `DILIH_LIST_SHRINK` (`1`; off by default; `crates/dilih-gpu/src/host/renew.rs`) | once per reset of a list (only how much room its refresh digest keeps) |
+| `DILIH_CPU_SIDE_AGES` (`1`; off by default; counts only; `crates/dilih-gpu/src/shadow/sideages.rs`) | every 30 s, on the owners line's thread (the time of each CPU side's last change is noted whatever it says) |
+| `DILIH_CARD_CPU_FILE` (`1`; off by default; with `DILIH_CPU_SIDE_PLAIN`; `crates/dilih-gpu/src/shadow/fileback.rs`; after Darner's `fileback.rs`) | per plain CPU side made (sides made before keep what they are) |
+| `DILIH_HW_RT_BLAS_HEAPS` (`1`; off by default; `crates/dilih-gpu/src/hwrt/blasheap.rs`; after Darner fa0b1fc) | per BLAS buffer made (placed and committed buffers live side by side; a placed one's units go back when its last holder lets it go) |
+| `DILIH_SEND_MOST_MB` (MiB, at least 8; unset or 0: off; `crates/dilih-gpu/src/host/sendmost.rs`; after Darner c772fc6) | per submission's sends (each submission is cut or not as a whole) |
+| `DILIH_LIBRARY_TRIM_PIECES` (`1`; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | at the library's trim (once after each burst of loads; pieces' pages read again come back from the file cache) |
+| `DILIH_NOT_ZEROED` (`1`, `2`; 0 unless given; `crates/dilih-gpu/src/notzeroed.rs`; after Darner's `DARNER_NOT_ZEROED`) | per texture, texture block or page heap made |
 | `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
@@ -579,6 +587,56 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     owners line names the gap whatever the switch: "other N (list scratch let go that descriptor slots or
     retirements still hold, or made ahead, N; descriptors N)". Taking a chunk a slot still shows is what the pool
     does under its cap already, and on PCs of more than 32 GB with nearly every chunk (cap 1 GiB).
+  - `DILIH_SLOT_LET_GO=1` (live; 2026-12-04, branch `mem/ram-cut-3`): the real fix for that gap. When a list
+    gives its descriptor slots back (its submission has run), each slot that shows a constant buffer in its
+    scratch gets a null constant buffer view (and a null raw twin) and lets go of the chunk then, retired behind
+    the submissions running and the bury lag, instead of when the search for free slots next comes round to it.
+    A stale read of the slot reads zeros, not freed memory (session n02's page fault). AO232 without it: "list
+    scratch let go that descriptor slots or retirements still hold" median 73 MB, p90 307, most 416 (shared
+    with the card and in the private working set). Cost: a descriptor written per such slot, on the thread that
+    gives the slots back (the submitting thread for lists run at once); a line every 10 s, `slots let go of list
+    scratch when given back`, says how many a second and the ms a second. Bench by hand:
+    `cargo test --release -p dilih-gpu --lib slot_let_go -- --ignored --nocapture --test-threads=1`.
+  - `DILIH_LIST_SHRINK=1` (live): a reused host list's refresh digest (`DILIH_STEP_DIGEST`, on) lets go of its
+    room past `DILIH_LIST_REUSE_MOST` (4,096) copies at the list's reset, as the list's other containers already
+    did; it kept all it ever had. AO216's heap sites: its spans and table grew from about 25 to about 140 MB over
+    8 min (the spans counted under a folded `grow_one` of another type of the same size). The owners line's
+    "the process heap" is the figure to watch.
+  - `DILIH_CPU_SIDE_AGES=1` (live, counts only): every 30 s the CPU sides of copies with two sides (1,068 MB of
+    shared memory in AO232, each byte on the card too) by the age of their last change: in the last 30 s, 30 s
+    to 2 min, longer, never since made; copies and MB, shared and plain. What does not change for minutes is what a
+    CPU side kept only while it changes (a hash per piece otherwise) would let go: one run says what that is worth
+    before it is built.
+  - `DILIH_CARD_CPU_FILE=1` (live, with `DILIH_CPU_SIDE_PLAIN=1`; after Darner's `fileback.rs`, on in darner.exe):
+    a plain CPU side is a view of a temporary file (`cpu-sides` in `DILIH_DATA_DIR`, deleted on close; leftovers of
+    a PC reset removed at the first use) instead of private memory. The same bytes, still in RAM while used, but no
+    private commit and not in the private working set (file pages); under pressure Windows writes them to that file
+    instead of the page file. With `DILIH_CPU_SIDE_PLAIN` the CPU sides (1,068 MB in AO232) leave "Shared GPU
+    memory" and with this the private working set too. Honest reading: a change of how Windows counts and pages
+    them, not fewer bytes in RAM; the system's writer may write dirty pages to the disk. Owners thread line every
+    5 s: `CPU sides in temporary files`.
+  - `DILIH_SEND_MOST_MB=<MiB>` (live; try 256; after Darner c772fc6): a submission whose sends plan more goes in
+    pieces through send memory of about that size (each piece but the last on a list of its own, waited for; the
+    submission's list hashes every range again). For world loads (1.2-3.4 GB of upload memory in one buffer with
+    0.1 GB RAM free in Darner's and VIctory's runs); a frame in play sends 46-93 MB and is never cut. Line at each
+    cut: `submission sends in pieces`.
+  - `DILIH_NOT_ZEROED=1|2` (live; after Darner): card memory the title overwrites made without the system's zeros
+    (1: texture blocks, page heaps and committed textures the title fills; 2: targets and depth too; never
+    unordered access, never buffers). For creation stalls, not a memory cut. Line: `card memory made without zeros`.
+- The pipeline library's files are mapped read-only (`DILIH_LIBRARY_MAP`, on): no commit, not private. The owners
+  line's "the pipeline library's files N" (3,223 MB in AO239, 2,330 pieces after a full warm; 584 in AO232) was
+  printed among "ours in the process heap" though it is neither; it says so now. What it does cost is working set
+  (shareable, not Task Manager's Memory column): the pages each load reads stay until Windows trims them. The
+  library's trim let the main file's pages go after each burst of loads, not the pieces'; `DILIH_LIBRARY_TRIM_PIECES=1`
+  (live) lets the pieces' go too. The blobs cannot be closed while their libraries live (a load reads them), and
+  closing a library means the next load of its pipelines compiles.
+- Native RT (`DILIH_RT_NATIVE=1`, the `hwrt` path our runs take): `DILIH_HW_RT_BLAS_HEAPS=1` (live; after Darner
+  fa0b1fc): BLAS buffers up to 16 MB placed in shared 64 MB heaps instead of a committed buffer each (Darner: 2.6
+  against 225-310 us to make, 0.6 against 135-160 us to release, on the thread recording the list). Same card memory
+  per BLAS (whole 64 KiB units either way); heaps are kept for the run. Line with the native RT lines: `native RT
+  BLAS buffers`. Darner's meshlet arena is not ported: with `DILIH_HW_RT_INPUTS_AT_SUBMIT` (on) our decoded meshlet
+  indices go into the submission's staging, not into a buffer each (AO232: "meshlet index cache: 0 buffers"); the
+  builds' scratch is already leased per list (`LeasePool`).
 - Resizable BAR the way Darner uses it (`DILIH_REBAR=1`; off until a run has measured it): card memory the CPU
   maps (GPU upload heaps) for two things the CPU only writes and the card reads every frame. The lists' scratch
   (root constant buffers, the constant buffers of rebuilt descriptor tables, rectangle vertices, the indirect

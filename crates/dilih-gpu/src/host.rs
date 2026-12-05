@@ -2912,6 +2912,8 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// (`DILIH_SEND_MOST_MB`) The ranges `own` holds when not all of `dirty` (the rest went ahead).
+    own_dirty: Option<Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>>,
     /// (`DILIH_SUBMIT_SPLIT`, published) The copies that had their hashes at the take ([`split2::note_befores`]).
     befores: Option<Vec<usize>>,
 }
@@ -4791,6 +4793,7 @@ mod recycle;
 mod ramtrim; // (`DILIH_ALLOCATOR_RENEW_S`, `DILIH_BUDGET_PACK`) RAM trims after skornuta's victory-memory-stack
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
+mod sendmost; // (`DILIH_SEND_MOST_MB`, after Darner) a big submission's sends in pieces
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
 mod heldscratch; // (`DILIH_SCRATCH_HELD_KEEP`) chunks past the spare cap that slots still hold kept for reuse
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
@@ -5512,18 +5515,18 @@ impl Host {
         crate::wintiles::step(&self.queue, &mut dirty);
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let (own, own_dirty) = if send::own() { sendmost::take(self, &dirty) } else { (None, None) };
         taking.end();
         #[cfg(feature = "diagnostics")]
         lap(2);
-        Some(CardTake { declared, looked, sent_as, dirty, whole, own, befores: None })
+        Some(CardTake { declared, looked, sent_as, dirty, whole, own, own_dirty, befores: None })
     }
 
     /// [`Host::card_before`]'s second half: the list that sends what was taken is recorded
     /// (`order`, if held, is let go once it is), and the compare of the declared ranges.
     fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
-        let CardTake { declared, looked, sent_as, dirty, whole, own, befores } = take;
+        let CardTake { declared, looked, sent_as, dirty, whole, own, own_dirty, befores } = take;
         // Whether a copy's hashes are there for this record ([`split2`], rule 4).
         let had = |shadow: &crate::shadow::Shadow| split2::had(befores.as_deref(), shadow);
         #[cfg(feature = "diagnostics")]
@@ -5561,7 +5564,7 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = crate::addrset::AddressSet::default();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), had);
+                        own.record(self, list, own_dirty.as_ref().unwrap_or(&dirty), |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), had);
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, _, _)) = shadow.card_sides() else {
