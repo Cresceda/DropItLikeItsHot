@@ -262,6 +262,9 @@ pub mod signature;
 // NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation
 #[cfg(windows)]
 pub mod streamline;
+// DILIH_REFLEX: NVIDIA Reflex without frame generation (NvAPI)
+#[cfg(windows)]
+mod reflex;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

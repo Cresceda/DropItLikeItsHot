@@ -12,6 +12,9 @@ mod behind;
 #[cfg(windows)]
 mod lead;
 pub(crate) mod presentsplit;
+// (`DILIH_CARD_IDLE`) For the card clock's line (`crate::host`).
+#[cfg(windows)]
+pub(crate) use behind::{card_idle_on, empty_us, queues_line};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(

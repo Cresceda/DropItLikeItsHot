@@ -293,6 +293,11 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Frame generation's Reflex (Streamline's) is on: NvAPI's (`crate::reflex`) is not used.
+pub(crate) fn reflex_by_streamline() -> bool {
+    FG_READY.load(Acquire)
+}
+
 /// Whether our presents go through a swap chain of Streamline's (frame
 /// generation's, or the present hook's).
 pub(crate) fn swap_chain_is_proxy() -> bool {
@@ -468,6 +473,7 @@ fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {
 /// The title's frame begins: its simulation does, for its next present
 /// (`presented`: the presents so far).
 pub(crate) fn title_frame_begins(presented: u64) {
+    crate::reflex::title_frame_begins(presented);
     let frame = presented.wrapping_add(1) as u32;
     // Reflex's sleep first, once a frame ([`reflex_sleep_on`]).
     if title_markers() && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) && !marked(M_SIMULATION_START, frame) {
@@ -479,6 +485,7 @@ pub(crate) fn title_frame_begins(presented: u64) {
 /// The title submits lists: at the first since its last present its
 /// simulation ends and the frame's render submission begins.
 pub(crate) fn title_submits(presented: u64) {
+    crate::reflex::title_submits(presented);
     let frame = presented.wrapping_add(1) as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         return;
@@ -492,6 +499,7 @@ pub(crate) fn title_submits(presented: u64) {
 
 /// The title presents frame `frame`: its render submission ends.
 pub(crate) fn title_presents(frame: u64) {
+    crate::reflex::title_presents(frame);
     let frame = frame as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         mark_title(M_RENDER_SUBMIT_END, abi::RENDER_SUBMIT_END, frame);
@@ -907,8 +915,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             if let Some(reflex) = functions.reflex_set_options {
                 let options = abi::ReflexOptions {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
+                    // (`DILIH_REFLEX=2`: with boost; `DILIH_REFLEX_LIMIT_US`: the driver's limit.)
+                    mode: if crate::reflex::level() == 2 { abi::REFLEX_LOW_LATENCY_WITH_BOOST } else { abi::REFLEX_LOW_LATENCY },
+                    frame_limit_us: crate::reflex::limit_us(),
                     use_markers_to_optimize: false,
                     virtual_key: 0,
                     id_thread: 0,

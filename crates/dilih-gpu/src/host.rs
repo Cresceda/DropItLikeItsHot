@@ -756,8 +756,10 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// Every send of lists to the queue is followed by a signal on a fence of
 /// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
 /// the newest signal and notes the moment the card reached it with nothing
-/// newer sent; the next send ends that idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// newer sent; the next send ends that idle stretch. Fourth: of the idle
+/// time, how long our line of submissions had nothing in it
+/// (`DILIH_CARD_IDLE`, `crate::queue::empty_us`).
+static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -799,8 +801,8 @@ pub(crate) static CARD_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [const { st
 struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    /// them, since when and what [`worked`] and `crate::queue::empty_us` said then.
+    state: Mutex<(u64, Option<(std::time::Instant, u64, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -834,7 +836,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((std::time::Instant::now(), worked(), crate::queue::empty_us()));
         }
     }
 }
@@ -842,14 +844,39 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time; the card's busy share it says (%).
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [idle, behind, stood, empty] = [0, 1, 2, 3].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    if crate::queue::card_idle_on() {
+        let [title, held] = idle_split(idle, behind, crate::queue::line_on().then_some(empty));
+        tracing::info!(
+            "card idle per frame (DILIH_CARD_IDLE): {idle:.1} ms, {behind:.1} behind our submitting thread, {title:.1} before the              title had submitted, {held:.1} with what it submitted held in our line (a wait, lists still being translated); {}",
+            crate::queue::queues_line(frames)
+        );
+    }
     busy
+}
+
+/// Of the card's idle ms not behind our submitting thread: before the title
+/// had submitted (our line empty, or all of it without the line), and with
+/// its submissions held in our line.
+fn idle_split(idle: f64, behind: f64, line_empty: Option<f64>) -> [f64; 2] {
+    let rest = (idle - behind).max(0.0);
+    match line_empty {
+        Some(empty) => [empty.min(rest), (rest - empty).max(0.0)],
+        None => [rest, 0.0],
+    }
+}
+
+#[test]
+fn idle_not_behind_us_is_the_titles_or_held_in_the_line() {
+    assert_eq!(idle_split(10.0, 4.0, None), [6.0, 0.0]);
+    assert_eq!(idle_split(10.0, 4.0, Some(2.5)), [2.5, 3.5]);
+    assert_eq!(idle_split(10.0, 4.0, Some(9.0)), [6.0, 0.0]);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -5352,9 +5379,10 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        if let Some((since, worked_then, empty_then)) = state.1.take() {
             card_clock_us(0, since.elapsed().as_micros() as u64);
             card_clock_us(1, worked().saturating_sub(worked_then));
+            CARD_CLOCK_US[3].fetch_add(crate::queue::empty_us().saturating_sub(empty_then), Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
@@ -11793,6 +11821,7 @@ impl Presenter {
         let tear = self.tearing && tearing_now();
         let flags = if tear { DXGI_PRESENT_ALLOW_TEARING.0 } else { 0 };
         let issued = std::time::Instant::now();
+        crate::reflex::mark(crate::reflex::PRESENT_START, frame);
         let chain = &self.swap_chain;
         // `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
         // SAFETY: our own live swap chain, under the presenter's lock.
@@ -11811,6 +11840,7 @@ impl Presenter {
         }
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
+        crate::reflex::mark(crate::reflex::PRESENT_END, frame);
         if code.is_some() {
             let mut stats = DXGI_FRAME_STATISTICS::default();
             // SAFETY: a plain query of our own live swap chain, under the presenter's lock.
@@ -12061,6 +12091,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
+        crate::reflex::line(frames);
         let card_busy = card_clock_line(frames, ms);
         crate::live::second(began, frames, cpu, copy_ms, draws);
         // (The stats panel's figures, F3: `crate::menu::panel`.)

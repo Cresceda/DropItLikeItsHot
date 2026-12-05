@@ -15,7 +15,8 @@
 //! the matching frame rate too (`dilih_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
 //! `DILIH_UNCAP=1` is the same as `0` whatever `DILIH_FRAME_INTERVAL_MS`
-//! says (the launcher sets 16.667, the 60 cap).
+//! says (the launcher sets 16.667, the 60 cap). `DILIH_FRAME_RATE=30|40|60`
+//! is that rate's interval, ahead of `DILIH_FRAME_INTERVAL_MS`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -42,6 +43,15 @@ fn asked() -> Option<Duration> {
             tracing::info!("no frame interval: every frame wait ends at once, and the title's own limit is lifted (DILIH_UNCAP)");
             return Some(Duration::ZERO);
         }
+        if let Ok(rate) = std::env::var("DILIH_FRAME_RATE") {
+            match rate_spec(&rate).and_then(parse_ms) {
+                Some(d) => {
+                    tracing::info!(interval = ?d, rate, "frame interval of ours in place of the title's (DILIH_FRAME_RATE)");
+                    return Some(d);
+                }
+                None => tracing::warn!(rate, "DILIH_FRAME_RATE: expected 30, 40 or 60; DILIH_FRAME_INTERVAL_MS or the title's interval kept"),
+            }
+        }
         let spec = std::env::var("DILIH_FRAME_INTERVAL_MS").ok()?;
         let ms = parse_ms(&spec);
         match ms {
@@ -57,6 +67,17 @@ fn asked() -> Option<Duration> {
 /// its "no limit").
 pub(crate) fn uncapped(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+/// `DILIH_FRAME_RATE`'s rate as `DILIH_FRAME_INTERVAL_MS` would say it
+/// (`dilih_loader::frame_rate::rate_interval_ms` gives the title the same).
+fn rate_spec(rate: &str) -> Option<&'static str> {
+    match rate.trim() {
+        "30" => Some("33.333"),
+        "40" => Some("25"),
+        "60" => Some("16.667"),
+        _ => None,
+    }
 }
 
 /// `16.667` → 16,667 us; 0 → zero; negative, more than a second or not a
@@ -485,6 +506,14 @@ mod tests {
         assert!(!uncapped(Some("0")));
         assert!(!uncapped(Some("")));
         assert!(!uncapped(None));
+    }
+
+    #[test]
+    fn frame_rates_are_their_intervals() {
+        assert_eq!(rate_spec("40").and_then(parse_ms), Some(Duration::from_millis(25)));
+        assert_eq!(rate_spec(" 60").and_then(parse_ms), Some(Duration::from_micros(16_667)));
+        assert_eq!(rate_spec("30").and_then(parse_ms), Some(Duration::from_micros(33_333)));
+        assert_eq!(rate_spec("120"), None);
     }
 
     #[test]
