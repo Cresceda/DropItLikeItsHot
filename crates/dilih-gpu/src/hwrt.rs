@@ -56,6 +56,7 @@ mod refit;
 mod spare;
 mod txspan;
 mod verts;
+pub(crate) mod posfetch;
 // (`DILIH_HW_RT_SOFT_READS`, from Darner) RT inputs read as the GPU side reads them.
 pub(crate) mod softread;
 mod vamap;
@@ -3723,7 +3724,8 @@ impl HwRtManager {
             let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
             // If the title requested PERFORM_UPDATE, ensure ALLOW_UPDATE is set
             // so even a first-time fallback rebuild is refittable on subsequent frames.
-            let mut cur_base_flags = pb.flags.0 & !PERFORM_UPDATE;
+            // (`DILIH_HW_RT_POSITION_FETCH`) Hits read their triangle from it: data access.
+            let mut cur_base_flags = (pb.flags.0 & !PERFORM_UPDATE) | posfetch::blas_flag();
             if pb.was_update_req && (refit_on || !fast_trace()) {
                 cur_base_flags |= ALLOW_UPDATE;
             }
@@ -3863,6 +3865,7 @@ impl HwRtManager {
                         self.device5
                             .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info)
                     };
+                    posfetch::note_prebuild(&self.device5, &inputs, &info);
                     let update_scratch = if allow_update {
                         info.UpdateScratchDataSizeInBytes
                     } else {
@@ -5193,6 +5196,7 @@ impl HwRtManager {
                     first_missed_blas = format_args!("{first_missed_blas:#x}"),
                     live_as = live,
                     real_verts = %verts::line(),
+                    position_fetch = %posfetch::line(),
                     instances = inputs.NumDescs,
                     dest_va = format_args!("{:#x}", b.dest_va),
                     "native RT: built TLAS"

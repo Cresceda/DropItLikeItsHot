@@ -107,6 +107,10 @@ fn build() -> [u8; 32] {
             if !dilih_shader::emit::hw_rt_lift() {
                 bytes.extend_from_slice(b"DILIH_HW_RT_LIFT=0\0");
             }
+            // (`DILIH_HW_RT_POSITION_FETCH`, whose value the fingerprint has) Whether it held on this card.
+            if dilih_shader::emit::hw_rt_position_fetch() {
+                bytes.extend_from_slice(b"position fetch\0");
+            }
         }
         bytes
     });

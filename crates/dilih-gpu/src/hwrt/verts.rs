@@ -44,9 +44,10 @@ use windows::core::{Interface, s};
 use super::{AsKind, HostAs, HwRtManager, SANITIZE_MOST, Work, create_default_buffer, manager};
 use crate::host::HostList;
 
-/// `DILIH_HW_RT_REAL_VERTS=1`: the shader's switch (it must match the translation).
+/// `DILIH_HW_RT_REAL_VERTS=1`: the shader's switch (it must match the translation). Not with
+/// `DILIH_HW_RT_POSITION_FETCH` holding: hits read the structure itself (`posfetch.rs`).
 pub(super) fn on() -> bool {
-    dilih_shader::emit::hw_rt_real_verts()
+    dilih_shader::emit::hw_rt_real_verts() && !dilih_shader::emit::hw_rt_position_fetch()
 }
 
 /// The store's bytes: `DILIH_HW_RT_REAL_VERTS_MB` (16 to 2048), 256 MiB by default.
