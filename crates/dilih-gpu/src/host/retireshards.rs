@@ -24,6 +24,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_RETIRE_SHARDS", crate::live::one);
+/// (`DILIH_RETIRE_TAIL=1`, live; off unless `1`) An entry numbered below its queue's last takes
+/// the last one's number and goes at the end: dropped a little later, never earlier, and no
+/// memmove under the shard lock (AO288: `VecDeque::insert` 18.5 ms a frame of the translating
+/// threads, 40 % of ~44k retirements a frame out of order).
+static TAIL: crate::live::Switch = crate::live::Switch::new("DILIH_RETIRE_TAIL", crate::live::one);
 
 const SHARDS: usize = 16;
 
@@ -76,12 +81,24 @@ impl<T> Shards<T> {
 }
 
 fn insert<T>(q: &mut VecDeque<(u64, T)>, entry: (u64, T)) {
+    insert_with(q, entry, TAIL.on());
+}
+
+fn insert_with<T>(q: &mut VecDeque<(u64, T)>, mut entry: (u64, T), tail: bool) {
     N[0].fetch_add(1, Relaxed);
-    if q.back().is_none_or(|(at, _)| *at <= entry.0) {
+    let last = match q.back() {
+        Some((at, _)) if *at > entry.0 => *at,
+        _ => {
+            q.push_back(entry);
+            return;
+        }
+    };
+    N[1].fetch_add(1, Relaxed);
+    if tail {
+        entry.0 = last;
         q.push_back(entry);
         return;
     }
-    N[1].fetch_add(1, Relaxed);
     // After the equal ones: their order among themselves is kept.
     let at = q.partition_point(|(n, _)| *n <= entry.0);
     q.insert(at, entry);
@@ -147,6 +164,20 @@ mod tests {
         shards.take_due(u64::MAX, &mut done);
         assert_eq!(done.len(), 8000);
         assert!(done[first..].iter().all(|d| d.0 > 50));
+    }
+
+    #[test]
+    fn at_the_tail_an_entry_is_never_due_earlier_and_the_queue_stays_in_order() {
+        let mut q = VecDeque::new();
+        for (i, at) in [5u64, 6, 6, 4, 9, 7, 7, 3].into_iter().enumerate() {
+            insert_with(&mut q, (at, i), true);
+        }
+        let ats: Vec<u64> = q.iter().map(|e| e.0).collect();
+        assert!(ats.windows(2).all(|w| w[0] <= w[1]), "{ats:?}");
+        let pushed = [5u64, 6, 6, 4, 9, 7, 7, 3];
+        // Every entry's number is at least the one it was pushed with: dropped later, never earlier.
+        assert!(q.iter().all(|&(at, i)| at >= pushed[i]), "{q:?}");
+        assert_eq!(q.iter().map(|e| e.1).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
     }
 
     #[test]
