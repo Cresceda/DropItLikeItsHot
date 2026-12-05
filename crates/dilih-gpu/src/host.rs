@@ -1624,6 +1624,8 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// (`DILIH_QUERIES=1`) Its title occlusion queries ([`crate::query`]).
+    pub(crate) queries: Mutex<crate::query::Recording>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -5232,6 +5234,7 @@ impl Host {
                 allocator: ramtrim::allocator(allocator),
                 list,
                 deferred: Mutex::default(),
+                queries: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -7938,6 +7941,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
+        self.close_queries();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -8089,6 +8093,7 @@ impl HostList {
         } else {
             *self.deferred() = Deferred::default();
         }
+        self.reset_queries();
         crate::heap_twin::list_reset(&self.twin_seq);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12072,6 +12077,7 @@ impl Meter {
         passtimes::line(frames);
         psoprof::line(frames);
         crate::cullwatch::line(frames);
+        crate::query::line(frames);
         crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);
         #[cfg(feature = "diagnostics")]
