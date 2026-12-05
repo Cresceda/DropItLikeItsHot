@@ -686,6 +686,19 @@ game run. Each names what turns it off.
   `DILIH_PART_RECHECK=1` a texture mapped in part is found again once its memory holds other bytes. Two more lines
   of the kind: an upload of the texture pass whose list was reset without having been submitted (its copy never ran,
   its slot is out of the queue of due slots), and a slot whose flip to its texture went with such a list.
+- `DILIH_ROOT_REACH` (on by default, live; `=0` off; or a reach in KiB, a multiple of 64 up to 4096; `rootreach.rs`;
+  from Darner's `DARNER_WINDOW_REACH_KB`): a root shader resource view gives no length, so its window of title memory
+  ended with its 4 MiB cell, and a mesh's vertex block bound that way that begins near the cell's end read zeros for
+  its later streams (triangles to the origin, no normals or texture coordinates: untextured or missing car bodies;
+  Darner: a van's 1.1 MB block began 128 KiB below the line). A view with less than 2 MiB left in its cell now asks
+  with 2 MiB, so its window runs into the next cell; views inside title buffers ask as before. Line: `root views near
+  their 4 MiB cell's end given ... reach`. The cost: more memory copied per frame, memory past the line in two windows.
+- `DILIH_ELSEWHERE_LOOKS=1` (off, live; `draw/elsewhere.rs`): a texture picked by index whose pages the title shows
+  at another address too is looked at 1, 1, 2, 4, 8, 16, 40, 120 and 400 frames after its upload instead of 4, 12,
+  40, 120 and 400. The title fills such textures through the other address with nothing to tell of it: 249 of the 252
+  "changed after its upload with nothing to tell of it" lines of drives AO218, AO233 and AO238 were of such textures,
+  found 4 to 576 frames late, and a car's body stayed unseen meanwhile (AO218, 298.4 s). Line: `textures shown
+  elsewhere looked at densely`; the found ones' `frames_after_upload` should fall to 1 or 2.
 - `DILIH_RECHECK_ON=1` (off, to be tried; or a number of frames from 60 on): a texture picked by index is looked at
   five times after its upload (4, 12, 40, 120 and 400 frames apart) for a title that fills its memory after writing
   its view, and then never again; with the switch it is looked at every 600 frames from then on, and a look reads all

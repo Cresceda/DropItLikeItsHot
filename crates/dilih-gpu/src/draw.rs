@@ -50,6 +50,8 @@ pub(crate) use words::{inline_constants, tell as tell_inline_constants};
 use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
+/// (`DILIH_ELSEWHERE_LOOKS`) Textures written through another view looked at every frame or two.
+mod elsewhere;
 use crate::pipeline::host::HostPipeline;
 use texaside::{End, How};
 
@@ -994,6 +996,8 @@ fn same_count(i: usize) {
 pub(crate) fn bind_same_line(frames: f64) {
     crate::listcpu::line(frames);
     crate::streambound::line(frames);
+    crate::rootreach::line(frames);
+    elsewhere::line(frames);
     crate::descriptor::shape_memo::line();
     crate::descriptor::placed_pad::line();
     if bind_same() == 0 {
@@ -5140,7 +5144,7 @@ impl State {
                     // (`DILIH_RECHECK_ON`, `crate::requeue`) Past the last of
                     // these looks the slot left the queue for good; with the
                     // switch it is looked at on and on.
-                    match crate::requeue::next_look(&RECHECK_FRAMES, looks, crate::requeue::recheck_on()) {
+                    match crate::requeue::next_look(elsewhere::schedule(at, len, &RECHECK_FRAMES), looks, crate::requeue::recheck_on()) {
                         Some((wait, looks)) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
@@ -5455,6 +5459,7 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -5653,6 +5658,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
