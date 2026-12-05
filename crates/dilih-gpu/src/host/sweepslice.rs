@@ -66,6 +66,15 @@ fn budget() -> Option<Duration> {
     })
 }
 
+/// (`DILIH_ROOM_SLICE_MS=<ms>`, 0.1 to 100; unset or `0` off, as before) The
+/// time a look of the room rule ([`crate::resource::let_go_idle`]) has; the
+/// rest of its pass goes on at the next look, or between rounds a slice a
+/// frame (the same copies in the same order). Read once.
+pub(crate) fn room_slice() -> Option<Duration> {
+    static SLICE: OnceLock<Option<Duration>> = OnceLock::new();
+    *SLICE.get_or_init(|| super::burypace::read_ms(std::env::var("DILIH_ROOM_SLICE_MS").ok().as_deref(), None))
+}
+
 /// Whether the sweep runs a step a frame.
 pub(super) fn on() -> bool {
     budget().is_some()
@@ -81,7 +90,13 @@ pub(super) fn step(step: usize, memory: &mut Option<[u64; 4]>, carry: Option<&mu
             crate::book::check();
             crate::residency::refresh();
             if crate::residency::pressured() {
+                // (`DILIH_TRIM_WHILE_CARRIED=0`; on, as before) No trim while chunks the last
+                // one let go are still carried: they are not dropped yet, and a trim now
+                // would let go of chunks the frames since took back (AO291's loop).
+                static TRIM_WHILE_CARRIED: OnceLock<bool> = OnceLock::new();
+                let trim_while_carried = *TRIM_WHILE_CARRIED.get_or_init(|| crate::switch::default_on("DILIH_TRIM_WHILE_CARRIED"));
                 match carry {
+                    Some(carry) if !carry.is_empty() && !trim_while_carried => {}
                     Some(carry) if !crate::drops::on() => sparetrim::trim_with(|gone| carry.extend(gone)),
                     _ => trim_spare_chunks(),
                 }
@@ -205,16 +220,20 @@ static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 pub(super) fn turn() {
     let Some(budget) = budget() else { return };
     let mut round = ROUND.lock().unwrap_or_else(|e| e.into_inner());
-    let carried = !round.carry.is_empty();
+    // (`DILIH_ROOM_SLICE_MS`) A room-rule pass cut short goes on between rounds too.
+    let carried = !round.carry.is_empty() || crate::resource::room_left();
     let Some(slice) = round.plan.next(crate::queue::presents_so_far(), now_ms(), carried) else {
         return;
     };
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Sweep);
     let began = Instant::now();
     let Round { memory, carry, .. } = &mut *round;
-    if let Slice::Step(at) = slice {
-        step(at, memory, Some(carry));
-        STATS[0].fetch_add(u64::from(at == 0), Ordering::Relaxed);
+    match slice {
+        Slice::Step(at) => {
+            step(at, memory, Some(carry));
+            STATS[0].fetch_add(u64::from(at == 0), Ordering::Relaxed);
+        }
+        Slice::Drain => crate::resource::let_go_left(),
     }
     let most = carry.len() as u64;
     let dropped = drain(carry, began, budget, slice == Slice::Drain);
@@ -232,20 +251,33 @@ pub(super) fn turn() {
     let last = STATS[7].load(Ordering::Relaxed);
     if now >= last + 10_000 && STATS[7].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         let taken: [u64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
-        tracing::info!("{}", line(budget, taken, left));
+        let room = room_slice().map(|slice| {
+            let [cut, longest] = [0, 1].map(|i| crate::resource::ROOM_CUT[i].swap(0, Ordering::Relaxed));
+            (slice, cut, longest)
+        });
+        tracing::info!("{}", line(budget, taken, left, room));
     }
 }
 
-/// The line of `taken` ([`STATS`]'s first seven) with `left` chunks carried now.
-fn line(budget: Duration, taken: [u64; 7], left: u64) -> String {
+/// The line of `taken` ([`STATS`]'s first seven) with `left` chunks carried
+/// now; with `DILIH_ROOM_SLICE_MS`, its time, the room rule's passes cut short
+/// and its longest look (microseconds).
+fn line(budget: Duration, taken: [u64; 7], left: u64, room: Option<(Duration, u64, u64)>) -> String {
     let [rounds, slices, us, longest, at, dropped, most] = taken;
     let step = match at {
         0 => "dropping carried chunks only",
         at => NAMES[(at as usize - 1).min(STEPS - 1)],
     };
+    let room = room.map_or(String::new(), |(slice, cut, longest)| {
+        format!(
+            "; the room rule (DILIH_ROOM_SLICE_MS={} ms) cut short {cut} times, its longest look {:.1} ms",
+            slice.as_secs_f64() * 1e3,
+            longest as f64 / 1e3
+        )
+    });
     format!(
         "the sweep a step a frame (DILIH_SWEEP_SLICES={} ms): {rounds} rounds, {slices} slices since the last line, {:.2} ms each, \
-         the longest {:.1} ms ({step}); spare scratch chunks dropped {dropped} (the most carried at a slice {most}, carried now {left})",
+         the longest {:.1} ms ({step}); spare scratch chunks dropped {dropped} (the most carried at a slice {most}, carried now {left}){room}",
         budget.as_secs_f64() * 1e3,
         us as f64 / 1e3 / slices.max(1) as f64,
         longest as f64 / 1e3,
@@ -337,14 +369,18 @@ mod tests {
 
     #[test]
     fn the_line_names_the_longest_slices_step() {
-        let text = line(Duration::from_millis(2), [10, 80, 96_000, 3_100, 1, 1_250, 130], 4);
+        let text = line(Duration::from_millis(2), [10, 80, 96_000, 3_100, 1, 1_250, 130], 4, None);
         assert_eq!(
             text,
             "the sweep a step a frame (DILIH_SWEEP_SLICES=2 ms): 10 rounds, 80 slices since the last line, 1.20 ms each, the longest \
              3.1 ms (the PC's memory and spare scratch chunks); spare scratch chunks dropped 1250 (the most carried at a slice 130, \
              carried now 4)"
         );
-        assert!(line(Duration::from_millis(2), [0, 1, 500, 500, 0, 1, 1], 0).contains("(dropping carried chunks only)"));
-        assert!(line(Duration::from_millis(2), [1, 1, 500, 500, 7, 0, 0], 0).contains("(idle lists and the housekeeping line)"));
+        assert!(line(Duration::from_millis(2), [0, 1, 500, 500, 0, 1, 1], 0, None).contains("(dropping carried chunks only)"));
+        assert!(line(Duration::from_millis(2), [1, 1, 500, 500, 7, 0, 0], 0, None).contains("(idle lists and the housekeeping line)"));
+        assert!(
+            line(Duration::from_millis(2), [1, 1, 500, 500, 5, 0, 0], 0, Some((Duration::from_millis(4), 3, 4_200)))
+                .ends_with("carried now 0); the room rule (DILIH_ROOM_SLICE_MS=4 ms) cut short 3 times, its longest look 4.2 ms")
+        );
     }
 }

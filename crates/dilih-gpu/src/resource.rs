@@ -2649,14 +2649,103 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// `DILIH_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    let_go_idle_with(false);
+}
+
+/// (`DILIH_ROOM_SLICE_MS`) Goes on with a room-rule pass cut short, if one
+/// waits: the sweep's slices between its rounds.
+#[cfg(windows)]
+pub(crate) fn let_go_left() {
+    if room_left() {
+        let_go_idle_with(true);
+    }
+}
+
+/// (`DILIH_ROOM_SLICE_MS`) Whether a room-rule pass cut short waits to go on.
+#[cfg(windows)]
+pub(crate) fn room_left() -> bool {
+    ROOM_LEFT_ANY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the room rule did with a copy it looked at.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// Kept.
+    Next,
+    /// Passed over for the last pass (`DILIH_GPU_ONLY_HOLD`).
+    Later,
+    /// Let go: its bytes.
+    Went(u64),
+}
+
+/// A pass of the room rule: the copies it still looks at, in its order
+/// (`true`: in its last pass), and the bytes let go so far of those it makes
+/// room for.
+#[cfg(windows)]
+#[derive(Debug)]
+struct RoomPass {
+    queue: std::collections::VecDeque<(usize, bool)>,
+    bytes: u64,
+    most: u64,
+}
+
+#[cfg(windows)]
+impl RoomPass {
+    /// Looks at the copies in order until the room is made, `look` deciding
+    /// each; after one at least, stops when `over` says so, the rest left in
+    /// the queue for the next call. Whether the pass is done.
+    fn run(&mut self, mut look: impl FnMut(usize, bool) -> Look, mut over: impl FnMut() -> bool) -> bool {
+        let mut looked = false;
+        while self.bytes < self.most {
+            let Some(&(at, last)) = self.queue.front() else { break };
+            if looked && over() {
+                return false;
+            }
+            self.queue.pop_front();
+            looked = true;
+            match look(at, last) {
+                Look::Next => {}
+                // After every copy of the first pass, in the order passed over: the last pass.
+                Look::Later => self.queue.push_back((at, true)),
+                Look::Went(bytes) => self.bytes += bytes,
+            }
+        }
+        true
+    }
+}
+
+/// (`DILIH_ROOM_SLICE_MS`) A room-rule pass cut short and what it decides by.
+#[cfg(windows)]
+struct RoomLeft {
+    pass: RoomPass,
+    idle_ms: u64,
+    hold: bool,
+    occupancy: Option<crate::pool::Occupancy>,
+}
+
+#[cfg(windows)]
+static ROOM_LEFT: std::sync::Mutex<Option<RoomLeft>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+static ROOM_LEFT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (`DILIH_ROOM_SLICE_MS`) Since the sweep's last line: room-rule passes cut
+/// short, and the longest look of the room rule (microseconds).
+#[cfg(windows)]
+pub(crate) static ROOM_CUT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// [`let_go_idle`]; `only_left`: only a room-rule pass cut short goes on.
+#[cfg(windows)]
+fn let_go_idle_with(only_left: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    let entered = std::time::Instant::now();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("DILIH_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
     // Copies replaced by ones with more levels, as any let go.
-    {
+    if !only_left {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
         // And held here alone (`DILIH_REPLACED_UNSHOWN`, on; `=0` as before): a descriptor slot
         // still showing the copy holds it (`HostHeap::kept`), and a copy with tiles of ours
@@ -2676,34 +2765,49 @@ pub(crate) fn let_go_idle() {
     }
     // (`DILIH_UNMAP_EXACT`) Copies under memory the title
     // really unmapped go first, whatever the room rule says.
-    let_go_unmapped();
-    let memory = crate::host::host().and_then(|h| h.video_memory());
-    // (coder K2) `DILIH_GPU_ONLY_HOLD=1`: copies all on GPU-only pages are the title's to end (its free):
-    // the idle sweep keeps them; under room pressure the room rule takes them only after every other idle
-    // copy, least recently used first (no budget valve: the order is the valve). (the earlier valve went by
-    // the raw use, which counts the free space of our texture blocks and sat past 97 % of the budget for
-    // most of run-148/149: the rule held nothing against the room rule there, and "let go past 97 %"
-    // counted rule copies the sweep looked at, each sweep again, not copies let go.)
-    let hold = crate::pagekinds::lifetime_on() && gpu_only_hold();
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP
-        .get_or_init(|| !matches!(std::env::var("DILIH_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let raw = used;
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            let (idle_ms, most) = crate::host::vram_keep(budget, used, admit_line(budget));
-            if most == u64::MAX { raw_guard(budget, raw).unwrap_or((idle_ms, most)) } else { (idle_ms, most) }
+    if !only_left {
+        let_go_unmapped();
+    }
+    // (`DILIH_ROOM_SLICE_MS`) A room-rule pass cut short goes on before a new one starts, by what it began
+    // with (the same copies in the same order as had it run whole).
+    let mut slot = ROOM_LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut left = slot.take();
+    if only_left && left.is_none() {
+        return;
+    }
+    let fresh = left.is_none();
+    let (idle_ms, most, hold, freed_bytes) = match &left {
+        Some(l) => (l.idle_ms, l.pass.most, l.hold, 0),
+        None => {
+            let memory = crate::host::host().and_then(|h| h.video_memory());
+            // (coder K2) `DILIH_GPU_ONLY_HOLD=1`: copies all on GPU-only pages are the title's to end (its free):
+            // the idle sweep keeps them; under room pressure the room rule takes them only after every other idle
+            // copy, least recently used first (no budget valve: the order is the valve). (the earlier valve went by
+            // the raw use, which counts the free space of our texture blocks and sat past 97 % of the budget for
+            // most of run-148/149: the rule held nothing against the room rule there, and "let go past 97 %"
+            // counted rule copies the sweep looked at, each sweep again, not copies let go.)
+            let hold = crate::pagekinds::lifetime_on() && gpu_only_hold();
+            static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let keep = *KEEP
+                .get_or_init(|| !matches!(std::env::var("DILIH_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+            let (idle_ms, most) = match memory {
+                Some([budget, used, ..]) if keep => {
+                    let raw = used;
+                    let used = used.saturating_sub(crate::pool::texture_room())
+                        + crate::shadow::card_room_kept()
+                        + targets_room_kept();
+                    let (idle_ms, most) = crate::host::vram_keep(budget, used, admit_line(budget));
+                    if most == u64::MAX { raw_guard(budget, raw).unwrap_or((idle_ms, most)) } else { (idle_ms, most) }
+                }
+                _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+            };
+            // (coder K, K2, `DILIH_GPU_ONLY=1`) Copies of levels the title freed: dead until the address holds a new
+            // level of the same description (used again: re-filled in place) or they time out; under room pressure
+            // they are the first the room rule takes.
+            (idle_ms, most, hold, let_go_freed(most))
         }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     let by_room = most != u64::MAX;
-    // (coder K, K2, `DILIH_GPU_ONLY=1`) Copies of levels the title freed: dead until the address holds a new
-    // level of the same description (used again: re-filled in place) or they time out; under room pressure
-    // they are the first the room rule takes.
-    let freed_bytes = let_go_freed(most);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, freed_bytes, None);
@@ -2711,8 +2815,11 @@ pub(crate) fn let_go_idle() {
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     // (`DILIH_HEAP_PACK=1`) The blocks' occupancy, for the order.
-    let occupancy = (most != u64::MAX && crate::pool::heap_pack().1).then(crate::pool::Occupancy::now);
-    if most != u64::MAX {
+    let occupancy = match &mut left {
+        Some(l) => l.occupancy.take(),
+        None => (by_room && crate::pool::heap_pack().1).then(crate::pool::Occupancy::now),
+    };
+    if fresh && by_room {
         let mut ranked: Vec<(u64, u64, usize)> = Vec::new();
         for &at in all.iter() {
             // SAFETY: as below.
@@ -2793,28 +2900,32 @@ pub(crate) fn let_go_idle() {
         crate::host::retire(host);
         Some(b)
     };
-    // (coder K2, `DILIH_GPU_ONLY_HOLD=1`) Idle copies under the rule the room rule passed over, in its
-    // order (least recently used first): taken only when the others did not make the room.
-    let mut last: Vec<usize> = Vec::new();
-    for at in sweep_batch_with(&all, from, part, sweep_wraps()).chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+    // Looks at `at`'s copy: `last`, in the room rule's last pass.
+    let mut look = |at: usize, last: bool| -> Look {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
+        // (coder K2, `DILIH_GPU_ONLY_HOLD=1`) The room rule's last pass: copies under the rule it passed
+        // over, least recently used first, only for the room the others did not make.
+        if last {
+            let Some(b) = let_go(at, r, GoneBy::RoomLast) else { return Look::Next };
+            r.host.spared.store(false, Relaxed);
+            crate::pagekinds::LIFE[8].fetch_add(1, Relaxed);
+            crate::pagekinds::LIFE[9].fetch_add(b, Relaxed);
+            went += 1;
+            if first.is_none() {
+                first = Some(at);
+            }
+            return Look::Went(b);
+        }
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            continue;
+            return Look::Next;
         }
         // (`DILIH_GPU_ONLY_CARD=1`) The master of its bytes (title memory given back): kept.
         if crate::cardonly::pinned(r.data() as usize) {
-            continue;
+            return Look::Next;
         }
         // Under the rule (asked only where it decides something: holding, or counting the room rule's).
         let ruled = (hold || by_room)
@@ -2834,43 +2945,57 @@ pub(crate) fn let_go_idle() {
                     crate::pagekinds::LIFE[7].fetch_add(b, Relaxed);
                 }
                 if by_room {
-                    last.push(at);
+                    return Look::Later;
                 }
             }
-            continue;
+            return Look::Next;
         }
         let by = if by_room { GoneBy::Room } else { GoneBy::Idle };
-        if let Some(b) = let_go(at, r, by) {
-            if ruled {
-                crate::pagekinds::LIFE[8].fetch_add(1, Relaxed);
-                crate::pagekinds::LIFE[9].fetch_add(b, Relaxed);
-            }
-            went += 1;
-            bytes += b;
-            if first.is_none() {
-                first = Some(at);
-            }
-        }
-    }
-    // The room rule's last pass: copies under the rule, least recently used first, only for the room the
-    // others did not make.
-    for at in last {
-        if bytes >= most {
-            break;
-        }
-        // SAFETY: as above (the table's lock is still held).
-        let r = unsafe { &*(at as *const Resource) };
-        if let Some(b) = let_go(at, r, GoneBy::RoomLast) {
-            r.host.spared.store(false, Relaxed);
+        let Some(b) = let_go(at, r, by) else { return Look::Next };
+        if ruled {
             crate::pagekinds::LIFE[8].fetch_add(1, Relaxed);
             crate::pagekinds::LIFE[9].fetch_add(b, Relaxed);
-            went += 1;
-            bytes += b;
-            if first.is_none() {
-                first = Some(at);
+        }
+        went += 1;
+        if first.is_none() {
+            first = Some(at);
+        }
+        Look::Went(b)
+    };
+    if by_room {
+        // The room rule: the longest idle first, then its last pass, until the room is made.
+        let mut pass = match left {
+            Some(l) => l.pass,
+            None => RoomPass { queue: by_age.iter().map(|&(_, at)| (at, false)).collect(), bytes, most },
+        };
+        // (`DILIH_ROOM_SLICE_MS`) Cut at its time, the rest at the next call.
+        let slice = crate::host::room_slice();
+        // A pass that went on from an earlier call may name textures freed since (the table's lock was let go).
+        let done = pass.run(
+            |at, last| if fresh || all.contains(&at) { look(at, last) } else { Look::Next },
+            || slice.is_some_and(|s| entered.elapsed() >= s),
+        );
+        bytes = pass.bytes;
+        if !done {
+            ROOM_CUT[0].fetch_add(1, Relaxed);
+            *slot = Some(RoomLeft { pass, idle_ms, hold, occupancy });
+        }
+        if slice.is_some() {
+            ROOM_CUT[1].fetch_max(entered.elapsed().as_micros() as u64, Relaxed);
+        }
+    } else {
+        for at in sweep_batch_with(&all, from, part, sweep_wraps()) {
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
+            if let Look::Went(b) = look(at, false) {
+                bytes += b;
             }
         }
     }
+    ROOM_LEFT_ANY.store(slot.is_some(), Relaxed);
+    drop(slot);
     if by_room {
         ROOM_LET_GO[2].fetch_add(1, Relaxed);
     }
@@ -5049,6 +5174,53 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (`DILIH_ROOM_SLICE_MS`) A room-rule pass cut short and gone on with
+    /// looks at and lets go of the same copies in the same order as one run
+    /// whole, its last pass after the first.
+    #[test]
+    fn a_room_pass_cut_short_lets_go_of_the_same_copies_in_order() {
+        // Every fifth copy passed over for the last pass (where the even ones go), else every third let go.
+        let decide = |at: usize, last: bool| match (last, at) {
+            (true, at) if at % 2 == 0 => Look::Went(at as u64),
+            (true, _) => Look::Next,
+            (false, at) if at % 5 == 0 => Look::Later,
+            (false, at) if at % 3 == 0 => Look::Went(at as u64),
+            _ => Look::Next,
+        };
+        let pass = |most| RoomPass { queue: (1..200).map(|at| (at, false)).collect(), bytes: 7, most };
+        // Room for all, made in the first pass, made in the last pass.
+        for most in [u64::MAX, 3_000, 6_000] {
+            let mut whole = Vec::new();
+            let mut one = pass(most);
+            let looked = |seen: &mut Vec<_>, at, last| {
+                let l = decide(at, last);
+                seen.push((at, last, l));
+                l
+            };
+            assert!(one.run(|at, last| looked(&mut whole, at, last), || false));
+            assert_eq!(whole.iter().any(|&(_, last, _)| last), most != 3_000);
+            // Cut after every 1, 2, 3, 4 looks.
+            for every in 1..5 {
+                let (mut cut, mut p, mut calls) = (Vec::new(), pass(most), 0);
+                loop {
+                    calls += 1;
+                    let mut n = 0;
+                    let over = || {
+                        n += 1;
+                        n >= every
+                    };
+                    if p.run(|at, last| looked(&mut cut, at, last), over) {
+                        break;
+                    }
+                    assert!(calls < 1000, "no progress");
+                }
+                assert_eq!(cut, whole, "most {most}, cut every {every}");
+                assert_eq!(p.bytes, one.bytes);
+                assert!(calls > 1);
+            }
+        }
+    }
 
     /// (#169) The raw descriptions, which only grow, are kept where a log
     /// reads them, or when asked.

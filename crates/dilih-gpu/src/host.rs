@@ -4866,6 +4866,7 @@ mod batchkeep; // (`DILIH_BATCH_KEEP`) the submitting thread's batch kept, empti
 mod heldscratch; // (`DILIH_SCRATCH_HELD_KEEP`) chunks past the spare cap that slots still hold kept for reuse
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
+pub(crate) use sweepslice::room_slice;
 mod send;
 // DILIH_REBAR: list scratch in card memory the CPU maps (Darner's way)
 mod cardscratch;

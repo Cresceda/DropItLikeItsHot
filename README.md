@@ -1173,6 +1173,17 @@ game run. Each names what turns it off.
   instead. A line every 10 s (`dilih_gpu::host::sweepslice`): rounds, slices, their mean and longest time and its step,
   chunks dropped and still carried. Without the switch the sweep's own line (`dilih_gpu::host::sparetrim`) times it by
   part, as before.
+- `DILIH_ROOM_SLICE_MS=<ms>` (off, to be measured; 0.1 to 100, read once): a look of the room rule (the sweep's step
+  "idle texture copies", `resource::let_go_idle`, which lets host copies of title textures go while the card is full)
+  stops once it has run `<ms>`, and the rest of its pass goes on at the next look, or between the sweep's rounds in a
+  slice a frame (`DILIH_SWEEP_SLICES`): the same copies in the same order as one whole pass, by the room aim and idle
+  time it began with; only spread out. In the pan bench AO285 that look took 40 to 100 ms at its longest in every
+  10 s once the card was full. With the switch the sweep line adds the passes cut short and the room rule's longest
+  look. A cut pass lets go of the room it aims for later than before: the card may stay full a little longer.
+- `DILIH_TRIM_WHILE_CARRIED=0` (on, as before; `=0` to be measured): the sweep lets no spare scratch chunks go under
+  memory pressure while chunks it let go last time are still carried, not yet dropped (`DILIH_SWEEP_SLICES`). Run
+  AO291 stopped the trim-and-take-back loop with `DILIH_TRIM_IDLE=1 DILIH_DROP_ASIDE=1`; this is the guard in the
+  sweep itself. Nothing changes while the carry is empty, nor with `DILIH_DROP_ASIDE=1` (the chunks are not carried).
 - `DILIH_TAKE_BLOCKS=1` (off, to be measured; from Darner): a copy of a title buffer in the card's memory sends up only
   the 4 KiB blocks whose bytes the title changed. A refresh reads what the write watch found written, compares it
   4 KiB at a time with the copy's CPU side (what the card holds) and copies and sends only the blocks that differ;
