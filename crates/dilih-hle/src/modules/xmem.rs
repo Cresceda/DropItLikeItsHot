@@ -880,7 +880,10 @@ fn section_pages() -> usize {
     }
     static PAGES: LazyLock<usize> = LazyLock::new(|| {
         // (Under Wine a section is a sparse file, and there is no such list.)
-        let asked = std::env::var("DILIH_SECTION_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        // 256 (16 MB sections) unless set; `=0` one section per allocation as before. On by default since
+        // AO237 (2026-12-04): MapViewOfFile3 76-103 -> 2.5 us a call, UnmapViewOfFile2 135-167 -> 11 us; the title's
+        // threads spent 108 ms in mapping calls per 5 s instead of 775 ms; picture clean.
+        let asked = std::env::var("DILIH_SECTION_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
         let pages = if asked == 0 || on_wine() { usize::MAX } else { asked };
         if pages != usize::MAX {
             tracing::info!("DILIH_SECTION_PAGES: the title's physical pages in sections of {pages} pages ({} MB) each", pages.saturating_mul(PAGE) >> 20);
