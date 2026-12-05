@@ -176,6 +176,7 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+pub mod ramspeed; // DILIH_RAM_CHECK: desktop memory under its sticks' speed (XMP/EXPO off), said at the start
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;

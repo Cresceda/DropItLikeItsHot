@@ -2248,6 +2248,7 @@ namespace Dilih
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
             Controls.AddRange(new Control[] { stage, percent, bar, detail, skip, cancel });
+            PreloadControls.Attach(this, x, 210);
         }
 
         // done < 0 or total <= 0: no known end (the bar runs to and fro).
@@ -2749,6 +2750,12 @@ namespace Dilih
             ShowPaths();
             panel.Fill();
             ShowNotice();
+            // Desktop RAM under its speed, the game's archives and the update check (Checks.cs), in the background.
+            string gameExe = store.Get("game_exe", "");
+            bool updateCheck = store.Get("update_check", "1") != "0" && Environment.GetEnvironmentVariable("DILIH_UPDATE_CHECK") != "0"
+                && !Regex.IsMatch(store.Get("extra", ""), @"(?m)^\s*DILIH_UPDATE_CHECK\s*=\s*0\s*$");
+            StartChecks.Begin(DILIH, here, gameExe.Length > 0 ? Path.GetDirectoryName(gameExe) : "", updateCheck, delegate { Ui(ShowNotice); });
+            Shown += delegate { ShowNotice(); };
         }
 
         // The notice under the settings for the settings now: RTX On's known issue (with RTX Off beside it), and
@@ -2775,6 +2782,7 @@ namespace Dilih
             // A card without mesh shaders: the layer's mesh fallback draws the world.
             if (Dxr.NoMeshShaders())
                 lines.Add("This card has no mesh shaders: the world is drawn through the mesh fallback (slower; not yet tested on such a card).");
+            lines.AddRange(StartChecks.Lines());
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());
@@ -3053,6 +3061,9 @@ namespace Dilih
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd) toolEnv["DILIH_HOST_WAVE"] = "32";
+                // The loading window's CPU-load presets and Pause (Checks.cs).
+                PreloadControls.Reset();
+                toolEnv["DILIH_PRELOAD_GATE"] = PreloadControls.GateFile;
                 FileInfo layer = new FileInfo(DILIH);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
@@ -3082,16 +3093,28 @@ namespace Dilih
                     if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
                     File.WriteAllText(stampFile, stamp);
-                    if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
+                    // (A pass that left out files finished before counts fewer: the largest count stays.)
+                    if (last > total) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of DILIH or of the graphics driver.", -1, 0);
+                Stage("Compiling pipelines", "Every pipeline the title created, those earlier runs drew with first. Seconds; much longer after an update of DILIH or of the graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                // DILIH_WARM_USED_ONLY=1: only the pipelines earlier runs drew with (else every one the title created).
+                string usedOnly;
+                string ahead = "";
+                RunTool(toolEnv.TryGetValue("DILIH_WARM_USED_ONLY", out usedOnly) && usedOnly == "1" ? "warm --used" : "warm", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
+                    // (Said by `dilih warm` before it starts: a stopped warm-up it goes on from, its estimate.)
+                    if (line.StartsWith("resuming: ", StringComparison.Ordinal)) ahead = "Going on where the last warm-up stopped. " + ahead;
+                    Match est = Regex.Match(line, @"^estimate: about (\d+) min on \d+ processes and about ([\d.]+) GB");
+                    if (est.Success)
+                    {
+                        ahead += string.Format("Estimate: about {0} min, {1} GB of disk. ", est.Groups[1].Value, est.Groups[2].Value);
+                        Stage("Compiling pipelines", ahead, -1, 0);
+                    }
                     Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
                     if (!m.Success) return;
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
@@ -3099,7 +3122,7 @@ namespace Dilih
                     double left = done > 0 ? spent * (all - done) / done : 0;
                     string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
                     string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
-                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
+                    Stage("Compiling pipelines", ahead + string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
@@ -3115,7 +3138,7 @@ namespace Dilih
             }
             catch (Exception e)
             {
-                string text = e.Message;
+                string text = Friendly.Explain(e);
                 Ui(delegate { BackToLauncher("Could not prepare: " + text); });
             }
         }
@@ -3219,7 +3242,7 @@ namespace Dilih
             }
             catch (Exception e)
             {
-                BackToLauncher("The title could not be started: " + e.Message);
+                BackToLauncher("The title could not be started: " + Friendly.Explain(e));
             }
         }
 

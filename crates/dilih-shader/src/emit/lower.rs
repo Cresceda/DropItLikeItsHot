@@ -37,6 +37,8 @@ pub(super) mod raywave;
 /// shares the emitter's state.
 #[path = "halves.rs"]
 mod halves;
+#[path = "pixel_mask.rs"]
+pub(super) mod pixel_mask;
 /// The guard on float colour exports and typed stores (`DILIH_NAN_GUARD`, `DILIH_HDR_CLAMP`).
 #[path = "colour_guard.rs"]
 mod colour_guard;
@@ -2864,6 +2866,7 @@ impl<'a> Lower<'a> {
         self.seed_lds();
         self.find_sections();
         self.inputs()?;
+        self.pixel_mask()?;
         if self.twin.is_some() {
             // (the upper lanes' inputs: their own thread ids)
             self.swap_lanes();

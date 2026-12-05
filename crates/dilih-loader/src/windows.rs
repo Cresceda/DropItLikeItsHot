@@ -52,6 +52,22 @@ pub struct BindReport {
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
+/// What a failed load of the game's code copy most likely means. 4551
+/// (`ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`): Windows' Smart App Control or another code
+/// integrity policy refused the copy, which DILIH writes itself and which therefore carries no
+/// signature. (From Darner 69271db.)
+fn load_hint(code: Option<i32>, has_relocations: bool) -> &'static str {
+    if code == Some(4551) {
+        " (Windows refused an unsigned file: Smart App Control or another code integrity policy is on. \
+         DILIH writes this copy of the game's code itself, so it cannot be signed, and the game cannot start \
+         while that policy is on: Windows Security, App & browser control, Smart App Control settings)"
+    } else if has_relocations {
+        ""
+    } else {
+        " (image has no relocations; its preferred base may be taken)"
+    }
+}
+
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     dilih_core::ensure_outside_repo(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -63,15 +79,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     // and no imports, so loading it runs no title code.
     let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
     if module.is_null() {
+        let error = std::io::Error::last_os_error();
         bail!(
-            "LoadLibraryExW({}) failed: {}{}",
+            "LoadLibraryExW({}) failed: {error}{}",
             path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
+            load_hint(error.raw_os_error(), prepared.info.has_relocations)
         );
     }
     let loaded = LoadedImage {
@@ -429,5 +441,18 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod load_hint_tests {
+    use super::load_hint;
+
+    #[test]
+    fn a_code_integrity_refusal_names_smart_app_control() {
+        assert!(load_hint(Some(4551), true).contains("Smart App Control"));
+        assert!(load_hint(Some(4551), false).contains("Smart App Control"));
+        assert_eq!(load_hint(Some(5), true), "");
+        assert!(load_hint(None, false).contains("relocations"));
     }
 }
