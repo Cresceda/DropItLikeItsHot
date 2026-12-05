@@ -482,6 +482,18 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   pages first. Saves up to 710 MB of commit and RAM if nothing touches the pool. Render targets, depth and
   shader-written textures are never read from title memory by the layer; title buffers placed in the pool and
   textures without those flags would be copied from it, which `count` shows. Read at the start.
+- RT structure memory reserved (`DILIH_RT_ARENA_RESERVE=count|1`, off unless set, only with native ray tracing;
+  after larp): every block of the title's ray-tracing structure memory (`xmem_alloc_wc_256_or_break`: the
+  arena's block, each top level's, the cube's and the quad's, out of the write-combined heap; build 1.0.2.1,
+  entry bytes checked) is noted at its alloc and free. With native ray tracing nothing reads or writes those
+  bytes (our structures are our own card buffers, named by the same console addresses as before), so `1`
+  decommits each block's whole 64 KiB pages when the title has it; a touch commits its page with a warning,
+  a kernel write commits first, a free commits the block again before the heap has it back. Saves commit
+  (the page file's room), not working set: the pages are committed but never touched today. `count` first:
+  nothing changes, the 5 s line "RT structure memory (DILIH_RT_ARENA_RESERVE=...)" gives the blocks' MB, what
+  `1` would leave out, the MB of their pages resident (touched by anyone) and our own reads of a block (TLAS
+  instances, BLAS vertices, indices, boxes). With `DILIH_WC_HEAP_ON_DEMAND=1` the heap's "committed now" figure
+  still counts the blocks left out. Read at the start.
 - Write-combined heap on demand (`DILIH_WC_HEAP_ON_DEMAND=1`, off unless set; ported from larp): the title's
   write-combined heap (2,199 MB committed at start on Series X) is only reserved; the entries of its
   allocator (`xmem_extheap_alloc_vfn`, `xmem_extheap_free_vfn`, build 1.0.2.1, their bytes checked first)

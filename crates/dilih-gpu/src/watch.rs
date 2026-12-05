@@ -4807,6 +4807,7 @@ pub fn writing(at: usize, len: usize) {
     // (`DILIH_WC_HEAP_ON_DEMAND`, `DILIH_ALIAS_POOL_RESERVE`) As above.
     crate::wcdemand::commit_range(at, len);
     crate::aliaspool::commit_range(at, len);
+    crate::rtarena::commit_range(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::OurCopy, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Ours, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::OurCopy, at, len);
@@ -4842,6 +4843,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // (`DILIH_WC_HEAP_ON_DEMAND`, `DILIH_ALIAS_POOL_RESERVE`) So does one into a block given back, or a pool page.
     crate::wcdemand::commit_range(at, len);
     crate::aliaspool::commit_range(at, len);
+    crate::rtarena::commit_range(at, len);
     // (V2, `DILIH_SOFT_VIEWS`) The kernel's write does not fault into our
     // handler: views in the runtime's books alone there are made real first.
     soft_make_real(at, len, SOFT_BY_TITLE_CALL);
@@ -6032,8 +6034,11 @@ pub(crate) fn install() {
         // (or counted), the access made again.
         if r.NumberParameters >= 2 && r.ExceptionInformation[0] <= 1 {
             let (at, rip, write) = (r.ExceptionInformation[1], r.ExceptionAddress as usize, r.ExceptionInformation[0] == 1);
+            // (`DILIH_RT_ARENA_RESERVE`) Before the heap's: a block set aside there is counted as its own.
+            let violation = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
             if crate::aliaspool::fault(r.ExceptionCode as u32, at, rip, write)
-                || (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS && crate::wcdemand::fault(at, rip, write))
+                || (violation && crate::rtarena::fault(at, rip, write))
+                || (violation && crate::wcdemand::fault(at, rip, write))
             {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
