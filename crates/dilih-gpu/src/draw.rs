@@ -5042,11 +5042,15 @@ impl State {
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
-        let bytes_at_most = if required || asked.is_some() {
-            bytes_at_most
+        // (`DILIH_SMALL_PAST_CAP`) Past the cut, small textures only, up to `small_room` more;
+        // not for slots handed back (those before the stop are let go as served).
+        let (bytes_at_most, small_room) = if required || asked.is_some() {
+            (bytes_at_most, 0)
         } else {
-            crate::residency::texture_pass_limit(bytes_at_most)
+            let (limit, room) = crate::residency::texture_pass_limit(bytes_at_most);
+            (limit, if handed_back { 0 } else { room })
         };
+        let mut past_cap = false;
 
         // A pass beside the lists counts its time from its first piece and
         // ends a piece at its end (or when a bake wants the pass); the slots
@@ -5066,11 +5070,18 @@ impl State {
         let mut reached = 0usize;
         for (index, write) in due {
             reached += 1;
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
-                HEAP_PASS_SHORT[0].fetch_add(1, Ordering::Relaxed);
+            let spent = SPENT.load(Ordering::Relaxed);
+            if spent >= bytes_at_most || began.elapsed() > span {
+                let small_go = began.elapsed() <= span && spent < bytes_at_most.saturating_add(small_room);
+                if !past_cap {
+                    HEAP_PASS_SHORT[0].fetch_add(1, Ordering::Relaxed);
+                }
                 served = false;
                 end = End::Budget;
-                break;
+                if !small_go {
+                    break;
+                }
+                past_cap = true;
             }
             if until.is_some_and(|until| std::time::Instant::now() >= until)
                 || (aside && crate::host::aside::TEXTURE_PASS_WANTED.load(Ordering::Relaxed) > 0)
@@ -5165,10 +5176,17 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut placed_len = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                placed_len = Some(len);
+                // Past the cut (`DILIH_SMALL_PAST_CAP`): a larger texture stays due for the next
+                // pass, asked before its memory is.
+                if past_cap && !crate::residency::small_passes(placed_len) {
+                    continue;
+                }
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -5220,6 +5238,10 @@ impl State {
                     crate::bakemap::note(|c| c.partly += 1);
                     crate::bakesrc::note(index, || crate::bakesrc::slot("uploaded in part", index, &crate::bakesrc::shape_viewed(&resource, &desc), first, mapped, len));
                 }
+            }
+            // Past the cut: one of no known size stays due for the next pass.
+            if past_cap && placed_len.is_none() && !crate::residency::small_passes(None) {
+                continue;
             }
             // A texture object the host renders to or writes holds the
             // host's own contents: nothing to bring up to date, and this

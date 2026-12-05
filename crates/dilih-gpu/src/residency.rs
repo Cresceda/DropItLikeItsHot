@@ -258,8 +258,38 @@ fn bursts(at_least: u64, due: u64, pressure: bool, critical: bool) -> bool {
     at_least > 0 && due >= at_least && pressure && !critical
 }
 
-/// [`prefetch_limit`] as the pass takes it ([`soft_caps`]), counted.
-pub(crate) fn texture_pass_limit(bytes: u64) -> u64 {
+/// `DILIH_SMALL_PAST_CAP=1` (off; live; from Leila V2, tshadofr/Leila, GPL-3.0,
+/// `LEILA_SMALL_UPLOAD_KB` / `LEILA_SMALL_UPLOAD_ROOM_MB`): once the pass has spent what the
+/// host-RAM pressure cut left it, textures of at most [`SMALL_BYTES`] still go, up to
+/// [`SMALL_ROOM`] more (never past the uncut budget); larger ones wait for the next pass. Not
+/// under the critical 16 MiB clause or the staging guard. Driving, the cut to 64 MiB a frame
+/// left the many small textures of a street (signs, decals, far levels) behind the big ones.
+static SMALL_PAST_CAP: crate::live::Switch = crate::live::Switch::new("DILIH_SMALL_PAST_CAP", crate::live::set_not_zero);
+
+/// The largest texture (bytes) that goes past the cut ([`SMALL_PAST_CAP`]).
+const SMALL_BYTES: u64 = 512 << 10;
+/// What small textures may take past the cut in a pass ([`SMALL_PAST_CAP`]).
+const SMALL_ROOM: u64 = 192 * MIB;
+
+/// Since the last [`line`]: textures let past the cut for being small, larger ones left for
+/// the next pass then ([`SMALL_PAST_CAP`]).
+static SMALL_PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The room past `limit` for small textures, with `bytes` the uncut budget (0: none).
+fn small_room(on: bool, bytes: u64, limit: u64, critical: bool, guarded: bool) -> u64 {
+    if !on || critical || guarded { 0 } else { bytes.saturating_sub(limit).min(SMALL_ROOM) }
+}
+
+/// Past the cut ([`SMALL_PAST_CAP`]): whether a texture of `len` bytes goes (counted).
+pub(crate) fn small_passes(len: Option<u64>) -> bool {
+    let small = len.is_some_and(|len| len <= SMALL_BYTES);
+    SMALL_PAST[usize::from(!small)].fetch_add(1, Ordering::Relaxed);
+    small
+}
+
+/// [`prefetch_limit`] as the pass takes it ([`soft_caps`]), counted; and the room past it for
+/// small textures ([`SMALL_PAST_CAP`]).
+pub(crate) fn texture_pass_limit(bytes: u64) -> (u64, u64) {
     let critical = critical_commit();
     let soft = soft_caps();
     let mut pressure = soft && pressured();
@@ -273,7 +303,7 @@ pub(crate) fn texture_pass_limit(bytes: u64) -> u64 {
     if limit < bytes {
         CAPPED[usize::from(!critical)].fetch_add(1, Ordering::Relaxed);
     }
-    limit
+    (limit, small_room(SMALL_PAST_CAP.on(), bytes, limit, critical, limited && staging >= GIB))
 }
 
 /// The 5-second line of these switches: passes that burst, seconds under pressure, and the
@@ -281,14 +311,16 @@ pub(crate) fn texture_pass_limit(bytes: u64) -> u64 {
 pub(crate) fn line() {
     let bursts = BURSTS.swap(0, Ordering::Relaxed);
     let [seen, under] = [0, 1].map(|i| PRESSURE_SECONDS[i].swap(0, Ordering::Relaxed));
+    let [small, large] = [0, 1].map(|i| SMALL_PAST[i].swap(0, Ordering::Relaxed));
     let [made, grown, gone, whole, waiting] = crate::resource::small_counts();
     tracing::info!(
         "texture budget switches, last {seen} s: host memory pressure {under} s (DILIH_PRESSURE_RELATIVE={}), passes that kept \
-         their whole budget for a backlog of due slots {bursts} (DILIH_TEXTURE_BURST={}); since the start, textures shown from \
+         their whole budget for a backlog of due slots {bursts} (DILIH_TEXTURE_BURST={}), small textures past the cut {small}          and larger ones left for the next pass then {large} (DILIH_SMALL_PAST_CAP={}); since the start, textures shown from \
          their small levels while the card was full {made} (and {whole} small enough to make whole), grown back {grown}, gone \
          before they grew {gone}, waiting to grow {waiting} (DILIH_SMALL_WHEN_FULL={})",
         PRESSURE_RELATIVE.get(),
         TEXTURE_BURST.get(),
+        SMALL_PAST_CAP.get(),
         crate::resource::small_when_full(),
     );
 }
@@ -366,6 +398,20 @@ mod tests {
         assert!(!bursts(0, 5000, true, false), "off");
         assert!(!bursts(512, 5000, false, false), "nothing to lift");
         assert!(!bursts(512, 5000, true, true), "critical commit still cuts");
+    }
+
+    #[test]
+    fn small_textures_pass_the_cut_only_within_their_room() {
+        // Cut from 576 to 64 MiB by pressure: 192 MiB more for small ones; less where the cut was smaller.
+        assert_eq!(small_room(true, 576 * MIB, 64 * MIB, false, false), 192 * MIB);
+        assert_eq!(small_room(true, 192 * MIB, 64 * MIB, false, false), 128 * MIB);
+        assert_eq!(small_room(true, 192 * MIB, 192 * MIB, false, false), 0, "nothing cut");
+        assert_eq!(small_room(false, 576 * MIB, 64 * MIB, false, false), 0, "off");
+        assert_eq!(small_room(true, 576 * MIB, 16 * MIB, true, false), 0, "the critical clause stays");
+        assert_eq!(small_room(true, 576 * MIB, 64 * MIB, false, true), 0, "the staging guard stays");
+        assert!(small_passes(Some(512 << 10)));
+        assert!(!small_passes(Some((512 << 10) + 1)));
+        assert!(!small_passes(None), "size not known: waits");
     }
 
     #[test]
