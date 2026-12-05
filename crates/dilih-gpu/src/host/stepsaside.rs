@@ -45,6 +45,8 @@ pub(super) struct Record {
     pub(super) list: ID3D12GraphicsCommandList,
     pub(super) between: ID3D12Resource,
     pub(super) levels: Vec<(Copies, Copies)>,
+    /// (`DILIH_STEP_GATHER`) The reads gathered by a dispatch for each host copy, if on.
+    pub(super) gather: Option<super::stepgather::Gathering>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the command list is recorded by the helper alone until
@@ -58,10 +60,10 @@ fn side(c: &Copies) -> Vec<(&ID3D12Resource, u64, u64, u64)> {
 
 impl Record {
     /// What the submitting thread would have recorded, level by level; the copies recorded.
-    fn run(&self) -> u64 {
+    fn run(&mut self) -> u64 {
         let mut copies = 0;
         for (level, (reads, writes)) in self.levels.iter().enumerate() {
-            super::card_steps::record(level == 0, &self.list, &self.between, &side(reads), &side(writes));
+            super::card_steps::record(level == 0, &self.list, &self.between, &side(reads), &side(writes), self.gather.as_mut());
             copies += (reads.len() + writes.len()) as u64;
         }
         copies
@@ -124,7 +126,7 @@ impl Drop for Told {
 }
 
 /// Records `work` and lets go of its references before telling.
-fn run(work: Record, mut told: Told) {
+fn run(mut work: Record, mut told: Told) {
     let recording = Instant::now();
     let copies = work.run();
     drop(work);

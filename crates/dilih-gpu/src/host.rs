@@ -4825,6 +4825,8 @@ pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod constdedup; // (`DILIH_CONST_DEDUP`) table constant views of one range share one fill
 mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
+mod stepgather; // (`DILIH_STEP_GATHER`) the reads of the steps on the card by one dispatch a host copy
+mod placedfills; // (`DILIH_PLACED_FILLS`) fills behind a copy at its place shown its bytes on the card
 mod digest;
 pub(crate) mod inair;
 mod overlap;
