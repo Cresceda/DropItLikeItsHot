@@ -164,6 +164,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DLSS_CAMERA` | per upscaling (the title's view constants are kept from the change on and found from the next frame; the history is reset when the camera given changes) |
 | `DILIH_AMBIENT_CHROMA_SCRUB` | per raise of the ambient stand-in (`1`: acid green, cyan and magenta in the light the title left are cleared first; Darner's) |
 | `DILIH_AMBIENT_RT_RAISE` | per resolve (`0`: with `DILIH_AMBIENT_RT` set at the start, the band's raise left out, the title's light as it was) |
+| `DILIH_AMBIENT_RT_BAND` (`<least>,<most>`) | per resolve (the band's bounds in place of `DILIH_AMBIENT_RT`'s; only with the band on from the start) |
+| `DILIH_RT_REFLECT_FILTER` (`<strength>[,<spark>]`) | per miss-program dispatch (the reflection smoothing and spark bound; its passes are made at first use) |
 | `DILIH_RT_OFF_SHADOWS`, `_REFLECT`, `_DIFFUSE`, `_VOLUME` (`1`: that group of the title's ray-traced effects is bound the empty structure, every ray misses; native ray tracing; groups by program name in `rtmiss.rs`; for bisecting) | per bind of a lifted structure |
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
