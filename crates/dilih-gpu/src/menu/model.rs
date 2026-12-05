@@ -203,9 +203,9 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "WINDOW",
         when: When::NextStart,
         kept: Kept::Key("screen"),
-        choices: &[c("window", "WITH A CAPTION"), c("borderless", "BORDERLESS")],
+        choices: &[c("window", "WITH A CAPTION"), c("borderless", "FULLSCREEN BORDERLESS")],
         clears: &["DILIH_DISPLAY"],
-        hint: "BORDERLESS (DILIH_DISPLAY): OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL FOR PIXEL. ALT+F4 CLOSES THE GAME.",
+        hint: "FULLSCREEN BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL                FOR PIXEL, NOT SCALED AND COMPOSED BY WINDOWS EVERY FRAME. ALT+F4 CLOSES THE GAME.",
     },
     Setting {
         id: Id::LodScale,

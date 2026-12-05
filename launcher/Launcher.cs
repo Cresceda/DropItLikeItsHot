@@ -652,10 +652,10 @@ namespace Dilih
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "1440s", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "1440p: Series S profile", "4K: Series X profile" },
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (default, tested)", "1440p: Series S profile (1080p output for now)", "Title's own output: Series X profile (not recommended)" },
                     "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. " +
-                    "1440p on the Series S profile: a native 2560x1440 output with the Series S profile's lighter settings; the title's buffer for its output and interface (82 MB on Series S, enough for 1080p only) is grown to 94 MB for it. Measured on another PC (RTX 2080 Ti, DLSS Performance): 21.5 fps against 19.7 for the Series X profile at 1440p; not tested on the development PC. " +
-                    "4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                    "1440p on the Series S profile: the Series S profile's lighter settings. Its native 2560x1440 output stops the title about 2 s after the start for now (a fix is under way), so until then it starts at the profile's own 1080p output. " +
+                    "The title's own output: the Series X profile's stock output size, for whoever wants it; more work for the card, not recommended."),
                 new Opt("dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
@@ -726,11 +726,11 @@ namespace Dilih
         public static Opt[] PictureOptions()
         {
             return new Opt[] {
-                new Opt("screen", "Window", false, "window",
+                new Opt("screen", "Window", false, "borderless",
                     new string[] { "window", "borderless" },
-                    new string[] { "With a caption (as before)", "Borderless, over the whole screen" },
+                    new string[] { "With a caption", "Fullscreen borderless (no caption, whole screen; default)" },
                     "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
-                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
+                    "Fullscreen borderless, the default, covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, and Windows can show each frame as it is (independent flip) instead of scaling and composing every one, which costs the card time. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
                 new Opt("sharpen", "Sharpening", false, "off",
                     new string[] { "off", "0.3", "0.5", "0.8" },
                     new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
@@ -974,7 +974,11 @@ namespace Dilih
                 env["DILIH_HEAP_HOOKS"] = "1";
                 env["DILIH_BARRIER_MERGE"] = "1";
             }
-            if (res == "1440" || res == "1440s") env["DILIH_NATIVE_1440P"] = "1";
+            // Native 1440p output, the default (the start script's base set has it on Series X): the title's own output
+            // ("4k") leaves it out. shortcut: Series S ("1440s") stays at its own output, as native 1440p there stops the
+            // title ~2 s in; set it for "1440s" again when the fix (feature/series-s-1440p) lands.
+            if (res == "1440") env["DILIH_NATIVE_1440P"] = "1";
+            else env.Remove("DILIH_NATIVE_1440P");
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
@@ -1023,7 +1027,7 @@ namespace Dilih
             }
             // Picture options (all off until chosen): sharpening, texture filtering and detail; shade from what
             // stands around a point (the lighting stand-in: RTX Off); the traced reflections smoothed (RTX On).
-            if (s.Get("screen", "window") == "borderless") env["DILIH_DISPLAY"] = "borderless";
+            if (s.Get("screen", "borderless") == "borderless") env["DILIH_DISPLAY"] = "borderless";
             string sharpen = s.Get("sharpen", "off");
             if (sharpen != "off") env["DILIH_SHARPEN"] = "cas:" + sharpen;
             string aniso = s.Get("aniso", "title");
@@ -1214,16 +1218,11 @@ namespace Dilih
                 res = "1080";
                 notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
             }
-            else if (card.Gb >= 15.5 && height >= 2160)
-            {
-                res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
-            }
             else
             {
+                // (1440p on every monitor: the title's own output is never recommended.)
                 res = "1440";
-                if (height > 0 && height < 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
-                else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
+                if (height > 0 && height != 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
             // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
@@ -1232,10 +1231,8 @@ namespace Dilih
             bool generate = false;
             if (usable)
             {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
-                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
-                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
-                    : res == "4k" ? "performance" : "balanced";
+                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced; 20 GB and more: Quality.
+                string mode = card.Gb > 0 && card.Gb < 10 ? "performance" : card.Gb >= 19.5 ? "quality" : "balanced";
                 picks.Add(new KeyValuePair<string, string>("dlss", mode));
                 // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
@@ -2667,6 +2664,8 @@ namespace Dilih
             PackageDefaults.Apply(store, here, Settings.TinyCard(card));
             // (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
             if (store.Get("raytracing", "") == "legacy") store.Set("raytracing", "on");
+            // (The title's own output is no longer recommended: one auto-apply set itself goes back to the 1440p default.)
+            if (store.Get("resolution", "") == "4k" && Recommended.Unchosen(store, "resolution")) Recommended.SetAuto(store, "resolution", "1440");
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);

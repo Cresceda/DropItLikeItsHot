@@ -279,11 +279,15 @@ fn running_value(setting: &model::Setting) -> Option<String> {
 
 /// The value of `setting` the launcher keeps, if it keeps one: a further
 /// switch line for it wins over the launcher's own key, as at the start.
+/// No `screen` key is the launcher's default, fullscreen borderless.
 fn saved_value(setting: &model::Setting, ini: &ini::Ini) -> Option<String> {
     match setting.kept {
-        Kept::Key(key) => {
-            setting.clears.first().and_then(|name| ini.switch(name)).or_else(|| ini.get(key).map(str::to_owned))
-        }
+        Kept::Key(key) => setting
+            .clears
+            .first()
+            .and_then(|name| ini.switch(name))
+            .or_else(|| ini.get(key).map(str::to_owned))
+            .or_else(|| (setting.id == Id::Window).then(|| "borderless".to_owned())),
         Kept::Switch(name) => ini.switch(name),
     }
 }
@@ -623,6 +627,18 @@ DILIH_MOUSE_INVERT_Y=1
         assert_eq!(live::invert_y(), Some(true));
         live::set_invert_y(false);
         assert_eq!(live::invert_y(), Some(false));
+    }
+
+    #[test]
+    fn the_window_is_fullscreen_borderless_unless_a_caption_was_chosen() {
+        let window = &SETTINGS[model::index(Id::Window)];
+        let read = |text: &str| saved_value(window, &ini::Ini::parse(text)).and_then(|v| choice_of(window, &v));
+        assert_eq!(read(""), Some(1), "nothing saved: the launcher's default");
+        assert_eq!(window.choices[1].value, "borderless");
+        assert_eq!(read("screen=window
+"), Some(0), "a caption chosen stays");
+        assert_eq!(read("screen=borderless
+"), Some(1));
     }
 
     #[test]

@@ -34,9 +34,10 @@ What it does
   (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
   On a card without DirectX Raytracing 1.1 RTX On is the title's own ray casting (a software walk on the
   card, slow). RTX Off: a lighting stand-in, the lightest.
-- Resolution: 1080p class (Series S profile), 1440p (Series X profile with a native 2560x1440 output),
-  1440p on the Series S profile (its output reservation grown from 82 to 94 MB for 1440p buffers; not
-  tested on the development PC), 4K (Series X profile's stock output).
+- Resolution: 1440p, the default (Series X profile with a native 2560x1440 output), 1080p class (Series S
+  profile; recommended under 10 GB of card memory), 1440p on the Series S profile (for now at the
+  profile's own 1080p output: native 1440p there stops the title about 2 s in; a fix is under way), and
+  the title's own output on the Series X profile (not recommended; never set by the recommendations).
 - DLSS (NVIDIA RTX): Off, DLAA, Quality, Balanced, Performance. Needs NVIDIA's Streamline SDK, which
   its licence does not let us ship: download streamline-sdk-v2.14.16.zip from
   https://github.com/NVIDIA-RTX/Streamline/releases, unpack it, and choose the folder in the launcher
@@ -47,9 +48,10 @@ What it does
 - Texture loading (Auto: full detail from 12 GB of card memory), Water, Dark areas, Frame rate (the
   title's own 30, 40 or 60), Profile (separate saves), Process priority, Layer build, Log.
 - Picture and mouse (the button in the head of the settings): taste settings past the console's picture, in
-  a window of their own, all off until chosen and none set by the recommendations. Window
+  a window of their own, none set by the recommendations. Window: Fullscreen borderless by default
   (DILIH_DISPLAY=borderless: no caption or borders, over the whole screen, so a picture of the monitor's
-  size is shown pixel for pixel instead of stretched into a smaller window), Sharpening
+  size is shown pixel for pixel, not scaled and composed by Windows every frame); "With a caption" is the
+  other choice. The rest are off until chosen: Sharpening
   (DILIH_SHARPEN=cas:<strength>; on the Series X profile in front of the title's interface), Texture
   filtering (DILIH_ANISO: 8x, 16x, or 16x with tiling textures too), Texture detail (DILIH_LOD_BIAS),
   Shade (DILIH_AMBIENT_OCCLUSION, only with RTX Off) and Reflections (DILIH_RT_REFLECT_FILTER, only with
