@@ -103,6 +103,8 @@ mod rayquery_tests;
 pub mod host;
 mod idiom;
 mod hdr_max;
+/// `DILIH_SHADOW_RAYS_BLOCKED`: shadow rays blocked while no structure is built.
+mod shadow_rays;
 pub use hdr_max::{NAN_HUGE_DWORDS, NAN_HUGE_FIRST, huge_threshold};
 mod levers;
 mod link;
@@ -124,6 +126,8 @@ mod threading;
 pub mod validator;
 #[cfg(all(test, windows))]
 mod probe_tests;
+#[cfg(all(test, windows))]
+mod packed_store_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -256,6 +260,7 @@ pub use link::{link_mesh, link_stages, mesh_fits};
 pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, mesh_fallback};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
+pub use lower::pixel_mask::with_pixel_mask;
 pub use levers::{program_loop_limit, program_loop_limits, programs_named_by_hash, with_container};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
@@ -270,7 +275,7 @@ pub use shader::{
     SLOT_HW_TLAS_FIRST, SLOT_HW_TLAS_LAST, is_tlas_slot,
     SLOT_HW_RT_RECORDS_FIRST, SLOT_HW_RT_VERTS, hw_rt_records_slot, hw_rt_records_tlas_slot,
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_WALK, WALK_SLOTS,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, PLACED_WORDS_AT, PLACED_OUTSIDE, PLACED_VIEW_BYTES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, PLACED_WORDS_AT, PLACED_OUTSIDE, PLACED_VIEW_BYTES, VIEW_TWIN_SHIFT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_NAN_SLOT, USER_BVH_EMPTY, USER_WIDE_GROUPS_X, WIDE_ROW, SLOT_NAN, SLOT_DXR_TLAS, SLOT_DXR_TRIS, SLOT_DXR_TLAS_B, SLOT_DXR_TLAS_C, SLOT_DXR_NODES, SLOT_DXR_MAP, SLOT_DXR_MAP_B, DXR_MAP_INSTANCES, USER_DXR_BASES, USER_PIXEL_MASK, DXR_TRIS, NAN_SLOTS, NAN_ORIGIN_DWORDS, NAN_ORIGINS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -552,6 +557,25 @@ pub fn probe_rays() -> bool {
 pub fn nan_meter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DILIH_NAN_METER").is_some_and(|v| v == "1"))
+}
+
+/// `DILIH_PACKED_STORE` (on unless `=0`): a typed image store of words integer or bit-field
+/// instructions made, packed light among them, is an integer store that keeps the words' bits
+/// (`emit/packed_store.rs`); off, every image store is a float store, which gives 0 on NVIDIA
+/// for a word whose bits read as a NaN. Part of the translation: the shader cache keys on it.
+pub fn packed_store() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PACKED_STORE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PACKED_STORE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`packed_store`], for its thread only.
+    pub(crate) static TEST_PACKED_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `DILIH_BVH_PAGE_REUSE=1`: the second 64 bytes of a 128-byte box node of a ray-tracing
@@ -1256,11 +1280,23 @@ pub fn with_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
 /// per-program runs elsewhere) and was described with the last two names swapped.
 const EXACT64_DEFAULT: [&str; 2] = ["71883e40620a567a", "7168dd781ca7efb9"];
 
+/// `CS_TemporalResolve1_Alpha`, folded by default too with native RT (`DILIH_EXACT64_GLASS`,
+/// on unless `=0`): without it glass and window reflections vanish (Darner ca229e8, PR #71).
+const EXACT64_GLASS: &str = "34992f2b65a789a5";
+
+/// Whether [`EXACT64_GLASS`] joins the default list: native RT on and `DILIH_EXACT64_GLASS` not `0`.
+fn exact64_glass() -> bool {
+    hw_rt() && std::env::var_os("DILIH_EXACT64_GLASS").is_none_or(|v| v != "0")
+}
+
 /// `DILIH_EXACT64`'s value: `None` for off (`0`), an empty list for every program (`1`), the
-/// two temporal resolves when unset or empty (the default), else the hash prefixes it names
-/// (`,` or `+` between them).
-fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
-    let default = || Some(EXACT64_DEFAULT.iter().map(|h| (*h).to_owned()).collect());
+/// two temporal resolves when unset or empty (the default; with `glass`, [`EXACT64_GLASS`]
+/// too), else the hash prefixes it names (`,` or `+` between them).
+fn exact64_list(value: Option<&str>, glass: bool) -> Option<Vec<String>> {
+    let default = || {
+        let glass = glass.then_some(&EXACT64_GLASS);
+        Some(EXACT64_DEFAULT.iter().chain(glass).map(|h| (*h).to_owned()).collect())
+    };
     let Some(value) = value.map(str::trim) else {
         return default();
     };
@@ -1280,7 +1316,7 @@ fn exact64_list(value: Option<&str>) -> Option<Vec<String>> {
 
 fn exact64_switch() -> &'static Option<Vec<String>> {
     static LIST: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| exact64_list(std::env::var("DILIH_EXACT64").ok().as_deref()))
+    LIST.get_or_init(|| exact64_list(std::env::var("DILIH_EXACT64").ok().as_deref(), exact64_glass()))
 }
 
 /// Whether `DILIH_EXACT64` picks programs by hash: then the caller of [`translate`] names
@@ -1319,12 +1355,20 @@ thread_local! {
 #[test]
 fn exact64_values() {
     let two = Some(vec!["71883e40620a567a".to_owned(), "7168dd781ca7efb9".to_owned()]);
-    assert_eq!(exact64_list(None), two, "the two temporal resolves by default");
-    assert_eq!(exact64_list(Some("")), two);
-    assert_eq!(exact64_list(Some(" 0 ")), None);
-    assert_eq!(exact64_list(Some("1")), Some(Vec::new()));
+    assert_eq!(exact64_list(None, false), two, "the two temporal resolves by default");
+    assert_eq!(exact64_list(Some(""), false), two);
+    assert_eq!(exact64_list(Some(" 0 "), false), None);
+    assert_eq!(exact64_list(Some("1"), false), Some(Vec::new()));
+    // (`DILIH_EXACT64_GLASS`, native RT) the alpha resolve joins the default only.
+    let mut three = two.clone().unwrap();
+    three.push("34992f2b65a789a5".to_owned());
+    assert_eq!(exact64_list(None, true), Some(three.clone()));
+    assert_eq!(exact64_list(Some(""), true), Some(three));
+    assert_eq!(exact64_list(Some("0"), true), None);
+    assert_eq!(exact64_list(Some("1"), true), Some(Vec::new()));
+    assert_eq!(exact64_list(Some("71883e40"), true), Some(vec!["71883e40".to_owned()]));
     assert_eq!(
-        exact64_list(Some("71883E40, 7168dd78+34992f2b,")),
+        exact64_list(Some("71883E40, 7168dd78+34992f2b,"), false),
         Some(vec!["71883e40".to_owned(), "7168dd78".to_owned(), "34992f2b".to_owned()])
     );
 }
@@ -3209,6 +3253,105 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// (`DILIH_SAMPLE_MASK`, from Darner #1407) A pixel program translated for the console's
+    /// sample mask ([`with_pixel_mask`]) draws only the pixels of each 2x2 quad whose bit the
+    /// host's dword sets, under a mesh program as the title draws its fading levels of detail:
+    /// with `SV_Position` in its signature and without (the translation then adds one).
+    /// Complementary masks cover every pixel once.
+    #[test]
+    #[cfg(windows)]
+    fn a_pixel_mask_draws_only_its_pixels_of_each_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL};
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let out = SigElement { name: "SV_Target".into(), index: 0, kind: 16, comp: 9, interp: 0, row: Some(0), col: 0, cols: 4, usage: 15, half: false };
+        let position = SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 3, half: false };
+        // White: v0..v3 = 1.0, exported to mrt0.
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0x7E02_02F2,    // v_mov_b32 v1, 1.0
+            0x7E04_02F2,    // v_mov_b32 v2, 1.0
+            0x7E06_02F2,    // v_mov_b32 v3, 1.0
+            0xF800_180F,
+            0x0302_0100, // exp mrt0 v0, v1, v2, v3 done vm
+            0xBF81_0000,
+        ];
+        let translate = |inputs: &[SigElement], input_addr: u32, masked: bool| {
+            let native = emit_native(&words, input_addr);
+            let isg1 = container::signature(inputs, true);
+            let osg1 = container::signature(std::slice::from_ref(&out), false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let run = || emit(&c, &native, &p, &st, &io, &res);
+            let ps = if masked { with_pixel_mask(run) } else { run() }.unwrap();
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut ps.dxil.clone()).unwrap();
+            }
+            ps
+        };
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let mut ran = false;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            for (signature, inputs, input_addr) in
+                [("with SV_Position", vec![position.clone()], 1 << 1 | 1 << 8 | 1 << 9), ("without SV_Position", vec![], 1 << 1)]
+            {
+                let mut lit_by_mask = Vec::new();
+                for (mask, masked) in [(0xf, false), (0b0110, true), (0b1001, true), (0b0001, true), (0b1110, true), (0, true)] {
+                    let ps = translate(&inputs, input_addr, masked);
+                    let word = ps.user_data.iter().find(|u| u.root == RootType::Other(USER_PIXEL_MASK));
+                    assert_eq!(word.is_some(), masked, "{label} {signature}: the mask's dword");
+                    let mut data = vec![0; ps.user_data_dwords().max(1) as usize];
+                    if let Some(u) = word {
+                        data[u.index as usize] = mask;
+                    }
+                    let Ok(root) = host.root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH), (&ps, D3D12_SHADER_VISIBILITY_PIXEL)]) else {
+                        continue;
+                    };
+                    let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                        eprintln!("no mesh pipeline on {label}; skipped");
+                        continue;
+                    };
+                    let draw = Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(data))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    };
+                    let texels = host.draw(&root, &pso, &draw).unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                    let lit: Vec<bool> = texels.iter().map(|t| t[0] != 0.0).collect();
+                    for (n, &on) in lit.iter().enumerate() {
+                        let (x, y) = (n % 16, n / 16);
+                        let want = mask >> ((x & 1) | (y & 1) << 1) & 1 == 1;
+                        assert_eq!(on, want, "{label} {signature} mask {mask:#06b}: pixel ({x}, {y})");
+                    }
+                    lit_by_mask.push((mask, lit));
+                    ran = true;
+                }
+                // Complementary pairs cover every pixel exactly once.
+                for pair in [[0b0110, 0b1001], [0b0001, 0b1110]] {
+                    let found = pair.map(|m| lit_by_mask.iter().find(|l| l.0 == m).map(|l| &l.1));
+                    if let [Some(a), Some(b)] = found {
+                        assert!(a.iter().zip(b).all(|(a, b)| a != b), "{label} {signature}: {pair:?}");
+                    }
+                }
+            }
+        }
+        if !ran {
+            eprintln!("no device with mesh shaders; skipped");
         }
     }
 

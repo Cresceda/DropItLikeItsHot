@@ -44,12 +44,19 @@ mod sources;
 /// (`DILIH_LIST_REUSE`) A reset that keeps the state's memory.
 mod reuse;
 mod tablecount;
+// (`DILIH_HEAP_PENDING_BITS`) The heap buffer pass's waiting slots told by a bit each.
+pub(crate) mod pending_bits;
+// (`DILIH_TABLE_MEMO_DIRECT`, after Darner) The table memo in a fixed table a thread.
+pub(crate) mod memo_table;
 /// (`DILIH_THIN_DIRECT`) Root constants kept in place.
 mod words;
 pub(crate) use words::{inline_constants, tell as tell_inline_constants};
 use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
+mod passcap; // DILIH_TEXTURE_PASS_FRAME_MS (live): a frame's texture passes within a cap
+/// (`DILIH_ELSEWHERE_LOOKS`) Textures written through another view looked at every frame or two.
+mod elsewhere;
 use crate::pipeline::host::HostPipeline;
 use texaside::{End, How};
 
@@ -578,6 +585,9 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// (`DILIH_SAMPLE_MASK`) The console's sample mask later draws are made under
+    /// (`OMSetSampleMaskX`); `None` while it keeps every sample ([`State::pixel_mask`]).
+    sample_mask: Option<u64>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -994,6 +1004,8 @@ fn same_count(i: usize) {
 pub(crate) fn bind_same_line(frames: f64) {
     crate::listcpu::line(frames);
     crate::streambound::line(frames);
+    crate::rootreach::line(frames);
+    elsewhere::line(frames);
     crate::descriptor::shape_memo::line();
     crate::descriptor::placed_pad::line();
     if bind_same() == 0 {
@@ -1825,6 +1837,8 @@ pub(crate) struct BufferSweep {
     pending: Vec<u32>,
     // (`heap_fair`) The last slot a capped pass took of `pending`: the next starts past it.
     cursor: u32,
+    // (`DILIH_HEAP_PENDING_BITS`) Which slots are in `pending`.
+    in_pending: pending_bits::Bits,
 }
 
 impl Default for BufferSweep {
@@ -1835,6 +1849,7 @@ impl Default for BufferSweep {
             unwatched: Default::default(),
             pending: Vec::new(),
             cursor: 0,
+            in_pending: Default::default(),
         }
     }
 }
@@ -2218,13 +2233,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let first = written_first();
     let changed = if spread {
-        let BufferSweep { pending, cursor, .. } = &mut *kept;
+        let BufferSweep { pending, cursor, in_pending, .. } = &mut *kept;
         if first {
             // Oldest first: what earlier passes did not get to, then this
             // pass's writes that are not among them.
-            let mut known: std::collections::HashSet<u32> = pending.iter().copied().collect();
-            pending.extend(changed.into_iter().filter(|slot| known.insert(*slot)));
+            pending_bits::extend(in_pending, pending, changed);
         } else {
+            in_pending.forget();
             pending.extend(changed);
             pending.sort_unstable();
             pending.dedup();
@@ -2240,12 +2255,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             *cursor = taken.last().copied().unwrap_or(0);
             taken
         } else {
-            pending.drain(..take).collect()
+            let taken: Vec<u32> = pending.drain(..take).collect();
+            in_pending.taken(&taken);
+            taken
         }
     } else {
         changed
     };
-    let BufferSweep { passes, ranges, unwatched, pending, .. } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, pending, in_pending, .. } = &mut *kept;
     let all = !spread && (*passes == 0 || *passes % parts == 0);
     let slots = if all {
         ranges.clear();
@@ -2259,6 +2276,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let mut slots = changed;
         if limit > 0 && slots.len() > limit {
             let later = slots.split_off(limit);
+            in_pending.put_back(&later);
             let rest = std::mem::take(pending);
             pending.extend(later);
             pending.extend(rest);
@@ -2767,6 +2785,21 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// (`DILIH_SAMPLE_MASK`) `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]). Nothing goes onto the host list: a draw picks its pipeline by it.
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked pixel shaders read them
+    /// (`dilih_shader::emit::USER_PIXEL_MASK`): bit `i` is sample 0 of pixel `i` (16 mask bits a
+    /// pixel). `None` when it keeps all four.
+    fn pixel_mask(&self) -> Option<u32> {
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -2857,6 +2890,9 @@ impl State {
         use dilih_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == dilih_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
         }
         // All of every group, unless the dispatch says otherwise. The groups as the host
         // numbers them, unless a wide dispatch says otherwise (`wide_dispatch`).
@@ -3107,7 +3143,14 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        // (`DILIH_SAMPLE_MASK=1`) Under a sample mask: the pipeline whose pixel shader discards
+        // the pixels it leaves out, once made (the plain one meanwhile).
+        let masked = if self.sample_mask.is_some() && crate::pipeline::sample_mask_on() && self.pixel_mask().is_some() {
+            crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats)
+        } else {
+            None
+        };
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3386,6 +3429,7 @@ impl State {
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
                 || stage.shader.ambient.is_some()
+                || stage.shader.masked
                 || (t.stores && crate::picked::on())
             {
                 return None;
@@ -5040,6 +5084,8 @@ impl State {
             }
             None => (span, per_frame),
         };
+        // (`DILIH_TEXTURE_PASS_FRAME_MS`) The frame's passes together within a cap.
+        let span = if aside { span } else { passcap::span(frame, span, required) };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
         // (`DILIH_SMALL_PAST_CAP`) Past the cut, small textures only, up to `small_room` more;
@@ -5140,7 +5186,7 @@ impl State {
                     // (`DILIH_RECHECK_ON`, `crate::requeue`) Past the last of
                     // these looks the slot left the queue for good; with the
                     // switch it is looked at on and on.
-                    match crate::requeue::next_look(&RECHECK_FRAMES, looks, crate::requeue::recheck_on()) {
+                    match crate::requeue::next_look(elsewhere::schedule(at, len, &RECHECK_FRAMES), looks, crate::requeue::recheck_on()) {
                         Some((wait, looks)) => {
                             host.texture_slot_recheck(index, write, frame + wait, (at, len), print, looks, uploaded)
                         }
@@ -5460,6 +5506,7 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
                     None => host.texture_slot_done(index, write, again),
@@ -5658,6 +5705,7 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
@@ -5678,6 +5726,9 @@ impl State {
             let mut back = host.handed.lock().unwrap_or_else(|e| e.into_inner());
             back.release(&handed[..upto]);
             back.put_back(&handed[upto..]);
+        }
+        if !aside {
+            passcap::spent(frame, began.elapsed());
         }
         (served, end)
     }
@@ -6698,6 +6749,48 @@ impl State {
         crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count, leaves, budget)
     }
 
+    /// Series S with a 1440p output (`DILIH_NATIVE_1440P=1`, set by the app
+    /// when it patches the image for it): the interface composite
+    /// ([`crate::streamline::interface_composite`]) is drawn in output pixels,
+    /// but some screens project it against the legacy 3840x2160 interface
+    /// canvas; for that draw the viewport is the canvas, so the projection
+    /// lands on the 2560x1440 target. Scissor and target stay 1440p. (Port of
+    /// jaxe++'s `native_frontend_viewport`.)
+    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("DILIH_NATIVE_1440P").as_deref() == Ok("1")
+                && crate::console::current() == crate::console::Console::SeriesS
+        }) || self.depth != 0
+        {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            return None;
+        }
+        if !crate::streamline::interface_composite(crate::pipeline::host_pipeline(self.pipeline as This)?) {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            return None;
+        }
+        legacy_projection(&matrix).then(|| {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!("the interface's legacy 4K projection drawn on the 1440p target"));
+            D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport }
+        })
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -6723,7 +6816,7 @@ impl State {
         let key = EntryKey(handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
         memo_count(0);
-        let (hit, depth_hit) = match self.entry_memo.get_mut(&key) {
+        let look = |known: Option<&mut Remembered>| match known {
             None => {
                 memo_count(9);
                 (false, false)
@@ -6741,6 +6834,7 @@ impl State {
                 }
             }
         };
+        let (hit, depth_hit) = if memo_table::on() { memo_table::with(&key, look) } else { look(self.entry_memo.get_mut(&key)) };
         if hit {
             memo_count(1);
             self.memo_hits += 1;
@@ -6785,19 +6879,29 @@ impl State {
                 memo_count(4);
             }
         }
-        if self.entry_memo.len() >= 1 << 16 {
+        let direct = memo_table::on();
+        if !direct && self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
         // (Read before what it is a stamp of is looked up.)
         let stamp = if quick::memo_stamp() == Mode::Off { Stamp::default() } else { Stamp::now() };
         match view.and_then(memo_copy) {
             Some(seen) => {
-                self.entry_memo.insert(key, Remembered { epoch: list.epoch(), depth, seen, stamp });
+                let remembered = Remembered { epoch: list.epoch(), depth, seen, stamp };
+                if direct {
+                    memo_table::insert(key, remembered);
+                } else {
+                    self.entry_memo.insert(key, remembered);
+                }
                 Some(key.1)
             }
             None => {
                 memo_count(12);
-                self.entry_memo.remove(&key);
+                if direct {
+                    memo_table::remove(&key);
+                } else {
+                    self.entry_memo.remove(&key);
+                }
                 None
             }
         }
@@ -7764,11 +7868,18 @@ impl State {
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
             list.pass_begin(crate::host::passtimes::Kind::Draw, || crate::pipeline::label(self.pipeline as This));
+            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            if let Some(viewport) = frontend {
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if frontend.is_some() {
+                viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             list.pass_end();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -9125,6 +9236,19 @@ const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
+/// Whether `matrix` (16 little-endian floats) is the interface's projection
+/// onto the legacy 3840x2160 canvas.
+fn legacy_projection(matrix: &[u8; 64]) -> bool {
+    #[rustfmt::skip]
+    let legacy: [f32; 16] = [
+        2.0 / 3840.0, 0.0, 0.0, 0.0,
+        0.0, -2.0 / 2160.0, 0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        -1.0, 1.0, 0.0, 1.0,
+    ];
+    matrix.as_chunks::<4>().0.iter().zip(legacy).all(|(word, expected)| f32::from_le_bytes(*word) == expected)
+}
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -9177,6 +9301,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 mod tests {
     use super::staging_budget_per_frame;
 
+    /// (`DILIH_SAMPLE_MASK`) The masked pixel shaders' dword: sample 0 of each pixel of a quad
+    /// (16 mask bits a pixel); a mask that keeps every pixel is none.
+    #[test]
+    fn the_sample_mask_keeps_sample_zero_of_each_pixel() {
+        let mut s = super::State::default();
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(0x0000_ffff_0000_ffff);
+        assert_eq!(s.pixel_mask(), Some(0b0101));
+        s.set_sample_mask(!1);
+        assert_eq!(s.pixel_mask(), Some(0b1110));
+        // Samples past the first of a pixel do not count.
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(0);
+        assert_eq!(s.pixel_mask(), Some(0));
+    }
+
     /// The full-card sweeps run at the first ask, then not again until the
     /// interval has passed; with 0, at every ask.
     #[test]
@@ -9213,6 +9356,17 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// Only the projection onto the 3840x2160 canvas is the legacy one; a
+    /// 2560x1440 one (drawn right as it is) is not.
+    #[test]
+    fn knows_the_legacy_interface_projection() {
+        let bytes = |m: [f32; 16]| -> [u8; 64] { std::array::from_fn(|i| m[i / 4].to_le_bytes()[i % 4]) };
+        let projection = |w: f32, h: f32| [2.0 / w, 0.0, 0.0, 0.0, 0.0, -2.0 / h, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0];
+        assert!(super::legacy_projection(&bytes(projection(3840.0, 2160.0))));
+        assert!(!super::legacy_projection(&bytes(projection(2560.0, 1440.0))));
+        assert!(!super::legacy_projection(&[0; 64]));
     }
 
     /// A table's named slots: what the code reads and what the used-resource list

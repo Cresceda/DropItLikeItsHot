@@ -1283,7 +1283,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
     // (The guide decode pass changes the list's heaps and pipeline: once it
     // recorded, the title's state is set again whatever happens next.)
     let mut decoded = false;
-    let guides = if rr::ready() {
+    let guides = if rr::wanted() {
         match guide_textures(host, &camera, &plan.asked.rr.map, &mut decoded) {
             Ok(guides) => Some(guides),
             Err(why) => {
@@ -1520,6 +1520,10 @@ fn record(
     if let Some(seen) = seen {
         seen.fill(&mut constants);
     }
+    if plan.rr && rr::inputs_changed(guides.is_some(), seen.is_some()) {
+        constants.reset = abi::TRUE;
+        tracing::info!(id, ray_reconstruction = guides.is_some(), title_camera = seen.is_some(), "DLSS: its inputs changed (a live switch); the history is reset");
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1589,6 +1593,7 @@ fn record(
     };
     if reconstructed {
         rr::RECONSTRUCTED.fetch_add(1, Relaxed);
+        rr::WITH_CAMERA.fetch_add(u64::from(seen.is_some()), Relaxed);
         rr::LAST_FRAME.store(crate::frame::current() + 1, Relaxed);
     } else {
         if plan.rr {
@@ -2185,6 +2190,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             most: FG_MOST.load(Relaxed),
             tearing: framegen_presents_tear(),
             hags: fg_status::hags(),
+            // shortcut: rr::ready() now, not per upscaling of the period; frames that fell back to SR still say RR.
+            fed_by: fg_status::fed_by(PLAN.get().is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire), rr::ready()),
         };
         tracing::info!("{}", fg_status::line(&period, secs, &said));
     }
@@ -2489,9 +2496,11 @@ pub(crate) fn line(frames: f64) {
     if plan.rr {
         let (reconstructed, fell_back) = (rr::RECONSTRUCTED.swap(0, Relaxed), rr::FELL_BACK.swap(0, Relaxed));
         tracing::info!(
-            "DLSS Ray Reconstruction per frame: {:.2} upscalings by it, {:.2} by Super Resolution in its place{}",
+            "DLSS Ray Reconstruction per frame: {:.2} upscalings by it ({:.2} with the title's camera, DILIH_DLSS_CAMERA;              the rest identity view matrices), {:.2} by Super Resolution in its place, {:.2} by Super Resolution asked              (DILIH_RR_AS_SR); guides: albedo, specular albedo, normals and roughness, no specular hit distance{}",
             reconstructed as f64 / frames,
+            rr::WITH_CAMERA.swap(0, Relaxed) as f64 / frames,
             fell_back as f64 / frames,
+            rr::BY_SWITCH.swap(0, Relaxed) as f64 / frames,
             if rr::ready() { "" } else { " (not running: see above)" }
         );
     }

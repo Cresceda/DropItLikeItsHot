@@ -37,6 +37,8 @@ const MIB: usize = 1 << 20;
 // (`DILIH_UNMAP_RUNS`) Runs of a scatter call's unmappings as one.
 mod notejoin;
 mod unmapruns;
+// (`DILIH_MAP_ONCE`) A copy of many ranges under its locks taken once.
+mod maponce;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
@@ -880,7 +882,10 @@ fn section_pages() -> usize {
     }
     static PAGES: LazyLock<usize> = LazyLock::new(|| {
         // (Under Wine a section is a sparse file, and there is no such list.)
-        let asked = std::env::var("DILIH_SECTION_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+        // 256 (16 MB sections) unless set; `=0` one section per allocation as before. On by default since
+        // AO237 (2026-12-04): MapViewOfFile3 76-103 -> 2.5 us a call, UnmapViewOfFile2 135-167 -> 11 us; the title's
+        // threads spent 108 ms in mapping calls per 5 s instead of 775 ms; picture clean.
+        let asked = std::env::var("DILIH_SECTION_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256);
         let pages = if asked == 0 || on_wine() { usize::MAX } else { asked };
         if pages != usize::MAX {
             tracing::info!("DILIH_SECTION_PAGES: the title's physical pages in sections of {pages} pages ({} MB) each", pages.saturating_mul(PAGE) >> 20);
@@ -2186,10 +2191,16 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
     let _changing = remapping_in(&[affected(&physical, to, len)]);
     // (`DILIH_MAP_JOIN`) Notes of the views mapped, once per run at the end.
     let _joined = notejoin::scope();
+    alias_held(&mut physical, to, from, len, alone)
+}
+
+/// [`map_alias_in`]'s change itself, with [`PHYSICAL`] and the change of
+/// mapping held (by it, or once for many ranges by [`maponce::copies`]).
+fn alias_held(physical: &mut Physical, to: usize, from: usize, len: usize, alone: bool) -> bool {
     if alone {
         map_runs::touch(to, len);
     }
-    unmap(&mut physical, to, len);
+    unmap(physical, to, len);
     if from != 0 && map_runs::apply() && soft::mode() != soft::COPIES {
         // (V, `DILIH_MAP_RUNS=1`) Pages consecutive in the section as one
         // view each.
@@ -2204,13 +2215,13 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
             {
                 n += PAGE;
             }
-            if !map_runs::map_run(&mut physical, to + k, n, slice) {
+            if !map_runs::map_run(physical, to + k, n, slice) {
                 // As one view it did not go: page by page, as before.
                 for j in (0..n).step_by(PAGE) {
                     let Some(slice) = physical.slice_at(from + k + j) else {
                         return false;
                     };
-                    if !map(&mut physical, to + k + j, PAGE, slice) {
+                    if !map(physical, to + k + j, PAGE, slice) {
                         return false;
                     }
                 }
@@ -2229,11 +2240,11 @@ fn map_alias_in(to: u64, from: u64, len: u64, alone: bool) -> bool {
             return false;
         };
         // (V2, `DILIH_SOFT_VIEWS=copies`) Kept in the books alone.
-        if soft::keep(&mut physical, to + k, &slice) {
+        if soft::keep(physical, to + k, &slice) {
             continue;
         }
         let would = (soft::mode() == soft::VERIFY).then(|| slice.clone());
-        if !map(&mut physical, to + k, PAGE, slice) {
+        if !map(physical, to + k, PAGE, slice) {
             return false;
         }
         if let Some(slice) = would {
@@ -2308,10 +2319,16 @@ fn map_aliases_now(ranges: &[(u64, u64, u64)]) -> bool {
         ranges.iter().map(|r| r.2 as usize).sum(),
     );
     lift_thread();
+    // (`DILIH_MAP_ONCE`) Read once for the call.
+    let once = maponce::on();
     // (V2, `DILIH_SOFT_VIEWS=copies`) One page after the other: no system
     // call is left to share out.
     if side_by_side() <= 1 || map_runs::apply() || soft::mode() == soft::COPIES {
         if !map_runs::on() {
+            // (`DILIH_MAP_ONCE=1`) The locks once for all the ranges.
+            if once {
+                return maponce::copies(ranges, true);
+            }
             // (`DILIH_MAP_JOIN=1`) Ranges whose destinations follow each other as one change.
             if notejoin::on() && !super::mapdefer::on() {
                 return notejoin::copies(ranges);
@@ -2350,7 +2367,11 @@ fn map_aliases_now(ranges: &[(u64, u64, u64)]) -> bool {
         } else {
             ranges.to_vec()
         };
-        let ok = joined.iter().all(|&(to, from, len)| map_alias_in(to, from, len, false));
+        let ok = if once {
+            maponce::copies(&joined, false)
+        } else {
+            joined.iter().all(|&(to, from, len)| map_alias_in(to, from, len, false))
+        };
         map_runs::call(&shown);
         return ok;
     }
@@ -2390,7 +2411,13 @@ fn map_aliases_now(ranges: &[(u64, u64, u64)]) -> bool {
             at += 1;
         }
         let _changing = remapping_in(&affected_ops(&physical, &ops));
-        ok &= change(&mut physical, ops);
+        // (`DILIH_MAP_ONCE=1`) The group's notes for the texture pass in one taking of their
+        // queue's lock, before the change is let go.
+        ok &= if once {
+            maponce::groups_gathered(ops.len(), || change(&mut physical, ops))
+        } else {
+            change(&mut physical, ops)
+        };
     }
     if runs_on {
         map_runs::call(&shown);
@@ -3882,7 +3909,11 @@ fn affected(physical: &Physical, base: usize, len: usize) -> (usize, usize) {
 
 /// [`affected`] of each op's page, joined where they touch.
 fn affected_ops(physical: &Physical, ops: &[Op]) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = ops.iter().map(|op| affected(physical, op.at, PAGE)).collect();
+    joined_spans(ops.iter().map(|op| affected(physical, op.at, PAGE)).collect())
+}
+
+/// Spans (start, end) in order, joined where they touch.
+fn joined_spans(mut out: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out.sort_unstable();
     out.dedup_by(|next, last| {
         if next.0 > last.1 {

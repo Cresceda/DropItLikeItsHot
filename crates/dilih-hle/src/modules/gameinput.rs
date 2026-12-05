@@ -312,10 +312,19 @@ fn mouse_delta(
 /// pad's right stick, its buttons the triggers. The title (an Xbox build)
 /// reads pads, not the mouse device: without this the camera only turned with
 /// I/J/K/L. Unset: on, at [`LOOK_SENSITIVITY`]; `0`: off; a number: the
-/// sensitivity (stick travel per pixel a poll).
+/// sensitivity (stick travel per pixel a poll). The F1 menu's MOUSE
+/// SENSITIVITY, once changed, wins (`dilih_gpu::menu::live`).
 fn look_sensitivity() -> f32 {
     static SET: LazyLock<f32> = LazyLock::new(|| look_setting(std::env::var("DILIH_MOUSE_LOOK").ok().as_deref()));
-    *SET
+    dilih_gpu::menu::live::mouse_look().unwrap_or(*SET)
+}
+
+/// Mouse look turns the camera down for the mouse moved up
+/// (`DILIH_MOUSE_INVERT_Y=1`, or the F1 menu's INVERT MOUSE Y).
+fn look_invert_y() -> bool {
+    static SET: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("DILIH_MOUSE_INVERT_Y").is_ok_and(|v| matches!(v.trim(), "1" | "on")));
+    dilih_gpu::menu::live::invert_y().unwrap_or(*SET)
 }
 
 /// Stick travel per pixel moved in one poll (8 ms; 0.06 at first, 25 % up
@@ -337,9 +346,10 @@ fn look_setting(set: Option<&str>) -> f32 {
 
 /// The right stick for mouse motion `(dx, dy)` in pixels since the last
 /// poll (y down), smoothed with the poll before (`smooth`, kept by the
-/// caller): `(x, y)` with y up, as a stick's.
-fn look_stick(delta: (i64, i64), sensitivity: f32, smooth: &mut (f32, f32)) -> (f32, f32) {
-    let raw = (delta.0 as f32 * sensitivity, -(delta.1 as f32) * sensitivity);
+/// caller): `(x, y)` with y up, as a stick's (down with `invert_y`).
+fn look_stick(delta: (i64, i64), sensitivity: f32, invert_y: bool, smooth: &mut (f32, f32)) -> (f32, f32) {
+    let y = if invert_y { delta.1 } else { -delta.1 };
+    let raw = (delta.0 as f32 * sensitivity, y as f32 * sensitivity);
     *smooth = ((smooth.0 + raw.0) * 0.5, (smooth.1 + raw.1) * 0.5);
     let (x, y) = *smooth;
     let m = (x * x + y * y).sqrt();
@@ -2176,7 +2186,7 @@ mod host {
             self.looking = true;
             // The mouse device's next motion counts from the middle.
             self.previous_cursor = Some(client_middle);
-            let (right_x, right_y) = super::look_stick(delta, sensitivity, &mut self.look_smooth);
+            let (right_x, right_y) = super::look_stick(delta, sensitivity, super::look_invert_y(), &mut self.look_smooth);
             PadState {
                 buttons: if held(VK_MBUTTON) { RIGHT_STICK } else { 0 },
                 left_trigger: if held(VK_RBUTTON) { 1.0 } else { 0.0 },
@@ -2684,20 +2694,24 @@ mod tests {
     fn mouse_look_turns_the_right_stick_past_the_dead_zone() {
         let mut smooth = (0.0, 0.0);
         // Still: the stick rests.
-        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, false, &mut smooth), (0.0, 0.0));
         // Slow motion to the right still clears the title's dead zone.
-        let (x, y) = look_stick((2, 0), LOOK_SENSITIVITY, &mut smooth);
+        let (x, y) = look_stick((2, 0), LOOK_SENSITIVITY, false, &mut smooth);
         assert!(x >= LOOK_DEAD && y == 0.0, "{x} {y}");
         // Up on the screen (y down) is up on the stick; a flick is full travel.
         let mut smooth = (0.0, 0.0);
-        let (_, y) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
-        let (_, y2) = look_stick((0, -200), LOOK_SENSITIVITY, &mut smooth);
+        let (_, y) = look_stick((0, -200), LOOK_SENSITIVITY, false, &mut smooth);
+        let (_, y2) = look_stick((0, -200), LOOK_SENSITIVITY, false, &mut smooth);
         assert!(y > 0.0 && (y2 - 1.0).abs() < 1e-6, "{y} {y2}");
         // Stopping comes to rest within a few polls.
         for _ in 0..12 {
-            look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth);
+            look_stick((0, 0), LOOK_SENSITIVITY, false, &mut smooth);
         }
-        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, &mut smooth), (0.0, 0.0));
+        assert_eq!(look_stick((0, 0), LOOK_SENSITIVITY, false, &mut smooth), (0.0, 0.0));
+        // Inverted: the mouse moved up turns the stick down; x is untouched.
+        let (x, y) = look_stick((3, -200), LOOK_SENSITIVITY, true, &mut (0.0, 0.0));
+        let (x2, y2) = look_stick((3, -200), LOOK_SENSITIVITY, false, &mut (0.0, 0.0));
+        assert!(y < 0.0 && y == -y2 && x == x2, "{x} {y} {x2} {y2}");
     }
 
     #[test]
@@ -2730,6 +2744,10 @@ mod tests {
         assert_eq!(look_setting(Some("0")), 0.0);
         assert_eq!(look_setting(Some("off")), 0.0);
         assert_eq!(look_setting(Some("0.1")), 0.1);
+        // the launcher's and the F1 menu's ten steps: mouse look on at every one
+        for step in ["0.03", "0.04", "0.05", "0.06", "0.075", "0.09", "0.11", "0.13", "0.16", "0.2"] {
+            assert_eq!(look_setting(Some(step)), step.parse::<f32>().unwrap());
+        }
     }
 
     #[test]

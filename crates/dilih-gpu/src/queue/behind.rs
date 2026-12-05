@@ -70,6 +70,9 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// The line stands at another queue's wait, which this (lists still being translated) may
+    /// meet: what it is waiting for is hurried (`DILIH_THIN_RUSH`).
+    fn rush(_: &Self::Ask) {}
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -412,6 +415,12 @@ impl<W: Work> Lane<W> {
                 // (For the meter: a wait with lists of another queue still
                 // being translated behind it.)
                 let behind_lists = heads[1..].iter().any(|h| h.2.as_ref().is_some_and(|ask| W::stands_at(ask) == STAND_LISTS));
+                // (`DILIH_THIN_RUSH`) Those lists go first in the translating threads' line.
+                if behind_lists && oldest != STAND_LISTS && crate::list::thin::rush_on() {
+                    for ask in heads[1..].iter().filter_map(|h| h.2.as_ref()).filter(|ask| W::stands_at(ask) == STAND_LISTS) {
+                        W::rush(ask);
+                    }
+                }
                 if folded {
                     self.stands(oldest, behind_lists);
                     return false;
@@ -602,6 +611,12 @@ impl Work for Job {
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
+        }
+    }
+
+    fn rush(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            recordings.iter().for_each(crate::list::thin::rush);
         }
     }
 
@@ -1369,6 +1384,9 @@ mod tests {
             // lists are still being translated.)
             if ask.1 >= 1000 { STAND_LISTS } else { STAND_OTHER }
         }
+        fn rush(ask: &(usize, u64)) {
+            RUSHED.with(|r| r.borrow_mut().push(*ask));
+        }
         fn mark_now() -> u64 {
             NOW.get()
         }
@@ -1392,6 +1410,8 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What [`Work::rush`] was given (`DILIH_THIN_RUSH`).
+        static RUSHED: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// A submission is done with the mark taken when it was put in the
@@ -1456,6 +1476,33 @@ mod tests {
     /// entry is a submission whose lists are still being translated; not
     /// when the oldest entry is such a submission itself, nor once those
     /// lists are translated.
+    /// (`DILIH_THIN_RUSH`) Standing at a wait with another queue's submission still being
+    /// translated, that submission's lists are rushed; standing at the lists themselves, or with
+    /// the switch off, nothing is.
+    #[test]
+    fn lists_another_queue_waits_on_are_rushed() {
+        let log: Log = Default::default();
+        let rushed = || RUSHED.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        crate::live::set_for_test("DILIH_THIN_RUSH", None);
+        let lane = Lane::new();
+        let (wait, lists) = (fence(), fence());
+        lane.push(1, [T::Wait(wait, 1), T::Run("waited", log.clone())]);
+        lane.push(2, [T::Wait(lists, 1000), T::Run("translated", log.clone())]);
+        look(&lane);
+        assert!(rushed().is_empty());
+        crate::live::set_for_test("DILIH_THIN_RUSH", Some("1"));
+        look(&lane);
+        assert_eq!(rushed(), [(lists, 1000)]);
+        // The oldest is the submission being translated: nothing to rush past.
+        let lane = Lane::new();
+        let (wait, lists) = (fence(), fence());
+        lane.push(2, [T::Wait(lists, 1000), T::Run("translated", log.clone())]);
+        lane.push(1, [T::Wait(wait, 1), T::Run("waited", log.clone())]);
+        look(&lane);
+        assert!(rushed().is_empty());
+        crate::live::set_for_test("DILIH_THIN_RUSH", None);
+    }
+
     #[test]
     fn a_wait_with_lists_being_translated_behind_it_is_counted_apart() {
         let lane = Lane::new();

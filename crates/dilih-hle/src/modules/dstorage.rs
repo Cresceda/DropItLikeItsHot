@@ -35,6 +35,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod cpu;
+mod same; // DILIH_DSTORAGE_SAME (live): a repeat into a destination that holds it completes at once
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -1588,6 +1589,30 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
         destination: request.destination_size,
         intermediate: request.intermediate_size,
     });
+    // (`DILIH_DSTORAGE_SAME`) The destination holds it already: done; else noted once written.
+    let same = key.filter(|_| same::on());
+    if let Some(key) = &same
+        && same::holds(request, key)
+    {
+        return Ok(());
+    }
+    let result = execute_compressed(request, options, bc, size, tables, key, &fail);
+    if let (Some(key), Ok(())) = (same, &result) {
+        same::wrote(request, key);
+    }
+    result
+}
+
+/// [`execute_inner`] for a compressed request that must run.
+fn execute_compressed(
+    request: &Request,
+    options: u64,
+    bc: u8,
+    size: usize,
+    tables: Option<&'static Tables>,
+    key: Option<cpu::Key>,
+    fail: &dyn Fn(HRESULT, &str) -> HRESULT,
+) -> Result<(), HRESULT> {
     if let Some(key) = &key
         && dilih_gpu::streamlog::on()
         && cpu::seen_again(key)

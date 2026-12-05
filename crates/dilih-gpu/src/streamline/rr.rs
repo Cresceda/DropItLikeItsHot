@@ -440,6 +440,41 @@ pub(crate) static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 /// The frame of the last upscaling by ray reconstruction, plus one (0: none yet).
 pub(crate) static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Of [`RECONSTRUCTED`], those given the title's camera (`DILIH_DLSS_CAMERA`); and the
+/// upscalings [`AS_SR`] gave Super Resolution, since the last line.
+pub(crate) static WITH_CAMERA: AtomicU64 = AtomicU64::new(0);
+pub(crate) static BY_SWITCH: AtomicU64 = AtomicU64::new(0);
+
+/// `DILIH_RR_AS_SR=1` (live, off unless `1`): DLSS Super Resolution does the upscaling while
+/// ray reconstruction stays loaded, so one walk shows whether a smear is ray reconstruction's.
+static AS_SR: crate::live::Switch = crate::live::Switch::new("DILIH_RR_AS_SR", crate::live::one);
+
+/// Whether this upscaling is to be ray reconstruction's: loaded and working, and
+/// [`AS_SR`] off (counted when it is on).
+pub(crate) fn wanted() -> bool {
+    if !ready() {
+        return false;
+    }
+    let as_sr = AS_SR.on();
+    BY_SWITCH.fetch_add(u64::from(as_sr), Relaxed);
+    !as_sr
+}
+
+/// What the upscaling was given last ([`inputs_changed`]): bit 0 ray reconstruction, bit 1
+/// the title's camera; `u8::MAX` none yet.
+static LAST_INPUTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Whether the feature (ray reconstruction or Super Resolution) or the camera (the title's
+/// or the placeholders) differs from the last upscaling's: its history was made of other
+/// inputs (a live switch changed), so it is reset. Not at the first upscaling.
+pub(crate) fn inputs_changed(rr: bool, camera: bool) -> bool {
+    changed(&LAST_INPUTS, u8::from(rr) | u8::from(camera) << 1)
+}
+
+fn changed(last: &std::sync::atomic::AtomicU8, now: u8) -> bool {
+    let was = last.swap(now, Relaxed);
+    was != u8::MAX && was != now
+}
 
 /// Whether ray reconstruction did one of the last few frames' upscaling
 /// (`crate::rrdenoise` leaves the title's denoisers out only then).
@@ -555,6 +590,16 @@ mod tests {
         assert!(!Asked::parse(vars(&[("DILIH_DLSS_RR", "yes")])).unwrap().on);
         assert!(Asked::parse(vars(&[("DILIH_DLSS_RR_PRESET", "a")])).is_err());
         assert!(Asked::parse(vars(&[("DILIH_DLSS_RR_GBUFFER", "albedo=9")])).is_err());
+    }
+
+    #[test]
+    fn a_change_of_inputs_resets_the_history() {
+        let last = std::sync::atomic::AtomicU8::new(u8::MAX);
+        assert!(!changed(&last, 1), "the first upscaling has no history to reset");
+        assert!(!changed(&last, 1));
+        assert!(changed(&last, 3), "the title's camera came");
+        assert!(changed(&last, 2), "Super Resolution in place of ray reconstruction");
+        assert!(!changed(&last, 2));
     }
 
     #[test]

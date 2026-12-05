@@ -877,3 +877,17 @@ fn a_candidate_stream_validates_across_a_loop() {
         assert!(shader.root_srvs.contains(&slot), "{slot}");
     }
 }
+
+/// (`DILIH_SHADOW_RAYS_BLOCKED`) A shadow program's empty-structure answer (ray tracing off):
+/// the node test lowers and validates, and the translation differs from the plain empty one.
+#[test]
+fn blocked_shadow_rays_translate_apart_and_validate() {
+    // (ray tracing off: the blocked answer is for runs without structures)
+    let rt_was = crate::emit::TEST_HW_RT.replace(Some(false));
+    let plain = build(true, WHOLE).expect("lowers").0.dxil;
+    let was = crate::emit::shadow_rays::HERE.replace(true);
+    let blocked = build(true, WHOLE).map(|b| b.0.dxil);
+    crate::emit::shadow_rays::HERE.set(was);
+    crate::emit::TEST_HW_RT.set(rt_was);
+    assert_ne!(plain, blocked.expect("lowers"), "the switch changes nothing");
+}

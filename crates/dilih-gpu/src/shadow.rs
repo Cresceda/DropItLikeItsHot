@@ -61,6 +61,8 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// (`DILIH_LOCK_FLAGS`) `pending` may hold a range (set before one goes in, under its lock).
+    has_pending: std::sync::atomic::AtomicBool,
     /// (Coder W, `DILIH_CLEAN_STAMP`) The last range [`Shadow::nothing_new`] found clean,
     /// with `crate::watch::block_seq_now` read before it looked: (number, from, to, from the
     /// journal); 0 = none. ([`clean_stamp_holds`])
@@ -165,6 +167,8 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// (`DILIH_CPU_SIDE_AGES`, [`sideages`]) When the CPU side last changed (ms; 0 never).
+    changed: AtomicU64,
     /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
     /// [`TOUCHED`] when `touched` is set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
@@ -4502,6 +4506,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
+            has_pending: Default::default(),
             clean: Mutex::new((0, 0, 0, false)),
             stamps: Default::default(),
             looked: AtomicU64::new(0),
@@ -4678,6 +4683,7 @@ impl Shadow {
         self.tiles_written();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_pending.store(true, Ordering::Release);
         // (Coder W) Shaders may write it now: what was found clean is not known any more.
         *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, false);
         // With the copy-back on its own thread: counted for this submission
@@ -5022,6 +5028,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         // (`DILIH_TILED`: no snapshot to keep or give back.)
         if !pending.is_empty() || self.card.is_some() || self.tiled.is_some() {
             return;
@@ -5080,13 +5087,15 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !crate::lockflags::skip(&self.has_pending, crate::lockflags::PENDING)
+            && !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        !crate::lockflags::skip(&self.has_pending, crate::lockflags::PENDING)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -5516,7 +5525,7 @@ impl Shadow {
     fn stamp_clean(&self, from: usize, to: usize) -> Option<u64> {
         let mut over = self.stamps.over(from, to).peekable();
         over.peek()?;
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.writes_pending_in(from, to) {
             return None;
         }
         over.find(|&(number, _)| crate::watch::clean_since(from, to, number)).map(|(_, note)| note)
@@ -5543,7 +5552,7 @@ impl Shadow {
         // (CPU round 2) Timed and counted only for the line that tells of it.
         let looked = crate::copystep::looks_counted().then(std::time::Instant::now);
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.writes_pending_in(from, to) {
             if let Some(looked) = looked {
                 crate::copystep::stamp_looked(stamped, false, looked);
             }
@@ -6531,6 +6540,7 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
+        card.changed.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
@@ -6877,6 +6887,7 @@ pub(crate) fn plain_card_copy_for_tests(card: ID3D12Resource, len: u64) -> Optio
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: None,
@@ -6899,6 +6910,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 tiles: None,
@@ -7061,6 +7073,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             tiles: None,
@@ -7172,6 +7185,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -7250,6 +7264,14 @@ mod lookgen_tests;
 
 /// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
 pub(crate) mod plain;
+/// (`DILIH_CPU_SIDE_AGES`) How long ago the CPU sides of copies with two sides last changed.
+pub(crate) mod sideages;
+/// (`DILIH_CARD_CPU_FILE`, after Darner) Plain CPU sides in views of temporary files.
+mod fileback;
+/// [`fileback`]'s line, for the owners' thread.
+pub(crate) fn fileback_line() {
+    fileback::line();
+}
 
 /// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
 pub(crate) mod fanout;
@@ -7648,6 +7670,7 @@ fn lookup_in_maps(address: u64, len: u64, any: bool, quick: bool, span: bool) ->
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
                     tiles: None,
@@ -7947,6 +7970,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: None,
@@ -8105,6 +8129,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
                 tiles: None,
@@ -8158,6 +8183,7 @@ fn tiled_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: Some(tiles),

@@ -114,6 +114,14 @@ impl<T: Clone> Hulls<T> {
         (self.title_writes, self.placed) = (0, 0);
     }
 
+    /// (`DILIH_LIST_SHRINK`) [`Hulls::clear`], letting go of room for more than `most`
+    /// copies, as a reused list's other containers are (`crate::listreuse::empty_vec`).
+    pub(super) fn empty(&mut self, most: usize) {
+        crate::listreuse::empty_vec(&mut self.spans, most);
+        crate::listreuse::empty_map(&mut self.at, most);
+        self.clear();
+    }
+
     /// Each copy's key, handle and range, in the order the copies first came.
     pub(super) fn iter(&self) -> impl Iterator<Item = (usize, &T, usize, usize)> {
         self.spans.iter().map(|(key, handle, from, to)| (*key, handle, *from, *to))
@@ -455,6 +463,22 @@ pub(super) fn passed(batch: &Batch, shadow: &CopyRef, address: usize, len: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emptied_hulls_keep_room_up_to_the_most_only() {
+        let mut h: Hulls<usize> = Hulls::default();
+        for k in 0..100 {
+            h.add(k, &k, 0, 8);
+        }
+        h.empty(4096);
+        assert_eq!(h.iter().count(), 0);
+        assert!(h.spans.capacity() >= 100 && h.at.capacity() >= 100, "kept under the most");
+        for k in 0..100 {
+            h.add(k, &k, 0, 8);
+        }
+        h.empty(64);
+        assert_eq!((h.spans.capacity(), h.at.capacity(), h.steps), (0, 0, 0), "let go past it");
+    }
 
     /// A small generator (the tests' lists are the same every run).
     struct Rng(u64);

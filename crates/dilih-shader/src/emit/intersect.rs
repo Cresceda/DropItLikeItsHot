@@ -331,10 +331,31 @@ impl<'a> Lower<'a> {
             let kind = self.s.m.bin(c, Bin::And, pointer, k7);
             let pair = self.s.m.bin(c, Bin::And, kind, k6);
             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            // (`DILIH_SHADOW_RAYS_BLOCKED`) A shadow program's rays: blocked, as built structures
+            // would have them in the shade (`shadow_rays`): a box enters one child, a triangle is
+            // hit just short of the ray's end, the other kinds are missed.
+            let blocked = crate::emit::shadow_rays::here().then(|| {
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(crate::emit::shadow_rays::OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let [u, v, w] = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                (is_triangle, self.s.m.i32(crate::emit::shadow_rays::OCCLUDER), [t, u, v, w])
+            });
             for (k, r) in results.iter_mut().enumerate() {
                 let none = self.s.m.i32(bvh::NONE);
                 let miss = self.s.m.i32(bvh::MISS[k].to_bits());
-                let answer = self.s.m.select(c, is_box, none, miss);
+                let answer = match blocked {
+                    Some((is_triangle, child, hit)) => {
+                        let leaf = self.s.m.select(c, is_triangle, hit[k], miss);
+                        let first = if k == 0 { child } else { none };
+                        self.s.m.select(c, is_box, first, leaf)
+                    }
+                    None => self.s.m.select(c, is_box, none, miss),
+                };
                 *r = self.s.m.select(c, e, answer, *r);
             }
         }

@@ -516,6 +516,8 @@ pub(crate) fn drain_refreshes(runs: &[&crate::host::HostList]) -> Refreshes {
 /// The five-second lines (when on).
 pub(crate) fn line() {
     crate::thinonce::line();
+    crate::draw::pending_bits::line();
+    crate::draw::memo_table::line();
     if uploads_on() {
         let stats = UPLOAD_STATS.each_ref().map(|s| s.swap(0, Relaxed));
         let found = UPLOADS_FOUND.each_ref().map(|s| s.swap(0, Relaxed));

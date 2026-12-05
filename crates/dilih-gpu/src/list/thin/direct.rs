@@ -16,7 +16,9 @@ use crate::draw::State;
 use crate::host::HostList;
 use std::sync::MutexGuard;
 
-/// Whether pieces are translated so (`DILIH_THIN_DIRECT=1`; off by default).
+/// Whether pieces are translated so (`DILIH_THIN_DIRECT`; on by default since AO236, 2026-12-04: live 4-way, arm B
+/// against A: median frame 45.2 -> 39.8 ms, frames over 50 ms 196 -> 152, busy 39.2 -> 35.6 ms, preparing
+/// 32.6 -> 29.6 ms; picture clean. `=0` off).
 ///
 /// Live (`crate::live`): read once per piece, by the thread that translates
 /// it. A piece is translated whole one way or the other; both make the same
@@ -24,7 +26,7 @@ use std::sync::MutexGuard;
 /// value is the same recording. (Off with `DILIH_LIST_CALLS=1`: that meter
 /// times the per-call way.)
 pub(crate) fn on() -> bool {
-    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_DIRECT", crate::live::one);
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_DIRECT", crate::live::unless_zero);
     #[cfg(feature = "diagnostics")]
     if crate::copystep::list_meter() {
         return false;
@@ -47,6 +49,7 @@ const KEPT: u64 = {
         Plain::TOPOLOGY as u64,
         Plain::STENCIL_REF as u64,
         Plain::DEPTH_BOUNDS as u64,
+        Plain::SAMPLE_MASK as u64,
         Plain::COMPUTE_TABLE as u64,
         Plain::GRAPHICS_TABLE as u64,
         Plain::COMPUTE_CONSTANT as u64,
@@ -177,6 +180,7 @@ fn run(op: u64, w: &[u64], host: Option<&HostList>, s: &mut State) {
         o if o == Plain::TOPOLOGY as u64 => s.set_topology(host, arg(0) as u32),
         o if o == Plain::STENCIL_REF as u64 => s.set_stencil_ref(host, arg(0) as u32),
         o if o == Plain::DEPTH_BOUNDS as u64 => s.set_depth_bounds(host, Word::unword(arg(0)), Word::unword(arg(1))),
+        o if o == Plain::SAMPLE_MASK as u64 => s.set_sample_mask(arg(0)),
         o if o == Plain::COMPUTE_TABLE as u64 => s.set_table(true, arg(0) as u32, arg(1)),
         o if o == Plain::GRAPHICS_TABLE as u64 => s.set_table(false, arg(0) as u32, arg(1)),
         o if o == Plain::COMPUTE_CONSTANT as u64 => s.set_constants(true, arg(0) as u32, &[arg(1) as u32], arg(2) as u32),

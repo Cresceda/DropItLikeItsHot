@@ -123,6 +123,13 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// [`translation`] in hex, the host opened first as a run opens it (what it can do is part of
+/// it): for `dilih shaders`' list of the title files it finished under these translations.
+pub fn translation_hex() -> String {
+    let _ = crate::host::host();
+    blake3::Hash::from(build()).to_hex().to_string()
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`dilih shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -138,8 +145,19 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, false)
+}
+
+/// (`DILIH_SAMPLE_MASK`) [`host_shader`] of a pixel program translated for draws under the
+/// console's sample mask (`dilih_shader::emit::with_pixel_mask`), cached under a key of its own.
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, true)
+}
+
+fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
-        let run = || dilih_shader::emit::translate(c).map_err(|e| e.to_string());
+        let plain = || dilih_shader::emit::translate(c).map_err(|e| e.to_string());
+        let run = || if masked { dilih_shader::emit::with_pixel_mask(plain) } else { plain() };
         // (`DILIH_EXACT64=<hash>,...`, `DILIH_SHADER_LOOP_LIMIT_OF`) the program named as the
         // log names it
         let out = if dilih_shader::emit::programs_named_by_hash() {
@@ -155,22 +173,25 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
         out
     };
-    match CACHE.get() {
-        // A program with a loop limit of its own (`DILIH_SHADER_LOOP_LIMIT_OF`) has a key of its
-        // own, the build's with the limit; every other program keeps the build's, whatever the
-        // switch names.
-        Some(cache) => match own_loop_limit(container) {
-            Some(limit) => {
-                let mut named = blake3::Hasher::new();
-                named.update(&build());
-                named.update(b"DILIH_SHADER_LOOP_LIMIT_OF=");
-                named.update(&limit.to_le_bytes());
-                cached(cache, named.finalize().as_bytes(), container, translate)
-            }
-            None => cached(cache, &build(), container, translate),
-        },
-        None => translate(container),
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    // A program with a loop limit of its own (`DILIH_SHADER_LOOP_LIMIT_OF`) has a key of its
+    // own, the build's with the limit; every other program keeps the build's, whatever the
+    // switch names.
+    let mut key = match own_loop_limit(container) {
+        Some(limit) => {
+            let mut named = blake3::Hasher::new();
+            named.update(&build());
+            named.update(b"DILIH_SHADER_LOOP_LIMIT_OF=");
+            named.update(&limit.to_le_bytes());
+            *named.finalize().as_bytes()
+        }
+        None => build(),
+    };
+    // (`DILIH_SAMPLE_MASK`) the masked translation beside the plain one, never in its place
+    if masked {
+        key = *blake3::Hasher::new().update(&key).update(b"DILIH_SAMPLE_MASK pixel mask 1").finalize().as_bytes();
     }
+    cached(cache, &key, container, translate)
 }
 
 /// The log line of a program `DILIH_BARRIER_LOOPS` routed, with the totals so far.

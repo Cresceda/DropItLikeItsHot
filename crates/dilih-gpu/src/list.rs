@@ -953,6 +953,28 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// (`DILIH_PLANE_TWIN_BARRIER=1`, off) With the title's unordered access barrier on a depth
+/// texture that has a stencil plane, the same barrier on its depth plane's twin
+/// ([`crate::resource::twin_plane_resource`]), which shaders write through unordered access
+/// views of that plane too; [`host_barrier`] names the colour twin alone. The tiled lighting
+/// writes its material classes through the depth plane, so a later pass could read classes
+/// still being written: a dark patch with blocky edges on a wall. From Tidewalk
+/// (`plane_twin_barrier`), whose tracer saw the patch in 2 launches of 5 before, 0 of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() || uav_global() || !plane_twin_barrier_on() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
+fn plane_twin_barrier_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DILIH_PLANE_TWIN_BARRIER").is_some_and(|v| v == "1"))
+}
+
 /// `DILIH_UAV_GLOBAL=1`: the title's unordered access barriers on a resource become barriers
 /// on every resource ([`host_barrier`]).
 fn uav_global() -> bool {
@@ -985,7 +1007,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
@@ -1987,6 +2009,12 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// 0x470 `OMSetSampleMaskX` (`DILIH_SAMPLE_MASK=1`; nothing otherwise).
+    pub(super) extern "system" fn sample_mask(this: This, mask: u64) {
+        if crate::pipeline::sample_mask_on() {
+            with_state(this, |_, s| s.set_sample_mask(mask));
+        }
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -2145,6 +2173,7 @@ mod state {
     pub(super) use super::draw as dispatch_mesh;
     pub(super) use super::draw as dispatch_mesh_x;
     pub(super) use super::ignored_state as blend_factor;
+    pub(super) use super::ignored_state as sample_mask;
     pub(super) use super::ignored_state as compute_constant;
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
@@ -2668,12 +2697,12 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(quad sample mask)`, from the title's state flush (Darner
+/// #1407): the title's fades between levels of detail; ignored unless
+/// `DILIH_SAMPLE_MASK=1` (`crate::pipeline::sample_mask_on`).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::sample_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -2723,6 +2752,19 @@ mod tests {
         assert_eq!(idle_list_s(Some("99999")), 3600);
         assert_eq!(idle_list_s(Some("soon")), unset);
         assert_eq!(idle_list_s(None), unset);
+    }
+
+    /// (`DILIH_PLANE_TWIN_BARRIER`) Off unless set; on, only a named unordered access barrier
+    /// on a texture with a depth-plane twin gains one: not a transition, not one on everything.
+    #[cfg(windows)]
+    #[test]
+    fn the_plane_twin_barrier_is_off_and_only_for_named_waits() {
+        if std::env::var_os("DILIH_PLANE_TWIN_BARRIER").is_none() {
+            assert!(!plane_twin_barrier_on());
+        }
+        assert!(plane_twin_barrier(&UAV_BARRIER).is_none());
+        let transition = Barrier { kind: 0, ..UAV_BARRIER };
+        assert!(plane_twin_barrier(&transition).is_none());
     }
 
     #[test]
