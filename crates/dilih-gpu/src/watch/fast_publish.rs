@@ -48,11 +48,11 @@ static STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [`super::publish`]'s rule for `page`, with the guards' lock held either way.
 fn publish_one(g: &Guards, page: usize) {
-    if (g.clean.contains(page) || g.held.contains(page)) && !loose_unsettled(page, page + 1) {
+    if (g.clean.contains(page) || g.held.contains(page)) && !loose_unsettled(page, page + 1) && !super::guardsfast::any(page, page + 1) {
         PUBLISHED.set(page);
         // (Put there since, or taken loose since: whoever did clears the
         // bit after this is set, or its own bit is found here.)
-        if BESIDE.any(page, page + 1) || loose_unsettled(page, page + 1) {
+        if BESIDE.any(page, page + 1) || loose_unsettled(page, page + 1) || super::guardsfast::any(page, page + 1) {
             PUBLISHED.clear(page);
         }
     }

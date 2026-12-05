@@ -150,6 +150,9 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_TWIN_ASKED_ONLY` | by the heap mirror's thread each time it wakes (what covers a submission does not change; one not covered makes its own pass) |
 | `DILIH_LOOK_GEN` (`1`, `verify`) | per look (a stamp is checked against the watch's block numbers whenever it is asked, so stamps written before a change of the switch stay right; off, none is written or asked) |
 | `DILIH_ASK_HOLD_OWN` (`1`, `verify`) | at each of the two parts of a submission's write-watch asking (a part begun under one value ends under it; either way every page asked about is held until its answer is noted) |
+| `DILIH_ASK_FAST` (`1`, `verify`) | once as a submission's write-watch asking begins (an asking begun under one value ends under it; pages found without the reset are reset behind by a helper that notes them as any asking does) |
+| `DILIH_CLEAN_MIRROR` (`1`, `verify`) | per publishing and per guard's first look (the mirrors are kept in every mode, so either way reads true sets) |
+| `DILIH_GUARDS_FAST` (`1`, `verify`) | once per guard call (one begun under one value ends under it; no claim outlives the call) |
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RR_SKIP_DENOISE` (`all`, or groups `reflect`, `shadow`, `gi`, `history`, pass names or hashes; `rrdenoise.rs`) | per dispatch of a listed denoiser pass (a pass left out keeps its last output, so a half frame is a half-stale effect for one frame) |
