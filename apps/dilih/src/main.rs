@@ -6,6 +6,8 @@
 #[cfg(windows)]
 mod bench;
 mod census;
+mod checks;
+mod gate;
 mod inspect;
 // The counters of an instrumented build, written while the title runs (`scripts\build-fast.ps1 -Pgo`).
 #[cfg(any(dilih_pgo, test))]
@@ -14,6 +16,7 @@ mod pgo;
 mod replay;
 mod run;
 mod scanmemo;
+mod shaderdone;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -183,6 +186,11 @@ enum Command {
     ReplayBench(bench::ReplayBench),
     /// Show the resolved configuration and check it.
     Config,
+    /// What the launcher says before a start, a line each: `build <commit> <commit time>`, then
+    /// `notice <text>` for desktop memory under its sticks' speed and for missing or damaged
+    /// archives of the game in GAME (its folder or executable; only names, sizes and the first
+    /// four bytes of each archive are read).
+    Checks { game: Option<PathBuf> },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -273,6 +281,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::ReplayBench(options) => bench::run(options),
         Command::Config => show_config(),
+        Command::Checks { game } => checks::run(game),
     }
 }
 

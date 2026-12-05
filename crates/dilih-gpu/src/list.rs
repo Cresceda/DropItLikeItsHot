@@ -2008,6 +2008,12 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// 0x470 `OMSetSampleMaskX` (`DILIH_SAMPLE_MASK=1`; nothing otherwise).
+    pub(super) extern "system" fn sample_mask(this: This, mask: u64) {
+        if crate::pipeline::sample_mask_on() {
+            with_state(this, |_, s| s.set_sample_mask(mask));
+        }
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -2163,6 +2169,7 @@ mod state {
     pub(super) use super::draw as dispatch_mesh;
     pub(super) use super::draw as dispatch_mesh_x;
     pub(super) use super::ignored_state as blend_factor;
+    pub(super) use super::ignored_state as sample_mask;
     pub(super) use super::ignored_state as compute_constant;
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
@@ -2678,12 +2685,12 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
-/// shortcut: 0x470's purpose is unknown; ignored until a title shows it
-/// matters.
+/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
+/// `OMSetSampleMaskX(quad sample mask)`, from the title's state flush (Darner
+/// #1407): the title's fades between levels of detail; ignored unless
+/// `DILIH_SAMPLE_MASK=1` (`crate::pipeline::sample_mask_on`).
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, state::sample_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

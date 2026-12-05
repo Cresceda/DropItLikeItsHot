@@ -1,4 +1,4 @@
-# Builds the launcher (launcher\Launcher.cs) into target\release\DILIH-Launcher.exe, beside
+# Builds the launcher (launcher\*.cs: Launcher.cs and Checks.cs) into target\release\DILIH-Launcher.exe, beside
 # dilih.exe, with the C# compiler of the.NET Framework that Windows 10 and 11 have; nothing to
 # install.
 #   .\scripts\build-launcher.ps1
@@ -15,7 +15,7 @@ if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
 $out = Join-Path $repo 'target\release'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'DILIH-Launcher.exe'
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Package) {

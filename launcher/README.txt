@@ -26,9 +26,19 @@ What it does
   "Further switches" (one NAME=value a line) override everything.
 - Shaders prepared automatically: before the start, behind a loading screen, the title's shaders are
   translated whenever this build of dilih.exe, the game folder or the switches changed (a few
-  minutes, once), and the pipelines earlier runs asked for are compiled (seconds; minutes after an
-  update of DILIH or of the graphics driver; "Skip" starts at once). Without this the first scenes
-  run slowly with objects missing while their pipelines compile.
+  minutes, once), and every pipeline the title created is compiled, those earlier runs drew with
+  first and the slow ones first (seconds; up to an hour or more after an update of DILIH or of the
+  graphics driver: the window shows an estimate of the time and disk first; "Skip" starts at once,
+  and the next start goes on from where it stopped). DILIH_WARM_USED_ONLY=1 in Further switches:
+  only those earlier runs drew with. "CPU: all / most / half / low" and "Pause" in that window
+  leave the processor to other programs. Without this the first scenes run slowly with objects
+  missing while their pipelines compile.
+- Before a start (Checks.cs), in the notice under the settings: desktop RAM running under the speed
+  its sticks are made for (turn on XMP or EXPO in the BIOS), the game's archives missing or damaged
+  (only names and the first bytes of each .rpf are read; DILIH_ARCHIVE_CHECK=0 off), and a newer
+  DILIH release on GitHub (nothing is downloaded; update_check=0 in launcher.ini or
+  DILIH_UPDATE_CHECK=0 turns it off). A start that Windows' Smart App Control refuses, or a
+  %LOCALAPPDATA%\dilih that cannot be written, is said plainly.
 - Ray tracing: RTX On by default: native ray tracing (DILIH_RT_NATIVE=1, once called "RT v2"), the
   card's ray-tracing hardware tracing the title's rays against structures built from its real geometry.
   Legacy DXR: the earlier path (once called "native DXR"), which decodes the title's console structures

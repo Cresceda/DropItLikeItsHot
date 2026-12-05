@@ -88,6 +88,15 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    // Said before the title runs (the launcher says them too, `dilih checks`): desktop memory
+    // under its sticks' speed (`DILIH_RAM_CHECK`), missing or damaged archives
+    // (`DILIH_ARCHIVE_CHECK`). Neither stops the start.
+    if execute {
+        let _ = dilih_gpu::ramspeed::below_rating();
+        for line in crate::checks::archive_notices(exe.parent().unwrap_or(Path::new("."))) {
+            println!("archives       {line}");
+        }
+    }
     // A title that relaunched itself: the old process must be gone first.
     dilih_hle::modules::lifecycle::wait_for_previous();
     let cfg = dilih_core::Config::load()?;
