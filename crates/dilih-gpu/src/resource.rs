@@ -3552,7 +3552,7 @@ pub(crate) fn housekeeping() {
          pressure {}); windows let go on unmap {} ({} MB) (DILIH_WINDOW_UNMAP={}); host lists idle {}, let go as idle {}          (DILIH_LIST_POOL_IDLE_S); \
          room rule let go {} ({} MB) in {} sweeps, raw guard ran {} s (DILIH_VRAM_RAW_PCT={}); texture blocks {} alive ({} empty, {} given back this run); \
          heaps by occupancy: <25 % {}, 25–50 % {}, 50–75 % {}, >75 % {}; free space inside heaps {} MB; \
-         copies let go to empty a sparse heap {} ({} MB) (DILIH_HEAP_PACK={}); {}",
+         copies let go to empty a sparse heap {} ({} MB) (DILIH_HEAP_PACK={}); {}{}",
         mb(net),
         mb(raw),
         mb(budget),
@@ -3601,6 +3601,7 @@ pub(crate) fn housekeeping() {
             _ => "0",
         },
         crate::pool::small_line(),
+        crate::pool::grow_line(),
     );
     // (coder K2) Made again, by who let the copy go.
     {
