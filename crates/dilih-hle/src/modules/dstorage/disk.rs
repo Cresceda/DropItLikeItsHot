@@ -37,6 +37,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::cpu;
+use super::stages::{self, S};
 
 /// Raise when inflating or BCPack unpacking changes what it writes: results
 /// kept under the old number are then never found.
@@ -294,12 +295,29 @@ impl Store {
 
     /// `key`'s result into `out`: its length and decoding time, if kept
     /// whole and it fits. Never waits for the index's lock.
+    #[cfg(test)]
     fn get(&self, key: u128, out: &mut [u8]) -> Option<(usize, u32)> {
-        let e = *self.index.try_lock().ok()?.map.get(&key)?;
+        self.read(key, self.find(key)?, out)
+    }
+
+    /// `key`'s entry, if kept. Never waits for the index's lock.
+    fn find(&self, key: u128) -> Option<Entry> {
+        self.index.try_lock().ok()?.map.get(&key).copied()
+    }
+
+    /// `e`, `key`'s entry, read into `out` and checked against its hash.
+    fn read(&self, key: u128, e: Entry, out: &mut [u8]) -> Option<(usize, u32)> {
         let n = e.len as usize;
         let out = out.get_mut(..n)?;
+        let t = stages::start();
         let read = super::read_overlapped(&self.reader, out, e.off).ok();
-        if read == Some(n) && first16(&blake3::hash(out)) == e.hash {
+        let h = stages::start();
+        let good = read == Some(n) && first16(&blake3::hash(out)) == e.hash;
+        if good {
+            if let (Some(t), Some(h)) = (t, h) {
+                stages::add(S::HitRead, (h - t).as_nanos() as u64);
+                stages::end(S::HitHash, Some(h));
+            }
             return Some((n, e.decode_us));
         }
         // Torn (a crash) or overwritten since the index was saved.
@@ -446,13 +464,48 @@ fn dir() -> PathBuf {
 /// `key`'s kept result into `out`: its length. A miss (not kept, the store
 /// not open yet, the index busy, a bad entry) costs no wait.
 pub(super) fn get(key: u128, out: &mut [u8]) -> Option<usize> {
+    read(find(key)?, out)
+}
+
+/// A lookup that found its entry, for [`read`].
+pub(super) struct Found {
+    key: u128,
+    entry: Entry,
+    store: &'static Store,
+    started: Instant,
+}
+
+/// `key`'s entry, if kept (a miss is counted here).
+pub(super) fn find(key: u128) -> Option<Found> {
     let g = global()?;
     let started = Instant::now();
-    let found = g.store.get().and_then(|s| s.get(key, out));
+    let found = g.store.get().and_then(|store| {
+        Some(Found {
+            key,
+            entry: store.find(key)?,
+            store,
+            started,
+        })
+    });
+    if found.is_none() {
+        looked(started, None);
+    }
+    found
+}
+
+/// A found entry's result into `out`: its length (`None`: a miss, a bad entry or too long).
+pub(super) fn read(f: Found, out: &mut [u8]) -> Option<usize> {
+    let found = f.store.read(f.key, f.entry, out);
+    looked(f.started, found)
+}
+
+/// Counts a lookup that began at `started`.
+fn looked(started: Instant, found: Option<(usize, u32)>) -> Option<usize> {
     let us = started.elapsed().as_micros() as u64;
     LOOKUP[(64 - us.leading_zeros() as usize).min(LOOKUP.len() - 1)].fetch_add(1, Relaxed);
     let Some((n, decode_us)) = found else {
         COUNTS[MISSES].fetch_add(1, Relaxed);
+        stages::end(S::Miss, stages::on().then_some(started));
         return None;
     };
     COUNTS[HITS].fetch_add(1, Relaxed);
@@ -729,6 +782,76 @@ mod tests {
         assert!(store.lock().map.is_empty());
         assert!(store.write(4, &a, 1).unwrap());
         assert_eq!(store.get(4, &mut out).map(|(n, _)| n), Some(3000));
+    }
+
+    /// (`DILIH_DSTORAGE_HIT_DIRECT`) A hit read straight into an address
+    /// destination leaves the bytes the copy path leaves; a bad entry is a
+    /// miss that wrote only within its length (decoding writes all of it).
+    #[test]
+    fn a_hit_read_into_the_destination_gives_the_copy_paths_bytes() {
+        use super::super::{Request, ZLIB, hit_into, into_destination, stages};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), 1 << 20).unwrap();
+        let a: Vec<u8> = (0..5000).map(|i| (i * 13 + i / 7) as u8).collect();
+        assert!(store.write(1, &a, 9).unwrap());
+        let request = |destination: &mut Vec<u8>| Request {
+            options: ZLIB,
+            destination: destination.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: destination.len() as u32,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 100,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let size = 6000;
+        let mut copy = vec![0xee; size];
+        let mut staged = vec![0; size];
+        let n = store.get(1, &mut staged).unwrap().0;
+        into_destination(&request(&mut copy), size, |out| {
+            out[..n].copy_from_slice(&staged[..n]);
+            Ok(n)
+        })
+        .unwrap();
+        stages::TEST_ON.set(true);
+        let mut direct = vec![0xee; size];
+        assert!(hit_into(&request(&mut direct), size, None, |out| store
+            .get(1, out)
+            .map(|(n, _)| n)));
+        let counted = stages::mine();
+        stages::TEST_ON.set(false);
+        assert_eq!(direct, copy);
+        assert_eq!(
+            (&direct[..5000], &direct[5000..]),
+            (&a[..], &[0xee; 1000][..])
+        );
+        for s in [
+            stages::S::HitRead,
+            stages::S::HitHash,
+            stages::S::Fill,
+            stages::S::Open,
+            stages::S::Noted,
+        ] {
+            assert!(counted[s as usize] > 0, "stage {}", s as usize);
+        }
+        let data = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("data.bin"))
+            .unwrap();
+        write_all_at(&data, &[0xff], 10).unwrap();
+        let mut bad = vec![0xee; size];
+        assert!(!hit_into(&request(&mut bad), size, None, |out| store
+            .get(1, out)
+            .map(|(n, _)| n)));
+        assert!(bad[5000..].iter().all(|&b| b == 0xee));
+        assert!(
+            !hit_into(&request(&mut bad), size, None, |out| store
+                .get(1, out)
+                .map(|(n, _)| n)),
+            "let go"
+        );
     }
 
     #[test]

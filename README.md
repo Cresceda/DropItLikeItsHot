@@ -1126,6 +1126,19 @@ game run. Each names what turns it off.
     under 20 GB free. The oldest go once the cap is reached; the index is saved every 30 s (renamed over) and checked
     on start, and every hit's hash is checked, so a crash costs results, never wrong bytes. Line every 5 s
     (`dilih_hle::modules::dstorage::disk`): hits and MB, misses, MB written, decoding ms saved, lookup p99, drops.
+  - `DILIH_DSTORAGE_HIT_DIRECT=1` (off unless set; read once; with the disk cache): a hit whose destination is an
+    address is read straight into it (opened, then noted written, as raw reads are; the hash checked on the bytes
+    there) instead of into the worker's buffer and copied. Physical-page destinations take the copy as before. A bad
+    entry is a miss whose read wrote only within its length, which decoding then writes whole.
+  - `DILIH_DSTORAGE_STAGES=1` (off unless set; read once; a measurement): the `dstorage: last 5.0 s` line gets
+    `stages=` with worker-seconds per second of each stage, against `busy_workers` (wall time): `cpu` (the workers'
+    processor time, `GetThreadTimes`), `lock` (the scheduler's lock after a request), `hit_read`/`hit_hash`/`miss`
+    (disk cache), `put` (into the disk cache, its copy included), `keep` (memory cache), `read_raw` (uncompressed read
+    into the destination, inside `fill`), `read_src` (compressed source into the buffer), `fill` (all writing of the
+    destination's bytes), its bookkeeping `open` (`kernel_writing`), `noted` (`kernel_will_write` /
+    `title_memory_written`), `pool` (`cardonly::pool_writing`), `pages` (page list and window), `written`
+    (`xmem::pages_written`); then `faults_in_fill` (the process's page faults during fills, summed, so high when
+    workers fill side by side) and the process's `faults` per second.
 
   Any of the last four makes a request decompress into a buffer of the worker's and then copy it (one copy more); on
   a bad stream that leaves the destination unwritten where before it held what was written. The streaming line says,

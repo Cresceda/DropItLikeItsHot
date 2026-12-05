@@ -37,6 +37,8 @@ use crate::{HleModule, hle_export};
 mod cpu;
 mod disk; // DILIH_DSTORAGE_DISK_CACHE_GB: decoded results kept on disk across runs
 mod same; // DILIH_DSTORAGE_SAME (live): a repeat into a destination that holds it completes at once
+mod stages; // DILIH_DSTORAGE_STAGES: where the workers' time goes, in the 5 s line
+use stages::S;
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -903,7 +905,10 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        stages::request_done();
+        let waited = stages::start();
         lanes = scheduler.lock();
+        stages::end(S::Lock, waited);
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
@@ -950,6 +955,7 @@ impl Lanes {
                 waiting,
                 submit_to_done_ms_mean = format_args!("{:.1}", ms(self.waited.0) / *requests as f64),
                 submit_to_done_ms_max = format_args!("{:.1}", ms(self.waited.1)),
+                stages = stages::text(elapsed.as_secs_f64()).as_deref(),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1580,7 +1586,7 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
         if options & MEMORY_SOURCE != 0 {
             return copy_from_memory(request, size, zero_copy()).map(drop).map_err(|hr| fail(hr, "copying"));
         }
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| stages::time(S::ReadRaw, || read_into(request, out)).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -1643,13 +1649,21 @@ fn execute_compressed(
     let mut scratch = cpu::Scratch::take();
     let result = (|| {
         let cpu::Scratch { source: read, packed, records, out: staged } = &mut scratch;
-        if let Some(dk) = disk_key {
+        if let Some(dk) = disk_key
+            && hit_direct()
+            && options & PAGE_DESTINATION == 0
+        {
+            // A miss (a bad entry included) decodes below, which writes all the read wrote.
+            if disk::find(dk).is_some_and(|found| hit_into(request, size, key, |out| disk::read(found, out))) {
+                return Ok(());
+            }
+        } else if let Some(dk) = disk_key {
             let out = cpu::first(staged, size);
             if let Some(n) = disk::get(dk, out) {
                 cpu::COSTS.set(cpu::Costs { cached: true, ..cpu::COSTS.get() });
                 let kept = &out[..n];
                 if let Some(key) = key {
-                    cpu::keep(key, kept);
+                    stages::time(S::Keep, || cpu::keep(key, kept));
                 }
                 return into_destination(request, size, |out| {
                     out[..n].copy_from_slice(kept);
@@ -1663,7 +1677,7 @@ fn execute_compressed(
             unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
         } else {
             let read = cpu::first(read, request.source_size as usize);
-            read_into(request, read).map_err(|hr| fail(hr, "reading the source"))?;
+            stages::time(S::ReadSrc, || read_into(request, read)).map_err(|hr| fail(hr, "reading the source"))?;
             read
         };
         // Sized before any decompressing: nothing allocates in it (with
@@ -1708,10 +1722,10 @@ fn execute_compressed(
         drop(permit);
         let result = &staged[..n];
         if let Some(key) = key {
-            cpu::keep(key, result);
+            stages::time(S::Keep, || cpu::keep(key, result));
         }
         if let Some(dk) = disk_key {
-            disk::put(dk, result, cpu::COSTS.get().decode_ns);
+            stages::time(S::Put, || disk::put(dk, result, cpu::COSTS.get().decode_ns));
         }
         into_destination(request, size, |out| {
             out[..n].copy_from_slice(result);
@@ -1727,6 +1741,46 @@ fn execute_compressed(
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// (`DILIH_DSTORAGE_HIT_DIRECT=1`, off unless set; read once) A disk-cache
+/// hit whose destination is an address is read straight into it, as raw
+/// reads are, not into the worker's buffer and copied; physical-page
+/// destinations take the copy as before.
+fn hit_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DILIH_DSTORAGE_HIT_DIRECT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("dstorage: disk-cache hits read straight into address destinations (DILIH_DSTORAGE_HIT_DIRECT=1)");
+        }
+        on
+    })
+}
+
+/// A disk-cache hit read by `read` (the bytes and their hash check, as the
+/// copy path's) into an address destination through [`into_destination`],
+/// so it is opened and noted as any write there; kept in memory as the copy
+/// path keeps it. False on a miss: what the read wrote is then within what
+/// decoding writes (an entry's length is its result's).
+fn hit_into(
+    request: &Request,
+    size: usize,
+    key: Option<cpu::Key>,
+    read: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> bool {
+    let mut read = Some(read);
+    let filled = into_destination(request, size, |out| {
+        let n = read.take().and_then(|read| read(out)).ok_or(INVALID_DATA)?;
+        if let Some(key) = key {
+            stages::time(S::Keep, || cpu::keep(key, &out[..n]));
+        }
+        Ok(n)
+    });
+    if filled.is_ok() {
+        cpu::COSTS.set(cpu::Costs { cached: true, ..cpu::COSTS.get() });
+    }
+    filled.is_ok()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1942,24 +1996,26 @@ fn into_destination_from(
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
-        let writing = dilih_gpu::kernel_writing(request.destination as usize, len);
+        let writing = stages::time(S::Open, || dilih_gpu::kernel_writing(request.destination as usize, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(|_| false);
-        drop(writing);
+        let filled = stages::fill(|| fill(out)).map(|_| false);
+        stages::time(S::Open, || drop(writing));
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
-        if super::xmem::stream_notice() {
-            dilih_gpu::kernel_will_write(request.destination as usize, len);
-        } else {
-            dilih_gpu::title_memory_written(request.destination as usize, len, false);
-        }
+        stages::time(S::Noted, || {
+            if super::xmem::stream_notice() {
+                dilih_gpu::kernel_will_write(request.destination as usize, len);
+            } else {
+                dilih_gpu::title_memory_written(request.destination as usize, len, false);
+            }
+        });
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
-    let mut pages = page_list(list, offset, len);
+    let mut pages = stages::time(S::Pages, || page_list(list, offset, len));
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
@@ -1967,8 +2023,8 @@ fn into_destination_from(
     let mut read_in_place = false;
     for _ in 0..3 {
         read_in_place |= into_pages(&pages, offset, len, &mut fill, ready)?;
-        let now = read_list(list, offset, len);
-        if now == pages || !super::xmem::pages_known(&now, offset, len) {
+        let now = stages::time(S::Pages, || read_list(list, offset, len));
+        if now == pages || !stages::time(S::Pages, || super::xmem::pages_known(&now, offset, len)) {
             break;
         }
         tracing::warn!(
@@ -1995,27 +2051,27 @@ fn into_pages(
 ) -> Result<bool, HRESULT> {
     // (`DILIH_GPU_ONLY_CARD`) From before the first byte until the write is noted: no host copy over
     // these pages is taken card-only meanwhile.
-    let _card = dilih_gpu::cardonly::pool_writing();
+    let _card = stages::time(S::Pool, dilih_gpu::cardonly::pool_writing);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(|_| false);
-        super::xmem::pages_written(pages, offset, len);
+    if let Some(mut window) = stages::time(S::Pages, || super::xmem::page_window(pages, offset, len)) {
+        let filled = stages::fill(|| fill(window.bytes())).map(|_| false);
+        stages::time(S::Written, || super::xmem::pages_written(pages, offset, len));
         return filled;
     }
     // (`DILIH_DSTORAGE_ZERO_COPY`) The bytes as they lie, unless they are
     // where the title sees these very pages: written while read, they would
     // come out mixed, where the buffer copies them whole first.
-    let ready = ready.filter(|bytes| {
+    let ready = stages::time(S::Pages, || ready.filter(|bytes| {
         let (at, end) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.len());
         !super::xmem::shown_at(pages, offset, len).iter().any(|&(shown, n)| shown < end && at < shown + n)
-    });
+    }));
     let mut buffer;
     let (data, n) = match ready {
         Some(bytes) => (bytes, bytes.len()),
         None => {
             buffer = vec![0; len];
-            let n = fill(&mut buffer)?;
+            let n = stages::fill(|| fill(&mut buffer))?;
             (&buffer[..], n)
         }
     };
@@ -2027,7 +2083,7 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("DILIH_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = stages::fill(|| super::xmem::write_physical(pages, offset, &data[..n]));
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
@@ -2035,7 +2091,7 @@ fn into_pages(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
-        super::xmem::pages_written(pages, offset, n);
+        stages::time(S::Written, || super::xmem::pages_written(pages, offset, n));
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
@@ -2974,6 +3030,43 @@ mod tests {
     /// into one run of pages, into pages of two allocations (the one case it
     /// reads in place), and from a source that is itself a view of the
     /// destination's pages (left to the buffer, which copies it whole first).
+    /// (`DILIH_DSTORAGE_STAGES`) A raw read counts as a fill with its
+    /// bookkeeping apart; a staged compressed one reads its source and
+    /// keeps its result; no stage passes the requests' own wall time.
+    #[test]
+    fn stage_counters_sum_sensibly() {
+        let _turn = cpu::CACHE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let plain = pattern(200_000);
+        let packed = compress_zlib(&plain);
+        let mut contents = plain.clone();
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        stages::TEST_ON.set(true);
+        let started = Instant::now();
+        let mut raw = vec![0u8; 100_000];
+        assert_eq!(execute_inner(&request(0, raw.as_mut_ptr().cast(), raw.len(), file, 0, raw.len())), Ok(()));
+        let raw_stages = stages::mine();
+        cpu::TEST_STAGED.set(Some(1 << 20));
+        let mut out = vec![0u8; plain.len()];
+        let zlib = request(ZLIB, out.as_mut_ptr().cast(), out.len(), file, plain.len() as u64, packed.len());
+        assert_eq!(execute_inner(&zlib), Ok(()));
+        cpu::TEST_STAGED.set(None);
+        let zlib_stages = stages::mine();
+        let wall = started.elapsed().as_nanos() as u64;
+        stages::TEST_ON.set(false);
+        assert_eq!((&raw[..], &out[..]), (&plain[..100_000], &plain[..]));
+        let at = |c: &[u64; 16], s: S| c[s as usize];
+        assert!(at(&raw_stages, S::ReadRaw) > 0 && at(&raw_stages, S::ReadRaw) <= at(&raw_stages, S::Fill));
+        assert!(at(&raw_stages, S::Open) > 0 && at(&raw_stages, S::Noted) > 0);
+        assert_eq!(at(&raw_stages, S::ReadSrc), 0);
+        assert!(at(&zlib_stages, S::ReadSrc) > 0 && at(&zlib_stages, S::Fill) > 0);
+        assert_eq!(at(&zlib_stages, S::ReadRaw), 0);
+        assert!(at(&zlib_stages, S::Keep) > 0);
+        // `read_raw` is inside `fill`: counted once.
+        let timed = |c: &[u64; 16]| c.iter().take(S::Written as usize + 1).skip(S::Lock as usize).sum::<u64>() - at(c, S::ReadRaw);
+        assert!(timed(&raw_stages) + timed(&zlib_stages) <= wall);
+    }
+
     #[test]
     fn raw_memory_reads_in_place_give_the_same_bytes() {
         use crate::modules::xmem;
