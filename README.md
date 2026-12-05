@@ -1671,6 +1671,21 @@ cargo xtask cpu-report <run folder, piece of its name, or the file>
 - It does not start together with `DILIH_RIP_SAMPLE`, `DILIH_PROFILE`, `DILIH_STACKS` or `DILIH_TIMELINE`. Why
   stopping threads cannot hang the game is written at the top of `crates/dilih-gpu/src/cpusample.rs`.
 
+**Who writes tracked title memory, and hooks on those writers** (off unless set). The title writes GPU data with
+plain CPU stores; we find them by guard faults, write-watch asks and hashing. These switches name the writers and
+let hooked engine functions announce their writes instead. Nothing of the title's code is read from disk or kept.
+
+| Switch | What it does |
+|---|---|
+| `DILIH_WRITER_SAMPLE=1` | One write fault in N on title memory (`DILIH_WRITER_SAMPLE_EVERY=N`, 16 if unset) records the address and the code, unwound 8 frames. Every 10 s the line "writers of tracked memory" gives the top 30 writers since the start: the title function (its start at the preferred base, `leaf` if it has no unwind entry), the code outside the image it was in (a runtime `memcpy`), faults (estimated), distinct 64 KiB blocks, guard / probe / other faults, placed-texture / buffer copy / neither under them, the region, the top callers' return addresses and an example address. Add `DILIH_LOCK_METER=1` to see writers of write-watched memory too (its probes arm the busiest written runs for a frame each second; those faults count as "probe"). |
+| `DILIH_WRITE_HOOKS=<entry>[:<dst>:<len>],...` | Up to 16 engine functions hooked at their entry (preferred-base address `0x14...` or image offset). `<entry>` alone learns: faults during its calls are set against `rcx`/`rdx`/`r8`/`r9` to find which holds the destination and which the length (line "write hooks"). `<entry>:<dst>:<len>` (`rcx`..`r9`; the length also bytes) opens the guarded blocks of the range at the entry (no faults for them) and, with `DILIH_KNOWN_WRITES`, marks the range written at the return. An entry not at a function's start, or whose first instructions a thunk cannot run, is refused and said. Every call costs a thunk and a return stub. |
+| `DILIH_KNOWN_WRITES=verify` with hooks | The old tracking decides; the "write hooks" line counts, over pages hooks wrote, writes found with no mark since the take: MISSED. Only with MISSED at 0 over a run may `DILIH_KNOWN_WRITES=1` spare those pages (then also in the graphics heap; pages shown at more than one address stay tracked). `DILIH_KNOWN_WRITES_WATCH_WINS=0` and `DILIH_ASK_CUT=1` are what take the asks away. |
+
+One diagnostic run: `DILIH_WRITER_SAMPLE=1 DILIH_LOCK_METER=1`. Hook candidates are the top writers whose faults
+are mostly guard or probe and which have an unwind entry (not `leaf`), or, for a runtime `memcpy`, the title function
+that calls it. Then one run with `DILIH_WRITE_HOOKS=<them>` (learn) gives the argument registers, and one with
+`<entry>:<dst>:<len>` and `DILIH_KNOWN_WRITES=verify` gives MISSED.
+
 **Frames in flight** (with `DILIH_ASYNC_SUBMIT=1`, which the start command sets). The title's Present returns once
 the present before it has been sent by our submitting thread, so the title records the next frame while we prepare
 this one. That is one frame of overlap; the card runs each submission right behind its preparing.

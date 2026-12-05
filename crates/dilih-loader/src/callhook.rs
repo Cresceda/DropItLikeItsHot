@@ -182,6 +182,66 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// The length of the whole instructions at the start of `code` that first make at least the 5
+/// bytes of a jump, if each runs the same from a thunk ([`hook_entry`]'s prologue): pushes,
+/// moves, `lea`s, arithmetic, compares and tests of registers and memory, `sub rsp`, SSE moves,
+/// no-ops; nothing addressed from the instruction pointer, no branch. `None` otherwise.
+pub fn prologue_len(code: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    while at < 5 {
+        at += insn_len(code.get(at..)?)?;
+    }
+    Some(at)
+}
+
+/// One instruction of [`prologue_len`]'s kinds: its length.
+fn insn_len(c: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let wide = *c.first()? == 0x66;
+    i += usize::from(wide);
+    i += usize::from(matches!(c.get(i)?, 0x40..=0x4f));
+    let op = *c.get(i)?;
+    i += 1;
+    let n = match op {
+        // push r64, nop
+        0x50..=0x57 | 0x90 => i,
+        // add/or/and/sub/xor/cmp r/m,r and r,r/m; test; mov r/m,r and r,r/m; lea
+        0x00..=0x03 | 0x08..=0x0b | 0x20..=0x23 | 0x28..=0x2b | 0x30..=0x33 | 0x38..=0x3b | 0x84 | 0x85 | 0x88..=0x8b | 0x8d => modrm(c, i)?,
+        // group 1 with imm8; mov r/m8, imm8
+        0x83 | 0xc6 => modrm(c, i)? + 1,
+        // group 1 with imm32 (imm16 with 66); mov r/m, imm32
+        0x81 | 0xc7 => modrm(c, i)? + if wide { 2 } else { 4 },
+        0x0f => match *c.get(i)? {
+            // movups/movupd, movaps/movapd, xorps, nop r/m
+            0x10 | 0x11 | 0x28 | 0x29 | 0x57 | 0x1f => modrm(c, i + 1)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (n <= c.len()).then_some(n)
+}
+
+/// The end of a ModRM operand (with SIB and displacement) starting at `i`; `None` for an address
+/// from the instruction pointer.
+fn modrm(c: &[u8], i: usize) -> Option<usize> {
+    let m = *c.get(i)?;
+    let (mode, rm) = (m >> 6, m & 7);
+    let mut n = i + 1;
+    if mode == 3 {
+        return Some(n);
+    }
+    if rm == 4 {
+        let sib = *c.get(n)?;
+        n += 1;
+        if mode == 0 && sib & 7 == 5 {
+            n += 4;
+        }
+    } else if mode == 0 && rm == 5 {
+        return None;
+    }
+    Some(n + [0, 1, 4, 0][usize::from(mode)])
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -266,6 +326,34 @@ mod tests {
         // SAFETY: our page.
         unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         page as usize
+    }
+
+    #[test]
+    fn prologues_are_measured_by_whole_instructions() {
+        // mov [rsp+8], rbx
+        assert_eq!(prologue_len(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57]), Some(5));
+        // push rbx; sub rsp, 0x20
+        assert_eq!(prologue_len(&[0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0xE8]), Some(6));
+        // mov rax, rsp; mov [rax+8], rbx
+        assert_eq!(prologue_len(&[0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08]), Some(7));
+        // push r15..r12 (the lock hook's): three make 6
+        assert_eq!(prologue_len(&[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54]), Some(6));
+        // mov r8, rcx; mov rcx, [rcx+0x10] (the unlock hook's)
+        assert_eq!(prologue_len(&[0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10]), Some(7));
+        // sub rsp, 0x1000 (imm32)
+        assert_eq!(prologue_len(&[0x48, 0x81, 0xEC, 0, 0x10, 0, 0]), Some(7));
+        // mov rax, rcx; cmp r8, 0x10
+        assert_eq!(prologue_len(&[0x48, 0x8B, 0xC1, 0x49, 0x83, 0xF8, 0x10]), Some(7));
+        // nop dword [rax+rax]
+        assert_eq!(prologue_len(&[0x0F, 0x1F, 0x44, 0x00, 0x00]), Some(5));
+        // lea rax, [rip+x]: from the instruction pointer
+        assert_eq!(prologue_len(&[0x48, 0x8D, 0x05, 1, 2, 3, 4]), None);
+        // sub rsp, 0x28; call: a branch within the 5 bytes
+        assert_eq!(prologue_len(&[0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0]), None);
+        // jmp
+        assert_eq!(prologue_len(&[0xE9, 0, 0, 0, 0]), None);
+        // cut short
+        assert_eq!(prologue_len(&[0x48, 0x89, 0x5C, 0x24]), None);
     }
 
     #[test]

@@ -2378,6 +2378,25 @@ pub(crate) fn guards_any(at: usize, len: usize) -> bool {
     PROTECTED.any(at / BLOCK, (at.saturating_add(len) - 1) / BLOCK + 1)
 }
 
+/// (`DILIH_WRITE_HOOKS`, `crate::writehooks`) A hooked engine function is about to write
+/// `[at, at + len)`: its guarded blocks are opened now, as its first write to each would (noted
+/// written, made writable), with no fault. A copy that guards one again before the write
+/// lands has the write fault as before.
+pub(crate) fn open_for_title(at: usize, len: usize) -> usize {
+    if len == 0 || !guards_any(at, len) {
+        return 0;
+    }
+    let end = at.saturating_add(len);
+    let g = guards_timed();
+    let blocks: Vec<usize> = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).collect();
+    let opened = open(&g, at, end);
+    // As a fault's opening: hot blocks rest before they are guarded again.
+    for block in blocks {
+        g.opened(block);
+    }
+    opened
+}
+
 /// The title's bytes for a guarded block, put in by `put` at our own view of
 /// the same page: it is given what to add to an address of the block (as by
 /// `wrapping_add`). `weight`: how much of the block's share it is.
@@ -5827,7 +5846,10 @@ pub(crate) fn install() {
         crate::pagekinds::write_fault(at, r.ExceptionAddress as usize);
         // (Coder H, F23 writer probes) A page the meter made read-only for a
         // frame: the writer noted, the page writable again; then as before.
-        crate::lockmeter::probe_hit(at, context);
+        let probed = crate::lockmeter::probe_hit(at, context);
+        // (`DILIH_WRITER_SAMPLE`, `DILIH_WRITE_HOOKS`) Who wrote, sampled; a hooked call's write.
+        crate::writersample::fault(at, context, probed);
+        crate::writehooks::fault(at, probed);
         // Descriptor heap hooks: the hooked view heap is written through its hooks
         // only; a write that faults on its guard is one they miss, and is traced
         // (`crate::heap_hooks`; its STRICT switch stops the process there).

@@ -76,6 +76,8 @@ pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
 // (`DILIH_LOCK_FLAGS`, after a Darner audit) Locks skipped on a clear flag.
 pub(crate) mod lockflags;
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
+pub mod writehooks; // engine functions that write title memory, hooked (DILIH_WRITE_HOOKS)
+pub mod writersample; // which title functions write tracked memory (DILIH_WRITER_SAMPLE)
 pub mod hlehooks; // runtime notes with no GPU function yet (title_memory_unmapped)
 #[cfg(windows)] pub mod shell; // caption text and the game's logo icons
 #[cfg(all(windows, feature = "diagnostics"))]

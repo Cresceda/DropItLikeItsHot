@@ -425,6 +425,10 @@ pub fn run(
     // SAFETY: as above.
     #[cfg(windows)]
     unsafe { dilih_hle::lockhook::install(image.base()) };
+    // `DILIH_WRITE_HOOKS` (engine functions that write title memory) and `DILIH_WRITER_SAMPLE`'s lines.
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { dilih_hle::writehook::install(image.base()) };
     // `DILIH_TITLE_SETTING` / `DILIH_TITLE_SETTINGS_DUMP=1`: the title's own graphics settings
     // read and changed live (nothing hooked unless one is set at the start).
     // SAFETY: as above.

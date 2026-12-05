@@ -968,25 +968,21 @@ fn probes_on() -> bool {
     *ON.get_or_init(|| on() && std::env::var("DILIH_LOCK_PROBE").map_or(true, |v| v.trim() != "0"))
 }
 
-/// The CONTEXT at the 16-byte alignment the unwind functions need.
-#[repr(C, align(16))]
-struct Aligned16(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
-
 /// The guard handler: a write fault at `at`. If `at` is in a page we armed,
-/// the writer is recorded and the page made writable again. Returns nothing:
-/// the handler goes on as it would (the write is retried once the page is
-/// writable). Never waits for a lock.
-pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+/// the writer is recorded and the page made writable again; the handler goes
+/// on as it would (the write is retried once the page is writable). Never
+/// waits for a lock. Returns whether `at` was in an armed page
+/// (`crate::writersample`).
+pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
     use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     if !ARMED_ANY.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let page = at / PAGE;
-    let Ok(armed) = ARMED.try_read() else { return };
-    let Ok(i) = armed.binary_search_by_key(&page, |a| a.0) else { return };
+    let Ok(armed) = ARMED.try_read() else { return false };
+    let Ok(i) = armed.binary_search_by_key(&page, |a| a.0) else { return false };
     // Writable again in any case (a page let go a moment ago may still be
     // read-only), unless the guards hold it now: then their handling follows.
     let first = armed[i].1.swap(false, Ordering::AcqRel);
@@ -997,36 +993,11 @@ pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::D
     }
     drop(armed);
     if !first {
-        return;
+        return true;
     }
     let mut frames = [0u64; DEPTH];
-    // SAFETY: the context the system passes, copied; the unwind reads only
-    // this thread's stack within its limits.
-    unsafe {
-        let mut c = Aligned16(*context);
-        let (mut low, mut high) = (0usize, 0usize);
-        GetCurrentThreadStackLimits(&mut low, &mut high);
-        frames[0] = c.0.Rip;
-        for f in frames.iter_mut().skip(1) {
-            let rsp = c.0.Rsp as usize;
-            if rsp < low || rsp + 8 > high {
-                break;
-            }
-            let mut image = 0;
-            let entry = RtlLookupFunctionEntry(c.0.Rip, &mut image, std::ptr::null_mut());
-            if entry.is_null() {
-                c.0.Rip = (rsp as *const u64).read();
-                c.0.Rsp += 8;
-            } else {
-                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.0.Rip, entry, &mut c.0, &mut data, &mut frame, std::ptr::null_mut());
-            }
-            if c.0.Rip == 0 {
-                break;
-            }
-            *f = c.0.Rip;
-        }
-    }
+    // SAFETY: the handler's own context.
+    unsafe { crate::writersample::unwind(context, &mut frames) };
     // SAFETY: plain query.
     let thread = unsafe { GetCurrentThreadId() };
     if let Ok(mut hits) = HITS.try_lock()
@@ -1034,6 +1005,7 @@ pub(crate) fn probe_hit(at: usize, context: *const windows_sys::Win32::System::D
     {
         hits.push(Hit { page, thread, frames });
     }
+    true
 }
 
 /// Kernel writes and remappings: the armed pages under `[at, at + len)` are

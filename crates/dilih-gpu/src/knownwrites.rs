@@ -63,7 +63,9 @@ pub(crate) const SRC_MAPPED: u8 = 5;
 const SRC_ALIAS: u8 = 6;
 const SRC_WIN_CLOSED: u8 = 7;
 const SRC_WIN_OPEN: u8 = 8;
-const SOURCES: usize = 9;
+/// (`DILIH_WRITE_HOOKS`) A hooked engine function's write, marked at its return.
+const SRC_HOOK: u8 = 9;
+const SOURCES: usize = 10;
 const SOURCE_NAMES: [&str; SOURCES] = [
     "landing/copy-back",
     "list/placed copy",
@@ -74,6 +76,7 @@ const SOURCE_NAMES: [&str; SOURCES] = [
     "other view of the same pages",
     "lock window closed after the take",
     "lock window open",
+    "engine write hook (DILIH_WRITE_HOOKS)",
 ];
 
 /// 0 off, 1 verify, 2 the filter (`=1`). Any other value is off (said at
@@ -150,6 +153,9 @@ struct Chunk {
     /// every take meanwhile, whatever the numbers. One with no end keeps it
     /// dirty for good (asked: never "clean").
     inflight: [AtomicU8; CHUNK_PAGES],
+    /// (`DILIH_WRITE_HOOKS`) A hooked engine function wrote the page once: in
+    /// the graphics heap it is a candidate all the same (probation, demotion).
+    hooked: [AtomicU8; CHUNK_PAGES],
 }
 
 /// Chunks of the table at most (`DILIH_KNOWN_WRITES_TABLE_GIB`, default
@@ -291,6 +297,42 @@ pub(crate) fn landed(at: usize, len: usize) {
             let _ = c.inflight[page % CHUNK_PAGES].fetch_update(Relaxed, Relaxed, |n| (n != 0 && n != u8::MAX).then(|| n - 1));
         }
     }
+}
+
+/// (`crate::writehooks`) A hooked engine function wrote `[at, at + len)` and
+/// has returned (its `landing` came at its entry): marked now, no longer in
+/// flight, and the pages known as written by hooks.
+pub(crate) fn hooked(at: usize, len: usize) {
+    if !on() || len == 0 {
+        return;
+    }
+    mark(at, len, crate::watch::asking_now().max(1), frame_mark(), SRC_HOOK);
+    NOTED[0].fetch_add(len as u64, Relaxed);
+    NOTED[1].fetch_add(1, Relaxed);
+    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+        if let Some(c) = chunk(page, false) {
+            let i = page % CHUNK_PAGES;
+            c.hooked[i].store(1, Relaxed);
+            let _ = c.inflight[i].fetch_update(Relaxed, Relaxed, |n| (n != 0 && n != u8::MAX).then(|| n - 1));
+        }
+    }
+}
+
+/// Whether a hooked engine function ever wrote `page`.
+fn hook_covered(page: usize) -> bool {
+    chunk(page, false).is_some_and(|c| c.hooked[page % CHUNK_PAGES].load(Relaxed) != 0)
+}
+
+/// (`DILIH_WRITE_HOOKS`) Since the start, of pages hooks wrote, looked at by
+/// refreshes (`=verify` or `=1`): pages looked at, found written by the old
+/// tracking since their take, of them with a mark since the take, and the
+/// rest: writes the hooks missed (a writer not hooked; such pages may not
+/// leave the tracking).
+static HOOK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`HOOK`]: looked, written, marked, missed.
+pub(crate) fn hook_counts() -> [u64; 4] {
+    HOOK.each_ref().map(|c| c.load(Relaxed))
 }
 
 /// Marks the other views of the notes queued (outside every lock of ours:
@@ -664,7 +706,8 @@ pub(crate) fn verify(
         };
         let i = s.page % CHUNK_PAGES;
         let address = (s.page * PAGE) as u64;
-        let heap = c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1;
+        let hook = c.hooked[i].load(Relaxed) != 0;
+        let heap = !hook && (c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1);
         let st = if heap { 0 } else { state_of(c, i, s.page, now, &mut sums) };
         let candidate = !heap && st & (DEMOTED | MULTI | LOCKBUF) == 0;
         let covered = candidate && now.wrapping_sub(st as u32) >= probation;
@@ -702,6 +745,13 @@ pub(crate) fn verify(
             }
         } else {
             all_skip = false;
+        }
+        if hook {
+            HOOK[0].fetch_add(1, Relaxed);
+            if s.write > s.taken {
+                HOOK[1].fetch_add(1, Relaxed);
+                HOOK[if marked { 2 } else { 3 }].fetch_add(1, Relaxed);
+            }
         }
         if s.write > s.taken {
             sums[FOUND] += bytes;
@@ -1068,7 +1118,7 @@ impl Look {
             return Some(P_NOT_TAKEN);
         }
         let address = (page * PAGE) as u64;
-        if c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1 {
+        if (c1 != 0 && address >= c0 && address < c0 + c1 || address >= h0 && address < h1) && !hook_covered(page) {
             return Some(P_HEAP);
         }
         match self.streaming {
@@ -1552,6 +1602,26 @@ mod tests {
         test_hooks::set_mode(1);
         assert!(!gate(), "verify never filters");
         test_hooks::set_mode(0);
+    }
+
+    /// A page in the graphics heap is never spared, unless a hooked engine
+    /// function wrote it (`DILIH_WRITE_HOOKS`): then it is a candidate like
+    /// any other, and a hook's mark since the take keeps it from being spared.
+    #[test]
+    fn a_hooked_heap_page_is_a_candidate() {
+        let _l = test_hooks::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let at = 0xc_4000_0000usize;
+        crate::lockmeter::heap(0, (at as u64, (4 * PAGE) as u64), (0, 0), (0, 0));
+        test_hooks::cover(at, 2 * PAGE);
+        let taken = crate::watch::asking_now().max(1);
+        let base = at / PAGE;
+        let pages = [(base, taken), (base + 1, taken)];
+        assert_eq!(spared(&pages, at, at + 2 * PAGE), [false, false], "heap pages");
+        chunk(base, false).expect("made").hooked[base % CHUNK_PAGES].store(1, Relaxed);
+        assert_eq!(spared(&pages, at, at + 2 * PAGE), [true, false]);
+        mark(at, 16, taken, frame_mark(), SRC_HOOK);
+        assert_eq!(spared(&pages, at, at + 2 * PAGE), [false, false], "a hook's mark since the take");
+        crate::lockmeter::heap(0, (0, 0), (0, 0), (0, 0));
     }
 
     #[test]
