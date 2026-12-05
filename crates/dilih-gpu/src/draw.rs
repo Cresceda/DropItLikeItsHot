@@ -3721,6 +3721,7 @@ impl State {
                             .iter()
                             .find(|&&(s, _, _)| s == slot)
                             .map_or(0, |&(_, table, dword)| self.structure_address(compute, table, dword));
+                        crate::rtmiss::note_bind(p, console_va);
                         // (`DILIH_RT_OFF_*`, live) The program's group of effects switched off:
                         // the empty structure, every ray misses.
                         let gpu = if crate::rtmiss::misses(p) {
