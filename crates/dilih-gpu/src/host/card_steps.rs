@@ -570,7 +570,7 @@ enum To {
 /// `between`, bytes). `between` is left readable as constants (and must be
 /// so, unless this is the `first` level), the others in the common state,
 /// as the submission's lists expect them.
-fn record(
+pub(super) fn record(
     first: bool,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
@@ -646,6 +646,10 @@ static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
+    /// (`DILIH_CARD_STEPS_ASIDE`) The helper recording `own`'s list, until [`Taken::command_list`]
+    /// has waited for it and closed the list. Before `own`: dropped first, it waits for the helper.
+    /// (Behind a lock: the submission's lists borrow the `Taken` while it is joined.)
+    aside: Mutex<Option<super::stepsaside::Recording>>,
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
@@ -683,8 +687,31 @@ impl Slots {
 }
 
 impl Taken {
+    /// The list, for its steps. While the helper records it ([`Taken::aside`]) its command list is
+    /// not to be touched: it is taken with [`Taken::command_list`].
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// Whether the helper records the list (`DILIH_CARD_STEPS_ASIDE`) and it was not waited for yet.
+    pub(super) fn aside(&self) -> bool {
+        self.aside.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// The list's command list, to send: recorded aside, the helper is waited for and the list
+    /// closed here first (once).
+    pub(super) fn command_list(&self) -> Option<ID3D12CommandList> {
+        self.join();
+        self.own.list.list.cast().ok()
+    }
+
+    fn join(&self) {
+        let aside = self.aside.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(aside) = aside {
+            aside.wait();
+            drop(aside);
+            self.own.list.close();
+        }
     }
 
     /// The slots left for later, to write before the submission's lists go to the queue.
@@ -708,6 +735,9 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
+        // (Recorded aside it was joined before it was sent; else now, before the pool, which
+        // holds closed lists.)
+        self.join();
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
@@ -884,6 +914,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (DILIH_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let mut by_level = Vec::with_capacity(levels as usize + 1);
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
@@ -900,9 +931,22 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            by_level.push((reads, writes));
         }
-        own.list.close();
+        // (`DILIH_CARD_STEPS_ASIDE`) Recorded by the helper, with its own references; from here
+        // until `Taken::command_list` this thread does not touch the command list. Else recorded
+        // and closed here, as before.
+        let aside = if super::stepsaside::on() {
+            let held = |c: &[(&ID3D12Resource, u64, u64, u64)]| -> super::stepsaside::Copies { c.iter().map(|&(b, o, a, l)| (b.clone(), o, a, l)).collect() };
+            let levels = by_level.iter().map(|(reads, writes)| (held(reads), held(writes))).collect();
+            Some(super::stepsaside::record_aside(super::stepsaside::Record { list: own.list.list.clone(), between: own.between.clone(), levels }))
+        } else {
+            for (level, (reads, writes)) in by_level.iter().enumerate() {
+                record(level == 0, &own.list.list, &own.between, reads, writes);
+            }
+            own.list.close();
+            None
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -945,6 +989,7 @@ impl Host {
         noted(&ops);
         spent.end();
         Ok(Some(Taken {
+            aside: Mutex::new(aside),
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
@@ -1003,6 +1048,7 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    super::stepsaside::line(frames);
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1233,6 +1279,47 @@ mod tests {
         assert!(!elsewhere(&does, 7, 100, 200));
         assert!(elsewhere(&does, 8, 199, 300));
         assert!(!elsewhere(&does, 8, 200, 300));
+    }
+
+    /// (`DILIH_CARD_STEPS_ASIDE`) The helper records the levels it is handed as this thread would
+    /// have, and once it is waited for, the list is closed here and runs.
+    #[test]
+    fn the_helper_records_what_it_is_handed() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
+        let (b, b_data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: mappings of 64 KiB.
+        let (a_bytes, b_bytes) =
+            unsafe { (std::slice::from_raw_parts_mut(a_data, 1 << 16), std::slice::from_raw_parts_mut(b_data, 1 << 16)) };
+        for (i, (x, y)) in a_bytes.iter_mut().zip(b_bytes.iter_mut()).enumerate() {
+            (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
+        }
+        let was = a_bytes.to_vec();
+        let own = host.own_list().unwrap();
+        // From `a` to `b`, and a level behind it of what it wrote.
+        let levels = vec![
+            (vec![(a.clone(), 33, 0, 100)], vec![(b.clone(), 77, 0, 100)]),
+            (vec![(b.clone(), 77, 2048, 100)], vec![(b.clone(), 1077, 2048, 100)]),
+        ];
+        let recording = super::super::stepsaside::record_aside(super::super::stepsaside::Record {
+            list: own.list.list.clone(),
+            between: own.between.clone(),
+            levels,
+        });
+        recording.wait();
+        drop(recording);
+        own.list.close();
+        host.execute(&[&own.list]);
+        // With the debug layer (`DILIH_D3D12_DEBUG=1`, diagnostics).
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(b_bytes[77..177], was[33..133]);
+        assert_eq!(b_bytes[1077..1177], was[33..133]);
+        assert!(b_bytes[..77].iter().all(|&x| x == 0xee));
+        assert_eq!(a_bytes, &was[..]);
+        // As the landing does: closed, back to the pool.
+        POOL.lock().unwrap().push(own);
     }
 
     /// A value written behind a flight, or a read-back, is in no host copy

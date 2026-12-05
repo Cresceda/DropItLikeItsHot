@@ -4758,6 +4758,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
 mod digest;
 pub(crate) mod inair;
 mod overlap;
@@ -7201,6 +7202,10 @@ impl Host {
         let overlapping = overlap::mode() == 1;
         // (`DILIH_ASYNC_PRELUDES`, [`preludes`]) Each list's prelude planned here, recorded by a worker.
         let mut preluding = (!overlapping && preludes::on()).then(preludes::Pending::new);
+        // (`DILIH_CARD_STEPS_ASIDE`, [`stepsaside`]) The list of steps on the card (`runs[0]`) while a
+        // helper records it: its place kept, its command list not touched until the join below.
+        let own_aside = own.as_ref().is_some_and(card_steps::Taken::aside);
+        let mut own_at = None;
         batch.submission = this_submission;
         for (run, list) in runs.iter().enumerate() {
             if batch.front_task.is_some() {
@@ -7243,19 +7248,21 @@ impl Host {
             if let Some(timed) = timed {
                 batch.front_prelude(timed.elapsed());
             }
-            lists.push(list.list.cast().ok());
+            own_at = own_at.or((run == 0 && own_aside).then_some(lists.len()));
+            lists.push(if own_at == Some(lists.len()) { None } else { list.list.cast().ok() });
         }
         // The end of the steps: every refresh in front is done from here on, and the
         // preludes owed are made.
         batch.join_front(overlap::END);
         if overlapping {
             let mut preludes = std::mem::take(&mut batch.preludes).into_iter();
-            for list in runs {
+            for (run, list) in runs.iter().enumerate() {
                 firsts.push(lists.len());
                 if let Some(prelude) = preludes.next().flatten() {
                     lists.push(Some(prelude));
                 }
-                lists.push(list.list.cast().ok());
+                own_at = own_at.or((run == 0 && own_aside).then_some(lists.len()));
+                lists.push(if own_at == Some(lists.len()) { None } else { list.list.cast().ok() });
             }
         }
         // (Uploads drained and claimed by no list: counted; their own lists copy them.)
@@ -7354,6 +7361,9 @@ impl Host {
         }
         if let Some(preluding) = preluding {
             preluding.join(&mut lists);
+        }
+        if let (Some(at), Some(own)) = (own_at, own.as_ref()) {
+            lists[at] = own.command_list();
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
