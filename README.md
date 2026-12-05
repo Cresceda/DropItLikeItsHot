@@ -494,6 +494,18 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   `1` would leave out, the MB of their pages resident (touched by anyone) and our own reads of a block (TLAS
   instances, BLAS vertices, indices, boxes). With `DILIH_WC_HEAP_ON_DEMAND=1` the heap's "committed now" figure
   still counts the blocks left out. Read at the start.
+- Alias pool targets share card memory (`DILIH_POOL_SHARE=count|1`, off unless set; ported from larp): the
+  host copies of the render targets, depth targets and shader-written textures the title places in its alias
+  pool are placed in one card heap, two of them overlapping only where the title has them share a physical
+  page (packed largest first; larp measured 1,072-1,645 MB of separate copies down to 387-476 MB). Where the
+  title takes such a texture into use (a texture barrier from the undefined layout, or with the discard flag)
+  the layer records an aliasing barrier to its copy and discards it if it is a target; the title's own aliasing
+  barriers pass as before. `count` first: members noted and laid out at the first copy asked for, nothing
+  changed; a line "pool share (DILIH_POOL_SHARE=count): laid out N targets ...: MB each with memory of its
+  own, MB in one heap, MB saved", and every 5 s with the memory owners' line the totals, including "barriers
+  taking a member into use" (0 there means `1` is not safe). `1`: copies placed; whatever does not map
+  cleanly keeps memory of its own, counted by reason (not on the pool's pages, made after the layout, another
+  description, page lists busy, no heap, placement refused, heap tier 1). Read at the start.
 - Write-combined heap on demand (`DILIH_WC_HEAP_ON_DEMAND=1`, off unless set; ported from larp): the title's
   write-combined heap (2,199 MB committed at start on Series X) is only reserved; the entries of its
   allocator (`xmem_extheap_alloc_vfn`, `xmem_extheap_free_vfn`, build 1.0.2.1, their bytes checked first)
