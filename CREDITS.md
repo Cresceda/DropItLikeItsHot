@@ -1,7 +1,7 @@
 # Credits
 
 This branch (`larp-base`) is **larp** by CNF, imported on 2026-12-05 from the
-source archive the owner provided (`src.zip`, SHA-256 `93fbafbc0e0a3544a5aac280f52c21ff88b1644c5fd724c01c7e56a037678446`).
+source archive the owner provided (`src.zip`); updated the same day from a newer archive (SHA-256 `936c4c11afc04b820ba17ac63f12114678adad36cccf2d78339cf5ce776a193b`).
 larp is GPL-3.0-or-later (`LICENSE`) and derives from VIctory (fxceless/victory-gta6, GPL-3.0).
 Changes made at import: the `xtask` policy check and hook, `LARP_SHADERS_DIR` in `apps/larp/build.rs`, this file. Later changes are the commits on top.
 
