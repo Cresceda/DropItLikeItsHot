@@ -402,6 +402,16 @@ pub fn table_held(ns: u64) {
     HELD[2].fetch_max(ns, Relaxed);
 }
 
+/// (`DILIH_SECTION_PAGES`, the runtime's `xmem`) Physical-page sections made since the start of
+/// split allocations, and the pages of each (0: one section an allocation).
+static SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The runtime made `made` more sections of `pages` pages each.
+pub fn sections(made: u64, pages: u64) {
+    SECTIONS[0].fetch_add(made, Relaxed);
+    SECTIONS[1].store(pages, Relaxed);
+}
+
 /// What a window counted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Window {
@@ -419,6 +429,8 @@ pub(crate) struct Window {
     /// commit of sections we share (`None`: not known).
     pub ours: Option<[u64; 4]>,
     pub commit: crate::commitahead::Seen,
+    /// [`SECTIONS`]: made since the start, pages each.
+    pub sections: [u64; 2],
 }
 
 fn take() -> Window {
@@ -430,6 +442,7 @@ fn take() -> Window {
         steps: std::array::from_fn(|w| std::array::from_fn(|s| std::array::from_fn(|i| swap(&STEP[w][s][i])))),
         longest,
         held: std::array::from_fn(|i| swap(&HELD[i])),
+        sections: [SECTIONS[0].load(Relaxed), SECTIONS[1].load(Relaxed)],
         ..Default::default()
     }
 }
@@ -545,6 +558,16 @@ pub(crate) fn text(w: &Window) -> String {
         ));
     }
     line.push_str(&format!("; free RAM {} MB; {}", w.free_mb, crate::commitahead::seen_text(&w.commit, w.began_ms)));
+    // (`DILIH_SECTION_PAGES`) Each Windows call's mean, the measure smaller sections change.
+    let us = |t: Step| {
+        let [n, ns, ..] = w.steps[0][t as usize];
+        if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e3 }
+    };
+    line.push_str(&format!("; per call MapViewOfFile3 {:.1} us, UnmapViewOfFile2 {:.1} us; physical-page sections: ", us(Step::Map), us(Step::Unmap)));
+    match w.sections {
+        [_, 0] => line.push_str("one an allocation (DILIH_SECTION_PAGES off)"),
+        [made, pages] => line.push_str(&format!("{made} made, {} MB each (DILIH_SECTION_PAGES={pages})", pages / 16)),
+    }
     line
 }
 
@@ -801,9 +824,13 @@ mod tests {
             "our memory: 26300 MB private commit, 14100 MB of it in RAM, 12200 MB not (never touched, compressed or in the page file); working set 16900 MB; sections' commit 5900 MB",
             "free RAM 551 MB",
             "the page files grew 1030 MB 1.0 s into the window",
+            "per call MapViewOfFile3 18.2 us, UnmapViewOfFile2 66.7 us; physical-page sections: one an allocation",
         ] {
             assert!(line.contains(part), "{part:?} not in {line}");
         }
+        w.sections = [390, 256];
+        let line = text(&w);
+        assert!(line.contains("physical-page sections: 390 made, 16 MB each (DILIH_SECTION_PAGES=256)"), "{line}");
     }
 
     /// On this PC: our process is among those Windows lists, and its hard

@@ -742,6 +742,17 @@ game run. Each names what turns it off.
   own split; the calls made off the title's threads (`DILIH_MAP_DEFER`); how long the pool discard held the views
   lock; our hard faults against every process's; the PC's commit left, the least in the window, and each growth of
   the page files with its time. Under a microsecond a call; the line is made on a thread of its own.
+- `DILIH_SECTION_PAGES=<pages of 64 KiB>` (off unless set, to be measured; read at the start, as sections are made
+  when the title allocates; from the CGBJ fork via OP-lite and HotScarlett, whose launcher sets 256): the title's
+  physical pages in sections of that many pages (256: 16 MB) instead of one section an allocation (its pool: one
+  section of 6.1 GB). Windows keeps each section's list of views and walks it under the section's lock when it moves
+  a page (trimming, large pages); every mapping call adds or takes a view there. Their kernel trace: a map call 53 ->
+  3 us, an unmap 99 -> 11 us. Bytes and addresses stay the same: a run over a section's end is a view a section,
+  DirectStorage writes over a cut go run by run, the pool's linear view is told by its mapping call of 1 GB or more
+  (the pool discard and `DILIH_GPU_ONLY`), and renderer port 1 (`DILIH_PORT_CONSTANTS=1`) leaves a split 32-bit heap
+  where it is. A line at the start (`DILIH_SECTION_PAGES: ...`, and per split allocation its sections); the mapping
+  calls' line (`DILIH_MAP_SPLIT`) ends with each `MapViewOfFile3` and `UnmapViewOfFile2` call's mean in us and the
+  sections made.
 - `DILIH_COMMIT_AHEAD` (off unless set, to be measured; a live switch): the page file grown ahead of need. In AO146
   every mapping-call freeze over 200 ms lay in a 5 s window where the PC's commit was nearly gone (183 MB left) and
   Windows grew the page files by about 1 GB. `=1`: ten times a second, while less than 2,048 MB of commit is left, a

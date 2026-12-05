@@ -279,7 +279,7 @@ pub(super) fn unmap(physical: &mut Physical, base: usize, len: usize) {
     let mut taken: Vec<(usize, usize, Slice, Option<bool>)> = Vec::with_capacity(hit.len());
     let mut told: Vec<(usize, usize)> = Vec::with_capacity(hit.len());
     for at in hit {
-        let Some((size, slice)) = physical.views.remove(&at) else {
+        let Some((size, slice)) = physical.take_view(at) else {
             continue;
         };
         super::shown_mut().forget(at, size, &slice);
