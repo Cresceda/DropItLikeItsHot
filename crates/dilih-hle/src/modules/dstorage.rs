@@ -35,6 +35,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod cpu;
+mod disk; // DILIH_DSTORAGE_DISK_CACHE_GB: decoded results kept on disk across runs
 mod same; // DILIH_DSTORAGE_SAME (live): a repeat into a destination that holds it completes at once
 
 /// The factory interface the title asks for.
@@ -154,10 +155,11 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // (`DILIH_PREFETCH`) The first file opened starts the read-ahead; each is noted.
     super::prefetch::start();
     let opened = if super::prefetch::on() { file.try_clone().ok() } else { None };
+    let ident = disk::ident(&kept, &file);
     let files = Files::new(file, Io::chosen());
     static IDS: AtomicU64 = AtomicU64::new(1);
     let id = IDS.fetch_add(1, Ordering::Relaxed);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id, ident });
     if let Some(opened) = opened {
         super::prefetch::file_opened(file as usize, &opened);
     }
@@ -291,6 +293,8 @@ struct File {
     /// This file object's own number (never reused, unlike its address): the
     /// key of decompressed results (`cpu::Key`).
     id: u64,
+    /// The file across runs (`disk::ident`; 0: the disk cache off).
+    ident: u64,
 }
 
 /// How files are read (`DILIH_DSTORAGE_IO`).
@@ -1619,6 +1623,11 @@ fn execute_compressed(
     {
         cpu::COSTS.set(cpu::Costs { repeat: true, ..cpu::COSTS.get() });
     }
+    // (`DILIH_DSTORAGE_DISK_CACHE_GB`) Its key on disk; a key means a file source.
+    let disk_key = key.as_ref().and_then(|k| {
+        // SAFETY: a file object we created; the title keeps it open.
+        disk::key(unsafe { &*request.source.cast::<Instance<File>>() }.state.ident, k)
+    });
     if let Some(kept) = key.as_ref().and_then(cpu::cached) {
         cpu::COSTS.set(cpu::Costs { cached: true, ..cpu::COSTS.get() });
         let n = kept.len();
@@ -1632,6 +1641,21 @@ fn execute_compressed(
     let mut scratch = cpu::Scratch::take();
     let result = (|| {
         let cpu::Scratch { source: read, packed, records, out: staged } = &mut scratch;
+        if let Some(dk) = disk_key {
+            let out = cpu::first(staged, size);
+            if let Some(n) = disk::get(dk, out) {
+                cpu::COSTS.set(cpu::Costs { cached: true, ..cpu::COSTS.get() });
+                let kept = &out[..n];
+                if let Some(key) = key {
+                    cpu::keep(key, kept);
+                }
+                return into_destination(request, size, |out| {
+                    out[..n].copy_from_slice(kept);
+                    Ok(n)
+                })
+                .map_err(|hr| fail(hr, "copying a result kept on disk"));
+            }
+        }
         let source: &[u8] = if options & MEMORY_SOURCE != 0 {
             // SAFETY: the title's source holds `source_size` bytes until completion.
             unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
@@ -1683,6 +1707,9 @@ fn execute_compressed(
         let result = &staged[..n];
         if let Some(key) = key {
             cpu::keep(key, result);
+        }
+        if let Some(dk) = disk_key {
+            disk::put(dk, result, cpu::COSTS.get().decode_ns);
         }
         into_destination(request, size, |out| {
             out[..n].copy_from_slice(result);

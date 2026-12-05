@@ -119,13 +119,13 @@ fn cache_limit() -> usize {
 }
 
 /// Whether a request decompresses into the worker's own buffer first (any
-/// switch above on).
+/// switch above on, or `DILIH_DSTORAGE_DISK_CACHE_GB`).
 pub(super) fn staged() -> bool {
     #[cfg(test)]
     if TEST_STAGED.get().is_some() {
         return true;
     }
-    priority().is_some() || late().is_some() || cache_limit() > 0
+    priority().is_some() || late().is_some() || cache_limit() > 0 || super::disk::on()
 }
 
 #[cfg(test)]
