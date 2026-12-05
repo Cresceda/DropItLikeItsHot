@@ -32,6 +32,8 @@ pub(crate) mod dyn_back;
 mod direct_cbv;
 /// (Leila V2) A late flip whose memory went queues its slot again (`DILIH_FLIP_REQUEUE=1`).
 mod flip_requeue;
+/// Constant slots let go of list scratch when their list gives them back (`DILIH_SLOT_LET_GO=1`).
+mod slot_let_go;
 #[cfg(test)]
 mod span_hash_tests;
 use neutral::neutral_for;
@@ -190,6 +192,8 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// (`DILIH_SLOT_LET_GO`) Per dynamic slot: made by `constant_at` with a hold.
+    held_cbv: Box<[std::sync::atomic::AtomicU8]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2045,6 +2049,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            held_cbv: slot_let_go::marks(if sampler { 0 } else { extra }),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3559,6 +3564,7 @@ impl HostHeap {
     }
 
     fn write_stride(&self, index: u32, word: u32) {
+        self.mark_held(index, false);
         if let Some((_, _, data)) = &self.strides
             && index < dilih_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -3613,6 +3619,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        self.let_go_constants([(first, n)]);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
@@ -4085,6 +4092,7 @@ impl HostHeap {
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
         self.keep_ref(index, holds.then_some(buffer));
+        self.mark_held(index, holds);
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

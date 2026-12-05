@@ -165,6 +165,8 @@ struct Card {
     sent: Mutex<SentRuns>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// (`DILIH_CPU_SIDE_AGES`, [`sideages`]) When the CPU side last changed (ms; 0 never).
+    changed: AtomicU64,
     /// The copy itself, set once it is in an `Arc` ([`carded`]): put on
     /// [`TOUCHED`] when `touched` is set.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
@@ -6531,6 +6533,7 @@ impl Shadow {
                 _ => dirty.push((from, to)),
             }
         }
+        card.changed.store(crate::host::coarse_ms().max(1), Ordering::Relaxed);
         // (Under the lock: what takes the list sees it or finds it set.)
         if !card.touched.swap(true, Ordering::AcqRel)
             && let Some(me) = card.me.get()
@@ -6877,6 +6880,7 @@ pub(crate) fn plain_card_copy_for_tests(card: ID3D12Resource, len: u64) -> Optio
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: None,
@@ -6899,6 +6903,7 @@ impl Shadow {
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
                 tiles: None,
@@ -7061,6 +7066,7 @@ mod land_tests {
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
             tiles: None,
@@ -7250,6 +7256,14 @@ mod lookgen_tests;
 
 /// (`DILIH_CPU_SIDE_PLAIN`) CPU sides of copies with two sides in plain memory.
 pub(crate) mod plain;
+/// (`DILIH_CPU_SIDE_AGES`) How long ago the CPU sides of copies with two sides last changed.
+pub(crate) mod sideages;
+/// (`DILIH_CARD_CPU_FILE`, after Darner) Plain CPU sides in views of temporary files.
+mod fileback;
+/// [`fileback`]'s line, for the owners' thread.
+pub(crate) fn fileback_line() {
+    fileback::line();
+}
 
 /// Large copies of title memory in pieces on threads of their own (`DILIH_COPY_FANOUT`).
 pub(crate) mod fanout;
@@ -7648,6 +7662,7 @@ fn lookup_in_maps(address: u64, len: u64, any: bool, quick: bool, span: bool) ->
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
                     tiles: None,
@@ -7947,6 +7962,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: None,
@@ -8105,6 +8121,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
+                changed: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
                 tiles: None,
@@ -8158,6 +8175,7 @@ fn tiled_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
+        changed: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
         tiles: Some(tiles),

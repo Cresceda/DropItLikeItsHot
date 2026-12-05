@@ -149,7 +149,7 @@ pub(crate) fn text(f: &Figures) -> String {
         "memory by owner (DILIH_MEMORY_OWNERS, every 5 s), MB: RAM: {} committed, {} of the PC's commit left, the page files {} \
          of at most {} with room to grow by {} ({} by the floors, DILIH_COMMIT_GROWABLE), working set {}, {} free; the commit \
          by owner: video memory {} (ours on the card {} and shared with it {}: each is commit too), {ram}; of \
-         ours in the process heap: shader containers {}, translations {}, the pipeline library's file {}, the records of {} placed textures \
+         ours in the process heap: shader containers {}, translations {}, the pipeline library's files {} (mapped files: no commit, not in the process heap), the records of {} placed textures \
          {} ({} made at another's address and {} inside another, {} MB of title memory placed again since the start), {} host \
          lists; shared with the card, in the PC's RAM: buffer copies {} (windows of title memory, {} in {}, lie there and on \
          the card), upload {} (staging blocks {}, send buffers {} of them spare {}, list scratch {} of it spare {}, texture \
@@ -296,6 +296,8 @@ pub(crate) fn tick(video: Option<[u64; 4]>) {
         let plain = (crate::shadow::plain::usable(), crate::shadow::plain::alive());
         let lean = crate::sharedlean::text(crate::sharedlean::lean(), kept, refused, plain);
         tracing::info!("{}; {lean}; {}", text(&figures(video)), crate::holders::who::out_text());
+        crate::shadow::sideages::tick();
+        crate::shadow::fileback_line();
         BUSY.store(false, Relaxed);
     });
     if spawned.is_err() {
@@ -338,7 +340,7 @@ mod tests {
         assert!(line.contains("video memory 16304 (ours on the card 13142 and shared with it 3162: each is commit too)"), "{line}");
         // The walk's private memory less the video memory is the driver's and the rest.
         assert!(line.contains("the title's heaps 4815, the driver's and other private memory 6554, the process heap 1824 (as walked 12 s ago)"), "{line}");
-        assert!(line.contains("shader containers 188, translations 223, the pipeline library's file 0, the records of 85247 placed textures 24 (44445 made at another's address and 21091 inside another, 14879 MB of title memory placed again since the start), 1447 host lists"), "{line}");
+        assert!(line.contains("shader containers 188, translations 223, the pipeline library's files 0 (mapped files: no commit, not in the process heap), the records of 85247 placed textures 24 (44445 made at another's address and 21091 inside another, 14879 MB of title memory placed again since the start), 1447 host lists"), "{line}");
         assert!(line.contains("buffer copies 2268 (windows of title memory, 3901 in 2534, lie there and on the card)"), "{line}");
         // Upload memory no counter names: 894 less 128, 120, 180 and 70.
         assert!(line.contains("upload 894 (staging blocks 128, send buffers 120 of them spare 120, list scratch 180 of it spare 58, texture staging 70, other 396 (list scratch let go that descriptor slots or retirements still hold, or made ahead, 350; descriptors 24))"), "{line}");

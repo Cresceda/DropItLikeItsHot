@@ -41,6 +41,8 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+/// BLAS buffers placed in shared heaps (`DILIH_HW_RT_BLAS_HEAPS`, after Darner).
+mod blasheap;
 mod checks;
 mod gather;
 mod given;
@@ -2504,6 +2506,7 @@ pub(crate) fn report_line(frames: f64) {
         (lru.evicted.len(), lru.recipes.len())
     };
     let l = |i: usize| LRU[i].load(Ordering::Relaxed);
+    blasheap::line();
     tracing::info!(
         "native RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
         l(4) >> 20,
@@ -3088,17 +3091,28 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
-        // (`DILIH_AS_RESIDENCY_HIGH`, on with the low-VRAM profile) Past the
-        // budget the driver moves other memory out before a structure.
-        crate::lowvram::raise(&self.device, &buffer);
+        let committed = || {
+            create_default_buffer(
+                &self.device,
+                alloc_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+            .ok()
+        };
+        // (`DILIH_HW_RT_BLAS_HEAPS`, after Darner) A BLAS placed in a shared heap: booked and
+        // raised with its heap.
+        let (buffer, placed) = if kind == AsKind::Blas {
+            blasheap::make(&self.device, alloc_size, committed)?
+        } else {
+            (committed()?, false)
+        };
+        if !placed {
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+            // (`DILIH_AS_RESIDENCY_HIGH`, on with the low-VRAM profile) Past the
+            // budget the driver moves other memory out before a structure.
+            crate::lowvram::raise(&self.device, &buffer);
+        }
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };

@@ -23,6 +23,7 @@ mod capture;
 mod compose;
 #[cfg(windows)]
 mod nis; // DILIH_SHARPEN=nis|cas: the composed picture's sharpening
+mod notzeroed; // DILIH_NOT_ZEROED: card memory the title overwrites made without zeros (after Darner)
 #[cfg(windows)]
 mod reflect; // DILIH_RT_REFLECT_FILTER: traced reflections smoothed after the title's miss program
 #[cfg(windows)]
