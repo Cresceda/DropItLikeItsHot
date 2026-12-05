@@ -19,7 +19,7 @@
 //!   vertices from its own copy and stores whole components into the chunk.
 //! - the indirect clamp's job table (`crate::indirect::batch::Table`):
 //!   volatile stores only; what it knows of the table it keeps beside it.
-//! - descriptor tables' constants (`defer_constants`): a fill as above, or,
+//! - descriptor tables' constants (`table_constants`): a fill as above, or,
 //!   with `DILIH_CARD_STEPS`, the slot pointed at a buffer of the card's:
 //!   the chunk is then not written at all.
 //!

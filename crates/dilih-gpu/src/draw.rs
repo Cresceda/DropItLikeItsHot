@@ -996,6 +996,7 @@ pub(crate) fn bind_same_line(frames: f64) {
     crate::streambound::line(frames);
     crate::descriptor::shape_memo::line();
     crate::descriptor::placed_pad::line();
+    crate::host::constdedup::line(frames);
     if bind_same() == 0 {
         return;
     }
@@ -7575,12 +7576,12 @@ impl State {
             let used = group.entry(k);
             match crate::descriptor::view(table + u64::from(k) * 32) {
                 Some(View::Constant(address, size)) => {
-                    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
+                    // (`DILIH_CONST_DEDUP`) Perhaps an earlier view's scratch and fill.
+                    let Some((buffer, gpu)) = list.table_constants(address as *const u8, size as usize, slot) else {
                         host.make_null(index);
                         continue;
                     };
-                    let slot = (std::ptr::from_ref(heap) as usize, index);
-                    list.defer_constants(to, address as *const u8, size as usize, slot);
                     host.constant_at(index, &buffer, gpu, size);
                 }
                 Some(view) => {
