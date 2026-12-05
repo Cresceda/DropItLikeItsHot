@@ -117,6 +117,25 @@ pub fn number(text: Option<&str>) -> u64 {
     text.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
 
+/// A value that changes with the text, for a switch read as text ([`text`]); 0 unset.
+pub fn text_hash(text: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    text.map_or(0, |t| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.hash(&mut h);
+        h.finish() | 1
+    })
+}
+
+/// The text the switch `name` has now: the live file's if it named it, else its variable's.
+pub fn text(name: &str) -> Option<String> {
+    match registry().shown.get(name) {
+        Some(t) if t == "-" => None,
+        Some(t) => Some(t.clone()),
+        None => std::env::var(name).ok(),
+    }
+}
+
 /// The switches read so far, and what the file said of those not read yet.
 struct Registry {
     switches: Vec<&'static Switch>,

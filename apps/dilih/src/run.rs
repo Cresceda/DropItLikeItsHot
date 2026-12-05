@@ -425,6 +425,11 @@ pub fn run(
     // SAFETY: as above.
     #[cfg(windows)]
     unsafe { dilih_hle::lockhook::install(image.base()) };
+    // `DILIH_TITLE_SETTING` / `DILIH_TITLE_SETTINGS_DUMP=1`: the title's own graphics settings
+    // read and changed live (nothing hooked unless one is set at the start).
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { dilih_hle::titlesettings::install(image.base()) };
     laps.lap("hooks and sites");
     println!("start          {}", laps.line());
     // `DILIH_KEEP_AWAKE` (on unless 0): the screen stays on and the PC awake
