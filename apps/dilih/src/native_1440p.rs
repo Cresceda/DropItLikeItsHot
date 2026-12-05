@@ -11,8 +11,9 @@
 //! title's settings' (its Series S preset: 1920x1080, with the legacy
 //! interface flag and its 3840x2160 size). There the settings get a 2560x1440
 //! output each time they are stored (a code cave after the settings copy, as
-//! jaxe++ does it) and the title's own output reservation is grown to fit;
-//! the SDR mode and the Settings viewport load stay stock (`series_s`).
+//! jaxe++ does it), the title's own output reservation is grown to fit and
+//! its render-target pool takes the Series X size; the SDR mode and the
+//! Settings viewport load stay stock (`series_s`).
 //!
 //! Every field is checked against the stock bytes first: another build is
 //! refused, not patched.
@@ -57,6 +58,16 @@ const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
 const SETTINGS_COPY: u32 = 0x01d7_0b98;
 const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
 const SETTINGS_COPY_LEN: usize = 11;
+/// The title's memory pools are sized per console from a table of two rows
+/// (`0x6186250`, 0x50 bytes each: Series S, then Series X), copied at start
+/// (`0x1E1CED0`). Pool 2 (`+0x18` in a row) holds the render targets: 1277
+/// MiB on Series S, made for a 1080p output, and 2199 MiB on Series X. With
+/// a 1440p output it ran out a few seconds into loading the world (the
+/// title's allocation failure, `int3` at `0x2219650`, for a 2 MiB block).
+const SERIES_S_RENDER_POOL: u32 = 0x0618_6268;
+const SERIES_X_RENDER_POOL: u32 = 0x0618_62b8;
+const STOCK_SERIES_S_RENDER_POOL: u64 = 0x4fd0_0000;
+const STOCK_SERIES_X_RENDER_POOL: u64 = 0x8970_0000;
 /// Padding (`int3`) between two functions, inside the mapped code.
 const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
@@ -107,8 +118,14 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, series_s: b
 /// `0x247AF2D`). So the reservation (two legacy surfaces, two 1440p buffers)
 /// and the settings' output size are written together; the Series X
 /// reservation (not picked on Series S) gets the same size, as jaxe++ has it.
-/// All four places are checked before any is written.
+/// The render-target pool takes the Series X size, which holds a 1440p
+/// output there. All six places are checked before any is written.
 fn series_s_output(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        u64::from_le_bytes(*field::<8>(image, SERIES_S_RENDER_POOL)?) == STOCK_SERIES_S_RENDER_POOL
+            && u64::from_le_bytes(*field::<8>(image, SERIES_X_RENDER_POOL)?) == STOCK_SERIES_X_RENDER_POOL,
+        "unexpected render-target pool sizes"
+    );
     ensure!(*field::<5>(image, SCANOUT_RESERVATION)? == STOCK_SCANOUT_RESERVATION, "unexpected Series X scanout reservation");
     ensure!(*field::<5>(image, SERIES_S_RESERVATION)? == STOCK_SERIES_S_RESERVATION, "unexpected Series S scanout reservation");
     ensure!(same(&field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?[..], STOCK_SETTINGS_COPY), "unexpected settings copy");
@@ -119,6 +136,7 @@ fn series_s_output(image: &mut PreparedImage) -> Result<()> {
     let code = settings_cave_bytes()?;
     field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?[..code.len()].copy_from_slice(&code);
     *field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)? = settings_copy_bytes()?;
+    *field::<8>(image, SERIES_S_RENDER_POOL)? = STOCK_SERIES_X_RENDER_POOL.to_le_bytes();
     Ok(())
 }
 
@@ -312,8 +330,9 @@ mod tests {
 
     /// With the retail executable (as below): Series X leaves the Series S
     /// reservation and the settings copy stock; Series S grows both
-    /// reservations to 94 MiB, sends the settings copy through the cave and
-    /// leaves the SDR mode and the Settings viewport load stock.
+    /// reservations to 94 MiB, sends the settings copy through the cave,
+    /// gives its render-target pool the Series X size and leaves the SDR mode
+    /// and the Settings viewport load stock.
     #[test]
     fn series_s_takes_its_1440p_output_from_the_settings() {
         let Some(path) = std::env::var_os("DILIH_DISPLAY_PROFILE_TEST_IMAGE") else {
@@ -334,9 +353,11 @@ mod tests {
         assert_eq!(*field::<SETTINGS_COPY_LEN>(&mut series_s, SETTINGS_COPY).unwrap(), settings_copy_bytes().unwrap());
         let code = settings_cave_bytes().unwrap();
         assert_eq!(field::<SETTINGS_CAVE_LEN>(&mut series_s, SETTINGS_CAVE).unwrap()[..code.len()], code[..]);
+        assert_eq!(*field::<8>(&mut series_s, SERIES_S_RENDER_POOL).unwrap(), STOCK_SERIES_X_RENDER_POOL.to_le_bytes());
+        assert_eq!(*field::<8>(&mut series_x, SERIES_S_RENDER_POOL).unwrap(), STOCK_SERIES_S_RENDER_POOL.to_le_bytes());
         // Nothing else differs from the stock image but the temporal scale.
         let changed = series_s.bytes.iter().zip(&stock.bytes).filter(|(a, b)| a != b).count();
-        assert!(changed <= 5 + 5 + SETTINGS_COPY_LEN + code.len() + 4, "{changed} bytes changed");
+        assert!(changed <= 5 + 5 + SETTINGS_COPY_LEN + code.len() + 8 + 4, "{changed} bytes changed");
         // Patched once, refused.
         assert!(prepare(&mut series_s, false, true).is_err());
     }
