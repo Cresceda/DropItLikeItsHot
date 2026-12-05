@@ -220,8 +220,10 @@ mod tests {
             let help = format!("THIS RUN: RAYCAST (EMULATION). {}", s.hint);
             assert!(wrap(&help, COLUMNS - 2).len() <= HELP, "{}", s.label);
         }
+        // (the DETAIL page's rows are on the INFO page only where they are not stock: none here)
         let run: Vec<String> = SETTINGS
             .iter()
+            .filter(|s| !matches!(s.id, super::super::model::Id::Detail(_)))
             .map(|s| format!("{} {}", s.label, s.choices.iter().map(|c| c.label).max_by_key(|l| l.len()).unwrap()))
             .collect();
         // the longest the INFO page gets on a usual PC (`super::super::info`)
