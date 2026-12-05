@@ -3778,6 +3778,7 @@ impl HwRtManager {
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
+        let new = self.skip_updates(new, frame);
         let (moved, from_backlog) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting, given: given_keys } = &mut *q;
@@ -3941,6 +3942,24 @@ impl HwRtManager {
         self.release_given(list, from_backlog);
     }
 
+    /// (`DILIH_HW_RT_UPDATE_ONCE`, `DILIH_HW_RT_UPDATE_HALF`, [`lean`]) `new` without the update
+    /// requests left out: each keeps the structure shown for it. Only updates in place: a
+    /// destination other than the source may last have held another structure, and giving it
+    /// the source's (a copy) makes the next build there take a new buffer.
+    fn skip_updates(&self, new: Vec<OwnedBuild>, frame: u64) -> Vec<OwnedBuild> {
+        let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+        new.into_iter()
+            .filter(|b| {
+                if b.is_tlas || b.dest_va == 0 || b.flags & UPDATE_FLAG == 0 {
+                    return true;
+                }
+                let in_place = b.source_va == 0 || b.source_va == b.dest_va;
+                let may = in_place && !b.is_rehydrate && b.postbuild.is_empty() && shown.contains_key(&b.dest_va);
+                !lean::skip_update(b.dest_va, frame, may, in_place)
+            })
+            .collect()
+    }
+
     /// When `list` is submitted, behind the showing of what it built: `keys`, given from the
     /// backlog in it ([`given`]), are no longer masked for that.
     fn release_given(&self, list: &HostList, keys: Vec<u64>) {
@@ -4026,8 +4045,9 @@ impl HwRtManager {
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
             count_title_flags(usize::from(was_update_req), b.flags);
             keep::count_geometries(b, was_update_req);
-            if was_update_req && keep::dynamic_fast_build() {
-                flags.0 = keep::dynamic_build_flags(flags.0, blas_refit_enabled());
+            let dynamic = if was_update_req { keep::dynamic_fast_build() } else { 0 };
+            if dynamic != 0 {
+                flags.0 = keep::dynamic_build_flags(flags.0, blas_refit_enabled(), dynamic);
             } else if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, blas_refit_enabled());
             }
@@ -4788,7 +4808,9 @@ impl HwRtManager {
             {
                 let (remap_matched, remap_missed, first_missed_blas) = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((ref rb, ptr)) = pool.stats_rb {
+                    if let Some((ref rb, ptr)) = pool.stats_rb
+                        && lean::tlas_counts_copy(tlas_n)
+                    {
                         // Zero-stall read of the previously completed snapshot,
                         // then queue a fresh GPU copy of `pool.stats` for the next log.
                         // SAFETY: persistently mapped 256-byte readback buffer.
