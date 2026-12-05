@@ -38,6 +38,9 @@ pub mod console;
 mod gpu_detile; // detiling on the card (DILIH_GPU_DETILE: the shader, and the texture refresh that uses it)
 pub mod lazy; // DILIH_COMMIT_ON_TOUCH=1: title memory committed when first touched
 pub mod aliaspool; // DILIH_ALIAS_POOL_RESERVE=count|1: the alias pool's pages never committed (from larp)
+pub mod rtarena; // DILIH_RT_ARENA_RESERVE=count|1: the title's RT structure memory not committed (after larp)
+#[cfg(windows)]
+pub mod poolshare; // DILIH_POOL_SHARE=count|1: the alias pool's targets share one heap where the title shares their pages (from larp)
 pub mod wcdemand; // DILIH_WC_HEAP_ON_DEMAND=1: the write-combined heap committed as allocated (from larp)
 pub mod live; // DILIH_LIVE_FILE: switches changed while the title runs, a line per segment
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -201,6 +204,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(windows)]
+pub mod shader_replace;
 #[cfg(windows)]
 mod dxr;
 #[cfg(windows)]
@@ -367,6 +372,8 @@ mod watch;
 pub mod loadmeter; // (coder G) DILIH_LOAD_READ_METER
 #[cfg(windows)]
 pub mod cardonly; // DILIH_GPU_ONLY_CARD: GPU-only title memory on the card only
+#[cfg(windows)]
+pub mod cardmips; // DILIH_CARD_MIPS: streamed levels kept on the card by content, repeats served from there (from larp)
 pub mod pagekinds; // (coder G) DILIH_PAGE_KINDS (F24/F25)
 #[cfg(windows)]
 mod texback;

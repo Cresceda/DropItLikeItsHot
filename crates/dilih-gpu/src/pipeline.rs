@@ -202,7 +202,16 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container, self.masked);
+                let mut done = translate(&self.container, self.masked);
+                // A program that does not translate, with a replacement whose interface is made from
+                // the console layout (`shader_replace::without_translation`).
+                let mut without = false;
+                if done.is_err()
+                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                {
+                    done = Ok(t);
+                    without = true;
+                }
                 // `DILIH_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("DILIH_SHADER_SAVE") {
@@ -213,6 +222,16 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                // (`DILIH_SHADER_REPLACE`) Our own code for the program in place of the translation's,
+                // its bindings the translation's; after the save, which keeps the translator's output.
+                match &mut done {
+                    Ok(t) => {
+                        if crate::shader_replace::apply(&self.hash, self.stage, &mut t.host).is_none() && without {
+                            done = Err("it does not translate, and its replacement was refused".to_owned());
+                        }
+                    }
+                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -282,7 +301,7 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use dilih_shader::{Container, FourCC, HwStage};
+    use dilih_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -291,6 +310,25 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         None => Vec::new(),
     };
     let host = if masked { crate::shader_cache::host_shader_masked(container)? } else { crate::shader_cache::host_shader(container)? };
+    Ok(translated_as(container, programs, host))
+}
+
+/// For a program that does not translate, what its replacement binds when the folder has one
+/// with an interface (`shader_replace::without_translation`), as [`translate`] gives it.
+#[cfg(windows)]
+fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
+    use dilih_shader::{Container, FourCC, HwStage};
+    let c = Container::parse(container).ok()?;
+    let programs = dilih_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    Some(translated_as(container, programs, host))
+}
+
+/// The console programs `programs` of `container` with `host` their host shader.
+#[cfg(windows)]
+fn translated_as(container: &[u8], programs: Vec<dilih_shader::NativeProgram>, host: dilih_shader::emit::HostShader) -> Translated {
+    use dilih_shader::HwStage;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         dilih_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -311,7 +349,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, host.table_reads.as_deref());
     #[cfg(windows)]
     crate::hwrt::note_program(container, &host.ray_queries);
-    Ok(Translated {
+    Translated {
         host,
         threads,
         used,
@@ -321,7 +359,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         stores_past_views,
         picks: Default::default(),
         bound: Default::default(),
-    })
+    }
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

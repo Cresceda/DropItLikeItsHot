@@ -22,6 +22,7 @@ pub mod chunkmeter;
 #[cfg(windows)]
 pub mod lockhook; // (coder H) F23 engine buffer lock hooks (DILIH_LOCK_METER)
 #[cfg(windows)]
+mod rtarena; // DILIH_RT_ARENA_RESERVE=count|1: the RT structure memory's alloc and free hooked (after larp)
 mod wcheap; // DILIH_WC_HEAP_ON_DEMAND=1: the write-combined heap's allocator entries hooked (from larp)
 #[cfg(windows)]
 mod pager; // DILIH_PAGER_ARENA=1: our allocator of streamed memory in the pager's place (from larp)

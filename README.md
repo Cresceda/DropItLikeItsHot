@@ -281,6 +281,7 @@ tracing; on a card without DirectX Raytracing 1.1 it is the title's own ray cast
 | `DILIH_HW_RT_AABB_STRIDE` | On, live (after jaxe; `=0` turns it off; AO148: never fired in the house, picture clean). With native ray tracing: a box (procedural) geometry goes to DXR only with a stride DXR takes (0 = packed boxes, given as 24, or a multiple of 8 of at least 24), and the title memory asked for it ends with the last box. Off: a stride under 24 (0 too) is given inactive and any other taken as it is. Counted in `native RT checks`. |
 | `DILIH_HW_RT_COPY_MODES=1` | Off, live (after jaxe). With native ray tracing: a structure copy of a mode other than clone and compact (visualization decode, serialize, deserialize) is not done. Off: every mode shares the source's structure with the destination (which carries a serialize then deserialize through). Counted in `native RT checks`. |
 | `DILIH_HW_RT_PAIRED_SKIP=1` | Off. With native ray tracing: a program translated in the paired form (a console wave64 program on 32-lane host waves, two console lanes a thread) lifts none of its walks to `RayQuery`, whose result would fill only the lower lane; such a program keeps the software walk. Part of the translation (the shader cache keys it). The ray query line of the program says `paired form`. |
+| `DILIH_HW_RT_REFIT=1` | Off, not tried in a run (`crates/dilih-gpu/src/hwrt/refit.rs`; ported from larp, see `CREDITS.md`). With native ray tracing: a title BLAS update is a DXR update in place (source = destination, update scratch from our own prebuild) in place of a whole build, when the structure at its address is ours, built with `ALLOW_UPDATE`, held under no other address, with the same flags and geometry layout, positions not decoded on the CPU, and its last build in a list already sent; else it is built whole as before. The first update of a structure is built whole and at most 16 follow in a row (`DILIH_HW_RT_REFIT_MAX=n`; `=0` off). A structure that may be updated gets positions not finite or past 1e5 at the object's origin, not NaN (an update may not change which triangles are active: why the refits of RV1b, LV1, HW8 and HW9 broke the picture). No card memory more. The line `native RT in-place updates` every 5 s counts updates in place and requests built whole by why. Look for: spikes or slivers on moving characters and vehicles in shadows and reflections, swimming shadows, blocky glass, a drained sea. Not with `DILIH_HW_RT_SAFE_REFIT` (its own refits). |
 | `DILIH_PACKED_STORE=0` | On by default since 2026-12-04; `=0` off (as before). A typed image or buffer store of words that integer or bit-field instructions made (packed light, masks, indices, `0xFFFFFFFF` markers) is an integer store that keeps the words' bits, as the console's does. Before, every such store was a float store, and on NVIDIA a word whose bits read as a NaN (bright packed R9G9B9E5 light among them) was written as 0: black probe light with native ray tracing. Part of the translation: changing it retranslates shaders. From Tidewalk. |
 | `DILIH_EXACT64_GLASS=0` | On by default with native ray tracing since 2026-12-04; `=0` off (as before). `CS_TemporalResolve1_Alpha` (34992f2b65a789a5) joins the two programs `DILIH_EXACT64` folds exactly by default; without it glass and window reflections vanish with ray tracing on. Only when `DILIH_EXACT64` is unset or empty. Part of the translation: changing it retranslates shaders. From Darner (ca229e8, PR #71). |
 | `DILIH_SHADOW_RAYS_BLOCKED=1` | Off, not tried in a run. With ray tracing off (no structures built): the title's shadow programs (`CS_RaytraceShadows*`) find every ray blocked instead of missed, as built structures would in the shade. Off, each of their rays counts as lit: a grid of white dots on shaded walls indoors. Part of the translation: changing it retranslates shaders. From Darner, foxhound (a71fc8e) and VIctory-NVIDIA (8e53c2c5). |
@@ -306,6 +307,7 @@ pipelines to the library, and the pipeline warm-up compiles them once. Card time
 | `DILIH_AMBIENT_OCCLUSION=<strength>[,<metres>]` | Without ray tracing (the lighting stand-in, `DILIH_AMBIENT`): what stands around a point, out to `metres` (2), shades it, and its light comes from the open side, e.g. `0.6`. The stand-in's light otherwise has no shape but the creases'. | 0.4 to 0.8 ms |
 | `DILIH_AMBIENT_STEADY=<share>` | Without ray tracing: each cell of the stand-in keeps that share of its light from frame to frame (e.g. `0.75`), so a lamp or a glint crossing the picture no longer switches a room's light. | none |
 | `DILIH_RT_REFLECT_FILTER=<strength>[,<spark>]` | With native ray tracing: the reflections the card traces (half the picture's size, from the title's low-detail world) are evened out right after the title's miss program: a lone spark is held to `spark` (2) times its brightest neighbour, and texels of one surface are blended where they are about as bright, so edges in what is reflected stay. Before the title's own filtering over time. Experimental: its line in the log says whether the title lights the rays' hits before the miss program (then all of it is smoothed) or after (then only the sky of the rays that missed). | 0.15 ms |
+| `DILIH_SHADER_REPLACE=<folder>` | Our own compiled shaders in place of the translator's code for chosen programs, by hash (larp's mechanism, by CNF; `shaders/replace/README.md`). On by default when `shader-replace` is beside `dilih.exe` (the build compiles `shaders/replace/` there); `=0` turns it off, a folder name uses that one. The translation still runs and its binding interface is kept: a replacement that binds anything the translation does not, carries a root signature, or was written for another heap size is refused with a line (`shader replacement refused`, the interface printed) and the translation runs; each program replaced says `shader replaced` once. Two passes so far: the cascade shadows (191ecaed66eea3b1) and the final composite (7c649c422f6208e4), rebound from larp's interface; not yet checked in a run. | Per replaced program; not measured |
 
 ## Launcher
 
@@ -473,13 +475,37 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 - Alias pool reserved (`DILIH_ALIAS_POOL_RESERVE=count|1`, off unless set; ported from larp): the title's
   alias pool (0x2C60 physical pages, 710 MiB, for render targets and buffers aliased by render step) is never
   committed. `count` first: the pool is committed as before, its views are mapped guarded, and the first
-  access to each 4 KiB page of a view is counted ("alias pool (DILIH_ALIAS_POOL_RESERVE): an access of its
+  access to each 4 KiB page of a view (before the watch's own guard of its block takes the place of ours) is counted ("alias pool (DILIH_ALIAS_POOL_RESERVE): an access of its
   memory" warnings, and a 5 s line "N pages of 4 KiB touched in title views (MB), by the title's code, by
   kernel writes; 64 KiB pages written through our own views"). `1`: the pool's sections stay reserved and its
   views uncommitted; any access commits its page with the same warning and line, a kernel write commits its
   pages first. Saves up to 710 MB of commit and RAM if nothing touches the pool. Render targets, depth and
   shader-written textures are never read from title memory by the layer; title buffers placed in the pool and
   textures without those flags would be copied from it, which `count` shows. Read at the start.
+- RT structure memory reserved (`DILIH_RT_ARENA_RESERVE=count|1`, off unless set, only with native ray tracing;
+  after larp): every block of the title's ray-tracing structure memory (`xmem_alloc_wc_256_or_break`: the
+  arena's block, each top level's, the cube's and the quad's, out of the write-combined heap; build 1.0.2.1,
+  entry bytes checked) is noted at its alloc and free. With native ray tracing nothing reads or writes those
+  bytes (our structures are our own card buffers, named by the same console addresses as before), so `1`
+  decommits each block's whole 64 KiB pages when the title has it; a touch commits its page with a warning,
+  a kernel write commits first, a free commits the block again before the heap has it back. Saves commit
+  (the page file's room), not working set: the pages are committed but never touched today. `count` first:
+  nothing changes, the 5 s line "RT structure memory (DILIH_RT_ARENA_RESERVE=...)" gives the blocks' MB, what
+  `1` would leave out, the MB of their pages resident (touched by anyone) and our own reads of a block (TLAS
+  instances, BLAS vertices, indices, boxes). With `DILIH_WC_HEAP_ON_DEMAND=1` the heap's "committed now" figure
+  still counts the blocks left out. Read at the start.
+- Alias pool targets share card memory (`DILIH_POOL_SHARE=count|1`, off unless set; ported from larp): the
+  host copies of the render targets, depth targets and shader-written textures the title places in its alias
+  pool are placed in one card heap, two of them overlapping only where the title has them share a physical
+  page (packed largest first; larp measured 1,072-1,645 MB of separate copies down to 387-476 MB). Where the
+  title takes such a texture into use (a texture barrier from the undefined layout, or with the discard flag)
+  the layer records an aliasing barrier to its copy and discards it if it is a target; the title's own aliasing
+  barriers pass as before. `count` first: members noted and laid out at the first copy asked for, nothing
+  changed; a line "pool share (DILIH_POOL_SHARE=count): laid out N targets ...: MB each with memory of its
+  own, MB in one heap, MB saved", and every 5 s with the memory owners' line the totals, including "barriers
+  taking a member into use" (0 there means `1` is not safe). `1`: copies placed; whatever does not map
+  cleanly keeps memory of its own, counted by reason (not on the pool's pages, made after the layout, another
+  description, page lists busy, no heap, placement refused, heap tier 1). Read at the start.
 - Write-combined heap on demand (`DILIH_WC_HEAP_ON_DEMAND=1`, off unless set; ported from larp): the title's
   write-combined heap (2,199 MB committed at start on Series X) is only reserved; the entries of its
   allocator (`xmem_extheap_alloc_vfn`, `xmem_extheap_free_vfn`, build 1.0.2.1, their bytes checked first)
@@ -811,6 +837,26 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   Each row's time is split: asking the write watch (with the waits for its locks), walking the copy's pages,
   taking the bytes, the rest. A row's MB per ms is not a copy's speed (AO165's 1.2 MB a ms for cached windows
   in card memory has the asking in it); "taking" is.
+- Streamed levels kept on the card by content (`DILIH_CARD_MIPS=count|1`, live within what the start allows; off
+  by default; `crates/dilih-gpu/src/cardmips.rs`, `crates/dilih-hle/src/modules/dstorage/cardmips.rs`; Ported from
+  larp (a VIctory fork), crates/larp-gpu/src/mips.rs:1-140, :615, :705, :1584, :1675 and apps/larp/src/mips.rs:1-60,
+  GPL-3.0-or-later). A pan reads 77-96 % of its level sets again within a minute (AO232). With `=1` the host copy
+  of a whole streamed level set (a placed texture at the start of one F25 level allocation, every level, plain, all
+  pages GPU-only by the title's table, never read by its CPU) is kept on the card at the texture's release and the
+  level's free, named by the reads that filled it (file object, offset, sizes, options, place). A new level
+  allocation whose first read matches a kept name gets that copy: its reads are not made (complete at once,
+  nothing written or told written, no RAM touched), and the texture at its start takes the copy as its host copy,
+  marked host-written (no upload ever, no sweep lets it go). Anything that does not fit (another read, another
+  description, a texture made before every read came, one not at the start, the CPU reading it) makes the reads
+  not made there and then ("made after all", must stay near 0). Hooks the F24 mapping call and F25 level
+  allocator as `DILIH_PAGE_KINDS` does, plus the title's CPU texel readers (`readback_once`, the level-0 block
+  reader, the colour ramp's address call); any whose bytes differ leaves `=1` counting only.
+  - `=count`: changes nothing; the 5 s line `card mips (DILIH_CARD_MIPS=count)` says what `=1` would keep and
+    serve ("would be served N units, reads would be not made N (MB)"). Run it first.
+  - `DILIH_MIP_STORE_MB` (1024): the most bytes kept; oldest out first. While the card has no room for new copies
+    (the room rule) or is over budget, 256 MB of the store go a second, and nothing is kept.
+  - Not ported: larp's first-pass buffer (a level set's first read lands in title memory as today; see
+    `DILIH_GPU_ONLY_CARD` for its pages). Commit does not fall.
 - GPU-only title memory on the card only (`DILIH_GPU_ONLY_CARD=1|verify|count`, live; off by default;
   `crates/dilih-gpu/src/cardonly.rs`). Pool pages the title maps into its GPU view alone (streamed texture
   levels) are never read by its CPU, yet each lies in the PC's memory besides its host copy on the card.

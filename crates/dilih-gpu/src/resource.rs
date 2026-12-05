@@ -1923,10 +1923,26 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // (`DILIH_CARD_MIPS=1`) A placed texture over a served level set takes the copy kept on the card (or the
+    // reads not made are made first): asked with this texture's lock let go, as below.
+    let adopted = if made.is_none() && make && crate::cardmips::any() && r.host.placed.load(Relaxed) {
+        drop(made);
+        let len = footprint(&r.desc).map_or(0, |f| f.size) as usize;
+        let adopted = crate::cardmips::before_make(r.data() as usize, len, card_mips_key(&r.desc));
+        // Its bytes are the card's: no upload from title memory, no sweep lets it go. (Said with the lock let
+        // go: what it tells asks for this texture's copy.)
+        if adopted.is_some() {
+            crate::texture::host_written(this);
+        }
+        made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        adopted
+    } else {
+        None
+    };
     // (`DILIH_ALIAS_SHARE=1`) A placed R9G9B9E5 texture takes the host copy of
     // the texture it lies over: looked up with this texture's lock let go (that
     // one's lock is taken alone, never under another's).
-    let shared = if made.is_none() && make && crate::texture::share::candidate(r.host.placed.load(Relaxed), pc_format(r.desc.format)) {
+    let shared = if adopted.is_none() && made.is_none() && make && crate::texture::share::candidate(r.host.placed.load(Relaxed), pc_format(r.desc.format)) {
         drop(made);
         let shared = shared_source(this);
         made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -1934,7 +1950,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     } else {
         None
     };
-    if let Some(shared) = shared.filter(|_| made.is_none()) {
+    if let Some(host) = adopted.filter(|_| made.is_none()) {
+        *made = Some((host, None));
+        crate::descriptor::texture_made(this as usize);
+    } else if let Some(shared) = shared.filter(|_| made.is_none()) {
         crate::texture::share::shared(this);
         *made = Some(shared);
         crate::descriptor::texture_made(this as usize);
@@ -1989,7 +2008,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || !crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(0, &r.desc, r.host.state, clear, true) } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -2054,7 +2073,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => host_texture(this as usize, &r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
             // (`DILIH_TEXTURE_RETRY`) Out of memory: asked again once the card
@@ -3304,6 +3323,31 @@ pub(crate) fn card_whole(this: usize, held: u64) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(h, _)| h.filled && h.tiled.is_none())
 }
 
+/// (`DILIH_CARD_MIPS`) A placed texture's description words as the kept store names them (the filler words
+/// left out, as [`placed_known`] does).
+#[cfg(windows)]
+fn card_mips_key(desc: &ResourceDesc) -> u64 {
+    // SAFETY: 56 bytes in the description's layout.
+    let mut words = unsafe { std::ptr::from_ref(desc).cast::<[u32; 14]>().read_unaligned() };
+    words[1] = 0;
+    words[13] = 0;
+    crate::cardmips::desc_key(&words)
+}
+
+/// (`DILIH_CARD_MIPS`) Whether `host`, the copy of a placed texture of `desc`, holds the whole texture as one
+/// plain copy: every level from the title's level 0, last filled from all of them, no tiles of ours, no
+/// stand-in for want of room, no level found lacking.
+#[cfg(windows)]
+fn card_mips_whole(desc: &ResourceDesc, hosted: &Hosted, host: &HostTexture) -> bool {
+    fills(desc)
+        && host.filled
+        && host.tiled.is_none()
+        && host.base == 0
+        && hosted.small.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && host.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(level, _)| level == 0)
+        && crate::filled::shown_from(host.serial) == 0
+}
+
 /// (coder K, `DILIH_PAGE_KINDS` touch sampling) Whether a host copy of a placed texture covers address `at`.
 #[cfg(windows)]
 pub(crate) fn texture_copy_over(at: u64) -> bool {
@@ -3893,6 +3937,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
     let Some(host) = crate::host::host() else {
         return 0;
     };
+    // (`DILIH_POOL_SHARE=1`) In the alias pool's heap: its bytes are the heap's.
+    if crate::poolshare::is_placed(texture) {
+        return 0;
+    }
     // SAFETY: plain queries on a live resource and device.
     unsafe {
         let desc = texture.GetDesc();
@@ -4144,28 +4192,19 @@ pub(crate) fn copy_is(this: This, serial: u64) -> Option<bool> {
 /// without the console's layout and flags.
 #[cfg(windows)]
 fn host_texture(
+    member: usize,
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
+    host_texture_as(member, desc, state, clear, false)
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+/// The description of the host copy of a texture of title description `desc`
+/// ([`host_texture`]): the host's flags and formats, no console layout.
 #[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    use windows::Win32::Graphics::Direct3D12::*;
+fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
-    if desc.dimension == BUFFER {
-        return None;
-    }
-    let host = crate::host::host()?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -4177,9 +4216,6 @@ fn host_texture_as(
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     if d.flags & DEPTH != 0 {
-        if d.flags & UNORDERED != 0 {
-            DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -4198,6 +4234,41 @@ fn host_texture_as(
     if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
         d.format = family(d.format);
     }
+    d
+}
+
+/// [`host_desc`] as the host's structure.
+#[cfg(windows)]
+fn host_d3d_desc(desc: &ResourceDesc) -> windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+    const _: () = assert!(size_of::<ResourceDesc>() == size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>());
+    let d = host_desc(desc);
+    // SAFETY: the same layout (checked size, same fields).
+    unsafe { (&raw const d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() }
+}
+
+/// [`host_texture`]; `reserved`: without memory of its own, to be given
+/// tiles level by level (`crate::tiles`). `member`: the title texture, for
+/// a place in the alias pool's heap (`crate::poolshare`; 0: none).
+#[cfg(windows)]
+fn host_texture_as(
+    member: usize,
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    reserved: bool,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const TARGET: u32 = 1;
+    if desc.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut d = host_desc(desc);
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
@@ -4238,6 +4309,7 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut pooled = false;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -4264,6 +4336,20 @@ fn host_texture_as(
     ) {
         // (`DILIH_ALIAS_SHARE=1`) Castable to R9G9B9E5 for the views placed over it.
         texture = Some(t);
+        Ok(())
+    } else if member != 0
+        && let Some(t) = crate::poolshare::placed(
+            &host.device,
+            member,
+            // SAFETY: the description has the host layout (checked size, same fields).
+            unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() },
+            crate::host::legal_for(d.flags, crate::host::texture_state(state)),
+            clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+        )
+    {
+        // (`DILIH_POOL_SHARE=1`) In the alias pool's heap: its memory is the heap's (booked there).
+        texture = Some(t);
+        pooled = true;
         Ok(())
     } else {
         // (`DILIH_NOT_ZEROED`, after Darner) Never without zeros with unordered access.
@@ -4295,6 +4381,7 @@ fn host_texture_as(
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
+        && !pooled
         && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
@@ -4308,7 +4395,7 @@ fn host_texture_as(
         });
         // Memory of its own: its first upload has no aliasing barrier
         // (`crate::pool::first_upload_aliases`).
-        if !reserved {
+        if !reserved && !pooled {
             crate::pool::own_memory(t);
         }
     }
@@ -4533,6 +4620,7 @@ impl Drop for Resource {
                     targets.remove(&at);
                 }
                 made::changed();
+                crate::poolshare::gone(this);
             }
         }
         let made = self.host.made.take_last();
@@ -4552,6 +4640,15 @@ impl Drop for Resource {
                     "a title texture was released while a list not yet reset names its host copy"
                 );
             }
+        }
+        // (`DILIH_CARD_MIPS`) A placed texture's whole copy may be kept on the card by its content.
+        if crate::cardmips::any()
+            && let Some((host, None)) = made.as_ref()
+            && self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let at = std::ptr::from_ref::<Resource>(self) as usize;
+            let whole = card_mips_whole(&self.desc, &self.host, host).then(|| host.clone());
+            crate::cardmips::released(self.data() as usize, card_mips_key(&self.desc), whole, host.bytes, crate::texture::host_wrote(at));
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
@@ -4712,7 +4809,7 @@ pub(crate) extern "system" fn create_at_address(
         creation_nodes: 1,
         visible_nodes: 1,
     };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         DEFAULT,
         0,
@@ -4721,7 +4818,17 @@ pub(crate) extern "system" fn create_at_address(
         clear,
         iid,
         out,
-    )
+    );
+    // (`DILIH_POOL_SHARE`) A target, depth or unordered-access texture: a member of the alias
+    // pool if its pages are the pool's (`crate::poolshare`).
+    #[cfg(windows)]
+    if made == S_OK && !out.is_null() && desc.dimension != BUFFER && !fills(&desc) && crate::poolshare::wanted() {
+        // SAFETY: on success the out pointer holds the resource.
+        let object = unsafe { out.read() } as usize;
+        let end = footprint(&desc).map_or(0, |f| f.size).saturating_add(address);
+        crate::poolshare::member(object, address as usize, end as usize, host_d3d_desc(&desc));
+    }
+    made
 }
 
 /// (`DILIH_PLACED_CACHE`) A thread's own table of [`PLACED_TEXTURES`]' entries.

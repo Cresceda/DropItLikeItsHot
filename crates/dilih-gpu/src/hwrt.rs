@@ -52,6 +52,7 @@ mod late;
 mod keep;
 mod lean;
 mod real;
+mod refit;
 mod spare;
 mod txspan;
 mod verts;
@@ -115,7 +116,9 @@ pub fn requested() -> bool {
 /// Off by default (2026-12-02): with refits the picture degraded during a run (drained-looking
 /// sea, blocky glass, dark characters: runs RV1b, LV1, HW8, HW9), while the same build with full
 /// rebuilds (RV4b) stayed right and ran ~2.9 fps faster (less waiting on the card).
-/// `DILIH_HW_RT_REFIT_MAX=0` keeps them off even then.
+/// `DILIH_HW_RT_REFIT_MAX=0` keeps them off even then. With `DILIH_HW_RT_REFIT=1` (not
+/// `DILIH_HW_RT_SAFE_REFIT`) the updates are in place and given only where DXR allows them
+/// ([`refit`]: why the runs above broke, and what is different).
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -157,7 +160,12 @@ fn refit_rule() -> RefitRule {
             first_whole: std::env::var_os("DILIH_HW_RT_REFIT_FIRST").is_some_and(|v| v == "1"),
         };
         // (`DILIH_HW_RT_SAFE_REFIT`: first update whole, refits in a row bounded.)
-        let rule = keep::safe_rule(given, keep::safe_refit());
+        // (`DILIH_HW_RT_REFIT=1`: first update whole, updates in a row bounded, [`refit::rule`].)
+        let rule = if refit::asked() && !keep::safe_refit() {
+            refit::rule(given)
+        } else {
+            keep::safe_rule(given, keep::safe_refit())
+        };
         if rule != RefitRule::default() {
             tracing::info!(
                 most = ?rule.most,
@@ -1006,10 +1014,12 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint at = src_bias + v * limit;
-    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
+    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), (mode & 15u) >= 3 ? g_src.Load(at + 8) : 0u);
     uint3 m = p & 0x7FFFFFFFu;
     if (m.x > 0x47C35000u || m.y > 0x47C35000u || m.z > 0x47C35000u) {
-        p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        // (mode bit 4, `DILIH_HW_RT_REFIT`, `hwrt::refit`) A structure that may be updated:
+        // the object's origin, never NaN, so no triangle changes from active to inactive.
+        p = (mode & 16u) != 0 ? uint3(0u, 0u, 0u) : uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
     g_dst.Store3(v * 12, p);
 }
@@ -2096,6 +2106,8 @@ struct PreparedBlas<'a> {
     postbuild: &'a [(u64, u32)],
     /// (`DILIH_HW_RT_SAFE_REFIT`) The kept copies of an update request.
     keeping: Option<keep::Keeping>,
+    /// (`DILIH_HW_RT_REFIT`) Positions of a geometry decoded on the CPU.
+    staged_vb: bool,
     /// (`DILIH_HW_RT_REAL_VERTS`) What it puts in the vertex store.
     verts: Option<verts::Pending>,
 }
@@ -2136,6 +2148,8 @@ struct HostAs {
     memory: Option<Arc<BlasMemory>>,
     /// A BLAS: refits since its last whole build, and [`REFIT_SETTLED`] ([`RefitRule`]).
     refit_state: std::sync::atomic::AtomicU32,
+    /// (`DILIH_HW_RT_REFIT`) Whether its last build is in a list sent ([`refit::Order`]).
+    order: Arc<refit::Order>,
     /// (`DILIH_HW_RT_REAL_VERTS`) A BLAS: its geometry table in the vertex store.
     verts: Mutex<Option<Arc<verts::Table>>>,
     /// (`DILIH_HW_RT_REAL_VERTS`) A TLAS: its instance records, written by its remap.
@@ -2517,6 +2531,7 @@ pub(crate) fn report_line(frames: f64) {
         keep::report(),
     );
     lean::line(frames);
+    refit::line(s(0));
     budgetms::line(crate::frame::current());
     tracing::info!("{}", checks::report());
     crate::hwrt_tx::log_counts();
@@ -2891,6 +2906,7 @@ impl HwRtManager {
             refs: Mutex::new(None),
             memory: None,
             refit_state: std::sync::atomic::AtomicU32::new(0),
+            order: refit::Order::new(),
             verts: Mutex::new(None),
             records: Mutex::new(None),
         }))
@@ -3229,6 +3245,7 @@ impl HwRtManager {
             refs: Mutex::new(None),
             memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(real::card_bytes(alloc_size), &LEDGER))),
             refit_state: std::sync::atomic::AtomicU32::new(0),
+            order: refit::Order::new(),
             verts: Mutex::new(None),
             records: Mutex::new(None),
         });
@@ -3714,7 +3731,36 @@ impl HwRtManager {
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
             // source exists with ALLOW_UPDATE, identical base flags, and exact
             // geometry topology parity (no PrebuildInfo COM call needed!).
-            let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> = if pb.was_update_req
+            let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> = if pb.was_update_req && refit::on() {
+                // (`DILIH_HW_RT_REFIT=1`) In place, or built whole ([`refit::check`]).
+                let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                let src = map.get(&pb.source_va);
+                let known = src.map(|e| refit::Source {
+                    blas: e.kind == AsKind::Blas,
+                    allow_update: e.allow_update,
+                    update_scratch: e.update_scratch,
+                    base_flags: e.base_flags,
+                    geom_keys: &e.geom_keys,
+                    shared: Arc::strong_count(e) > 1,
+                    sent: e.order.sent(),
+                });
+                let ask = refit::Ask {
+                    in_place: pb.dest_va == pb.source_va,
+                    base_flags: cur_base_flags,
+                    geom_keys: &geom_keys,
+                    staged: pb.staged_vb,
+                };
+                let result = refit::check(known.as_ref(), &ask, || {
+                    src.is_some_and(|e| {
+                        refit_allowed(refit_rule(), e.refit_state.load(Ordering::Relaxed), pb.source_va)
+                            .map_err(|why| REFIT_RULED[why].fetch_add(1, Ordering::Relaxed))
+                            .is_ok()
+                    })
+                });
+                refit::count(result);
+                src.filter(|_| result.is_ok())
+                    .map(|e| (e.clone(), e.clone(), e.base_flags | PERFORM_UPDATE, e.update_scratch))
+            } else if pb.was_update_req
                 && refit_on
                 && pb.source_va != 0
             {
@@ -3851,6 +3897,9 @@ impl HwRtManager {
                 _ => refit_state_after_build(pb.was_update_req),
             };
             dest_as.refit_state.store(state, Ordering::Relaxed);
+            if refit::on() {
+                dest_as.order.recorded(list);
+            }
             // (`DILIH_HW_RT_SAFE_REFIT`) What its next update is refitted from.
             match pb.keeping {
                 Some(k) => k.store(pb.dest_va, dest_as.gpu_va),
@@ -4262,6 +4311,7 @@ impl HwRtManager {
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
             let mut patches: Vec<(usize, u8)> = Vec::new();
+            let mut staged_vb = false;
 
             // Every geometry of the title's keeps its place (`GeometryIndex`):
             // one that cannot be given is given inactive.
@@ -4288,6 +4338,7 @@ impl HwRtManager {
                         }
                         match given {
                             Some((desc, staged)) => {
+                                staged_vb |= staged & 1 != 0;
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -4331,6 +4382,7 @@ impl HwRtManager {
                     patches,
                     postbuild: &b.postbuild,
                     keeping,
+                    staged_vb,
                     verts: pending,
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
@@ -4358,6 +4410,7 @@ impl HwRtManager {
         }
         // (`DILIH_HW_RT_AABB_STRIDE=1`: a stride DXR takes, the bytes up to the last box's end)
         let (bytes, stride) = checks::aabb_layout(count, stride)?;
+        crate::rtarena::ours(start_address, bytes, "BLAS boxes");
         let sh = crate::shadow::find(start_address, bytes)?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
@@ -4503,6 +4556,7 @@ impl HwRtManager {
                 .saturating_mul(vstride)
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
+            crate::rtarena::ours(vertex_buffer, vbytes, "BLAS vertices");
             let sh = crate::shadow::find(vertex_buffer, vbytes)?;
             sh.refresh(list, vertex_buffer, vbytes);
             list.keep(&sh.buffer);
@@ -4573,6 +4627,7 @@ impl HwRtManager {
                 let icount = (index_count / 3) * 3;
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
+                crate::rtarena::ours(index_buffer, ibytes, "BLAS indices");
                 let sh = crate::shadow::find(index_buffer, ibytes)?;
                 sh.refresh(list, index_buffer, ibytes);
                 list.keep(&sh.buffer);
@@ -4685,6 +4740,10 @@ impl HwRtManager {
                 return None;
             }
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
+            // (`DILIH_HW_RT_REFIT=1`) A structure that may be updated (built with `ALLOW_UPDATE`):
+            // no position made NaN, at its whole builds and updates alike ([`refit`]).
+            let updatable = refit::on() && (was_update_req || b.flags & 0x1 != 0);
+            let copy_mode = components | if updatable { refit::KEEP_ACTIVE } else { 0 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("native RT: vertex copy, {vcount_eff} vertices"));
             // (`DILIH_HW_RT_SAFE_REFIT`) An update request's positions into a copy kept with
@@ -4700,7 +4759,7 @@ impl HwRtManager {
                         Some(dst) => dst,
                         None => self.work(list, work, u64::from(vcount_eff) * 12)?,
                     };
-                    self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+                    self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, copy_mode);
                     dst
                 }
             };
@@ -4823,6 +4882,7 @@ impl HwRtManager {
             let mut records_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 && crate::hwrt_isolate::tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
+                crate::rtarena::ours(b.instance_descs_va, ibytes, "TLAS instances");
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
                         va = format_args!("{:#x}", b.instance_descs_va),

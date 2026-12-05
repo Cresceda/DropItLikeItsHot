@@ -296,6 +296,7 @@ pub(crate) fn tick(video: Option<[u64; 4]>) {
         let plain = (crate::shadow::plain::usable(), crate::shadow::plain::alive());
         let lean = crate::sharedlean::text(crate::sharedlean::lean(), kept, refused, plain);
         tracing::info!("{}; {lean}; {}", text(&figures(video)), crate::holders::who::out_text());
+        crate::poolshare::line();
         crate::shadow::sideages::tick();
         crate::shadow::fileback_line();
         BUSY.store(false, Relaxed);

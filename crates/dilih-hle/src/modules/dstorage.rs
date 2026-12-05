@@ -34,6 +34,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod cardmips; // DILIH_CARD_MIPS: reads of level sets kept on the card are not made (from larp)
 mod cpu;
 mod inflight; // DILIH_PAGER_ARENA=1: reads into the pager's arena, from enqueue to write (from larp)
 pub(crate) use inflight::destination_in_flight;
@@ -41,6 +42,7 @@ mod disk; // DILIH_DSTORAGE_DISK_CACHE_GB: decoded results kept on disk across r
 mod same; // DILIH_DSTORAGE_SAME (live): a repeat into a destination that holds it completes at once
 mod stages; // DILIH_DSTORAGE_STAGES: where the workers' time goes, in the 5 s line
 use stages::S;
+pub(crate) use cardmips::install as card_mips_install;
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -1549,6 +1551,10 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    // (`DILIH_CARD_MIPS=1`) Its level set is on the card already: not made, nothing written or told.
+    if cardmips::skips(request) {
+        return Ok(());
+    }
     let result = execute_inner(request);
     // (coder G, DILIH_LOAD_READ_METER) The load is done: its pages are guarded for the meter.
     if result.is_ok() && dilih_gpu::loadmeter::on() {
