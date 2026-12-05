@@ -86,7 +86,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -393,12 +393,65 @@ impl Blob {
 /// pipeline was last loaded from the library (`crate::host::now_ms`), and
 /// whether the view's pages were let go since ([`trim`]).
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
-/// The pieces' mapped views (address, bytes), for [`trim`] with `DILIH_LIBRARY_TRIM_PIECES=1`.
-static PIECE_VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-/// (`DILIH_LIBRARY_TRIM_PIECES=1`, live; off unless given) [`trim`] lets the pieces' pages go
-/// too, not only the main file's. AO239 held 2,330 pieces, 3,223 MB of files in all, mapped
-/// (no commit), whose pages read at their loads stayed in the working set.
-static TRIM_PIECES: crate::live::Switch = crate::live::Switch::new("DILIH_LIBRARY_TRIM_PIECES", crate::live::one);
+/// The pieces' mapped views, for [`trim_cold_pieces`].
+static PIECE_VIEWS: Mutex<Vec<Arc<PieceUse>>> = Mutex::new(Vec::new());
+/// (`DILIH_LIBRARY_TRIM_PIECES=<s>`, live; off unless given; `1`: 60) Cold pieces' pages go:
+/// a piece no load has reached (hit or miss: a load asks each piece in turn) for that many
+/// seconds, and not let go since. AO239 held 2,330 pieces, 3,223 MB of files in all, mapped (no
+/// commit), whose pages read at their loads stayed in the working set. AO250's `=1` (every
+/// piece and the main file at once after each burst) gave the least RAM but frames over 50 ms
+/// 172 a minute against about 125, a worst of 173 ms: pages let go that the next loads read
+/// again. Now only what has gone unused for the time.
+static TRIM_PIECES: crate::live::Switch = crate::live::Switch::new("DILIH_LIBRARY_TRIM_PIECES", crate::live::number);
+
+/// A mapped piece's view and when a load last reached it and when its pages were last let go
+/// (`crate::host::now_ms`; 0 never).
+struct PieceUse {
+    at: usize,
+    len: usize,
+    touched: AtomicU64,
+    trimmed: AtomicU64,
+}
+
+/// Which pieces of `uses` (touched, trimmed, ms) are cold at `now` for `cold_ms`: no load since
+/// that long and not let go since their last load.
+fn cold(uses: &[(u64, u64)], now: u64, cold_ms: u64) -> Vec<usize> {
+    (0..uses.len()).filter(|&i| now.saturating_sub(uses[i].0) >= cold_ms && uses[i].1 <= uses[i].0).collect()
+}
+
+/// (`DILIH_LIBRARY_TRIM_PIECES`) Once every 5 s, from [`trim`]: the cold pieces' pages go, on a
+/// thread of their own.
+fn trim_cold_pieces() {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let secs = TRIM_PIECES.get();
+    let now = crate::host::now_ms();
+    if secs == 0 || now < LAST.load(Ordering::Relaxed) + 5_000 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let cold_ms = if secs == 1 { 60_000 } else { secs.min(3600) * 1000 };
+    let views: Vec<Arc<PieceUse>> = lock(&PIECE_VIEWS).clone();
+    let uses: Vec<(u64, u64)> =
+        views.iter().map(|v| (v.touched.load(Ordering::Relaxed), v.trimmed.load(Ordering::Relaxed))).collect();
+    let going: Vec<Arc<PieceUse>> = cold(&uses, now, cold_ms).into_iter().map(|i| views[i].clone()).collect();
+    if going.is_empty() {
+        return;
+    }
+    for v in &going {
+        v.trimmed.store(now.max(1), Ordering::Relaxed);
+    }
+    let work = move || {
+        let bytes: usize = going.iter().map(|v| v.len).sum();
+        for v in &going {
+            // SAFETY: a piece's view lives as long as the library, which is never dropped;
+            // unlocking pages that are not locked takes them out of the working set.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(v.at as *const _, v.len) };
+        }
+        TRIMMED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+        crate::host::trail(|| format!("pipeline library: {} cold pieces' mapped pages let go ({bytes} bytes)", going.len()));
+    };
+    let _ = std::thread::Builder::new().name("dilih-library-trim-pieces".into()).spawn(work);
+}
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the view let go so far, for the memory line.
@@ -586,9 +639,8 @@ pub(crate) fn removal_note() -> String {
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    // (`DILIH_LIBRARY_TRIM_PIECES=1`) The pieces' views too.
-    let pieces: Vec<(usize, usize)> = if TRIM_PIECES.on() { lock(&PIECE_VIEWS).clone() } else { Vec::new() };
-    if (at == 0 && pieces.is_empty())
+    trim_cold_pieces();
+    if at == 0
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("DILIH_LIBRARY_TRIM").is_none_or(|v| v != "0"))
     {
@@ -605,19 +657,8 @@ pub(crate) fn trim() {
         // dropped. Unlocking pages that are not locked fails, as expected,
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
-        if at != 0 {
-            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-            TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
-        }
-        let piece_bytes: usize = pieces.iter().map(|p| p.1).sum();
-        for &(at, len) in &pieces {
-            // SAFETY: as above: a piece's view lives as long as the library.
-            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-        }
-        TRIMMED_BYTES.fetch_add(piece_bytes as u64, Ordering::Relaxed);
-        if !pieces.is_empty() {
-            crate::host::trail(|| format!("pipeline library: {} pieces' mapped pages let go ({piece_bytes} bytes)", pieces.len()));
-        }
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
     };
@@ -640,11 +681,13 @@ struct Part {
     /// warm-up's own pieces: a pipeline loaded from it is stored again, for
     /// the piece that takes their place ([`warm`]). Never in a run.
     carry: bool,
+    /// (`DILIH_LIBRARY_TRIM_PIECES`) A mapped piece's view and its last use.
+    used: Option<Arc<PieceUse>>,
 }
 
 impl Part {
     fn new(library: ID3D12PipelineLibrary1, blob: Blob, file: &str) -> Part {
-        Part { library, _blob: blob, file: file.to_owned(), hits: AtomicU64::new(0), carry: false }
+        Part { library, _blob: blob, file: file.to_owned(), hits: AtomicU64::new(0), carry: false, used: None }
     }
 }
 
@@ -708,6 +751,10 @@ impl Library {
             return Err(refused);
         }
         for piece in &self.pieces {
+            // (`DILIH_LIBRARY_TRIM_PIECES`) Reached: its index was read, hit or miss.
+            if let Some(used) = &piece.used {
+                used.touched.store(crate::host::now_ms(), Ordering::Relaxed);
+            }
             if let Ok(pso) = load(&piece.library, name) {
                 piece.hits.fetch_add(1, Ordering::Relaxed);
                 if piece.carry {
@@ -908,11 +955,23 @@ fn open_piece(device: &ID3D12Device1, path: &std::path::Path) -> Option<Part> {
     };
     let library = make_library(device, blob.bytes()).ok()?;
     BLOB.fetch_add(blob.bytes().len() as u64, Ordering::Relaxed);
-    if let Blob::Mapped(file) = &blob {
-        lock(&PIECE_VIEWS).push((file.at.Value as usize, file.len));
-    }
+    let used = match &blob {
+        Blob::Mapped(file) => {
+            let used = Arc::new(PieceUse {
+                at: file.at.Value as usize,
+                len: file.len,
+                touched: AtomicU64::new(crate::host::now_ms()),
+                trimmed: AtomicU64::new(0),
+            });
+            lock(&PIECE_VIEWS).push(used.clone());
+            Some(used)
+        }
+        _ => None,
+    };
     let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    Some(Part::new(library, blob, file))
+    let mut part = Part::new(library, blob, file);
+    part.used = used;
+    Some(part)
 }
 
 /// The start of a run that writes pieces, with this run's index
@@ -2065,6 +2124,14 @@ pub(crate) fn note_used(key: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_pieces_are_those_unused_for_the_time_and_not_let_go_since() {
+        // (touched, trimmed): used at 100 s; at 10 s and let go at 80; at 10 s, let go at 5.
+        let uses = [(100_000, 0), (10_000, 80_000), (10_000, 5_000), (50_000, 0)];
+        assert_eq!(super::cold(&uses, 120_000, 60_000), vec![2, 3]);
+        assert!(super::cold(&uses, 120_000, 3_600_000).is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -33,7 +33,7 @@ mod direct_cbv;
 /// (Leila V2) A late flip whose memory went queues its slot again (`DILIH_FLIP_REQUEUE=1`).
 mod flip_requeue;
 /// Constant slots let go of list scratch when their list gives them back (`DILIH_SLOT_LET_GO=1`).
-mod slot_let_go;
+pub(crate) mod slot_let_go;
 #[cfg(test)]
 mod span_hash_tests;
 use neutral::neutral_for;

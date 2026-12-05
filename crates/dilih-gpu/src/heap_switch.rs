@@ -452,3 +452,49 @@ mod tests {
         }
     }
 }
+
+/// (`DILIH_MI_PURGE_MS=<ms>`, `DILIH_MI_COMMIT_ON_DEMAND=1`, live; unset: mimalloc's own) Two
+/// of mimalloc's settings, set while the program runs (`mi_option_set`), when mimalloc serves:
+/// how long freed memory waits before it goes back to the system (`purge_delay`: 1000 ms in
+/// this mimalloc, v3.3; 0 at once) and whether a page of its blocks is committed only as it is
+/// used (`page_commit_on_demand`: off, a whole page committed when it is taken). AO250 (mimalloc
+/// on) had 4.5 GB more of "the driver's and other private memory" than AO232 (the system's heap)
+/// against 1.55 GB less process heap, 1,538 MB of it committed and never touched: what of that
+/// is mimalloc's held memory is what these trade, against more calls to the system for memory.
+/// Read once a second (`crate::lowvram::tick`); said when changed.
+pub(crate) fn tune() {
+    use std::sync::atomic::AtomicU64;
+    static PURGE: crate::live::Switch = crate::live::Switch::new("DILIH_MI_PURGE_MS", purge_ms);
+    static ON_DEMAND: crate::live::Switch = crate::live::Switch::new("DILIH_MI_COMMIT_ON_DEMAND", crate::live::one);
+    /// What was set last (`u64::MAX - 1`: nothing yet).
+    static SET: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX - 1) }; 2];
+    if WHICH.load(Relaxed) != MIMALLOC {
+        return;
+    }
+    let now = [PURGE.get(), ON_DEMAND.get()];
+    for (i, (&value, option)) in now.iter().zip([PURGE_DELAY, PAGE_COMMIT_ON_DEMAND]).enumerate() {
+        // (`u64::MAX`: unset, left as mimalloc has it.)
+        if SET[i].swap(value, Relaxed) == value || value == u64::MAX {
+            continue;
+        }
+        mi_set(option, value);
+        tracing::info!(option, value, "mimalloc setting set (DILIH_MI_PURGE_MS, DILIH_MI_COMMIT_ON_DEMAND)");
+    }
+}
+
+/// `DILIH_MI_PURGE_MS`'s value: ms, at most a minute; `u64::MAX` unset or not a number.
+fn purge_ms(text: Option<&str>) -> u64 {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).map_or(u64::MAX, |ms| ms.min(60_000))
+}
+
+/// mimalloc v3.3's numbers of the settings (`mi_option_e` in its `mimalloc.h`).
+const PURGE_DELAY: i32 = 15;
+const PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+fn mi_set(option: i32, value: u64) {
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+    }
+    // SAFETY: mimalloc's own call, safe at any time; the option is one of its settings.
+    unsafe { mi_option_set(option, value.min(i32::MAX as u64) as std::ffi::c_long) };
+}

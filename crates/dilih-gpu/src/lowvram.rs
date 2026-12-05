@@ -76,6 +76,9 @@ pub(crate) fn tick(video: Option<[u64; 4]>) {
         crate::hwrt::trim_spares(false);
     }
     owners::tick(video);
+    // (`DILIH_MI_PURGE_MS`, `DILIH_MI_COMMIT_ON_DEMAND`) mimalloc's settings, when it serves.
+    #[cfg(feature = "mimalloc")]
+    crate::heap_switch::tune();
 }
 
 const MB: u64 = 1 << 20;

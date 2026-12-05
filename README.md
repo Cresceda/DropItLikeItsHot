@@ -169,13 +169,14 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
-| `DILIH_SLOT_LET_GO` (`1`; off by default; `crates/dilih-gpu/src/descriptor/host/slot_let_go.rs`) | per range of dynamic slots a list gives back (slots made while off keep their hold until made again; a slot is made null only while its list still owns it) |
+| `DILIH_SLOT_LET_GO` (`1`: on the thread that gives slots back, `2`: on `dilih-slot-let-go`; off by default; `crates/dilih-gpu/src/descriptor/host/slot_let_go.rs`) | per range of dynamic slots a list gives back (slots made while off keep their hold until made again; a slot is made null only while its list still owns it) |
 | `DILIH_LIST_SHRINK` (`1`; off by default; `crates/dilih-gpu/src/host/renew.rs`) | once per reset of a list (only how much room its refresh digest keeps) |
 | `DILIH_CPU_SIDE_AGES` (`1`; off by default; counts only; `crates/dilih-gpu/src/shadow/sideages.rs`) | every 30 s, on the owners line's thread (the time of each CPU side's last change is noted whatever it says) |
 | `DILIH_CARD_CPU_FILE` (`1`; off by default; with `DILIH_CPU_SIDE_PLAIN`; `crates/dilih-gpu/src/shadow/fileback.rs`; after Darner's `fileback.rs`) | per plain CPU side made (sides made before keep what they are) |
 | `DILIH_HW_RT_BLAS_HEAPS` (`1`; off by default; `crates/dilih-gpu/src/hwrt/blasheap.rs`; after Darner fa0b1fc) | per BLAS buffer made (placed and committed buffers live side by side; a placed one's units go back when its last holder lets it go) |
 | `DILIH_SEND_MOST_MB` (MiB, at least 8; unset or 0: off; `crates/dilih-gpu/src/host/sendmost.rs`; after Darner c772fc6) | per submission's sends (each submission is cut or not as a whole) |
-| `DILIH_LIBRARY_TRIM_PIECES` (`1`; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | at the library's trim (once after each burst of loads; pieces' pages read again come back from the file cache) |
+| `DILIH_LIBRARY_TRIM_PIECES` (seconds a piece must have gone unused, `1`: 60; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | every 5 s, at the library's trim (only pieces no load reached for that long, each once until reached again; pages read again come back from the file cache) |
+| `DILIH_MI_PURGE_MS`, `DILIH_MI_COMMIT_ON_DEMAND` (`1`) (unset: mimalloc's own, 1000 ms and off; with `DILIH_ALLOC=mimalloc`; `crates/dilih-gpu/src/heap_switch.rs`) | once a second, set in mimalloc when changed (`mi_option_set`) |
 | `DILIH_NOT_ZEROED` (`1`, `2`; 0 unless given; `crates/dilih-gpu/src/notzeroed.rs`; after Darner's `DARNER_NOT_ZEROED`) | per texture, texture block or page heap made |
 | `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
@@ -587,6 +588,11 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     owners line names the gap whatever the switch: "other N (list scratch let go that descriptor slots or
     retirements still hold, or made ahead, N; descriptors N)". Taking a chunk a slot still shows is what the pool
     does under its cap already, and on PCs of more than 32 GB with nearly every chunk (cap 1 GiB).
+  - `DILIH_SLOT_LET_GO=2` (live, branch `mem/ram-cut-4`): as `=1` below, done by a thread of ours. AO250 measured
+    `=1`: private working set 11.3 GB against about 12.5 in its second round (the gap was 1.3 GB of held scratch,
+    "other 1298" in its owners line), but 5 ms a frame more on the submitting thread and 190 frames over 50 ms a
+    minute; `=2` hands each list's slot ranges to `dilih-slot-let-go`, which makes the constant slots null and
+    gives the slots back (they stay taken until then). Same line, its ms now that thread's.
   - `DILIH_SLOT_LET_GO=1` (live; 2026-12-04, branch `mem/ram-cut-3`): the real fix for that gap. When a list
     gives its descriptor slots back (its submission has run), each slot that shows a constant buffer in its
     scratch gets a null constant buffer view (and a null raw twin) and lets go of the chunk then, retired behind

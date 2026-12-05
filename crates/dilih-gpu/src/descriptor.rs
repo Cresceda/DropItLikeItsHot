@@ -1065,6 +1065,18 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 /// (`host::dyn_back`), else [`release_dynamic`] for each.
 #[cfg(windows)]
 pub(crate) fn release_dynamic_all(ranges: &[(usize, u32, u32)]) {
+    // (`DILIH_SLOT_LET_GO=2`) Given back by a thread of ours, which makes the constant slots
+    // null first: not on the thread that submits.
+    if host::slot_let_go::aside() {
+        host::slot_let_go::hand(ranges.to_vec());
+        return;
+    }
+    release_dynamic_now(ranges);
+}
+
+/// [`release_dynamic_all`] on this thread.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_now(ranges: &[(usize, u32, u32)]) {
     if !host::dyn_back::release_batch() {
         for &(heap, first, n) in ranges {
             release_dynamic(heap, first, n);

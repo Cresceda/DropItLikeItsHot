@@ -18,8 +18,12 @@
 //! runs, so no other thread makes them meanwhile.
 //!
 //! Cost: one descriptor written per such slot (two with a twin), on the thread that gives
-//! the slots back (the submitting thread for lists run at once). The line every 10 s says
-//! how many and the ms a second it took.
+//! the slots back (the submitting thread for lists run at once): 173-177 ns a slot (bench,
+//! release build). The line every 10 s says how many and the ms a second it took. AO250's
+//! `=1` gave the least private memory with it on the submitting thread (11.3 GB against about
+//! 12.5 in its second round) but 5 ms more of that thread's work a frame and 190 frames over
+//! 50 ms a minute: `=2` hands a list's slots to a thread of ours (`dilih-slot-let-go`), which
+//! makes them null and gives them back; the submitting thread only hands the list over.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
@@ -27,7 +31,45 @@ use windows::Win32::Graphics::Direct3D12::D3D12_CONSTANT_BUFFER_VIEW_DESC;
 
 use super::HostHeap;
 
-pub(super) static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_SLOT_LET_GO", crate::live::one);
+pub(super) static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_SLOT_LET_GO", crate::live::number);
+
+/// (`DILIH_SLOT_LET_GO=2`) Whether a list's slots go back by the thread of [`hand`].
+pub(crate) fn aside() -> bool {
+    SWITCH.get() == 2
+}
+
+/// Lists' slot ranges (title heap, first, count) waiting for [`worker`].
+static WAITING: std::sync::Mutex<Vec<Vec<(usize, u32, u32)>>> = std::sync::Mutex::new(Vec::new());
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// (`DILIH_SLOT_LET_GO=2`) A list's slot ranges go back on `dilih-slot-let-go`: its constant
+/// slots made null there, then the slots given back. Until then they stay taken (no table
+/// takes them meanwhile); the submitting thread only hands the list over. A thread that cannot
+/// be started gives them back here.
+pub(crate) fn hand(ranges: Vec<(usize, u32, u32)>) {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *STARTED.get_or_init(|| std::thread::Builder::new().name("dilih-slot-let-go".into()).spawn(worker).is_ok());
+    if !started {
+        return crate::descriptor::release_dynamic_now(&ranges);
+    }
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(ranges);
+    WAKE.notify_one();
+}
+
+fn worker() {
+    loop {
+        let batch = {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            while waiting.is_empty() {
+                waiting = WAKE.wait(waiting).unwrap_or_else(|e| e.into_inner());
+            }
+            std::mem::take(&mut *waiting)
+        };
+        for ranges in batch {
+            crate::descriptor::release_dynamic_now(&ranges);
+        }
+    }
+}
 
 /// Since the start: slots made null, the ns it took; when the line was last said (ms).
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -97,9 +139,10 @@ impl HostHeap {
 fn line(slots: u64, ns: u64, ms: u64) -> String {
     let secs = (ms.max(1) as f64) / 1000.0;
     format!(
-        "slots let go of list scratch when given back (DILIH_SLOT_LET_GO=1): {:.0} constant slots a second made null, \
-         {:.2} ms a second on the threads giving slots back (the scratch they held: the owners line's \
+        "slots let go of list scratch when given back (DILIH_SLOT_LET_GO={}): {:.0} constant slots a second made null, \
+         {:.2} ms a second on the threads giving slots back (=2: on dilih-slot-let-go) (the scratch they held: the owners line's \
          \"list scratch let go that descriptor slots or retirements still hold\")",
+        SWITCH.get(),
         slots as f64 / secs,
         ns as f64 / 1e6 / secs,
     )
