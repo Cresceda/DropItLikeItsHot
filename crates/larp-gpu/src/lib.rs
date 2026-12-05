@@ -115,6 +115,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 mod planes;

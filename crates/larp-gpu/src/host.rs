@@ -1536,6 +1536,7 @@ fn create() -> windows::core::Result<Host> {
         crate::posfetch::after_device(&device);
         // Before any swap chain is made.
         crate::streamline::init(&device);
+        crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
