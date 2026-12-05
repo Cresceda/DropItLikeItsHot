@@ -637,6 +637,9 @@ fn stage_bindings(
                     // (`DILIH_RT_NATIVE`) A lifted query's structure is bound as a root
                     // acceleration-structure SRV (`draw.rs`), never a one-view table.
                     || dilih_shader::emit::is_tlas_slot(slot)
+                    // (`DILIH_HW_RT_REAL_VERTS`) Its instance records and the vertex store (`draw.rs`).
+                    || dilih_shader::emit::hw_rt_records_tlas_slot(slot).is_some()
+                    || slot == dilih_shader::emit::SLOT_HW_RT_VERTS
             };
             if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                 // A one-view table: the view's size bounds the

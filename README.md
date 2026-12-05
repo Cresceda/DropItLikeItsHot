@@ -540,6 +540,15 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 - The BLAS budget in card bytes (`DILIH_BLAS_REAL_BYTES=1`; off, until a game run has tested it): every
   structure is a buffer of its own and the host gives a buffer whole 64 KiB, so the budget's count, the
   eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
+- Real hit vertices for lifted ray queries (`DILIH_HW_RT_REAL_VERTS=1`; off until the owner has seen it; native RT
+  only; part of the translation, so the shader cache keys on it): `CS_RaytraceVBuffer_*` (reflections) read the
+  triangle a ray hit from a vertex store (`t242`) through its top level's instance records (`t218..t229`, paired
+  with the structure at `t230..t241`) instead of a stand-in facing the ray (flat, blocky reflections). The store
+  is one card buffer of `DILIH_HW_RT_REAL_VERTS_MB` (256 by default, 16 to 2048), made at the first build; the
+  builds' own copies of positions and indices are written into it and built from there (no copy more for a
+  rebuilt skinned mesh); decoded positions, meshlet indices and transforms are copied in after. A geometry
+  without float3 positions, or past the store's room, keeps the stand-in. `crates/dilih-gpu/src/hwrt/verts.rs`;
+  the TLAS line's `real_verts` field gives the store used, tables made/kept, full, packed and copies.
 - RAM: what is paged out, whose the private memory is, and three switches (all off by default, all live;
   `crates/dilih-gpu/src/holders/who.rs`, `host/spareidle.rs`; research note 2026-12-04-ram-cut):
   - With the address-space walk (`DILIH_MEMORY_MAP=6`: every 30 s; since 2026-12-04 no walk if unset): the line `memory map, where committed
