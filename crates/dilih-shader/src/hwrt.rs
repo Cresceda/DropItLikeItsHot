@@ -1330,6 +1330,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// `DILIH_HWRT_BOOK=<known-shaders.bin>` (run with `DILIH_RT_NATIVE=1`): each walker's
+    /// lifted structure bindings `(tlas slot, table slot, table dword)`, loops found and
+    /// lifted and why not, by hash only (no code). `DILIH_HWRT_ONLY=<prefix>,..` narrows it.
+    #[test]
+    #[ignore]
+    fn book_bindings() {
+        let Some(path) = std::env::var_os("DILIH_HWRT_BOOK") else { return };
+        let only: Vec<String> = std::env::var("DILIH_HWRT_ONLY").unwrap_or_default().split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+        for (name, _, container) in walkers(std::path::Path::new(&path)) {
+            if !only.is_empty() && !only.iter().any(|o| name.starts_with(o.as_str())) {
+                continue;
+            }
+            match crate::emit::translate(&container) {
+                Ok(s) => {
+                    let q = &s.ray_queries;
+                    println!("{name}: tlas {:?} found {:?} lifted {:?} why {:?}", q.tlas_srvs, q.found, q.lifted, q.why);
+                }
+                Err(e) => println!("{name}: does not translate: {e}"),
+            }
+        }
+    }
+
     /// `DILIH_HWRT_BOOK=<known-shaders.bin>`: the census of the title's walkers, offline, one
     /// line per program and the totals.
     #[test]
