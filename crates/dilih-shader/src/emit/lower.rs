@@ -108,6 +108,8 @@ mod float64;
 /// Float inline constants in 64-bit operands; the `v_mad_u64_u32` carry.
 #[path = "wide64.rs"]
 mod wide64;
+#[path = "loops_wave.rs"]
+pub(super) mod loops_wave;
 /// Child modules: wave64 backward permutes by halves; LDS accumulators started by all threads.
 #[path = "half_permute.rs"]
 pub(super) mod half_permute;
@@ -866,7 +868,7 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
     let mut regions = Vec::new();
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
-        if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
+        if st.wide.contains(&d) && !st.host_wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
         // blocks reachable from the lane branch that do not post-dominate it
@@ -5025,6 +5027,9 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
+        if self.x.st.host_wide.contains(&b) {
+            return self.host_wave_branch(when, any); // (`DILIH_LOOPS_WAVE`)
+        }
         if self.twin.is_some() {
             // The paired form: the host wave is the console's, each thread with two of its
             // lanes; every lane is here (control flow is the wave's), and a lane outside EXEC
@@ -13999,7 +14004,7 @@ impl<'a> Lower<'a> {
                             && self.mask_data == MaskData::Console
                             && st.scc_some.contains_key(&arg) =>
                     {
-                        let per_lane = !st.wide.contains(&q)
+                        let per_lane = (!st.wide.contains(&q) || st.host_wide.contains(&q))
                             && matches!(st.exits[q], LaneExit::Branch { when, .. }
                                 if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
                         if per_lane {

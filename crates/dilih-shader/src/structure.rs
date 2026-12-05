@@ -437,6 +437,11 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// (`DILIH_LOOPS_WAVE`, foxhound 454ffea) Those of [`Self::wide`] that each host wave
+    /// decides for itself, from its own lanes ([`structure_wide_host`]): the branches that
+    /// close or leave a loop. Two host waves of one console wave may then go different ways,
+    /// so their blocks are not ones every lane of the console wave runs.
+    pub host_wide: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -458,6 +463,17 @@ impl Structured {
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_wide(program, &HashSet::new())
+}
+
+/// [`structure_wide`], with the branches of `host` taken together too, but by each host wave
+/// on its own ([`Structured::host_wide`]): the branches that close or leave a loop, which a
+/// lane would otherwise leave when its own bit says so. A host whose lanes do not come together
+/// again behind such a loop (NVIDIA: lanes that left early run on as a wave of their own) would
+/// give the cross-lane code behind it a part of the wave. (`DILIH_LOOPS_WAVE`, foxhound 454ffea)
+pub fn structure_wide_host(program: &Program, wide: &HashSet<usize>, host: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    let mut st = structure_wide(program, &wide.union(host).copied().collect())?;
+    st.host_wide = host.difference(wide).copied().collect();
+    Ok(st)
 }
 
 /// [`structure`], with the branches that close the blocks of `wide` kept as the console has
@@ -860,6 +876,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            host_wide: HashSet::new(),
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane

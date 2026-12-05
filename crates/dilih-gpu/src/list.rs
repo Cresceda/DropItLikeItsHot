@@ -526,7 +526,7 @@ fn cut(this: This, wait: ValueWait) {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+            .replay_cut(host);
     }
 }
 
@@ -2591,7 +2591,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+                .replay_cut(host);
         }
     }
     #[cfg(not(windows))]

@@ -2031,3 +2031,56 @@ fn a_barrier_in_a_loop_the_wave_leaves_together_keeps_its_form() {
     }
     eprintln!("ran on the hardware device: a scalar loop's barriers in the form it had");
 }
+
+/// (`DILIH_LOOPS_WAVE`, foxhound 454ffea) A console program of 32-lane waves (one wave of 32
+/// threads): each lane loops (lane & 3) + 1 times, leaving by EXEC; behind the loop the lanes
+/// that looped more than once are counted (`s_bcnt1_i32_b32` of a compare's mask) and the
+/// first lane's count read. With `DILIH_LOOPS_WAVE=2` the loop's branch is taken by the host
+/// wave together (counted), and on the card the results are the console's.
+#[test]
+fn a_loop_kept_together_by_the_host_wave_gives_the_consoles_ballot_behind_it() {
+    use lower::loops_wave::{LOOPS_WAVE_TAKEN, TEST_MODE};
+    let mut w = vec![
+        vop2(0x1B, 3, k(3), 0),      // v_and_b32 v3, 3, v0
+        vop2(0x25, 3, k(1), 3),      // v_add_nc_u32 v3, 1, v3: the rounds
+        vop1(0x01, 4, k(0)),         // v_mov_b32 v4, 0
+        sop1(0x03, 20, EXEC),        // s_mov_b32 s20, exec_lo
+        vop2(0x25, 4, k(1), 4),      // loop: v_add_nc_u32 v4, 1, v4
+        vop2(0x25, 3, 193, 3),       // v_add_nc_u32 v3, -1, v3
+        vopc(0xC5, k(0), 3),         // v_cmp_ne_u32 vcc, 0, v3
+        sop2(0x0E, EXEC, EXEC, VCC), // s_and_b32 exec_lo, exec_lo, vcc_lo
+        sopp(0x09, -5),              // s_cbranch_execnz loop
+        sop1(0x03, EXEC, 20),        // s_mov_b32 exec_lo, s20
+        vopc(0xC1, k(1), 4),         // v_cmp_lt_u32 vcc, 1, v4
+        sop1(0x0F, 16, VCC),         // s_bcnt1_i32_b32 s16, vcc_lo
+        vop1(0x02, 6, v(4)),         // v_readfirstlane_b32 s6, v4
+        vop1(0x01, 9, 16),           // v_mov_b32 v9, s16
+        vop1(0x01, 10, 6),           // v_mov_b32 v10, s6
+    ];
+    w.extend(stores([4, 9, 10, 3]));
+    let native = native_with(&w, false, 32, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let want: Vec<u32> = (0..32u32).flat_map(|n| [(n & 3) + 1, 24, 1, 0]).collect();
+    for mode in [0u8, 2] {
+        let was = TEST_MODE.replace(Some(mode));
+        let host = lower::TEST_HOST_WAVE.replace(Some(32));
+        let before = LOOPS_WAVE_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+        let shader = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        let taken = LOOPS_WAVE_TAKEN.load(std::sync::atomic::Ordering::Relaxed) - before;
+        lower::TEST_HOST_WAVE.set(host);
+        TEST_MODE.set(was);
+        assert_eq!(taken > 0, mode == 2, "the loop kept together only with the switch");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).unwrap_or_else(|e| panic!("DXIL validation: {e}"));
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(got) = run_paired(&shader, [0; 4], 128) else { return };
+        same_as_console(&got, &want);
+        eprintln!("ran on the hardware device: a loop and a ballot behind it, DILIH_LOOPS_WAVE={mode}");
+    }
+}

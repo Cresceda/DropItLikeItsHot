@@ -12267,6 +12267,7 @@ impl Meter {
         let picked_cut = crate::draw::HEAP_PART_CUT.swap(0, Ordering::Relaxed) as f64 / frames;
         // (`DILIH_HEAP_TEXTURES_ASIDE`) Where the texture pass ran, what went aside.
         crate::draw::texaside::line(frames);
+        crate::draw::cut_tables::line(frames);
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
