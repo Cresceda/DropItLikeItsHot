@@ -839,6 +839,11 @@ namespace Dilih
             // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
             // distance, and the older sharpening name)
             "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
+            // (The title's detail switches, its F1 DETAIL page: code patched at the start, no shader changes.)
+            "DILIH_SHADOW_CASCADES", "DILIH_SHADOW_DIST", "DILIH_GRASS_SHADOWS", "DILIH_SHADOW_EXTRAS", "DILIH_VOLUMETRIC_QUALITY", "DILIH_TREE_TESS",
+            "DILIH_TREE_QUALITY", "DILIH_FOLIAGE_TIER", "DILIH_TESS_LOW", "DILIH_ITER_TIER", "DILIH_WORLD_DIST_SCALE",
+            // (JustCity's memory and probe switches: card and PC memory, and a bench's tool)
+            "DILIH_BAR_YIELD", "DILIH_TEXTURE_SUPERSEDED", "DILIH_PRESSURE_MARKS", "DILIH_PROBE", "DILIH_PROBE_INVENTORY",
             // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
             // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
             "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",

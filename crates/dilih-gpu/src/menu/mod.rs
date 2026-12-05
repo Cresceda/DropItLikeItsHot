@@ -19,6 +19,8 @@ mod draw;
 mod font;
 mod ini;
 mod keys;
+/// The menu's language (`DILIH_LANG`, else Windows' display language; English fallback).
+mod lang;
 mod model;
 pub(crate) mod panel;
 mod tools;
@@ -238,7 +240,7 @@ fn running_value(setting: &model::Setting) -> Option<String> {
         Id::Window => var("DILIH_DISPLAY").unwrap_or_else(|| "window".to_owned()),
         Id::Overlay => (if on("DILIH_OVERLAY") { "on" } else { "off" }).to_owned(),
         Id::Panel => (if on("DILIH_PANEL") { "1" } else { "" }).to_owned(),
-        Id::LodScale | Id::LowVram | Id::MotionBlur => match setting.kept {
+        Id::LodScale | Id::LowVram | Id::MotionBlur | Id::Detail(_) => match setting.kept {
             Kept::Switch(name) => var(name).unwrap_or_default(),
             Kept::Key(_) => return None,
         },
@@ -387,7 +389,8 @@ fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
     let running: Vec<String> = SETTINGS
         .iter()
         .enumerate()
-        .filter(|(_, s)| !matches!(s.id, Id::Overlay | Id::Panel))
+        // (detail rows only where this run does not use the title's own)
+        .filter(|&(i, s)| !matches!(s.id, Id::Overlay | Id::Panel) && !(matches!(s.id, Id::Detail(_)) && menu.running(i) == Some(0)))
         .map(|(i, s)| {
             let label = match (s.id, menu.running(i)) {
                 (Id::RayTracing, None) => "RAYCAST (EMULATION)",

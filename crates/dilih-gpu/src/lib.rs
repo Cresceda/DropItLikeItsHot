@@ -233,6 +233,8 @@ mod nanmeter;
 mod motionline; // the motion check line: RT moving structures, top levels, DLSS inputs (DILIH_MOTION_PROBE)
 mod passsize; // DILIH_PASS_SIZES: the temporal and blur passes' sizes per frame line
 #[cfg(windows)]
+mod probe; // DILIH_PROBE: programs left out while the title runs (live), and an inventory of programs and calls
+#[cfg(windows)]
 mod raytiles; // DILIH_RAY_TILE_SORT: the sort of the fog and cloud tiles left out with DLSS
 #[cfg(windows)]
 mod rtmiss; // DILIH_RT_OFF_*: one group of ray-traced effects made to miss every ray (live)

@@ -1994,7 +1994,15 @@ fn governor_look(memory: Option<[u64; 4]>) {
         critical: crate::residency::critical_commit(),
     };
     let parked = PARKED.try_lock().map_or(0, |p| p.blocks() as u64 * BLOCK);
-    PARK_LEFT.store(crate::governor::park_room(pc, parked, crate::governor::park_max()), Ordering::Relaxed);
+    let park_room = crate::governor::park_room(pc, parked, crate::governor::park_max());
+    PARK_LEFT.store(park_room, Ordering::Relaxed);
+    // (`DILIH_BAR_YIELD`) Parked blocks refused since the last look, with no parked room: the
+    // windows' room on the BAR goes to textures.
+    static REFUSED_THEN: AtomicU64 = AtomicU64::new(0);
+    let refused = REFUSED[1].load(Ordering::Relaxed);
+    let since = refused.saturating_sub(REFUSED_THEN.swap(refused, Ordering::Relaxed));
+    crate::sharedlean::note_budget(budget);
+    crate::sharedlean::look(crate::sharedlean::starved(park_room, since), crate::shadow::windows_room_unyielded());
 }
 
 /// Whether a parked texture could be made now: a parked block may be made,

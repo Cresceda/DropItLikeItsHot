@@ -15,12 +15,22 @@
 //!   (`Card::staging`) are plain memory of the process, not buffers in custom `L0` heaps the
 //!   card could read: with `DILIH_SEND_OWN` (on by default) nothing on the card reads them
 //!   (`crate::shadow::plain` has the audit). The same bytes, no longer counted as shared.
+//! - `DILIH_BAR_YIELD=1` (from JustCity 724c77a, its hot pages; off): while the PC's memory
+//!   takes no parked texture (the governor's parked room under a block, commit under 2 GB, and
+//!   parked blocks refused since the last look), the windows' room gives itself to textures a
+//!   64 MB block a look (once a second), and takes it back a quarter block a look once parked
+//!   textures are made again ([`yield_after`]). Without it a PC with little commit left held the
+//!   windows' room empty while textures were made nowhere, gray or small. With it the windows'
+//!   refusal line is weighed against the mean of the last 32 budgets, not the one read now
+//!   (JustCity e4016e7: a line that follows each reading frees and takes the same room back
+//!   again and again).
 //! - `DILIH_SHARED_LEAN=1`: both where the switch of its own is not given (a value given wins,
 //!   `0` included). Step A's spare caps and `DILIH_REBAR=scratch` are not part of it: run AO126
 //!   (2026-12-03) had them and the shared figure stayed at 3.86 GB while the stutter grew
 //!   (spares trimmed, so buffers were made inside frames).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MB: u64 = 1 << 20;
 
@@ -101,6 +111,98 @@ pub(crate) fn windows_bar_hundredths(reserved: bool) -> u64 {
     if reserved { 97 } else { 80 }
 }
 
+/// `DILIH_BAR_YIELD=1` (off unless given), read once.
+pub(crate) fn yield_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("DILIH_BAR_YIELD");
+        if on {
+            tracing::info!(
+                "windows' room yields to textures (DILIH_BAR_YIELD=1): while the PC's memory takes no parked texture, \
+                 the room kept for windows on the BAR goes to textures a 64 MB block a second; windows weighed against the \
+                 mean budget of the last 32 looks"
+            );
+        }
+        on
+    })
+}
+
+/// The steps the yield moves by: the pool's block, the card memory a texture block holds.
+const YIELD_STEP: u64 = 64 * MB;
+
+/// The bytes of the windows' room given to textures now ([`yield_after`]).
+static YIELDED: AtomicU64 = AtomicU64::new(0);
+
+/// [`YIELDED`].
+pub(crate) fn yielded() -> u64 {
+    YIELDED.load(Ordering::Relaxed)
+}
+
+/// What the windows' room gives up after a look, having given `was`: a block more while
+/// textures are `starved` (up to `most`, the room as kept), a quarter of a block less when not.
+pub(crate) fn yield_after(starved: bool, was: u64, most: u64) -> u64 {
+    if starved { (was + YIELD_STEP).min(most) } else { was.saturating_sub(YIELD_STEP / 4) }
+}
+
+/// Whether textures are starved: the PC's memory takes no parked block (`park_room` under a
+/// block) and parked blocks were refused since the last look (`refused_since`).
+pub(crate) fn starved(park_room: u64, refused_since: u64) -> bool {
+    park_room < YIELD_STEP && refused_since > 0
+}
+
+/// The governor's look, once a second (`crate::pool`): the yield for `starved`, `kept` the
+/// windows' room before it; a line when it starts and ends.
+pub(crate) fn look(starved: bool, kept: u64) {
+    if !yield_on() {
+        return;
+    }
+    let was = YIELDED.load(Ordering::Relaxed);
+    let now = yield_after(starved, was, kept);
+    YIELDED.store(now, Ordering::Relaxed);
+    if (was == 0) != (now == 0) {
+        if now > 0 {
+            tracing::warn!(
+                kept_mb = kept / MB,
+                "windows' room yields to textures (DILIH_BAR_YIELD): the PC's memory takes no parked texture (commit or \
+                 physical memory low; a larger page file helps)"
+            );
+        } else {
+            tracing::info!("windows' room taken back: the PC's memory takes parked textures again (DILIH_BAR_YIELD)");
+        }
+    }
+}
+
+/// Looks the mean line is made of.
+const LOOKS: usize = 32;
+
+/// The budgets of the last [`LOOKS`] looks.
+static BUDGETS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes `budget` into the mean line ([`yield_on`] only).
+pub(crate) fn note_budget(budget: u64) {
+    if yield_on() {
+        mean_push(&mut BUDGETS.lock().unwrap_or_else(|e| e.into_inner()), budget);
+    }
+}
+
+fn mean_push(last: &mut Vec<u64>, budget: u64) -> u64 {
+    if last.len() >= LOOKS {
+        last.remove(0);
+    }
+    last.push(budget);
+    last.iter().sum::<u64>() / last.len() as u64
+}
+
+/// The budget the windows' refusal weighs: with [`yield_on`] the mean of the last looks'
+/// (`budget` until the first), else `budget`.
+pub(crate) fn steady_budget(budget: u64) -> u64 {
+    if !yield_on() {
+        return budget;
+    }
+    let last = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_empty() { budget } else { last.iter().sum::<u64>() / last.len() as u64 }
+}
+
 /// `DILIH_CPU_SIDE_PLAIN=1` (or [`lean`]), read once.
 pub(crate) fn plain_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -165,6 +267,32 @@ mod tests {
         assert_eq!(windows_kept(0, 0, 4096 * MB), 0);
         assert_eq!(windows_bar_hundredths(true), 97);
         assert_eq!(windows_bar_hundredths(false), 80);
+    }
+
+    #[test]
+    fn starved_textures_take_the_windows_room_block_by_block() {
+        let most = 3 * YIELD_STEP;
+        assert_eq!(yield_after(true, 0, most), YIELD_STEP);
+        assert_eq!(yield_after(true, 3 * YIELD_STEP, most), most);
+        assert_eq!(yield_after(true, 0, 10 * MB), 10 * MB, "never more than the room kept");
+        assert_eq!(yield_after(false, YIELD_STEP, most), YIELD_STEP - YIELD_STEP / 4);
+        assert_eq!(yield_after(false, 0, most), 0);
+        // Starved only with no parked room and refusals since the last look.
+        assert!(starved(0, 3));
+        assert!(!starved(0, 0));
+        assert!(!starved(YIELD_STEP, 3));
+    }
+
+    #[test]
+    fn the_mean_line_holds_still_through_a_dip() {
+        let mut last = Vec::new();
+        for _ in 0..LOOKS {
+            mean_push(&mut last, 8000 * MB);
+        }
+        // A reading 45 MB under for a moment moves the line by little over 1 MB.
+        let line = mean_push(&mut last, 7955 * MB);
+        assert!(8000 * MB - line < 2 * MB, "{}", (8000 * MB - line) / MB);
+        assert_eq!(last.len(), LOOKS);
     }
 
     #[test]

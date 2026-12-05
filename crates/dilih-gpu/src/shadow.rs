@@ -698,6 +698,12 @@ static WINDOWS_BAR_REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// at most the reserve's own cap, the windows alive have not taken. 0 with the switch off or
 /// without card memory the CPU maps.
 pub(crate) fn windows_room_kept() -> u64 {
+    // (`DILIH_BAR_YIELD`) Less what it gave to textures the PC's memory has no room for.
+    windows_room_unyielded().saturating_sub(crate::sharedlean::yielded())
+}
+
+/// [`windows_room_kept`] before any yield (`DILIH_BAR_YIELD`).
+pub(crate) fn windows_room_unyielded() -> u64 {
     let cap = crate::sharedlean::reserve_cap();
     // (`DILIH_WINDOWS_TILED=1`: windows go tile by tile, not to the BAR.)
     if cap == 0 || crate::wintiles::before_bar() || !crate::host::made_host().is_some_and(|h| h.mapped_card_memory()) {
@@ -722,9 +728,11 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     }
     let host = host()?;
     // (`DILIH_WINDOWS_BAR_RESERVE`) Up to 97 % of the budget when the windows' room was kept.
-    let hundredths = crate::sharedlean::windows_bar_hundredths(crate::sharedlean::reserve_cap() > 0);
+    // (`DILIH_BAR_YIELD`: not while the room is given to textures; weighed against the mean budget.)
+    let hundredths =
+        crate::sharedlean::windows_bar_hundredths(crate::sharedlean::reserve_cap() > 0 && crate::sharedlean::yielded() == 0);
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && used + size > crate::sharedlean::steady_budget(budget) / 100 * hundredths
     {
         WINDOWS_BAR_REFUSED[0].fetch_add(1, Ordering::Relaxed);
         WINDOWS_BAR_REFUSED[1].fetch_add(size, Ordering::Relaxed);

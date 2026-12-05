@@ -2216,6 +2216,48 @@ fn host_forms_give_what_the_spelled_out_ones_give() {
     assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// [`super::rdna::LEGACY_PLAIN`] (opt-in, not exact): `v_mul_legacy_f32` as a plain product. It
+/// gives what the exact form gives for factors that are numbers (but for a zero's sign), and no
+/// number for 0 times an infinity, where the console gives 0.
+#[test]
+fn the_plain_legacy_product_differs_only_at_zero_times_infinity() {
+    use super::rdna::{LEGACY, LEGACY_PLAIN, ZERO_SIGN};
+    let body = vop3(0x107, 0, vgpr(1), vgpr(2), 0).to_vec();
+    let numbers = [0.0f32, -0.0, 1.0, -1.0, 0.3, 3e38, f32::INFINITY, f32::NEG_INFINITY];
+    let mut cases = Vec::new();
+    for x in numbers {
+        for y in numbers {
+            cases.push([x.to_bits(), y.to_bits(), 0, 0]);
+        }
+    }
+    let mut got: Vec<Vec<u32>> = Vec::new();
+    let mut written = Vec::new();
+    for bits in [LEGACY | ZERO_SIGN, LEGACY | ZERO_SIGN | LEGACY_PLAIN] {
+        lower::TEST_RDNA.set(Some(bits));
+        let shader = build_valu_cs(&body);
+        lower::TEST_RDNA.set(None);
+        written.push(shader.dxil.clone());
+        let mut all = Vec::new();
+        run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+        got.push(all);
+    }
+    assert_ne!(written[0], written[1], "written alike");
+    if got[0].is_empty() {
+        eprintln!("no hardware device; skipped");
+        return;
+    }
+    for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+        let [x, y] = [case[0], case[1]].map(f32::from_bits);
+        let (exact, plain) = (f32::from_bits(was), f32::from_bits(is));
+        if (x == 0.0 && y.is_infinite()) || (y == 0.0 && x.is_infinite()) {
+            assert_eq!(exact, 0.0, "{x} x {y}: the console's 0");
+            assert!(plain.is_nan(), "{x} x {y}: {plain}");
+        } else {
+            assert!(exact == plain, "{x} x {y}: {exact}, now {plain}");
+        }
+    }
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [

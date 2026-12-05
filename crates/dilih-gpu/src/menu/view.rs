@@ -3,6 +3,7 @@
 //! picture keeps one size.
 
 use super::font::{ACCENT, AMBER, BAR, DIM, GREEN, Line, ORANGE, WHITE, fit, wrap};
+use super::lang::tr;
 use super::model::{Menu, PAGES, Row, SETTINGS, TOOLS, When, rows};
 
 /// The menu's characters a line, and its lines.
@@ -46,11 +47,11 @@ fn tag_colour(when: When) -> super::font::Rgba {
 /// The menu's lines.
 pub(crate) fn menu_lines(menu: &Menu, extra: &Extra) -> Vec<Line> {
     let mut out = Vec::with_capacity(LINES);
-    out.push(Line::text(" DILIH SETTINGS", ACCENT).at(COLUMNS - 12, "F1: CLOSE", DIM));
+    out.push(Line::text(format!(" {}", tr("DILIH SETTINGS")), ACCENT).at(COLUMNS - 12, tr("F1: CLOSE"), DIM));
     // the tabs
     let mut tabs = Line::text(" ", WHITE);
     for page in PAGES {
-        let name = page.name();
+        let name = tr(page.name());
         tabs = if page == menu.page() {
             tabs.at(0, format!("[{name}]"), WHITE).at(0, " ", WHITE)
         } else {
@@ -69,20 +70,20 @@ pub(crate) fn menu_lines(menu: &Menu, extra: &Extra) -> Vec<Line> {
             Row::Tabs => {}
             Row::Setting(i) => {
                 let s = &SETTINGS[i];
-                let label = s.choices[menu.shown(i)].label;
+                let label = tr(s.choices[menu.shown(i)].label);
                 let value = if row == picked { format!("< {label} >") } else { format!("  {label}") };
                 let colour = if menu.is_pending(i) { AMBER } else { WHITE };
                 let value = if menu.is_pending(i) { format!("{value} *") } else { value };
-                let mut line = Line::text(format!(" {}", s.label), WHITE)
+                let mut line = Line::text(format!(" {}", tr(s.label)), WHITE)
                     .at(VALUE_AT, fit(&value, TAG_AT - VALUE_AT - 1), colour)
-                    .at(TAG_AT, s.when.tag(), tag_colour(s.when));
+                    .at(TAG_AT, tr(s.when.tag()), tag_colour(s.when));
                 if row == picked {
                     line = line.with_bar(BAR);
                 }
                 body.push(line);
             }
             Row::Tool(tool) => {
-                let name = TOOLS.iter().find(|(t, _, _)| *t == tool).map_or("", |(_, n, _)| *n);
+                let name = TOOLS.iter().find(|(t, _, _)| *t == tool).map_or("", |(_, n, _)| tr(n));
                 let mut line = Line::text(format!(" {}", if row == picked { format!("> {name}") } else { format!("  {name}") }), WHITE);
                 if row == picked {
                     line = line.with_bar(BAR);
@@ -106,15 +107,15 @@ pub(crate) fn menu_lines(menu: &Menu, extra: &Extra) -> Vec<Line> {
     out.extend(body);
     // what the line picked does
     let help = match picked {
-        Row::Tabs => "LEFT/RIGHT: ANOTHER PAGE. DOWN: ITS SETTINGS.".to_owned(),
+        Row::Tabs => tr("LEFT/RIGHT: ANOTHER PAGE. DOWN: ITS SETTINGS.").to_owned(),
         Row::Setting(i) => {
             let s = &SETTINGS[i];
             match extra.running.get(i).cloned().flatten() {
-                Some(now) => format!("THIS RUN: {now}. {}", s.hint),
-                None => s.hint.to_owned(),
+                Some(now) => format!("{} {now}. {}", tr("THIS RUN:"), tr(s.hint)),
+                None => tr(s.hint).to_owned(),
             }
         }
-        Row::Tool(tool) => TOOLS.iter().find(|(t, _, _)| *t == tool).map_or("", |(_, _, h)| *h).to_owned(),
+        Row::Tool(tool) => TOOLS.iter().find(|(t, _, _)| *t == tool).map_or("", |(_, _, h)| tr(h)).to_owned(),
     };
     let mut help: Vec<Line> = wrap(&help, COLUMNS - 2).into_iter().map(|l| Line::text(format!(" {l}"), DIM)).collect();
     help.truncate(HELP);
@@ -184,7 +185,7 @@ mod tests {
             menu.press(NEXT);
         }
         // every choice of every setting, picked and pending
-        for page in [Page::Picture, Page::Performance] {
+        for page in [Page::Picture, Page::Performance, Page::Detail] {
             while menu.page() != page {
                 menu.press(NEXT);
             }

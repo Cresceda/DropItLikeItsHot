@@ -682,8 +682,9 @@ pub fn rdna_float() -> u32 {
     })
 }
 
-/// What [`rdna_float`] may hold: the four host forms and [`rdna::ZERO_SIGN`].
-pub const RDNA_FLOAT_ALL: u32 = rdna::ALL | rdna::ZERO_SIGN;
+/// What [`rdna_float`] may hold: the four host forms, [`rdna::ZERO_SIGN`] and the inexact
+/// [`rdna::LEGACY_PLAIN`].
+pub const RDNA_FLOAT_ALL: u32 = rdna::ALL | rdna::ZERO_SIGN | rdna::LEGACY_PLAIN;
 /// [`rdna_float`] when unset: every form, with the legacy product's zeros
 /// exact. Without [`rdna::ZERO_SIGN`] the shortened legacy product skipped
 /// its zero test where a factor was a finite constant other than 0, or where
@@ -693,7 +694,7 @@ pub const RDNA_FLOAT_ALL: u32 = rdna::ALL | rdna::ZERO_SIGN;
 /// infinity or side). With it the factor that can be 0 is always asked: one
 /// compare and one select more where none were. `DILIH_RDNA_FLOAT=15` gives
 /// back the short form.
-pub const RDNA_FLOAT_DEFAULT: u32 = RDNA_FLOAT_ALL;
+pub const RDNA_FLOAT_DEFAULT: u32 = rdna::ALL | rdna::ZERO_SIGN;
 
 /// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
 /// same, each kept only where it gives the console's result to the bit on the
@@ -731,9 +732,9 @@ pub fn host_float() -> u32 {
 }
 
 /// What [`host_float`] may hold.
-pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
-/// [`host_float`] when unset.
-pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN | rdna::LEGACY_PLAIN;
+/// [`host_float`] when unset: the exact forms (never [`rdna::LEGACY_PLAIN`]).
+pub const HOST_FLOAT_DEFAULT: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
 
 /// The bits of [`rdna_float`].
 pub mod rdna {
@@ -754,6 +755,12 @@ pub mod rdna {
     /// the product as it rounds elsewhere: no plain product of bounded
     /// factors ([`super::host_float`], and [`super::rdna_float`] by default).
     pub const ZERO_SIGN: u32 = 16;
+    /// Experiment, not exact, opt-in only (`DILIH_HOST_FLOAT` / `DILIH_RDNA_FLOAT` with 32
+    /// added; JustCity's `DARNER_FLOAT_FAST` bit 16, upstream Darner PR #295, which is our
+    /// [`ZERO_SIGN`]): `v_mul_legacy_f32` and the like as a plain product, no zero test at all.
+    /// 0 times an infinity or no number gives no number instead of 0 (the console's `pow` of 0
+    /// to the 0th, for one), and a zero may have the other sign. Wins over [`LEGACY`].
+    pub const LEGACY_PLAIN: u32 = 32;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

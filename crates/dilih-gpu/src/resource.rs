@@ -29,6 +29,11 @@ mod hosted_cache;
 /// (`DILIH_SMALL_WHEN_FULL`) Stand-ins of a texture's small levels while the card is full.
 #[cfg(windows)]
 mod small;
+/// (`DILIH_TEXTURE_SUPERSEDED`, from JustCity) Placed textures whose address a texture of
+/// another shape took: counted, and let go with the switch.
+mod superseded;
+#[cfg(windows)]
+pub(crate) use superseded::line as superseded_line;
 #[cfg(windows)]
 pub(crate) use made::changes;
 #[cfg(windows)]
@@ -1341,6 +1346,11 @@ struct Hosted {
     dead: std::sync::atomic::AtomicBool,
     /// (coder K2) The free (`crate::host::moment`) whose reuse in place was last counted.
     reused_at: std::sync::atomic::AtomicU64,
+    /// (`superseded`) When a texture of another shape was placed at its address (a moment; 0:
+    /// never): superseded while not asked for since.
+    superseded_at: std::sync::atomic::AtomicU64,
+    /// (`superseded`) When its copy was let go as superseded (0: not since it was made again).
+    superseded_gone: std::sync::atomic::AtomicU64,
 }
 
 /// (coder K2) Who let a host copy go: the idle sweep with no room needed, the room rule (a copy not under
@@ -2080,6 +2090,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // (coder K) A new copy: the lifetime rule holds for it again.
         r.host.unruled.store(false, Relaxed);
+        // (`DILIH_TEXTURE_SUPERSEDED`) Made again after it went as superseded: counted.
+        superseded::made_again(r.host.superseded_gone.swap(0, Relaxed));
         if r.host.gone.load(Relaxed) {
             host.remade.store(true, Relaxed);
             KINDS[4].fetch_add(1, Relaxed);
@@ -2669,6 +2681,13 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, freed_bytes, None);
+    // (`DILIH_TEXTURE_SUPERSEDED=1`) Copies a texture of another shape took the address of, once
+    // idle and held by nothing, whatever the room.
+    if superseded::on() {
+        let (gone, gone_bytes) = superseded::pass(true);
+        went += gone;
+        bytes += gone_bytes;
+    }
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -4277,6 +4296,8 @@ fn hand_out_resource(
             gone_by: std::sync::atomic::AtomicU8::new(0),
             dead: std::sync::atomic::AtomicBool::new(false),
             reused_at: std::sync::atomic::AtomicU64::new(0),
+            superseded_at: std::sync::atomic::AtomicU64::new(0),
+            superseded_gone: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4728,6 +4749,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        // Back at its address after one of another shape: the others there are superseded now.
+        // shortcut: the thread's own table (`DILIH_PLACED_CACHE`) answers without this, so a
+        // texture coming back through it does not mark the one it took the place of again.
+        {
+            let host = &resource(r as This).host;
+            if superseded::still(host.superseded_at.load(std::sync::atomic::Ordering::Relaxed), host.used.load(std::sync::atomic::Ordering::Relaxed)) {
+                superseded::mark_at(&map, address, desc, r);
+            }
+        }
         if cached {
             placed_cache::put(address, desc, r);
         }
@@ -4753,6 +4783,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     note_placed_overlap(&map, address, desc);
     map.insert((address, *desc), out as usize);
+    // Those placed here before of another shape: the title keeps this one here now.
+    superseded::mark_at(&map, address, desc, out as usize);
     if cached {
         placed_cache::put(address, desc, out as usize);
     }

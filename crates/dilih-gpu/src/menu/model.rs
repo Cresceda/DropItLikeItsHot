@@ -8,17 +8,21 @@ use super::keys::{BACK, DOWN, LEFT, NEXT, OK, PREV, RIGHT, TOGGLE, UP};
 pub(crate) enum Page {
     Picture,
     Performance,
+    /// The title's own detail settings, patched at the start (`dilih_loader::engine`'s detail
+    /// switches, from JustCity): each STOCK unless picked.
+    Detail,
     Info,
     Tools,
 }
 
-pub(crate) const PAGES: [Page; 4] = [Page::Picture, Page::Performance, Page::Info, Page::Tools];
+pub(crate) const PAGES: [Page; 5] = [Page::Picture, Page::Performance, Page::Detail, Page::Info, Page::Tools];
 
 impl Page {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Page::Picture => "PICTURE",
             Page::Performance => "PERFORMANCE",
+            Page::Detail => "DETAIL",
             Page::Info => "INFO",
             Page::Tools => "TOOLS",
         }
@@ -71,6 +75,8 @@ pub(crate) enum Id {
     Panel,
     LowVram,
     MotionBlur,
+    /// One of the title's detail switches ([`Page::Detail`]), by its name.
+    Detail(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,7 +262,43 @@ pub(crate) const SETTINGS: &[Setting] = &[
         clears: &[],
         hint: "OFF LEAVES THE TITLE'S MOTION BLUR PASSES OUT (DILIH_MOTION_BLUR=0): A TASTE, AND A LITTLE LESS GPU WORK.",
     },
+    detail("SHADOW CASCADES", "DILIH_SHADOW_CASCADES", &[c("", "STOCK (4)"), c("3", "3"), c("2", "2"), c("1", "1")],
+        "SHADOW CASCADES THE SUN DRAWS (DILIH_SHADOW_CASCADES). FEWER: FEWER SHADOW DRAWS, SHADOWS END NEARER."),
+    detail("SHADOW DISTANCE", "DILIH_SHADOW_DIST", &[c("", "STOCK"), c("min", "MINIMUM")],
+        "THE SHADOW DISTANCE SETTINGS AT THEIR LEAST (DILIH_SHADOW_DIST=MIN): FEWER SHADOW DRAWS FAR AWAY."),
+    detail("GRASS SHADOWS", "DILIH_GRASS_SHADOWS", &[c("", "STOCK"), c("0", "OFF")],
+        "GRASS CASTS NO SHADOWS (DILIH_GRASS_SHADOWS=0): FEWER SHADOW DRAWS IN PARKS AND FIELDS."),
+    detail("SHADOW EXTRAS", "DILIH_SHADOW_EXTRAS", &[c("", "STOCK"), c("0", "OFF")],
+        "NO SHADOWS OF TINTED GLASS AND PARTICLES (DILIH_SHADOW_EXTRAS=0)."),
+    detail("VOLUMETRICS", "DILIH_VOLUMETRIC_QUALITY", &[c("", "STOCK"), c("0", "LOW"), c("1", "MEDIUM"), c("2", "HIGH"), c("3", "ULTRA")],
+        "THE QUALITY OF FOG AND LIGHT SHAFTS, RAY MARCHING AND LIGHTING (DILIH_VOLUMETRIC_QUALITY)."),
+    detail("TREE TESSELLATION", "DILIH_TREE_TESS", &[c("", "STOCK"), c("0", "OFF")],
+        "TREES WITHOUT TESSELLATION (DILIH_TREE_TESS=0): FLATTER BARK UP CLOSE, LESS WORK."),
+    detail("TREE QUALITY", "DILIH_TREE_QUALITY", &[c("", "STOCK"), c("0", "LOW"), c("1", "MEDIUM"), c("2", "HIGH"), c("3", "ULTRA")],
+        "THE QUALITY TIER OF TREES (DILIH_TREE_QUALITY). LOWER: SIMPLER TREES, FEWER DRAWS."),
+    detail("FOLIAGE DISTANCE", "DILIH_FOLIAGE_TIER", &[c("", "STOCK"), c("0", "LOWEST")],
+        "THE DISTANCE TIER OF FOLIAGE AT ITS LOWEST (DILIH_FOLIAGE_TIER=0): PLANTS END NEARER."),
+    detail("TESSELLATION", "DILIH_TESS_LOW", &[c("", "STOCK"), c("1", "LOW")],
+        "TESSELLATION AND DEEP SURFACES (SNOW, MUD, SAND) AT THEIR LOWEST (DILIH_TESS_LOW=1)."),
+    detail("ITERATION TIER", "DILIH_ITER_TIER", &[c("", "STOCK"), c("0", "LOWEST")],
+        "A SUBSYSTEM'S ITERATION COUNTS AT THEIR LOWEST TIER (DILIH_ITER_TIER=0). EXPERIMENTAL."),
+    detail("WORLD LOD DISTANCE", "DILIH_WORLD_DIST_SCALE", &[c("", "STOCK"), c("0.85", "0.85"), c("0.7", "0.70"), c("0.5", "0.50")],
+        "THE DISTANCES THE WORLD'S DETAIL LEVELS CHANGE AT, SCALED (DILIH_WORLD_DIST_SCALE): LOWER POPS NEARER, LESS WORK."),
 ];
+
+/// A row of [`Page::Detail`]: a switch line of its own, read at the next start.
+const fn detail(label: &'static str, switch: &'static str, choices: &'static [Choice], hint: &'static str) -> Setting {
+    Setting {
+        id: Id::Detail(switch),
+        page: Page::Detail,
+        label,
+        when: When::NextStart,
+        kept: Kept::Switch(switch),
+        choices,
+        clears: &[],
+        hint,
+    }
+}
 
 /// The index of the setting `id` in [`SETTINGS`].
 pub(crate) fn index(id: Id) -> usize {
@@ -510,6 +552,8 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
         Id::Overlay | Id::Panel | Id::RayReconstruction => Some(usize::from(v == "1" || v == "on")),
         Id::Dlss => (v == "ultraperformance").then_some(4),
         Id::FrameGeneration => None,
+        // (the loader's own words for the title's own value)
+        Id::Detail(_) => matches!(v.as_str(), "stock" | "default").then_some(0),
     })
 }
 

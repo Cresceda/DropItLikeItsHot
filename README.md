@@ -157,6 +157,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_WS_FLOOR` | once a frame, on the title's frame thread (a change at most once a second; it only moves the working set's minimum) |
 | `DILIH_LIST_POOL_IDLE_S` (seconds) | once a second, at the sweep's last step (host lists idle that long go, at most eight a sweep) |
 | `DILIH_SPARE_IDLE_S` (seconds) | once a second, at the sweep's last step (spare send buffers and scratch chunks; nothing in use is touched) |
+| `DILIH_PROBE` (a list; needs `DILIH_PROBE` set at the start, see below) | per draw and dispatch (a pipeline is judged again once after each change; a draw is dropped whole or kept whole) |
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
@@ -252,6 +253,35 @@ pipelines to the library, and the pipeline warm-up compiles them once. Card time
 | `DILIH_AMBIENT_STEADY=<share>` | Without ray tracing: each cell of the stand-in keeps that share of its light from frame to frame (e.g. `0.75`), so a lamp or a glint crossing the picture no longer switches a room's light. | none |
 | `DILIH_RT_REFLECT_FILTER=<strength>[,<spark>]` | With native ray tracing: the reflections the card traces (half the picture's size, from the title's low-detail world) are evened out right after the title's miss program: a lone spark is held to `spark` (2) times its brightest neighbour, and texels of one surface are blended where they are about as bright, so edges in what is reflected stay. Before the title's own filtering over time. Experimental: its line in the log says whether the title lights the rays' hits before the miss program (then all of it is smoothed) or after (then only the sky of the rays that missed). | 0.15 ms |
 
+### The title's detail settings (off unless set)
+
+From JustCity (`crates/darner-loader/src/detail.rs`, after upstream Darner PR #95): places in the title's
+`CSettingsManager::ApplySettings` (game build 1.0.2.1) and the code it calls, made to pass a fixed value
+instead of the title's setting. Fewer and cheaper draws for the submitting thread, at a cost in picture. Every
+place is compared byte for byte first (with its group: both distances, both tree-quality calls, both
+volumetric calls); a place whose bytes differ (another build) is left alone and the log says so
+(`engine: detail not patched (bytes differ; another build?)`). Each patched place has a line
+`engine: detail patched` and on standard output `engine         DILIH_...=<value> at title+<places>: Done`.
+None of them changes a shader's translation. The F1 menu's DETAIL page sets them for the next start.
+
+| Variable | What it does |
+|---|---|
+| `DILIH_SHADOW_CASCADES=1..3` | The sun's shadow cascades (the title's 4). Fewer: fewer shadow draws, shadows end nearer. |
+| `DILIH_SHADOW_DIST=min` | Both shadow distance settings (the extended one and the 4-cascade scale) read as 0. |
+| `DILIH_GRASS_SHADOWS=0` | Grass casts no shadows. |
+| `DILIH_SHADOW_EXTRAS=0` | No alpha-tinted (glass) and particle shadows. |
+| `DILIH_VOLUMETRIC_QUALITY=0..3` (`low`..`ultra`) | The volumetrics' raymarch and lighting quality tier. Not `DILIH_LOW_VOLUMETRIC` (the map size). |
+| `DILIH_TREE_TESS=0` | No tree tessellation. |
+| `DILIH_TREE_QUALITY=0..3` | The trees' quality tier (both places it is read). |
+| `DILIH_FOLIAGE_TIER=0` | The foliage distance tier at its lowest. |
+| `DILIH_TESS_LOW=1` | Tessellation and deep surfaces (snow, mud, sand) at their lowest tier. |
+| `DILIH_ITER_TIER=0` | A subsystem's iteration-count tier at its lowest (JustCity does not say which; experimental). |
+| `DILIH_WORLD_DIST_SCALE=0.05..0.99` | The world's LOD0/1/2 switch distances scaled (squared, as the title compares squares). Lower: detail pops nearer. |
+
+**Suggested "CPU saver" preset** (JustCity's play defaults; not DILIH's defaults: the picture trade is the
+player's): `DILIH_SHADOW_CASCADES=2 DILIH_GRASS_SHADOWS=0 DILIH_SHADOW_EXTRAS=0 DILIH_TREE_TESS=0
+DILIH_TREE_QUALITY=0 DILIH_FOLIAGE_TIER=0 DILIH_TESS_LOW=1`. Not measured on DILIH yet.
+
 ## Launcher
 
 A settings window that starts the game:
@@ -294,8 +324,14 @@ those keys are let go); F1 never reaches the game.
 |---|---|
 | PICTURE | Ray tracing (Off, Native DXR, Legacy DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
 | PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| DETAIL | The title's detail settings above (`DILIH_SHADOW_CASCADES` to `DILIH_WORLD_DIST_SCALE`), each STOCK unless picked; next start |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
+
+The menu's texts follow Windows' display language (`DILIH_LANG=<code>`, e.g. `en`, wins; after JustCity's
+language support): each language is a table by the English texts in `crates/dilih-gpu/src/menu/lang.rs`, and a
+text a table lacks stays English. Only English exists yet; a unit test checks that every text of every table is
+drawn by the menu's font. The launcher has no language support yet.
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
 (`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
@@ -518,6 +554,13 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     that otherwise went whole to the PC's memory once textures filled the card (about 0.9 GB in run AO116);
     textures have that much less room. The owners line says the room kept and the windows turned down from the
     BAR for room and for its cap.
+  - `DILIH_BAR_YIELD=1` (from JustCity 724c77a and e4016e7; with `DILIH_WINDOWS_BAR_RESERVE`): while the PC's memory
+    takes no parked texture (the governor's parked room under a block, as with commit under 2 GB, and parked
+    blocks refused since its last look), the windows' room gives itself to textures a 64 MB block a second, and
+    takes it back a quarter block a second once parked textures are made again; meanwhile windows may be made
+    only up to 80 % of the budget. The windows' refusal line is then weighed against the mean budget of the last
+    32 looks, not the reading of the moment. Lines `windows' room yields to textures` and `windows' room taken
+    back`; the owners line's "kept" is after the yield.
   - `DILIH_CPU_SIDE_PLAIN=1`: the CPU's sides of title copies with two sides (and of arenas found by address)
     are plain memory of the process instead of buffers in the PC's memory the card could read. With
     `DILIH_SEND_OWN` (on; plain sides stay off with it off) nothing on the card reads them: what changed goes
@@ -535,6 +578,16 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     undeclared stores into a tile without memory are lost. A line every 5 s: windows, tiles mapped of reserved,
     MB saved, tiles given and mapping calls, whole-tile MB sent, the submit thread's ms in tile work, tiles mapped
     late (no heap could be had: their bytes wait a submission).
+  - `DILIH_TEXTURE_SUPERSEDED=1` (from JustCity bc77e1c): a placed texture's host copy goes once the title placed a
+    texture of another width, height or layer count at its address and nothing (no list, no slot) used the copy
+    for 2 s and 4 frames, whatever the memory left; it is made again on its next use. Off, the copies wait for
+    the room rule (JustCity saw 10.7 GB of them on a 32 GB PC). Counted either way at the end of the owners
+    line: `superseded texture copies ...: N held now (MB), marked since the start; let go ..., made again within
+    10 s` (made again soon means let go too soon).
+  - `DILIH_PRESSURE_MARKS=1` (from JustCity 22f660d): the governor's slot release starts lower on the card while
+    the PC's memory is short: from 70 % of the budget down to 60 % when pressed, 60 % down to 50 % (at least
+    512 MB a pass) when commit is nearly gone, at least 768 MB a pass with the card over its budget. A line when
+    the level changes.
   - `DILIH_SHARED_LEAN=1`: both where the switch of its own is not given (`DILIH_WINDOWS_BAR_RESERVE=1`,
     `DILIH_CPU_SIDE_PLAIN=1`). The spare caps of step A (`DILIH_SEND_SPARE_MB=64`, `DILIH_STAGING_SPARE_BLOCKS=1`,
     `DILIH_TRIM_IDLE=1`) and `DILIH_REBAR=scratch` are not part of it: run AO126 had them, shared memory stayed at
@@ -1326,6 +1379,17 @@ falls back to its second half (the report says so).
 
 Four tools for finding where a frame's time goes. None of them changes the picture.
 
+**Probe** (`DILIH_PROBE`, from JustCity 6c793ec and 17201ed; a bench's tool, it does change the picture while it
+drops something). `DILIH_LEAVE_OUT` is read once, as pipelines are made; the probe drops the draws and
+dispatches of programs while the title runs. Start with `DILIH_PROBE=<list>` (`-` for none yet) and change the
+list with `PROBE=<list>` lines of the live file (`DILIH_LIVE_FILE`): each change ends a live segment whose line
+names the list, so one session compares the frame with and without each pass in one scene. Entries,
+comma-separated: a shader hash (16 hex digits), a program's name (`CS_InterpolateStrands`), a beginning
+(`CS_PedStandardSkinning*`), an end (`*_ParaboloidShadows`) or a part (`*Shadow*`). Every 5 s it writes the
+inventory, each program drawn or dispatched with its calls a frame, the most first, to `DILIH_PROBE_INVENTORY`
+(default `probe-inventory.txt` beside the press file), and logs the draws dropped a frame. Without
+`DILIH_PROBE` at the start nothing of it runs.
+
 **Tracy** (CPU zones, frame marks, plots, GPU zones). Build with the feature, then start the game as usual:
 
 ```powershell
@@ -1470,6 +1534,7 @@ cache's key: the first run with one set translates every shader again (run `dili
 
 | Switch | What it does |
 | --- | --- |
+| `DILIH_HOST_FLOAT=<bits>` with 32 (`55` = the default 23 and 32) | Changes translations. Not exact, an experiment (JustCity's `DARNER_FLOAT_FAST` bit 16, upstream PR #295; DILIH's 16 is the zero sign): the legacy product `v_mul_legacy_f32` as a plain product, no zero test. 0 times an infinity or NaN gives NaN where the console gives 0 (the console's `pow(0, 0)`, for one), and a zero may have the other sign. Same bit in `DILIH_RDNA_FLOAT`. |
 | `DILIH_ZERO_UNSEEN=1` | Changes translations. The console's `v_mul_legacy_f32` gives +0 where a factor is 0; the translation tests both factors for it at every such product (five instructions beside the product). With the switch, a product whose zero nothing can tell from the other zero (it only reaches compares, absolute values, conversions to integers, its own square, the coordinates of a sample of a texture that is no cube, arithmetic that ends in those, or another product's kept test) loses the test where both factors are finite, and asks one factor where only that one is. Finite is what `DILIH_LEGACY_FINITE` takes as finite (values read from constant buffers, textures and buffers, and sums and products of them); with `DILIH_LEGACY_FINITE=0` (the default since 2026-12-04) only what is proved, and the result is then the console's for every input. A product that reaches a store, an export, a divisor, a reciprocal root, a logarithm or its own bits keeps its test. Of the 9,745 legacy products in the 31 programs the deck's profile names, 1,729 become plain and 1,864 ask one factor (3.6 % of those modules' instructions). Unlike `DILIH_HOST_FLOAT=7`, no -0 reaches a place that tells it from +0. |
 | `DILIH_NAN_JOINED=1` | Changes translations. Exact. With `DILIH_NAN_EXACT` (on by default) a float compare asks whether either operand is a NaN by the operands' bits; with the switch it asks once, of the larger of the two magnitudes (`umax`), and takes the sense it needs from that compare: two instructions fewer per compare of two values, one fewer against a constant, the same result for every input. |
 | `DILIH_PSO_PROF_FILE=<path>` | With `DILIH_PSO_PROF=1`: every 5 s window's pipeline families, all of them (the log names the 15 pipelines and 8 families that took longest, about a quarter of the frame), appended to the file as tab-separated rows: a `window` row (seconds, frames, families), then `kind`, ms a frame, runs a frame, pipelines, the longest run in ms and the family's name. The file holds the title's program names: keep it on the PC. No effect on the picture or on the card. |

@@ -29,6 +29,9 @@
 //! writing: another build of the title is left alone, said so in the log.
 //! `DILIH_ENGINE_PRESET` (`engine_preset`) names a set of them at once.
 //!
+//! The detail switches (`DILIH_SHADOW_CASCADES` ... `DILIH_WORLD_DIST_SCALE`, [`detail_asked`])
+//! are JustCity's (after upstream Darner PR #95), with its addresses and bytes; see their block.
+//!
 //! Measured on an RTX 3060 Laptop 6 GB with a 5400 rpm HDD: LOD 0.35, small cull
 //! 2.0, shadows 1,280 px and low volumetrics took the world's draws a frame from
 //! 4,003 to 3,442 and the host's preparation of a frame from 106 to 84 ms
@@ -529,6 +532,327 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             VEHICLE_LOD_BIAS.what
         );
     }
+
+    // SAFETY: the caller's promise.
+    unsafe { apply_detail(base, size) };
+}
+
+// ---------------------------------------------------------------------------
+// The title's detail switches from JustCity (`crates/darner-loader/src/detail.rs`, from upstream
+// Darner PR #95, JustCity commit 22f660d): places in `CSettingsManager::ApplySettings` and the
+// code it calls that pass one of the title's settings on, made to pass a fixed value instead.
+// Every address and byte pattern below is JustCity's, for `game_scarlett_master.exe` 1.0.2.1;
+// each group is compared byte for byte before any of it is written ([`apply_set`]), and left
+// alone, said so in the log, if the bytes differ. Each is off unless its switch is given.
+// JustCity plays with SHADOW_CASCADES=2, GRASS_SHADOWS=0, SHADOW_EXTRAS=0, TREE_TESS=0,
+// TREE_QUALITY=0, FOLIAGE_TIER=0, TESS_LOW=1 (the README's "CPU saver"); none is ours by default.
+// ---------------------------------------------------------------------------
+
+/// `+0x5705b63`: `mov dword [+0x84dce38], 4`, the active shadow cascade count (JustCity).
+pub const SHADOW_CASCADE_COUNT: Site = Site {
+    at: 0x5705b63,
+    what: "shadow cascade count",
+    bytes: &[0xc7, 0x05, 0xcb, 0x72, 0xdd, 0x02, 0x04, 0x00, 0x00, 0x00],
+};
+
+/// `+0x5ad09fd`: `vmovss xmm0, [rsi+0x1c4]`, the extended shadow distance (JustCity).
+pub const SHADOW_DIST_EXT: Site = Site {
+    at: 0x5ad09fd,
+    what: "extended shadow distance",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00],
+};
+
+/// `+0x5ad0a66`: `vmovss xmm0, [rsi+0xbc]`, the 4-cascade shadow distance scale (JustCity).
+pub const SHADOW_DIST_CASCADES: Site = Site {
+    at: 0x5ad0a66,
+    what: "4-cascade shadow distance",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xbc, 0x00, 0x00, 0x00],
+};
+
+/// `+0x22436f4`: `mov ecx, [rsi+0x154]` (`shadowGrassShadows`) ; `call +0x58cb810` (JustCity).
+pub const SHADOW_GRASS_CALL: Site = Site {
+    at: 0x22436f4,
+    what: "grass shadows quality",
+    bytes: &[0x8b, 0x8e, 0x54, 0x01, 0x00, 0x00, 0xe8, 0x11, 0x81, 0x68, 0x03],
+};
+
+/// `+0x5ad0a73`: `mov cl, [rsi+0x150]` (`shadowAlphaTintedShadows`) ; call ; store ;
+/// `xor r9d, r9d` ; `mov al, [rsi+0x159]` (`shadowParticleShadows`) ; store (JustCity).
+pub const SHADOW_ALPHA_PARTICLE: Site = Site {
+    at: 0x5ad0a73,
+    what: "alpha-tinted and particle shadows",
+    bytes: &[
+        0x8a, 0x8e, 0x50, 0x01, 0x00, 0x00, 0xe8, 0xf2, 0x4e, 0x53, 0xfa, 0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02, 0x45, 0x31,
+        0xc9, 0x8a, 0x86, 0x59, 0x01, 0x00, 0x00, 0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02,
+    ],
+};
+
+/// `+0x22436c7`: `mov ecx, [rsi+0x194]` (`volumetricsRaymarchQuality`) ; `vzeroupper` ; call (JustCity).
+pub const VOL_RAYMARCH_CALL: Site = Site {
+    at: 0x22436c7,
+    what: "volumetrics raymarch quality",
+    bytes: &[0x8b, 0x8e, 0x94, 0x01, 0x00, 0x00, 0xc5, 0xf8, 0x77, 0xe8, 0xcb, 0x44, 0xc9, 0x03],
+};
+
+/// `+0x22436d5`: `mov ecx, [rsi+0x190]` (`volumetricsLightingQuality`) ; call (JustCity).
+pub const VOL_LIGHT_CALL: Site = Site {
+    at: 0x22436d5,
+    what: "volumetrics lighting quality",
+    bytes: &[0x8b, 0x8e, 0x90, 0x01, 0x00, 0x00, 0xe8, 0xd0, 0x44, 0xc9, 0x03],
+};
+
+/// `+0x22436e9`: `mov cl, [rsi+0x17c]` (`treeTessellationEnabled`) ; call (JustCity).
+pub const TREE_TESS_CALL: Site = Site {
+    at: 0x22436e9,
+    what: "tree tessellation",
+    bytes: &[0x8a, 0x8e, 0x7c, 0x01, 0x00, 0x00, 0xe8, 0x8c, 0x82, 0xc7, 0x03],
+};
+
+/// `+0x22436ff`: `mov ecx, [rsi+0x178]` (`treeQuality`, first use) ; call (JustCity).
+pub const TREE_QUAL_1_CALL: Site = Site {
+    at: 0x22436ff,
+    what: "tree quality (primary)",
+    bytes: &[0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, 0xe8, 0x66, 0x41, 0xc7, 0x03],
+};
+
+/// `+0x2243715`: `mov ecx, [rsi+0x178]` (`treeQuality`, second use) ; call (JustCity).
+pub const TREE_QUAL_2_CALL: Site = Site {
+    at: 0x2243715,
+    what: "tree quality (secondary)",
+    bytes: &[0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, 0xe8, 0x70, 0x82, 0xc7, 0x03],
+};
+
+/// `+0x224370a`: `mov ecx, [rsi+0x180]` (foliage distance tier) ; call (JustCity).
+pub const FOLIAGE_LOD_TIER: Site = Site {
+    at: 0x224370a,
+    what: "foliage distance tier",
+    bytes: &[0x8b, 0x8e, 0x80, 0x01, 0x00, 0x00, 0xe8, 0xbb, 0x41, 0xc7, 0x03],
+};
+
+/// `+0x2243738`: `mov ecx, [rsi+0x80]` (`tessellation`) ; `mov edx, [rsi+0xb8]`
+/// (`deepsurfaceQuality`) ; call (JustCity).
+pub const TESS_DEEPSURF_CALL: Site = Site {
+    at: 0x2243738,
+    what: "tessellation and deep surface quality",
+    bytes: &[0x8b, 0x8e, 0x80, 0x00, 0x00, 0x00, 0x8b, 0x96, 0xb8, 0x00, 0x00, 0x00, 0xe8, 0xb7, 0x42, 0x3c, 0x00],
+};
+
+/// `+0x2243767`: `mov ecx, [rsi+0x60]` ; `mov edx, [rsi+0xd0]` ; `call +0x59d8fc0`, a subsystem
+/// iteration-count tier (JustCity).
+pub const SUBSYSTEM_ITER_TIER: Site = Site {
+    at: 0x2243767,
+    what: "subsystem iteration-count tier",
+    bytes: &[0x8b, 0x4e, 0x60, 0x8b, 0x96, 0xd0, 0x00, 0x00, 0x00, 0xe8, 0x4b, 0x58, 0x79, 0x03],
+};
+
+/// The `f32[3]` world LOD0/1/2 distance table [`WORLD_LOD_DIST_SCALE`] reads (JustCity).
+pub const WORLD_LOD_TABLE_RVA: usize = 0x7453e24;
+
+/// `+0x4fd06cb`: each of the three world LOD distances squared and times `xmm0`, stored to
+/// `[rax]`, `[rax+4]`, `[rax+8]` (`rax = [rdi]`) (JustCity).
+pub const WORLD_LOD_DIST_SCALE: Site = Site {
+    at: 0x4fd06cb,
+    what: "world LOD distance scale",
+    bytes: &[
+        0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02, 0x48, 0x8b, 0x07, 0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xf2, 0x59, 0xc8,
+        0xc5, 0xfa, 0x11, 0x08, 0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48, 0x02, 0xc5, 0xf2, 0x59, 0xc9, 0xc5, 0xf2, 0x59,
+        0xc8, 0xc5, 0xfa, 0x11, 0x48, 0x04, 0xc5, 0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02, 0xc5, 0xf2, 0x59, 0xc9, 0xc5,
+        0xf2, 0x59, 0xc0, 0xc5, 0xfa, 0x11, 0x40, 0x08,
+    ],
+};
+
+/// Every detail site, for the overlap and golden checks.
+pub const DETAIL_SITES: [&Site; 14] = [
+    &SHADOW_CASCADE_COUNT,
+    &SHADOW_DIST_EXT,
+    &SHADOW_DIST_CASCADES,
+    &SHADOW_GRASS_CALL,
+    &SHADOW_ALPHA_PARTICLE,
+    &VOL_RAYMARCH_CALL,
+    &VOL_LIGHT_CALL,
+    &TREE_TESS_CALL,
+    &TREE_QUAL_1_CALL,
+    &TREE_QUAL_2_CALL,
+    &FOLIAGE_LOD_TIER,
+    &TESS_DEEPSURF_CALL,
+    &SUBSYSTEM_ITER_TIER,
+    &WORLD_LOD_DIST_SCALE,
+];
+
+/// The detail switches, in the order they are applied and said.
+pub const DETAIL_SWITCHES: [&str; 11] = [
+    "DILIH_SHADOW_CASCADES",
+    "DILIH_SHADOW_DIST",
+    "DILIH_GRASS_SHADOWS",
+    "DILIH_SHADOW_EXTRAS",
+    "DILIH_VOLUMETRIC_QUALITY",
+    "DILIH_TREE_TESS",
+    "DILIH_TREE_QUALITY",
+    "DILIH_FOLIAGE_TIER",
+    "DILIH_TESS_LOW",
+    "DILIH_ITER_TIER",
+    "DILIH_WORLD_DIST_SCALE",
+];
+
+/// `site`'s bytes with its first instruction, `mov ecx, [rsi+d32]` (6 bytes), made
+/// `mov ecx, tier ; nop`.
+fn ecx_imm(site: &Site, tier: u32) -> Vec<u8> {
+    let mut c = site.bytes.to_vec();
+    c[0] = 0xb9;
+    c[1..5].copy_from_slice(&tier.to_le_bytes());
+    c[5] = 0x90;
+    c
+}
+
+/// `site`'s bytes with the 6-byte byte load at `at` made `mov <reg8>, 0` (`op`: `0xb1` cl,
+/// `0xb0` al) and 4 nops.
+fn byte_zero(mut c: Vec<u8>, at: usize, op: u8) -> Vec<u8> {
+    c[at..at + 6].copy_from_slice(&[op, 0x00, 0x90, 0x90, 0x90, 0x90]);
+    c
+}
+
+/// A quality tier `0..=3` (`low`/`med`/`high`/`ultra`).
+fn tier_of(spec: &str) -> Option<u32> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "0" | "low" => Some(0),
+        "1" | "med" => Some(1),
+        "2" | "high" => Some(2),
+        "3" | "ultra" => Some(3),
+        _ => None,
+    }
+}
+
+fn is_one_of(spec: &str, words: &[&str]) -> bool {
+    words.contains(&spec.trim().to_ascii_lowercase().as_str())
+}
+
+/// [`WORLD_LOD_DIST_SCALE`]'s code for `scale` (JustCity's): `scale²` times `xmm0` broadcast,
+/// the table's three distances squared at once (`vmulps`), stored as before; nops to the end.
+pub fn world_dist_scale_code(scale: f32) -> Vec<u8> {
+    let s = WORLD_LOD_DIST_SCALE;
+    // `vmovups xmm1, [rip+d]` starts at byte 18 and ends at 26.
+    let table_disp = (WORLD_LOD_TABLE_RVA as i64 - (s.at + 26) as i64) as i32;
+    let mut c = vec![0xb8]; // mov eax, scale²
+    c.extend_from_slice(&(scale * scale).to_bits().to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax
+    c.extend_from_slice(&[0xc5, 0xfa, 0x59, 0xc1]); // vmulss xmm0, xmm0, xmm1
+    c.extend_from_slice(&[0xc5, 0xf8, 0xc6, 0xc0, 0x00]); // vshufps xmm0, xmm0, xmm0, 0
+    c.extend_from_slice(&[0xc5, 0xf8, 0x10, 0x0d]); // vmovups xmm1, [table]
+    c.extend_from_slice(&table_disp.to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc9]); // vmulps xmm1, xmm1, xmm1
+    c.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0
+    c.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]
+    c.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1
+    c.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2
+    c.resize(s.bytes.len(), 0x90);
+    c
+}
+
+/// What one detail switch asks: its name, the value said, and its changes (one group, all or none).
+pub struct DetailAsk {
+    pub switch: &'static str,
+    pub value: String,
+    pub changes: Vec<Change>,
+}
+
+/// The detail switches given (`get` reads one; unset or not understood: the title's own,
+/// a value not understood said on standard error).
+pub fn detail_asked(get: impl Fn(&str) -> Option<String>) -> Vec<DetailAsk> {
+    let mut out = Vec::new();
+    for switch in DETAIL_SWITCHES {
+        let Some(spec) = get(switch).filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let one = |site: &'static Site, code: Vec<u8>| vec![Change { site, code }];
+        let asked: Option<(String, Vec<Change>)> = match switch {
+            // 1 to 3 (the title's own 4).
+            "DILIH_SHADOW_CASCADES" => spec.trim().parse::<u32>().ok().filter(|c| (1..=3).contains(c)).map(|n| {
+                let mut c = SHADOW_CASCADE_COUNT.bytes.to_vec();
+                c[6..10].copy_from_slice(&n.to_le_bytes());
+                (n.to_string(), one(&SHADOW_CASCADE_COUNT, c))
+            }),
+            // min / low / 0 / off (JustCity's words): both distances read as 0 (`vxorps xmm0` ; nops).
+            "DILIH_SHADOW_DIST" => is_one_of(&spec, &["0", "low", "min", "off"]).then(|| {
+                let zero = vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90];
+                let changes = vec![
+                    Change { site: &SHADOW_DIST_EXT, code: zero.clone() },
+                    Change { site: &SHADOW_DIST_CASCADES, code: zero },
+                ];
+                ("min".to_owned(), changes)
+            }),
+            "DILIH_GRASS_SHADOWS" => is_one_of(&spec, &["0", "off", "low", "false"])
+                .then(|| ("off".to_owned(), one(&SHADOW_GRASS_CALL, ecx_imm(&SHADOW_GRASS_CALL, 0)))),
+            "DILIH_SHADOW_EXTRAS" => is_one_of(&spec, &["0", "off", "false"]).then(|| {
+                let c = byte_zero(byte_zero(SHADOW_ALPHA_PARTICLE.bytes.to_vec(), 0, 0xb1), 20, 0xb0);
+                ("off".to_owned(), one(&SHADOW_ALPHA_PARTICLE, c))
+            }),
+            "DILIH_VOLUMETRIC_QUALITY" => tier_of(&spec).map(|t| {
+                let changes = vec![
+                    Change { site: &VOL_RAYMARCH_CALL, code: ecx_imm(&VOL_RAYMARCH_CALL, t) },
+                    Change { site: &VOL_LIGHT_CALL, code: ecx_imm(&VOL_LIGHT_CALL, t) },
+                ];
+                (t.to_string(), changes)
+            }),
+            "DILIH_TREE_TESS" => is_one_of(&spec, &["0", "off", "false"])
+                .then(|| ("off".to_owned(), one(&TREE_TESS_CALL, byte_zero(TREE_TESS_CALL.bytes.to_vec(), 0, 0xb1)))),
+            "DILIH_TREE_QUALITY" => tier_of(&spec).map(|t| {
+                let changes = vec![
+                    Change { site: &TREE_QUAL_1_CALL, code: ecx_imm(&TREE_QUAL_1_CALL, t) },
+                    Change { site: &TREE_QUAL_2_CALL, code: ecx_imm(&TREE_QUAL_2_CALL, t) },
+                ];
+                (t.to_string(), changes)
+            }),
+            "DILIH_FOLIAGE_TIER" => is_one_of(&spec, &["0", "low", "off"])
+                .then(|| ("0".to_owned(), one(&FOLIAGE_LOD_TIER, ecx_imm(&FOLIAGE_LOD_TIER, 0)))),
+            // Both arguments 0: `mov ecx, 0 ; nop ; mov edx, 0 ; nop`.
+            "DILIH_TESS_LOW" => is_one_of(&spec, &["1", "on", "low", "true"]).then(|| {
+                let mut c = TESS_DEEPSURF_CALL.bytes.to_vec();
+                c[0..12].copy_from_slice(&[0xb9, 0, 0, 0, 0, 0x90, 0xba, 0, 0, 0, 0, 0x90]);
+                ("low".to_owned(), one(&TESS_DEEPSURF_CALL, c))
+            }),
+            // `xor ecx, ecx ; xor edx, edx` ; nops.
+            "DILIH_ITER_TIER" => is_one_of(&spec, &["0", "low", "off"]).then(|| {
+                let mut c = SUBSYSTEM_ITER_TIER.bytes.to_vec();
+                c[0..9].copy_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x90, 0x90, 0x90, 0x90, 0x90]);
+                ("0".to_owned(), one(&SUBSYSTEM_ITER_TIER, c))
+            }),
+            // 0.05 to under 1 (1: the title's own).
+            "DILIH_WORLD_DIST_SCALE" => spec
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|s| s.is_finite() && (0.05..1.0).contains(s))
+                .map(|s| (format!("{s:.2}"), one(&WORLD_LOD_DIST_SCALE, world_dist_scale_code(s)))),
+            _ => None,
+        };
+        match asked {
+            Some((value, changes)) => out.push(DetailAsk { switch, value, changes }),
+            None => eprintln!("DILIH: {switch}={spec}: not a value it takes; the title's own kept"),
+        }
+    }
+    out
+}
+
+/// Applies the detail switches given, a line each in the log and on standard output.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn apply_detail(base: usize, size: usize) {
+    for ask in detail_asked(|name| std::env::var(name).ok()) {
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::site_patch::apply_set(base, size, &ask.changes) };
+        let sites: Vec<String> = ask.changes.iter().map(|c| format!("{:#x}", c.site.at)).collect();
+        let (switch, value, sites) = (ask.switch, ask.value.as_str(), sites.join("+"));
+        match done {
+            Patched::Done => tracing::info!(switch, value, sites, "engine: detail patched"),
+            Patched::Differs => {
+                tracing::warn!(switch, sites, "engine: detail not patched (bytes differ; another build?)")
+            }
+            Patched::Failed(why) => tracing::warn!(switch, sites, why, "engine: detail not patched"),
+        }
+        println!("engine         {switch}={value} at title+{sites}: {done:?}");
+    }
 }
 
 #[cfg(test)]
@@ -664,6 +988,115 @@ mod tests {
         );
     }
 
+    fn detail_of(pairs: &[(&str, &str)]) -> Vec<DetailAsk> {
+        let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        detail_asked(move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+    }
+
+    #[test]
+    fn detail_sites_do_not_overlap_each_other_or_the_older_ones() {
+        let mut all: Vec<&Site> = DETAIL_SITES.to_vec();
+        all.extend([&SHADOW_RES, &VOLUMETRIC_RES, &LOD_SCALE, &SMALL_CULL, &VEHICLE_LOD_BIAS]);
+        all.sort_by_key(|s| s.at);
+        for pair in all.windows(2) {
+            assert!(pair[0].at + pair[0].bytes.len() <= pair[1].at, "{} runs into {}", pair[0].what, pair[1].what);
+        }
+        // The cascade count's store goes where JustCity says (`dword_1484DCE38`).
+        let disp = i32::from_le_bytes(SHADOW_CASCADE_COUNT.bytes[2..6].try_into().unwrap());
+        assert_eq!((SHADOW_CASCADE_COUNT.at + 10) as i64 + i64::from(disp), 0x84dce38);
+        // The distance table JustCity's code loads is the one the original's first load reads.
+        assert_eq!(rip_target(&WORLD_LOD_DIST_SCALE, 8), WORLD_LOD_TABLE_RVA);
+    }
+
+    #[test]
+    fn detail_switches_are_off_unless_given_and_refuse_values_they_do_not_take() {
+        assert!(detail_of(&[]).is_empty());
+        assert!(detail_of(&[("DILIH_SHADOW_CASCADES", "4"), ("DILIH_TESS_LOW", "0"), ("DILIH_GRASS_SHADOWS", "1")]).is_empty());
+        assert!(detail_of(&[("DILIH_WORLD_DIST_SCALE", "1.0"), ("DILIH_WORLD_DIST_SCALE", "nan")]).is_empty());
+        assert!(detail_of(&[("DILIH_TREE_QUALITY", ""), ("DILIH_VOLUMETRIC_QUALITY", "4")]).is_empty());
+        // JustCity's "CPU saver" set, every one taken.
+        let saver = detail_of(&[
+            ("DILIH_SHADOW_CASCADES", "2"),
+            ("DILIH_GRASS_SHADOWS", "0"),
+            ("DILIH_SHADOW_EXTRAS", "0"),
+            ("DILIH_TREE_TESS", "0"),
+            ("DILIH_TREE_QUALITY", "0"),
+            ("DILIH_FOLIAGE_TIER", "0"),
+            ("DILIH_TESS_LOW", "1"),
+        ]);
+        assert_eq!(saver.len(), 7);
+        let all = detail_of(&DETAIL_SWITCHES.map(|s| {
+            (s, match s {
+                "DILIH_WORLD_DIST_SCALE" => "0.7",
+                "DILIH_TESS_LOW" => "1",
+                "DILIH_SHADOW_DIST" => "min",
+                "DILIH_SHADOW_CASCADES" => "2",
+                _ => "0",
+            })
+        }));
+        assert_eq!(all.len(), DETAIL_SWITCHES.len());
+        // Every site is written by exactly one switch, every code fits its site.
+        let mut seen: Vec<usize> = all.iter().flat_map(|a| a.changes.iter().map(|c| c.site.at)).collect();
+        seen.sort_unstable();
+        let mut sites: Vec<usize> = DETAIL_SITES.iter().map(|s| s.at).collect();
+        sites.sort_unstable();
+        assert_eq!(seen, sites);
+        for c in all.iter().flat_map(|a| &a.changes) {
+            assert_eq!(c.code.len(), c.site.bytes.len(), "{}", c.site.what);
+            assert_ne!(c.code, c.site.bytes, "{}", c.site.what);
+        }
+    }
+
+    #[test]
+    fn detail_codes_change_only_the_argument_they_pass() {
+        let get = |switch: &str, value: &str| detail_of(&[(switch, value)]).remove(0).changes;
+        let code = |switch: &str, value: &str| get(switch, value).remove(0).code;
+        // Cascades: the immediate only.
+        let c = code("DILIH_SHADOW_CASCADES", "2");
+        assert_eq!(&c[..6], &SHADOW_CASCADE_COUNT.bytes[..6]);
+        assert_eq!(&c[6..], &[2, 0, 0, 0]);
+        // A tier: `mov ecx, imm ; nop`, the call after it untouched.
+        for (switch, site) in [("DILIH_GRASS_SHADOWS", &SHADOW_GRASS_CALL), ("DILIH_FOLIAGE_TIER", &FOLIAGE_LOD_TIER)] {
+            let c = code(switch, "0");
+            assert_eq!(&c[..6], &[0xb9, 0, 0, 0, 0, 0x90]);
+            assert_eq!(&c[6..], &site.bytes[6..]);
+        }
+        let v = get("DILIH_VOLUMETRIC_QUALITY", "high");
+        assert_eq!((v.len(), v[0].code[1], v[1].code[1]), (2, 2, 2));
+        assert_eq!(&v[0].code[6..], &VOL_RAYMARCH_CALL.bytes[6..], "vzeroupper and the call stay");
+        let t = get("DILIH_TREE_QUALITY", "med");
+        assert_eq!((t.len(), t[0].code[1], t[1].code[1]), (2, 1, 1));
+        // Byte loads made `mov cl/al, 0`; the calls and stores between untouched.
+        let e = code("DILIH_SHADOW_EXTRAS", "off");
+        assert_eq!(&e[..6], &[0xb1, 0, 0x90, 0x90, 0x90, 0x90]);
+        assert_eq!(&e[6..20], &SHADOW_ALPHA_PARTICLE.bytes[6..20]);
+        assert_eq!(&e[20..26], &[0xb0, 0, 0x90, 0x90, 0x90, 0x90]);
+        assert_eq!(&e[26..], &SHADOW_ALPHA_PARTICLE.bytes[26..]);
+        let tt = code("DILIH_TREE_TESS", "0");
+        assert_eq!(&tt[..2], &[0xb1, 0]);
+        assert_eq!(&tt[6..], &TREE_TESS_CALL.bytes[6..]);
+        let tl = code("DILIH_TESS_LOW", "1");
+        assert_eq!(&tl[12..], &TESS_DEEPSURF_CALL.bytes[12..]);
+        let it = code("DILIH_ITER_TIER", "0");
+        assert_eq!(&it[..4], &[0x31, 0xc9, 0x31, 0xd2]);
+        assert_eq!(&it[9..], &SUBSYSTEM_ITER_TIER.bytes[9..]);
+        let d = get("DILIH_SHADOW_DIST", "min");
+        assert_eq!(d.len(), 2);
+        assert!(d.iter().all(|c| c.code[..4] == [0xc5, 0xf8, 0x57, 0xc0]));
+    }
+
+    #[test]
+    fn world_dist_scale_code_loads_the_table_and_the_square() {
+        let c = world_dist_scale_code(0.5);
+        assert_eq!(c.len(), WORLD_LOD_DIST_SCALE.bytes.len());
+        assert_eq!(f32::from_bits(u32::from_le_bytes(c[1..5].try_into().unwrap())), 0.25);
+        assert_eq!(&c[18..22], &[0xc5, 0xf8, 0x10, 0x0d]);
+        let disp = i32::from_le_bytes(c[22..26].try_into().unwrap());
+        assert_eq!((WORLD_LOD_DIST_SCALE.at + 26) as i64 + i64::from(disp), WORLD_LOD_TABLE_RVA as i64);
+        assert_eq!(&c[41..48], &[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]);
+        assert!(c[48..].iter().all(|&b| b == 0x90));
+    }
+
     /// Optional golden check against a real title PE when `DILIH_TITLE_EXE`
     /// is set in the environment: confirms both sites match byte-for-byte.
     #[test]
@@ -696,7 +1129,10 @@ mod tests {
             &LOD_SCALE,
             &SMALL_CULL,
             &VEHICLE_LOD_BIAS,
-        ] {
+        ]
+        .into_iter()
+        .chain(DETAIL_SITES)
+        {
             let off = rva_to_off(site.at);
             assert_eq!(
                 &pe[off..off + site.bytes.len()],

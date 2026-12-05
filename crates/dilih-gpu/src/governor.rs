@@ -286,7 +286,8 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     };
     let line = line(budget);
     let counted = counted_use(used);
-    let (releasing, need) = release_plan(RELEASING.load(Relaxed), counted, line, budget / 100 * MARGIN_PERCENT, PASS_CAP);
+    let (line, margin, cap) = pressure_now(budget, used, line);
+    let (releasing, need) = release_plan(RELEASING.load(Relaxed), counted, line, margin, cap);
     RELEASING.store(releasing, Relaxed);
     // (The stats panel's figures, F3.)
     crate::menu::panel::note_governor(line, releasing);
@@ -301,6 +302,70 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         }
     }
     say(now, budget, used, counted, line);
+}
+
+/// `DILIH_PRESSURE_MARKS=1` (off unless given; from JustCity 22f660d, its `slot_pressure_limits`):
+/// slots are released from lower on the card while the PC's memory is short, so that buffers
+/// and targets find room on the card before Windows moves card memory into a PC that has no
+/// commit to spare.
+fn pressure_marks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("DILIH_PRESSURE_MARKS");
+        if on {
+            tracing::info!(
+                "card-memory governor: lower release marks under the PC's memory pressure (DILIH_PRESSURE_MARKS=1):                  70 % of the budget down to 60 % when pressed, 60 % down to 50 % (at least 512 MB a pass) when commit is                  nearly gone, at least 768 MB a pass over the budget"
+            );
+        }
+        on
+    })
+}
+
+/// How hard the PC's memory is pressed (`crate::residency`): 0 not, 1 pressed, 2 critical.
+static PRESSURE_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The release pass's line, margin and cap for this look ([`pressure_marks`] with the switch).
+fn pressure_now(budget: u64, used: u64, line: u64) -> (u64, u64, u64) {
+    let plain = (line, budget / 100 * MARGIN_PERCENT, PASS_CAP);
+    if !pressure_marks_on() {
+        return plain;
+    }
+    let (pressured, critical) = (crate::residency::pressured(), crate::residency::critical_commit());
+    let level = if critical { 2 } else { u64::from(pressured) };
+    if PRESSURE_SAID.swap(level, Relaxed) != level {
+        tracing::info!(level, "card-memory governor: release marks for the PC's memory pressure (DILIH_PRESSURE_MARKS; 0 none, 1 pressed, 2 critical)");
+    }
+    pressure_marks(budget, plain, used >= budget, pressured, critical)
+}
+
+/// The release pass's `(line, margin, cap)` under the PC's memory pressure: pressed, releasing
+/// starts at 70 % of `budget` at the latest and goes down to 60 %; critical, 60 % to 50 % and
+/// at least 512 MB a pass; the card `over` its budget, at least 768 MB a pass. Never higher
+/// marks than without pressure.
+pub(crate) fn pressure_marks(budget: u64, (line, margin, cap): (u64, u64, u64), over: bool, pressured: bool, critical: bool) -> (u64, u64, u64) {
+    let marks = if critical {
+        Some((60, 50))
+    } else if pressured {
+        Some((70, 60))
+    } else {
+        None
+    };
+    let (line, margin) = match marks {
+        Some((high, low)) => {
+            let high = line.min(budget / 100 * high);
+            let low = line.saturating_sub(margin).min(budget / 100 * low).min(high);
+            (high, high - low)
+        }
+        None => (line, margin),
+    };
+    let cap = if over {
+        cap.max(768 * MB)
+    } else if critical {
+        cap.max(512 * MB)
+    } else {
+        cap
+    };
+    (line, margin, cap)
 }
 
 /// The card's use as the queue of textures counts it: without what lies free
@@ -417,6 +482,20 @@ fn say(now: u64, budget: u64, used: u64, counted: u64, line: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_marks_come_down_with_the_pcs_memory_pressure() {
+        let budget = 10_000 * MB;
+        let plain = (9_488 * MB, 600 * MB, PASS_CAP);
+        assert_eq!(pressure_marks(budget, plain, false, false, false), plain);
+        assert_eq!(pressure_marks(budget, plain, false, true, false), (7_000 * MB, 1_000 * MB, PASS_CAP));
+        assert_eq!(pressure_marks(budget, plain, false, true, true), (6_000 * MB, 1_000 * MB, 512 * MB));
+        assert_eq!(pressure_marks(budget, plain, true, true, true), (6_000 * MB, 1_000 * MB, 768 * MB));
+        assert_eq!(pressure_marks(budget, plain, true, false, false), (9_488 * MB, 600 * MB, 768 * MB));
+        // Marks already lower stay.
+        let low = (5_000 * MB, 300 * MB, 768 * MB);
+        assert_eq!(pressure_marks(budget, low, false, true, true), (5_000 * MB, 300 * MB, 768 * MB));
+    }
 
     #[test]
     fn the_line_keeps_the_margin_free_and_frame_generation_lowers_it() {
