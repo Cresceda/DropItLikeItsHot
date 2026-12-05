@@ -71,12 +71,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let keep = if pressure || crate::residency::critical_commit() { 0 } else { PARK_SPARE };
         if let Ok(mut parked) = PARKED.try_lock() {
             parked.reclaim(tick, keep, true);
+            unlock(parked);
         }
     }
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    // (Declared first: released after the pool's lock.)
+    let mut gone = Vec::new();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
+        gone = std::mem::take(&mut pool.retired);
         pool.drain = drain();
         pool.mark_draining();
         // The meters copy under the lock and write after it.
@@ -100,6 +104,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             }
         }
     }
+    drop(gone);
     // (`DILIH_PAGE_POOL`) Rested pages free, empty heaps past the kept ones
     // go; its line every 5 s (no lock of the blocks held here).
     pages::tick(tick, limit);
@@ -123,6 +128,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             staging_spares().map_or(limit, |most| most.min(limit))
         };
         pool.reclaim(tick, staging_limit, true);
+        unlock(pool);
     }
 }
 
@@ -416,6 +422,9 @@ struct Pool<B> {
     /// ([`Block::small`]): it goes only to an empty block or one of its kind.
     /// `None`: any block.
     kind: Option<bool>,
+    /// (Darner ff585c0) The memory of blocks [`Pool::reclaim`] let go, released by
+    /// [`unlock`] once the pool's lock is let go: each is a driver call others wait behind.
+    retired: Vec<B>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -437,6 +446,7 @@ impl<B: Clone> Pool<B> {
             idle: None,
             idle_freed: 0,
             kind: None,
+            retired: Vec::new(),
         }
     }
 
@@ -888,7 +898,7 @@ impl<B: Clone> Pool<B> {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
                     spare += 1;
                     if spare > most {
-                        *block = None;
+                        self.retired.extend(block.take().map(|b| b.memory));
                         gone += 1;
                     }
                 }
@@ -909,7 +919,7 @@ impl<B: Clone> Pool<B> {
                     continue;
                 }
                 if now.saturating_sub(since) >= idle {
-                    *block = None;
+                    self.retired.extend(block.take().map(|b| b.memory));
                     gone += 1;
                 }
             }
@@ -934,6 +944,13 @@ static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lets go of `pool`, then of the blocks its reclaim let go ([`Pool::retired`]).
+fn unlock<B>(mut pool: std::sync::MutexGuard<'static, Pool<B>>) {
+    let gone = std::mem::take(&mut pool.retired);
+    drop(pool);
+    drop(gone);
 }
 
 /// Bytes of the pieces textures hold now.
@@ -1029,7 +1046,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     });
-    drop(pool);
+    unlock(pool);
     let (piece, memory, again) = taken?;
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1814,7 +1831,7 @@ pub(crate) unsafe fn texture(
     if let (Some(live), Some((piece, ..))) = (pool.live.as_mut(), &taken) {
         live.insert((piece.block, piece.start), (piece.len, now()));
     }
-    drop(pool);
+    unlock(pool);
     if let Some(t) = timed {
         let us = t.elapsed().as_micros() as u64;
         PLACING[0].fetch_add(1, Ordering::Relaxed);
@@ -2018,7 +2035,9 @@ fn park_take(device: &ID3D12Device, len: u64, align: u64, kind: Option<bool>) ->
     let ripe = Ripe { ahead: now_ripe.ahead.min(1), ..now_ripe };
     let mut pool = lock(&PARKED);
     pool.kind = kind;
-    pool.take_ripe(len, align, now(), ripe, || parked_block(device)).map(|(piece, heap, _)| (piece, heap))
+    let taken = pool.take_ripe(len, align, now(), ripe, || parked_block(device)).map(|(piece, heap, _)| (piece, heap));
+    unlock(pool);
+    taken
 }
 
 /// A block of the PC's memory for parked textures, while the PC has room for
@@ -2264,6 +2283,8 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+        // (Darner ff585c0) Every block let go waits in `retired` for the lock to go.
+        assert_eq!(pool.retired.len() as u64, pool.given_back);
     }
 
     #[test]
