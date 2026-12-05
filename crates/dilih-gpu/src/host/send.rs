@@ -399,8 +399,8 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 
 impl Own {
     /// Records the sends into `list`; the copies that `looked` says are in
-    /// `COPY_DEST`, the others in the common state. Those with a "before" are
-    /// left readable by compute shaders.
+    /// `COPY_DEST`, the others in the common state. Those with a "before"
+    /// (`hashed`, as the record reads it) are left readable by compute shaders.
     ///
     /// # Safety
     /// An open list of ours, whose compute state is set anew behind this.
@@ -410,6 +410,7 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        hashed: impl Fn(&Shadow) -> bool,
     ) {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -427,9 +428,8 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
+                && hashed(shadow)
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
                 last.push(transition(&shadow.buffer, was, read));
@@ -498,7 +498,7 @@ mod tests {
         let own = super::take(host, &dirty).expect("sent through memory of the submission's own");
         let list = host.new_list().unwrap();
         // SAFETY: an open list of ours; live buffers.
-        unsafe { own.record(host, &list.list, &dirty, |_| false) };
+        unsafe { own.record(host, &list.list, &dirty, |_| false, |s| s.card_sides().is_some_and(|(_, before, _)| before.is_some())) };
         list.close();
         host.execute(&[&list]);
         let (out, out_data) = host.shared_buffer(LEN).unwrap();
