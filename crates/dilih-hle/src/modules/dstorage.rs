@@ -1524,11 +1524,13 @@ extern "system" fn close(this: QueueRef) {
 
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
-    // (`DILIH_CARD_MIPS=1`) Its level set is on the card already: not made, nothing written or told.
-    if cardmips::skips(request) {
-        return Ok(());
-    }
-    let result = execute_inner(request);
+    // (`DILIH_CARD_MIPS=1|2`) Its level set is on the card already: not made, nothing written or told; or
+    // (`=2`) its first pass goes into a buffer of the layer's, not title memory.
+    let result = match cardmips::route(request) {
+        cardmips::Routed::Skip => return Ok(()),
+        cardmips::Routed::Run => execute_inner(request),
+        cardmips::Routed::Into(into) => cardmips::execute_into(request, &into),
+    };
     // (coder G, DILIH_LOAD_READ_METER) The load is done: its pages are guarded for the meter.
     if result.is_ok() && dilih_gpu::loadmeter::on() {
         load_read_meter(request);
@@ -1608,7 +1610,7 @@ fn execute_inner(request: &Request) -> Result<(), HRESULT> {
         intermediate: request.intermediate_size,
     });
     // (`DILIH_DSTORAGE_SAME`) The destination holds it already: done; else noted once written.
-    let same = key.filter(|_| same::on());
+    let same = key.filter(|_| same::on() && !cardmips::into_buffer());
     if let Some(key) = &same
         && same::holds(request, key)
     {
@@ -1998,6 +2000,12 @@ fn into_destination_from(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
     ready: Option<&[u8]>,
 ) -> Result<bool, HRESULT> {
+    // (`DILIH_CARD_MIPS=2`) A buffer of the layer's: no title memory to open or note.
+    if cardmips::into_buffer() {
+        // SAFETY: the buffer holds `len` bytes from the destination (`cardmips::execute_into`).
+        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+        return stages::fill(|| fill(out)).map(|_| false);
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the

@@ -47,11 +47,8 @@
 //! **`=count`** changes nothing: units, reads, the copies that would be kept and the reads that would not be
 //! made (a model of the store with no copies in it), every 5 s.
 //!
-//! **What is not ported.** larp's first pass: a level set's bytes read into a buffer of the layer's, not
-//! title memory. Here a unit's first read lands in title memory as today (the GPU-only copy rule and
-//! `DILIH_GPU_ONLY_CARD` deal with those pages); the uploads read title memory in many places (detile,
-//! levels on demand, delta, digests) and one buffer for all of them is a rewrite of the upload path. Only the
-//! repeats (77-96 % of the reads in a pan, AO232) are served from the card.
+//! **`=2`**: larp's first pass too: a level set's bytes read into a buffer of the layer's, uploaded from it
+//! and freed, never into title memory ([`first`]).
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -62,9 +59,14 @@ pub const OFF: u8 = 0;
 pub const COUNT: u8 = 1;
 pub const ON: u8 = 2;
 
+mod first; // DILIH_CARD_MIPS=2: the first pass into buffers of ours, never title memory
+pub use first::{Buffer, FIRST, Route, buffered};
+pub(crate) use first::{read_through, whole_read};
+
 fn read_mode(text: Option<&str>) -> u64 {
     match text.map(str::trim) {
         Some("1") => u64::from(ON),
+        Some("2") => u64::from(FIRST),
         Some("count") => u64::from(COUNT),
         _ => u64::from(OFF),
     }
@@ -83,6 +85,11 @@ pub fn start_mode() -> u8 {
                 "DILIH_CARD_MIPS=1: host copies of whole streamed levels are kept on the card by content (DILIH_MIP_STORE_MB={}); a level set kept there is served with no storage read, decode, detile or upload",
                 store_cap() >> 20
             ),
+            FIRST => tracing::info!(
+                target: "dilih_gpu::host",
+                "DILIH_CARD_MIPS=2: as =1, and a level set's first pass is read into a buffer of ours (DILIH_CARD_MIPS_BUFFER_MB={}), uploaded from there and freed: never into title memory",
+                first::buffer_cap() >> 20
+            ),
             COUNT => tracing::info!(target: "dilih_gpu::host", "DILIH_CARD_MIPS=count: what =1 would keep and serve, every 5 s; nothing changes"),
             _ => {}
         }
@@ -99,8 +106,8 @@ static DISARMED: AtomicBool = AtomicBool::new(false);
 
 /// A hook `=1` needs did not go in (another build): nothing is served from now on, counting goes on.
 pub fn disarm(why: &str) {
-    if !DISARMED.swap(true, Relaxed) && start_mode() == ON {
-        tracing::warn!(target: "dilih_gpu::host", why, "DILIH_CARD_MIPS=1 not armed: counting only (as =count)");
+    if !DISARMED.swap(true, Relaxed) && start_mode() >= ON {
+        tracing::warn!(target: "dilih_gpu::host", why, "DILIH_CARD_MIPS=1|2 not armed: counting only (as =count)");
     }
 }
 
@@ -110,8 +117,14 @@ pub fn mode() -> u8 {
     if start == OFF {
         return OFF;
     }
-    let live = SWITCH.get() as u8;
-    if live == ON && (start != ON || DISARMED.load(Relaxed)) { COUNT } else { live.min(ON) }
+    let live = (SWITCH.get() as u8).min(FIRST);
+    if live < ON {
+        return live;
+    }
+    if start < ON || DISARMED.load(Relaxed) {
+        return COUNT;
+    }
+    live.min(start)
 }
 
 /// The store's most bytes (`DILIH_MIP_STORE_MB`, 1024).
@@ -339,6 +352,8 @@ pub(crate) struct Unit<T> {
     skipped: Vec<Box<dyn Any + Send>>,
     /// The copy the texture at its start left at its release: (copy, description, bytes).
     stash: Option<(Option<T>, u64, u64)>,
+    /// (`=2`) Its first pass.
+    first: first::State,
 }
 
 impl<T> Unit<T> {
@@ -354,6 +369,7 @@ impl<T> Unit<T> {
             broken: false,
             skipped: Vec::new(),
             stash: None,
+            first: first::State::default(),
         }
     }
 
@@ -386,7 +402,16 @@ pub(crate) mod n {
     pub(crate) const NO_HANDLE: usize = 19;
     pub(crate) const MATERIALIZED_READS: usize = 20;
     pub(crate) const NO_ROOM: usize = 21; // (=1) copies not kept: the card had no room
-    pub(crate) const COUNT: usize = 22;
+    pub(crate) const BUFFERED: usize = 22; // (=2) units whose first pass went into a buffer
+    pub(crate) const INTO: usize = 23; // reads into buffers
+    pub(crate) const INTO_BYTES: usize = 24;
+    pub(crate) const TAKEN: usize = 25; // units whose texture took its upload from the buffer
+    pub(crate) const SPILLED: usize = 26; // buffers written into title memory after all
+    pub(crate) const SPILLED_BYTES: usize = 27;
+    pub(crate) const GIVEN_BACK: usize = 28; // bytes of pages given back after a buffer was freed
+    pub(crate) const LATE: usize = 29; // reads into a unit after it was taken (must be 0)
+    pub(crate) const BUFFER_FULL: usize = 30; // first passes into title memory: buffers at their cap
+    pub(crate) const COUNT: usize = 31;
 }
 
 /// What [`Core::read`] says: whether the read is not made, and reads not made before to make now first.
@@ -452,6 +477,7 @@ impl<T: Clone> Core<T> {
     fn end_unit(&mut self, h: u64) -> (Option<Unit<T>>, Vec<T>) {
         let Some(mut u) = self.handles.release(h) else { return (None, Vec::new()) };
         self.units.remove(&u.at);
+        self.forget_buffer(&mut u);
         let mut out = Vec::new();
         if let Some(e) = u.served.take() {
             if u.adopted || u.cpu_read {
@@ -575,7 +601,7 @@ impl<T: Clone> Core<T> {
             }
             let Some(name) = self.store.find(u.len, read) else { return v };
             // A name the model kept (no copy) serves nothing.
-            if mode == ON && self.store.get(name).is_none_or(|e| e.item.is_none()) {
+            if first::serves(mode) && self.store.get(name).is_none_or(|e| e.item.is_none()) {
                 return v;
             }
             self.counts[n::SERVED] += 1;
@@ -630,6 +656,9 @@ impl<T: Clone> Core<T> {
     /// The title's texture over `[start, start + len)` (description `key`) gets its first host copy.
     pub(crate) fn before_make(&mut self, start: usize, len: usize, key: u64) -> Make<T> {
         let Some(h) = self.unit_of(start, len.max(1)) else { return Make::Normal };
+        if let Some(make) = self.taken_other(h) {
+            return make;
+        }
         let Some(u) = self.handles.get_mut(h) else { return Make::Normal };
         let Some(e) = &u.served else { return Make::Normal };
         let at_start = start == u.at && e.key == key;
@@ -657,7 +686,7 @@ impl<T: Clone> Core<T> {
             .get(index as usize)
             .filter(|s| s.generation == generation)
             .and_then(|s| s.record.as_ref())
-            .is_some_and(|u| u.adopted && !u.broken && u.served.is_some())
+            .is_some_and(|u| u.adopted && !u.broken && (u.served.is_some() || u.first.taken > 0))
     }
 
     /// The title's CPU reads texels at `at`: the unit under it is never named; reads not made are made now.
@@ -668,7 +697,7 @@ impl<T: Clone> Core<T> {
             u.cpu_read = true;
             self.counts[n::CPU_UNITS] += 1;
         }
-        if u.served.is_none() || u.broken {
+        if (u.served.is_none() && u.first.taken < 2) || u.broken {
             return Vec::new();
         }
         self.counts[n::CPU_READ] += 1;
@@ -707,10 +736,44 @@ fn with<R>(f: impl FnOnce(&mut Core<Item>) -> R) -> R {
     f(CORE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Core::default))
 }
 
+static START: OnceLock<std::time::Instant> = OnceLock::new();
+
 /// Seconds since the first call.
 fn now() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Milliseconds since the first call.
+fn now_ms() -> u64 {
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Does what [`Core::tick`] or [`Core::cpu_spill`] said.
+#[cfg(windows)]
+fn act_on(act: first::Act) {
+    match act {
+        first::Act::Mark { at, h } => {
+            let this = crate::resource::placed_texture_at(at as u64);
+            if let Some(this) = this {
+                crate::texture::host_written(this);
+            }
+            let t = now_ms();
+            with(|c| c.marked(h, this.is_some(), t));
+        }
+        first::Act::GiveBack { at, len } => {
+            if crate::cardonly::give_back_dead(at, len) != 0 {
+                let bytes = crate::cardonly::inside(at, at + len);
+                with(|c| c.counts[n::GIVEN_BACK] += (bytes.1 - bytes.0) as u64);
+            }
+        }
+        first::Act::Spill { at, len, buffer, h } => {
+            first::settle(&buffer);
+            // As the storage write would have: through our copy into title memory, noted as our write.
+            crate::host::copy_mapped(at as *mut u8, buffer.ptr(), len.min(buffer.len()), true);
+            crate::title_memory_written(at, len, false);
+            with(|c| c.spilled(h));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -764,31 +827,29 @@ pub fn level_freed(at: usize, len: usize) {
     retire(with(|c| c.freed(at, keepable, t)));
 }
 
-/// A storage read (content `key`, `bytes`) whose destination the title sees at `shown`: whether it is not
-/// made, and reads not made before that the caller makes first.
-pub fn read(shown: &[(usize, usize)], key: u64, bytes: u64, saved: impl FnOnce() -> Box<dyn Any + Send>) -> (bool, Vec<Box<dyn Any + Send>>) {
+/// A storage read (content `key`, `bytes`) whose destination the title sees at `shown` (`one_view`: at one
+/// address): where it goes, and reads not made before that the caller makes first.
+pub fn read(
+    shown: &[(usize, usize)],
+    key: u64,
+    bytes: u64,
+    one_view: bool,
+    saved: impl FnOnce() -> Box<dyn Any + Send>,
+) -> (Route, Vec<Box<dyn Any + Send>>) {
     let mode = mode();
     if mode == OFF {
-        return (false, Vec::new());
+        return (Route::Run, Vec::new());
     }
-    #[cfg(windows)]
-    {
-        let Some((at, len, first)) = with(|c| c.span(shown)) else {
-            with(|c| c.counts[n::OUTSIDE] += 1);
-            return (false, Vec::new());
-        };
-        // Asked with no lock of ours held (the table's and the textures' locks are taken).
-        let may_serve = first
-            && crate::pagekinds::table_gpu_only(at, len)
-            && crate::resource::placed_copy_in(at as u64, len as u64).is_none();
-        let v = with(|c| c.read(shown, key, bytes, mode, may_serve, saved));
-        (v.skip, v.materialize)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (shown, key, bytes, saved);
-        (false, Vec::new())
-    }
+    let Some((at, len, first)) = with(|c| c.span(shown)) else {
+        with(|c| c.counts[n::OUTSIDE] += 1);
+        return (Route::Run, Vec::new());
+    };
+    // Asked with no lock of ours held (the table's and the textures' locks are taken).
+    let may_serve = first
+        && crate::pagekinds::table_gpu_only(at, len)
+        && crate::resource::placed_copy_in(at as u64, len as u64).is_none();
+    let ask = first::Ask { mode, may_serve, one_view, cap: first::buffer_cap(), now: now_ms() };
+    with(|c| c.route(shown, key, bytes, &ask, saved))
 }
 
 /// The title's placed texture `[start, start + len)` (description `key`) gets its first host copy: the kept
@@ -822,13 +883,13 @@ pub(crate) fn released(at: usize, key: u64, item: Option<Item>, bytes: u64, host
     }
     let whole = item.is_some();
     let mode = mode();
-    if whole && mode == ON && !crate::resource::room(crate::host::host().and_then(|h| h.video_memory())) {
+    if whole && first::serves(mode) && !crate::resource::room(crate::host::host().and_then(|h| h.video_memory())) {
         with(|c| c.counts[n::NO_ROOM] += 1);
         retire(item.into_iter().collect());
         return;
     }
     // The model keeps names only.
-    let item = item.filter(|_| mode == ON);
+    let item = item.filter(|_| first::serves(mode));
     retire(with(|c| c.released(at, key, item, whole, bytes, host_wrote)));
 }
 
@@ -839,6 +900,10 @@ pub fn cpu_reads(at: usize) {
     }
     #[cfg(windows)]
     {
+        // A buffer under it goes into title memory first.
+        if let Some(act) = with(|c| c.cpu_spill(at)) {
+            act_on(act);
+        }
         let saved = with(|c| c.cpu_reads(at));
         if !saved.is_empty() {
             static SAID: AtomicUsize = AtomicUsize::new(0);
@@ -856,10 +921,19 @@ fn start() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         let _ = std::thread::Builder::new().name("dilih-card-mips".into()).spawn(|| {
-            let mut second = 0u64;
+            let mut tick = 0u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                second += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                tick += 1;
+                // (`=2`) Units whose texture took its upload from the buffer, buffers to free or spill.
+                let t = now_ms();
+                for act in with(|c| c.tick(t)) {
+                    act_on(act);
+                }
+                if !tick.is_multiple_of(10) {
+                    continue;
+                }
+                let second = tick / 10;
                 let memory = crate::host::host().and_then(|h| h.video_memory());
                 let tight = !crate::resource::room(memory) || memory.is_some_and(|[budget, used, ..]| used > budget);
                 let t = now();
@@ -881,14 +955,17 @@ fn line<T: Clone>(c: &Core<T>, mode: u8) -> String {
     let k = &c.counts;
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let (units, unit_bytes) = c.alive();
-    let would = if mode == ON { "" } else { "would be " };
+    let would = if first::serves(mode) { "" } else { "would be " };
     format!(
         "card mips (DILIH_CARD_MIPS={}): units {units} alive ({:.0} MB), {} new; reads into units {} ({:.0} MB), outside {}; \
          {would}served {} units, reads {would}not made {} ({:.0} MB); copies taken {}; made after all {} reads (read not in content {}, \
          made before its reads {}, other texture {}, CPU read {}); {would}kept {} ({:.0} MB), released not whole {}, not kept {}; \
-         not kept for want of room {}; store {} ({:.0} of {:.0} MB), trimmed {} ({:.0} MB); units the CPU read {}; no handle {}",
+         not kept for want of room {}; store {} ({:.0} of {:.0} MB), trimmed {} ({:.0} MB); units the CPU read {}; no handle {}; \
+         first pass (=2): units into buffers {}, reads {} ({:.0} MB), buffers held {:.0} MB, taken by their texture {}, \
+         pages given back {:.0} MB, spilled into title memory {} ({:.0} MB), buffers full {}, late reads {} (must be 0)",
         match mode {
             ON => "1",
+            FIRST => "2",
             COUNT => "count",
             _ => "off",
         },
@@ -918,6 +995,16 @@ fn line<T: Clone>(c: &Core<T>, mode: u8) -> String {
         mb(k[n::TRIMMED_BYTES]),
         k[n::CPU_UNITS],
         k[n::NO_HANDLE],
+        k[n::BUFFERED],
+        k[n::INTO],
+        mb(k[n::INTO_BYTES]),
+        mb(first::held()),
+        k[n::TAKEN],
+        mb(k[n::GIVEN_BACK]),
+        k[n::SPILLED],
+        mb(k[n::SPILLED_BYTES]),
+        k[n::BUFFER_FULL],
+        k[n::LATE],
     )
 }
 

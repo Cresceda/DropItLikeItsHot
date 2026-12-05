@@ -11368,6 +11368,8 @@ impl Batch {
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    // (`DILIH_CARD_MIPS=2`) One read, however it is cut below.
+    crate::cardmips::whole_read(src as usize, len);
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -11578,8 +11580,12 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 }
 
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
-/// readable.
+/// readable. (`DILIH_CARD_MIPS=2`) Level sets read into buffers of ours are read from there.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    crate::cardmips::read_through(src as usize, dst, len, || read_title(src, dst, len))
+}
+
+fn read_title(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let _kinds = crate::pagekinds::Timed::new(crate::pagekinds::Work::CopyFromTitle, src as usize, len);
     crate::pagekinds::our_read(src as usize, len);
     crate::cardonly::our_read(src as usize, len);

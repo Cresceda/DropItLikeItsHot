@@ -3323,6 +3323,23 @@ pub(crate) fn card_whole(this: usize, held: u64) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(h, _)| h.filled && h.tiled.is_none())
 }
 
+/// (`DILIH_CARD_MIPS=2`) The one placed texture with a host copy that starts at `at` (`None`: none, or more
+/// than one).
+#[cfg(windows)]
+pub(crate) fn placed_texture_at(at: u64) -> Option<This> {
+    let found: Vec<usize> = {
+        let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        map.range((at, [0u32; 14])..=(at, [u32::MAX; 14])).map(|(_, &r)| r).collect()
+    };
+    let mut made = found.into_iter().filter(|&this| {
+        // SAFETY: placed textures are kept for the run.
+        let r = unsafe { &*(this as *const Resource) };
+        r.data() as u64 == at && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    });
+    let one = made.next()?;
+    made.next().is_none().then_some(one as This)
+}
+
 /// (`DILIH_CARD_MIPS`) A placed texture's description words as the kept store names them (the filler words
 /// left out, as [`placed_known`] does).
 #[cfg(windows)]

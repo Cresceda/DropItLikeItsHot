@@ -644,6 +644,24 @@ mod os {
     }
 }
 
+/// (`DILIH_CARD_MIPS=2`) Gives back the 4 KiB pages wholly inside `[at, at + len)`, whose bytes nobody
+/// reads again (a level set held on the card alone), and trims the pool's linear view of them: 1 discarded,
+/// 2 reset, 0 refused or none.
+#[cfg(windows)]
+pub(crate) fn give_back_dead(at: usize, len: usize) -> u8 {
+    let pages = inside(at, at.saturating_add(len));
+    if pages.1 <= pages.0 {
+        return 0;
+    }
+    let how = os::give_back(pages.0, pages.1 - pages.0);
+    if how != 0 {
+        for (l, n) in linear_runs(pages.0, pages.1) {
+            os::out(l, n);
+        }
+    }
+    how
+}
+
 /// The linear-view addresses of the pages `[first, last)` shown at a GPU-view address, by run.
 #[cfg(windows)]
 fn linear_runs(first: usize, last: usize) -> Vec<(usize, usize)> {

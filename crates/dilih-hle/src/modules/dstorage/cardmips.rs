@@ -1,10 +1,15 @@
 //! (`DILIH_CARD_MIPS=count|1`, `dilih_gpu::cardmips`) The storage side of streamed levels kept on the card:
 //! each file read is named by its content and told to the layer with where the title sees its destination;
 //! a read of a level set served from the card is not made (the request completes at once, nothing written,
-//! nothing told written), and kept here to be made later should the level set not fit after all.
+//! nothing told written), and kept here to be made later should the level set not fit after all. With `=2`
+//! a level set's first pass is written into a buffer of the layer's at its place in the unit
+//! ([`execute_into`]: nothing of title memory opened, noted or compared for it, `DILIH_DSTORAGE_SAME` left
+//! out), then told written at the title's destination as any storage write is; the layer reads the buffer
+//! where it would read that memory.
 //!
 //! Ported from larp (a VIctory fork), crates/larp-gpu/src/mips.rs:705 (`wants_reads`: no storage read for a
-//! change answered from the store) and apps/larp/src/mips.rs:31-52 (the title's CPU readers of texels),
+//! change answered from the store), :725 and :929-979 (`read_into`, `destination`, `landed`: a read's
+//! destination is the layer's buffer) and apps/larp/src/mips.rs:31-52 (the title's CPU readers of texels),
 //! GPL-3.0-or-later.
 //!
 //! **The CPU's texels.** Hooked at their entries (the bytes checked first; a mismatch leaves `=1` counting
@@ -21,7 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use dilih_loader::callhook::{self, Regs};
 
-use super::{BCPACK, File, Instance, MEMORY_SOURCE, PAGE_DESTINATION, Request, ZLIB};
+use super::{BCPACK, File, HRESULT, Instance, MEMORY_SOURCE, PAGE_DESTINATION, Request, ZLIB};
 
 /// A read not made: the request as the title made it, and the pages its list named then.
 struct Saved {
@@ -38,14 +43,29 @@ thread_local! {
     static MAKING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether `request` is not made: its level set is served from the card.
-pub(super) fn skips(request: &Request) -> bool {
+/// Where a request goes.
+pub(super) enum Routed {
+    Run,
+    /// Not made: its level set is served from the card.
+    Skip,
+    /// (`=2`) Into a buffer of the layer's, not title memory ([`execute_into`]).
+    Into(IntoBuffer),
+}
+
+pub(super) struct IntoBuffer {
+    buffer: std::sync::Arc<dilih_gpu::cardmips::Buffer>,
+    offset: usize,
+    pages: Vec<usize>,
+}
+
+/// Where `request` goes: as always, not at all (served from the card), or into a buffer.
+pub(super) fn route(request: &Request) -> Routed {
     if !dilih_gpu::cardmips::any() || MAKING.get() {
-        return false;
+        return Routed::Run;
     }
     let options = request.options;
     if options & MEMORY_SOURCE != 0 || request.source.is_null() || request.destination.is_null() {
-        return false;
+        return Routed::Run;
     }
     let size = if options & (ZLIB | BCPACK) == 0 { request.source_size } else { request.destination_size } as usize;
     let (shown, pages) = if options & PAGE_DESTINATION != 0 {
@@ -67,12 +87,53 @@ pub(super) fn skips(request: &Request) -> bool {
     );
     static REGISTERED: OnceLock<()> = OnceLock::new();
     REGISTERED.get_or_init(|| dilih_gpu::cardmips::set_materialize(make));
-    let request = *request;
-    let (skip, earlier) = dilih_gpu::cardmips::read(&shown, key, size as u64, move || -> Box<dyn Any + Send> {
-        Box::new(Saved { request, pages })
+    let one_view = shown.len() == 1;
+    let saved_request = *request;
+    let saved_pages = pages.clone();
+    let (route, earlier) = dilih_gpu::cardmips::read(&shown, key, size as u64, one_view, move || -> Box<dyn Any + Send> {
+        Box::new(Saved { request: saved_request, pages: saved_pages })
     });
     make(earlier);
-    skip
+    match route {
+        dilih_gpu::cardmips::Route::Run => Routed::Run,
+        dilih_gpu::cardmips::Route::Skip => Routed::Skip,
+        dilih_gpu::cardmips::Route::Into { buffer, offset } => Routed::Into(IntoBuffer { buffer, offset, pages }),
+    }
+}
+
+thread_local! {
+    /// This thread writes a request into a buffer of the layer's: nothing of title memory is opened, noted
+    /// or compared for it.
+    static INTO: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether this thread writes into a buffer of the layer's ([`execute_into`]).
+pub(super) fn into_buffer() -> bool {
+    INTO.get()
+}
+
+/// Runs `request` into its unit's buffer, then tells the write as one to the title's destination.
+pub(super) fn execute_into(request: &Request, into: &IntoBuffer) -> Result<(), HRESULT> {
+    let size = if request.options & (ZLIB | BCPACK) == 0 { request.source_size } else { request.destination_size } as usize;
+    let mut r = *request;
+    // SAFETY: the layer checked `offset + size` lies in the buffer.
+    r.destination = unsafe { into.buffer.ptr().add(into.offset) }.cast();
+    r.options &= !PAGE_DESTINATION;
+    r.page_offset = 0;
+    INTO.set(true);
+    let result = super::execute_inner(&r);
+    INTO.set(false);
+    into.buffer.landed();
+    if result.is_ok() {
+        if request.options & PAGE_DESTINATION != 0 {
+            super::super::xmem::pages_written(&into.pages, (request.page_offset & 0xffff) as usize, size);
+        } else if super::super::xmem::stream_notice() {
+            dilih_gpu::kernel_will_write(request.destination as usize, size);
+        } else {
+            dilih_gpu::title_memory_written(request.destination as usize, size, false);
+        }
+    }
+    result
 }
 
 /// Makes reads not made, here and now, as the workers would have (written and told written).
