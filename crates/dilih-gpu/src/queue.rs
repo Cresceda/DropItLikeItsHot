@@ -11,6 +11,7 @@ use crate::resource::PAGEABLE_IIDS;
 mod behind;
 #[cfg(windows)]
 mod lead;
+pub(crate) mod presentsplit;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(

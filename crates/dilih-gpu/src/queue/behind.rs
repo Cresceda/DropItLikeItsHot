@@ -237,6 +237,7 @@ impl<W: Work> Lane<W> {
     fn stand(&self, kind: usize, since: Instant) {
         let us = since.elapsed().as_micros() as u64;
         self.stand_us[kind.min(STANDS - 1)].fetch_add(us, Relaxed);
+        super::presentsplit::STOOD[kind.min(STANDS - 1)].fetch_add(us, Relaxed);
         if kind != STAND_EMPTY && self.behind_lists.load(Relaxed) {
             self.behind_lists_us.fetch_add(us, Relaxed);
         }
@@ -1207,9 +1208,11 @@ pub(super) fn present(
         LANE.presents() as u64 + crate::host::inair::presents_on_card(),
     );
     let began = Instant::now();
+    let stood_before = super::presentsplit::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
     LANE.wait_presents(frames_most());
     let waited = began.elapsed().as_micros() as u64;
+    super::presentsplit::waited(stood_before, waited);
     STATS[AT_PRESENT].fetch_add(waited, Relaxed);
     // (The frame ends here for the line "overlap, per frame that drew".)
     lead::presented(waited);
