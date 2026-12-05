@@ -24,6 +24,14 @@ pub mod lockhook; // (coder H) F23 engine buffer lock hooks (DILIH_LOCK_METER)
 #[cfg(windows)]
 mod wcheap; // DILIH_WC_HEAP_ON_DEMAND=1: the write-combined heap's allocator entries hooked (from larp)
 #[cfg(windows)]
+mod pager; // DILIH_PAGER_ARENA=1: our allocator of streamed memory in the pager's place (from larp)
+#[cfg(windows)]
+pub mod piecehooks; // DILIH_STREAM_PIECES=count|1: streamed buffer objects' creation and release (after larp)
+#[cfg(windows)]
+pub mod streamfinals; // DILIH_STREAM_FINALS=1: the title's placement and releases of streamed chunks (from larp)
+#[cfg(windows)]
+pub mod pagerhooks; // DILIH_PAGER_ARENA=count|1: the pager's entries counted or replaced (from larp)
+#[cfg(windows)]
 pub mod titlesettings; // DILIH_TITLE_SETTING / DILIH_TITLE_SETTINGS_DUMP: the title's own graphics settings
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]

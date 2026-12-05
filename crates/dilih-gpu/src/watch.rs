@@ -4801,6 +4801,8 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // (`DILIH_STREAM_FINALS`) A write of ours: nothing there is final.
+    crate::finals::written(at, len);
     askahead::ours(at, len);
     // (`DILIH_COMMIT_ON_TOUCH`) Ours go through the kernel too.
     crate::lazy::commit(at, len);
@@ -4837,6 +4839,8 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // (`DILIH_STREAM_FINALS`) A write of ours: nothing there is final.
+    crate::finals::written(at, len);
     // (`DILIH_COMMIT_ON_TOUCH`) A kernel write into memory not committed yet fails.
     crate::lazy::commit(at, len);
     // (`DILIH_WC_HEAP_ON_DEMAND`, `DILIH_ALIAS_POOL_RESERVE`) So does one into a block given back, or a pool page.
@@ -4931,6 +4935,7 @@ pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 /// without the runtime's page-table lock; takes the guards' lock, then,
 /// alone, the lock of the ranges kept for the texture pass.
 pub fn title_memory_written(at: usize, len: usize, pages: bool) {
+    crate::finals::written(at, len);
     crate::pagekinds::ours(if pages { crate::pagekinds::Ours::KernelPages } else { crate::pagekinds::Ours::KernelRead }, at, len);
     crate::lockmeter::note(if pages { crate::lockmeter::Source::KernelPages } else { crate::lockmeter::Source::KernelRead }, at, len);
     use std::sync::atomic::Ordering::Relaxed;
@@ -5483,6 +5488,7 @@ pub(crate) mod fine {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::finals::written(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::Mapped, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Mapped, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::Mapped, at, len);
@@ -5506,6 +5512,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::finals::written(at, len);
+    crate::pieces::released(at, len);
     // (`DILIH_STREAM_LINE`) Bytes the title unmapped.
     crate::streamlog::add(crate::streamlog::S::Unmaps, 1);
     crate::streamlog::add(crate::streamlog::S::UnmappedBytes, len as u64);
@@ -5552,6 +5560,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (`DILIH_STREAM_FINALS`; with no length, the whole allocation from `at` on.)
+    if crate::finals::touches(at, usize::MAX) {
+        crate::finals::written(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at).max(1) });
+    }
     // (`DILIH_BAKE_TRACE`) Memory the title frees is away from now on (with
     // no length: the whole allocation).
     if crate::baketrace::on() {

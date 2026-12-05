@@ -24,6 +24,8 @@ mod compose;
 #[cfg(windows)]
 mod nis; // DILIH_SHARPEN=nis|cas: the composed picture's sharpening
 mod notzeroed; // DILIH_NOT_ZEROED: card memory the title overwrites made without zeros (after Darner)
+pub mod pieces; // DILIH_STREAM_PIECES=count|1: streamed buffers' host copies sized to the buffer (after larp)
+pub mod finals; // DILIH_STREAM_FINALS=1: streamed chunks final from placement to release, taken once (from larp)
 mod placed; // DILIH_PLACED_BUFFERS: buffers of ours on hot paths placed in heaps that stay (after larp)
 #[cfg(windows)]
 mod reflect; // DILIH_RT_REFLECT_FILTER: traced reflections smoothed after the title's miss program

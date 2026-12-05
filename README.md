@@ -491,6 +491,40 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   allocates from it", then every 5 s "write-combined heap (DILIH_WC_HEAP_ON_DEMAND): MB committed now, MB at
   most; allocations, frees, blocks given back; blocks committed by a fault, for a kernel write; commits
   refused". Without both hooks placed the heap stays the title's own commit. Read at the start.
+- Pager arena (`DILIH_PAGER_ARENA=count|1`, off unless set; Ported from larp (a VIctory fork),
+  crates/larp-gpu/src/pager.rs:1-90, :189-219 and :229-1041, apps/larp/src/hooks.rs:436-690,
+  crates/larp-game/src/hooks.rs:1312-1360, GPL-3.0-or-later; `crates/dilih-hle/src/pager.rs`,
+  `crates/dilih-hle/src/pagerhooks.rs`): the streaming pager's five entries (`xmem_pager_init`, its map
+  hand-out and release, `xmem_pager_span_encode`, `xmem_readback_item_alloc_dest_q`; retail build only, every
+  entry's bytes compared first, all or none). `count`: nothing replaced, each entry counted; every 5 s
+  "DILIH_PAGER_ARENA=count, a second: would replace N map hand-outs (MB) ... map releases (MB) ... span encodes,
+  read-back destinations; held now MB; init (window MB, pool MB)". `1`: windows A and B become one
+  write-watched arena of plain title memory (no pool, no pool views, no page-mapping calls): a hand-out commits
+  its 64 KiB pages, a release decommits them; storage reads name destinations by address, and a block a read
+  still writes stays committed until it has. Releases that do not match a hand-out are refused and said
+  ("an invariant of the allocator broken"). Every 5 s "DILIH_PAGER_ARENA, a second: handed out ... given back
+  ... commits and decommits ... in use MB ... arena committed MB; broken invariants since the start N".
+  `DILIH_PAGER_BUDGET_MB=<MB>` (with `1`) lowers the title's stream pool budget and its category budgets in
+  ratio (only lower). Read at the start.
+- Streamed chunks final (`DILIH_STREAM_FINALS=1`, off unless set; Ported from larp (a VIctory fork),
+  crates/larp-gpu/src/finals.rs:1-470, crates/larp-gpu/src/streamed.rs:1-80, apps/larp/src/hooks.rs:224-415,
+  crates/larp-game/src/hooks.rs:1283-1305, GPL-3.0-or-later; `crates/dilih-gpu/src/finals.rs`,
+  `crates/dilih-hle/src/streamfinals.rs`): a streamed resource's physical chunks are final from their placement
+  (`xmem_pager_writeback_ranges_if_unaliased_q`, replaced) to their release (`xmem_stream_free_single_chunk_q`,
+  `xmem_resource_map_release_q`, hooked); host copies take a final range once per generation and never ask the
+  write watch or the guards about it again. Any write of ours there (a storage read, shaders' bytes put back, a
+  mapping change) ends it first. With or without `DILIH_PAGER_ARENA`. Every 5 s "DILIH_STREAM_FINALS, a second:
+  ranges made final, released, ended by a write of ours, replaced; copies took MB and passed over MB without
+  asking; final now N ranges, MB". Read at the start.
+- Streamed pieces (`DILIH_STREAM_PIECES=count|1`, off unless set; after larp (a VIctory fork),
+  crates/larp-gpu/src/pieces.rs:1-80 and apps/larp/src/pieces.rs:1-170, GPL-3.0-or-later, rewritten:
+  `crates/dilih-gpu/src/pieces.rs`, `crates/dilih-hle/src/piecehooks.rs`): `gbuf_create_resource` and
+  `gbuf_release` get an entry hook (retail build, bytes compared; the title's code runs as it is); a buffer
+  object whose memory lies in the pager's windows is a piece from its creation to its release or its memory's
+  release. `1`: a sized ask of title memory outside title buffers that a piece holds gets a window of that
+  piece (on 4 KiB) in place of the 4 MiB window around it; root views keep the 4 MiB grid. `count`: windows as
+  before; every 5 s "DILIH_STREAM_PIECES=count, a second: streamed buffers made, released, ended with their
+  memory; sized asks in a piece, not; now N buffers on N pieces, MB". Independent of `DILIH_PAGER_ARENA`.
 - The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight|min`, #48), chosen once from the card's budget
   at the start: 10,240 MB or more normal (the layer as before), under that low (10-11 GB cards), under 8,704 MB
   tight (8 GB), under 6,656 MB minimal (6 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6

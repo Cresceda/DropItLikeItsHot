@@ -425,6 +425,19 @@ pub fn run(
     // SAFETY: as above.
     #[cfg(windows)]
     unsafe { dilih_hle::lockhook::install(image.base()) };
+    // `DILIH_PAGER_ARENA=count|1`: the streaming pager's entries counted, or replaced by our
+    // arena (retail build only, every entry's bytes compared; nothing changes otherwise).
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { dilih_hle::pagerhooks::install(image.base(), hash.as_str() == native_1440p::RETAIL_BUILD) };
+    // `DILIH_STREAM_FINALS=1`: streamed chunks final from placement to release (retail build only).
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { dilih_hle::streamfinals::install(image.base(), hash.as_str() == native_1440p::RETAIL_BUILD) };
+    // `DILIH_STREAM_PIECES=count|1`: streamed buffers' copies sized to the buffer (retail build only).
+    // SAFETY: as above.
+    #[cfg(windows)]
+    unsafe { dilih_hle::piecehooks::install(image.base(), hash.as_str() == native_1440p::RETAIL_BUILD) };
     // `DILIH_TITLE_SETTING` / `DILIH_TITLE_SETTINGS_DUMP=1`: the title's own graphics settings
     // read and changed live (nothing hooked unless one is set at the start).
     // SAFETY: as above.

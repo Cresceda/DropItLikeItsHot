@@ -35,6 +35,8 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod cpu;
+mod inflight; // DILIH_PAGER_ARENA=1: reads into the pager's arena, from enqueue to write (from larp)
+pub(crate) use inflight::destination_in_flight;
 mod disk; // DILIH_DSTORAGE_DISK_CACHE_GB: decoded results kept on disk across runs
 mod same; // DILIH_DSTORAGE_SAME (live): a repeat into a destination that holds it completes at once
 mod stages; // DILIH_DSTORAGE_STAGES: where the workers' time goes, in the 5 s line
@@ -891,6 +893,9 @@ fn work(scheduler: &'static Scheduler) {
         let reading = dilih_gpu::timeline::span("streaming: a request");
         cpu::COSTS.set(cpu::Costs::default());
         let result = execute(&job.request);
+        if let Some((at, _)) = arena_destination(&job.request) {
+            inflight::end(at);
+        }
         reading.end();
         if dilih_gpu::streamlog::on() {
             let costs = cpu::COSTS.get();
@@ -1135,6 +1140,16 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    // (`DILIH_PAGER_ARENA=1`) Reads that never start hold nothing.
+    let dropped = lane.unsubmitted.iter().filter_map(|c| match c {
+        Command::Read(r) => Some(&r.request),
+        Command::Status(_) => None,
+    });
+    for request in dropped.chain(lane.reads.iter().map(|(_, r)| &r.request)) {
+        if let Some((at, _)) = arena_destination(request) {
+            inflight::end(at);
+        }
+    }
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
@@ -1146,6 +1161,13 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+}
+
+/// (`DILIH_PAGER_ARENA=1`) A request's address destination and the bytes it may
+/// write, if they lie in the pager's arena.
+fn arena_destination(request: &Request) -> Option<(usize, usize)> {
+    let (at, len) = (request.destination as usize, request.destination_size.max(request.source_size) as usize);
+    (request.options & PAGE_DESTINATION == 0 && inflight::followed(at, len)).then_some((at, len))
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -1418,6 +1440,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
+    // (`DILIH_PAGER_ARENA=1`) Its destination's block stays committed until it has written.
+    // shortcut: a read `queue` drops (its queue closed meanwhile) keeps its block resting for the run; rare, costs only commit.
+    if let Some((at, len)) = arena_destination(&request) {
+        inflight::begin(at, len);
+    }
     queue(this, Command::Read(Read { request, note }));
 }
 
@@ -1992,6 +2019,15 @@ fn into_destination_from(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
     ready: Option<&[u8]>,
 ) -> Result<bool, HRESULT> {
+    // (`DILIH_PAGER_ARENA=1`) Arena memory not handed out is decommitted: a write there would
+    // fault (the title released it before its read ran). Refused, as a read of a missing page.
+    if request.options & PAGE_DESTINATION == 0
+        && crate::pager::meets_arena(request.destination as usize, len)
+        && !crate::pager::handed_out(request.destination as usize, len)
+    {
+        tracing::warn!(at = format_args!("{:p}", request.destination), len, "dstorage: a read into pager arena memory not handed out is refused");
+        return Err(E_INVALIDARG);
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the

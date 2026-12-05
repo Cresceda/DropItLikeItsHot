@@ -182,6 +182,33 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     unsafe { write_code(entry, &jump) }
 }
 
+/// Replaces the function at `entry`, whose first bytes must be `prologue`
+/// (at least 5), with `target` (same calling convention): its entry becomes
+/// a jump to a thunk that jumps on to `target`; the title's body is never run
+/// again. Refuses (and changes nothing) if the bytes differ.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet; `target` takes the
+/// function's arguments and returns what its callers expect.
+pub unsafe fn replace_entry(entry: usize, prologue: &[u8], target: usize) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let mut thunk = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    thunk.extend((target as u64).to_le_bytes());
+    let thunk = place(entry, &thunk)?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0xCC);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
 ///
@@ -363,5 +390,30 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    extern "system" fn instead(a: u64, b: u64) -> u64 {
+        a * b
+    }
+
+    #[test]
+    fn a_replaced_entry_runs_the_replacement_only() {
+        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] | ...
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let to = instead as *const () as usize;
+        let entry = code_page(to, &code);
+        // SAFETY: our page, not running: refused, the bytes stay.
+        assert!(unsafe { replace_entry(entry, &[0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], to) }.is_err());
+        // SAFETY: our page.
+        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
+        // SAFETY: our page holds a whole function.
+        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(40, 2), 42);
+        // SAFETY: our page, not running.
+        unsafe { replace_entry(entry, &prologue, to) }.unwrap();
+        assert_eq!(f(40, 2), 80);
+        assert_eq!(f(7, 8), 56);
     }
 }

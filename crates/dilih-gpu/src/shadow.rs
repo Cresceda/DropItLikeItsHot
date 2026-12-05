@@ -54,6 +54,8 @@ pub(crate) struct Shadow {
     /// (`DILIH_RANGE_MEMO`) More ranges taken whole, a slot each ([`rangememo`]); read with
     /// `ranged`.
     memo: rangememo::Memo,
+    /// (`DILIH_STREAM_FINALS`) The parts of final ranges taken, per generation ([`crate::finals`]).
+    finals: crate::finals::Held,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// (#139) Why not, once it is not ([`not_watched_why`]).
@@ -4506,6 +4508,7 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
             memo: rangememo::Memo::new(len),
+            finals: Default::default(),
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
@@ -4826,6 +4829,8 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        // (`DILIH_STREAM_FINALS`) What shaders wrote goes into title memory: nothing there is final.
+        crate::finals::written(address, len);
         // (`DILIH_TILED`: the image's read-back, `crate::tiled::hand_back`.)
         // (A copy in card memory the CPU maps has no snapshot (`writing`) and
         // is never read back: [`Shadow::bar_copy`].)
@@ -5687,8 +5692,19 @@ impl Shadow {
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes.
+    /// shader writes. (`DILIH_STREAM_FINALS`) Final ranges there are taken once
+    /// per generation and never asked about; the rest as before.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        if crate::finals::touches(from, to)
+            && let Some((plain, copied)) = crate::finals::refresh(&self.finals, from, to, |a, b| self.copy(a, b))
+        {
+            return copied + plain.into_iter().map(|(a, b)| self.update_unfinal(a, b)).sum::<usize>();
+        }
+        self.update_unfinal(from, to)
+    }
+
+    /// [`Shadow::update_free`] outside final ranges.
+    fn update_unfinal(&self, from: usize, to: usize) -> usize {
         let filter = crate::knownwrites::filter_on();
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             // (Coder J, `DILIH_KNOWN_WRITES=1`) Pages the ledger answers are left out of the asking.
@@ -8050,11 +8066,13 @@ fn note_window_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    // (`DILIH_STREAM_PIECES=1`) A sized ask a streamed buffer holds: a window of that buffer.
+    let piece = if unsized_ask { None } else { crate::pieces::window_for(address, end) };
+    let named = piece.unwrap_or_else(|| window_of(address, end, if unsized_ask { WINDOW } else { window() }));
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| note_window_ask(shadow, address, end, unsized_ask);
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if piece.is_some() || (!(unsized_ask && tails()) && !(any && fine() && !unsized_ask)) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -8062,7 +8080,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let pick = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| -> (u64, u64) {
-        if unsized_ask && tails() {
+        if let Some(piece) = piece {
+            piece
+        } else if unsized_ask && tails() {
             let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
             longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
         } else if any && fine() && !unsized_ask {
