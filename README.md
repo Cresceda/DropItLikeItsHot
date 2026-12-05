@@ -809,6 +809,14 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   Cancel) leaves `warm-running.txt`; the next one says `resuming:` and goes on from `warm-done.txt` as before.
 - `dilih shaders` leaves out title files an earlier pass finished cleanly under the same translations
   (`DILIH_SHADER_SKIP_DONE`, on; `=0` reads every file): `precompiled-<key>.txt` in the shader cache folder.
+  When the translations, every `DILIH_` switch (but `DILIH_LOG`) and every file's length and time are as they
+  were when a pass ended, the pass is left out whole and says `shaders: nothing changed, pass skipped`
+  (`DILIH_SHADER_SKIP_UNCHANGED`, on; `=0` runs it): `passes-done.txt` in the shader cache folder, so deleting
+  the cache runs the next pass. A pass that met a read or disk error is not written down.
+  Files that hold shaders are read only where their shaders are (`DILIH_SHADER_INDEX`, on; `=0` reads them
+  whole): `scan\shader-scan.txt` keeps each one's sources and byte spans while its length and time stay; spans
+  that do not give the same sources back and the file is read whole. Files still to read are read on 4 threads
+  (`DILIH_SHADER_READERS`, 1 to 16; `=1` one at a time, as before), at most 2 GB of them held at once.
 - CPU-load presets and Pause: the launcher's loading window has "CPU: all / most / half / low" (100, 75, 50, 25 %
   of the step's threads) and Pause / Resume, written to the file `DILIH_PRELOAD_GATE` names; `dilih shaders`
   and `dilih warm` ask it before new work (work under way finishes; a paused warm process says `paused` every

@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::scanmemo::Index;
 
 use anyhow::Result;
 use dilih_game::sgd5;
@@ -54,6 +56,70 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         });
     out.extend(raw);
     out
+}
+
+/// Spans closer than this are read as one (a gap this small costs less to read than to seek over).
+const SPAN_GAP: u64 = 1 << 20;
+
+/// Where `sources`, found in a file of `len` bytes, are (`crate::scanmemo::Index`): a record's
+/// [`sgd5::Record::span`], a container stored as is to the end of the file (its bytes run to
+/// there, and so does the hash the cache keys it by).
+pub(crate) fn index_of(sources: &[Source<'_>], len: u64) -> Index {
+    let mut at = Vec::with_capacity(sources.len());
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(sources.len());
+    for s in sources {
+        let (packed, offset, (start, end)) = match s {
+            Source::Raw { offset, .. } => (false, *offset as u64, (*offset as u64, len)),
+            Source::Packed(r) => {
+                let (a, b) = r.span();
+                (true, r.offset as u64, (a as u64, b as u64))
+            }
+        };
+        at.push((packed, offset));
+        spans.push((start, end));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in spans {
+        match merged.last_mut() {
+            Some(last) if a <= last.1.saturating_add(SPAN_GAP) => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    Index { at, spans: merged }
+}
+
+/// The sources `index` names in `data` (the file's bytes in the index's spans; elsewhere the
+/// file's or zero), the same as [`sources`] finds in the whole file; `None` if one is not there.
+pub(crate) fn indexed<'a>(data: &'a [u8], index: &Index) -> Option<Vec<Source<'a>>> {
+    index
+        .at
+        .iter()
+        .map(|&(packed, offset)| {
+            let offset = usize::try_from(offset).ok()?;
+            if packed {
+                sgd5::record_at(data, offset).map(Source::Packed)
+            } else {
+                let tail = data.get(offset..)?;
+                Container::parse(tail).is_ok().then_some(Source::Raw { offset, data: tail })
+            }
+        })
+        .collect()
+}
+
+/// The file at `path`, `len` bytes, with only `index`'s spans read (the rest zero, never touched).
+pub(crate) fn read_indexed(path: &Path, len: u64, index: &Index) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut data = vec![0; usize::try_from(len).map_err(std::io::Error::other)?];
+    for &(start, end) in &index.spans {
+        let span = data
+            .get_mut(usize::try_from(start).unwrap_or(usize::MAX)..usize::try_from(end).unwrap_or(usize::MAX))
+            .ok_or_else(|| std::io::Error::other("span past the end"))?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(span)?;
+    }
+    Ok(data)
 }
 
 #[derive(Default)]
@@ -244,4 +310,85 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
         None => format!("<{:?} {:#x}>", i.encoding, i.opcode),
     };
     format!("    {:06x}: {:<44} {text}", i.offset, words.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A container with no parts: the header alone (made up, no title's bytes).
+    fn container() -> Vec<u8> {
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&[7; 16]);
+        c.extend_from_slice(&[1, 0, 0, 0]);
+        c.extend_from_slice(&0x20u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c
+    }
+
+    /// An SGD5 record as `dilih_game::sgd5` reads it; its "packed" bytes are filler.
+    fn record(name: &str, packed: &[u8]) -> Vec<u8> {
+        let n = (packed.len() + 12) as u32;
+        let mut r = vec![0, name.len() as u8 + 1];
+        r.extend_from_slice(name.as_bytes());
+        r.extend_from_slice(&[0, 0x32]);
+        for v in [n, 0x000D_DCE7, n, 64] {
+            r.extend_from_slice(&v.to_le_bytes());
+        }
+        r.extend_from_slice(packed);
+        r
+    }
+
+    /// The same source: the same kind, place and bytes.
+    fn same(a: &Source<'_>, b: &Source<'_>) -> bool {
+        match (a, b) {
+            (Source::Raw { offset: x, data: d }, Source::Raw { offset: y, data: e }) => x == y && d == e,
+            (Source::Packed(r), Source::Packed(s)) => r == s,
+            _ => false,
+        }
+    }
+
+    /// A made-up title file: records and a container among megabytes of filler. Read only
+    /// where its index says, the very same sources are found, and far fewer bytes are read.
+    #[test]
+    fn an_indexed_file_gives_the_same_sources_from_its_spans() {
+        let dir = std::env::temp_dir().join(format!("dilih-shader-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut file = b"SGD5".to_vec();
+        file.extend(vec![0x5A; 3 << 20]);
+        file.extend(record("VS_first_0011aabb_Wrapped", &[1; 300]));
+        file.extend(record(&format!("PS_{}_Wrapped", "z".repeat(40)), &[2; 500]));
+        file.extend(vec![0x5A; 3 << 20]);
+        file.extend(record("CS_far", &[3; 40]));
+        file.extend(vec![0x5A; 3 << 20]);
+        file.extend(container());
+        file.extend(vec![0x5A; 1000]);
+        let path = dir.join("title.pak");
+        std::fs::write(&path, &file).unwrap();
+        let len = file.len() as u64;
+
+        let whole = std::fs::read(&path).unwrap();
+        let found = sources(&whole);
+        assert_eq!(found.len(), 4);
+        let index = index_of(&found, len);
+        assert_eq!(index.spans.len(), 3, "the two near records share a span: {:?}", index.spans);
+        assert!(index.spans.iter().map(|(a, b)| b - a).sum::<u64>() < 3000);
+        let part = read_indexed(&path, len, &index).unwrap();
+        let again = indexed(&part, &index).unwrap();
+        assert_eq!(again.len(), found.len());
+        assert!(found.iter().zip(&again).all(|(a, b)| same(a, b)));
+        // The whole file gives them too (a file read whole, then indexed).
+        assert!(indexed(&whole, &index).unwrap().iter().zip(&found).all(|(a, b)| same(a, b)));
+
+        // A source not where the index says: no sources (the file is then read whole).
+        let mut wrong = index.clone();
+        wrong.at[0].1 += 1;
+        assert!(indexed(&part, &wrong).is_none());
+        // A span past the end of the file: an error.
+        let mut past = index.clone();
+        past.spans.push((len, len + 10));
+        assert!(read_indexed(&path, len, &past).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
