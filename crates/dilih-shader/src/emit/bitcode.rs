@@ -40,6 +40,8 @@ enum TypeDef {
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Func(Ty, Vec<Ty>),
+    /// (`DILIH_HW_RT_POSITION_FETCH`) `<n x of>`: what a triangle-positions read returns.
+    Vector(u32, Ty),
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -268,6 +270,9 @@ impl Module {
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
     pub fn named_struct(&mut self, name: &str, fields: Vec<Ty>) -> Ty {
         self.ty(TypeDef::Struct(Some(name.into()), fields))
     }
@@ -472,10 +477,21 @@ impl Module {
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
-            TypeDef::Array(_, t) => *t,
+            TypeDef::Array(_, t) | TypeDef::Vector(_, t) => *t,
             t => panic!("extractvalue from {t:?}"),
         };
+        // `extractelement`: its index is a constant the writer names ([`Module::element_index`]).
+        if matches!(self.types[self.type_of(agg).0 as usize], TypeDef::Vector(..)) {
+            self.i32(index);
+        }
         self.push(block, ty, Op::Extract(agg, index))
+    }
+    /// The `i32` constant indexing element `index` of `agg` when it is a vector (made by
+    /// [`Module::extract`]), for an `extractelement`; `None`: an `extractvalue`.
+    fn element_index(&self, agg: V, index: u32) -> Option<V> {
+        let TypeDef::Vector(..) = self.types[self.type_of(agg).0 as usize] else { return None };
+        let i32t = Ty(*self.type_ids.get(&TypeDef::Int(32))?);
+        self.const_ids.get(&(i32t, Const::Int(i64::from(index as i32)))).map(|&c| V::Const(c))
     }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
@@ -638,6 +654,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     let mut r = vec![0];
                     r.extend(fields.iter().map(|f| u64::from(f.0)));
@@ -896,7 +913,10 @@ impl Module {
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Extract(a, idx) => match self.element_index(*a, *idx) {
+                        Some(k) => w.record(6, &[rel(*a), rel(k)]),
+                        None => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    },
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);

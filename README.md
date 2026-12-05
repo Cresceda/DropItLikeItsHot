@@ -579,6 +579,19 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   rebuilt skinned mesh); decoded positions, meshlet indices and transforms are copied in after. A geometry
   without float3 positions, or past the store's room, keeps the stand-in. `crates/dilih-gpu/src/hwrt/verts.rs`;
   the TLAS line's `real_verts` field gives the store used, tables made/kept, full, packed and copies.
+- Real hit vertices by position fetch (`DILIH_HW_RT_POSITION_FETCH=1`; **dev only**, off by default, not for testers
+  until shader model 6.10 ships in a retail Agility SDK and driver; native RT only): the same reads as above, from the
+  BLAS itself (`RayQuery::CommittedTriangleObjectPositions`, SM 6.10 preview), so no vertex store, records, copies,
+  barrier or full-store stand-in (it replaces `DILIH_HW_RT_REAL_VERTS` while it holds). Needs Windows Developer Mode,
+  a driver with SM 6.10 preview, and the preview runtime: run `scripts\get-sm610-preview.ps1` once (Microsoft's
+  NuGet packages Microsoft.Direct3D.D3D12 1.722.0-preview and Microsoft.Direct3D.DXC 1.10.2605.37-preview into
+  `%LOCALAPPDATA%\dilih\sm610-preview`; `DILIH_SM610_SDK` another agility `bin\x64`); the run copies `D3D12Core.dll`
+  to `<exe dir>\D3D12-sm610\`, loads it (`SetSDKVersion` 722), turns on the experimental features
+  (`D3D12ExperimentalShaderModels`, `D3D12RaytracingPreview`) and builds every BLAS with `ALLOW_DATA_ACCESS`. Where
+  anything of that is missing the start line `native RT position fetch: NOT supported here` says why and the run
+  goes on as without the switch. Only the programs that read a hit triangle become SM 6.10. The TLAS line's
+  `position_fetch` field (and one line at 512 builds) gives the BLAS prebuild size with and without data access.
+  `crates/dilih-gpu/src/hwrt/posfetch.rs`, `crates/dilih-shader/src/emit/posfetch.rs`.
 - RAM: what is paged out, whose the private memory is, and three switches (all off by default, all live;
   `crates/dilih-gpu/src/holders/who.rs`, `host/spareidle.rs`; research note 2026-12-04-ram-cut):
   - With the address-space walk (`DILIH_MEMORY_MAP=6`: every 30 s; since 2026-12-04 no walk if unset): the line `memory map, where committed

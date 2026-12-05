@@ -35,6 +35,8 @@ pub(super) mod lift_flags;
 mod lift_min_t;
 #[path = "lift_tmin.rs"]
 mod lift_tmin;
+#[path = "posfetch.rs"]
+pub(crate) mod posfetch;
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
 pub(super) mod ray_flag {
@@ -7534,6 +7536,9 @@ impl<'a> Lower<'a> {
             AttrKind::ConstU32(k) => vec![self.s.m.i32(k)],
             AttrKind::SynthTriVertex(idx) => {
                 let stand_in = self.stand_in_tri_vertex(rq, candidate, idx);
+                if posfetch::hw_rt_position_fetch() {
+                    return self.fetched_tri_vertex(rq, candidate, idx, stand_in).to_vec();
+                }
                 match self.real_verts_records(qidx) {
                     Some(records) => self.real_tri_vertex(records, rq, candidate, idx, stand_in).to_vec(),
                     None => stand_in.to_vec(),
@@ -7763,7 +7768,7 @@ impl<'a> Lower<'a> {
                 self.write(inst, Reg::V(reg), v, guard);
                 return Ok(());
             }
-            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_real_verts() => {
+            AttrKind::SynthTriVertex(0) if !super::super::hw_rt_real_verts() && !posfetch::hw_rt_position_fetch() => {
                 let z = self.s.m.i32(0);
                 for comp in 0..3u8 {
                     self.write(inst, Reg::V(reg + comp), z, guard);

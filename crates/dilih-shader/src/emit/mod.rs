@@ -263,6 +263,7 @@ pub use mesh_fallback::{MeshFallback, MeshLayout, SLOT_MESH_OUT, mesh_fallback};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna, wide_split};
 pub use lower::pixel_mask::with_pixel_mask;
+pub use lower::lift::posfetch::{hw_rt_position_fetch, hw_rt_position_fetch_asked, set_host_position_fetch};
 pub use levers::{program_loop_limit, program_loop_limits, programs_named_by_hash, with_container};
 pub use lower::{D16_BITS_ACCESSES, D16_VIEW_KIND_ACCESSES, HALVES_PLACES, d16_view_kinds};
 pub use PAIRED_BEFORE_WIDE as WAVE_PAIRED_BEFORE_WIDE;
