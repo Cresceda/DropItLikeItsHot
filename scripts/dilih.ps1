@@ -1,3 +1,34 @@
+<#
+.SYNOPSIS
+Starts the game with DILIH from the command line: the developers' and the test harness's start script.
+
+.DESCRIPTION
+Players and testers use DILIH-Launcher.exe (launcher\README.txt), which takes this script's settings
+(-PrintEnv) as its base and puts its own choices on top. This script alone starts a plain run: no ray tracing,
+no DLSS, a window with a caption, unless the switches below say otherwise.
+
+The switches, by what they are for (each is described where it is declared, in the param block):
+
+  Start         -Game (required), -Console series-s|series-x, -Prewarm, -NoPrewarm, -AutoA, -PrintEnv
+  Picture       -RayTracing (native DXR), -Raycast, -RayReconstruction, -FrameGen, -FrameGenFrames, -Borderless,
+                -TitleOutput, -Sharpen, -Cas, -Aniso, -AnisoTiled, -LodBias, -AmbientOcclusion, -ReflectFilter,
+                -EnginePreset, -ProbeRays
+  Memory        -LowVram, -LowRam, -MipDrop, -CardBuffersMB, -CardWindowsMB, -MeshFallback, -PretendGpu
+  Diagnostics   -Diag, -VramGovernor
+  Experiments   every other switch: one A/B lever each, off unless given, named in its comment
+
+-PrintEnv prints the settings a start would use (KEY=VALUE lines, then CONSOLE=<mode>) and starts nothing.
+The test harness starts its runs from that output: a change here that changes it changes every measured run.
+tests\printenv-contract.ps1 compares it with another commit's.
+
+.EXAMPLE
+.\scripts\dilih.ps1 -Game E:\Games\game.exe -Console series-x -RayTracing -RayReconstruction -Borderless
+The set the measured runs use: Series X profile at 1440p, native ray tracing, DLSS with Ray Reconstruction.
+
+.EXAMPLE
+.\scripts\dilih.ps1 -Game E:\Games\game.exe -Console series-x -RayTracing -PrintEnv
+Only prints what that start would set.
+#>
 param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
@@ -605,10 +636,15 @@ if (-not $NoPrewarm) {
 $runsDir = Join-Path $root 'runs'
 New-Item -ItemType Directory -Force -Path $runsDir | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$logPath = Join-Path $runsDir "3070-$stamp.log"
+$logPath = Join-Path $runsDir "dilih-$stamp.log"
 
-$mipText = if ($MipDrop -ge 0) { "$MipDrop" } else { 'by card' }
-Write-Host "=== DILIH RTX 3070 8GB (release, $Console, MipDrop=$mipText, PagePool=1) ===" -ForegroundColor Green
+# What this start has on, in the launcher's and the stats panel's words.
+$cardText = if ($cardMB -gt 0) { '{0:0} GB card' -f ($cardMB / 1024) } else { 'card not found' }
+$rtText = if ($rtNative) { 'on (DXR)' } elseif ($rtRaycast) { 'on (raycast, emulation)' } else { 'off' }
+$dlssText = if ($set.Contains('DILIH_DLSS_RR')) { 'on + Ray Reconstruction' } elseif ($set.Contains('DILIH_DLSS')) { 'on' } else { 'off' }
+$fgText = if ($FrameGen) { 'on' } else { 'off' }
+$windowText = if ($Borderless) { 'borderless' } else { 'window' }
+Write-Host "=== DILIH: $Console, $cardText, ray tracing $rtText, DLSS $dlssText, frame generation $fgText, $windowText ===" -ForegroundColor Green
 Write-Host "Log: $logPath"
 $ErrorActionPreference = 'Continue'
 & $exe run $Game --execute --console $Console 2>&1 | Tee-Object -FilePath $logPath
