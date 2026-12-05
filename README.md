@@ -302,8 +302,7 @@ A settings window that starts the game:
 
 ```powershell
 cargo build --release -p dilih
-powershell -ExecutionPolicy Bypass -File .\scriptsuild-launcher.ps1   # -> target
-elease\DILIH-Launcher.exe
+powershell -ExecutionPolicy Bypass -File .\scripts\build-launcher.ps1   # -> target\release\DILIH-Launcher.exe
 ```
 
 It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
@@ -330,7 +329,7 @@ off` another default; `-AllowDirty` uncommitted changes. Not while the game or a
 
 ## F1 menu
 
-While the game runs, **F1** (or **View and Menu held for a second** on a pad) opens DILIH's settings menu
+While the game runs, **F1** (or **View and Menu held for a second** on a pad) opens DILIH's menu
 over the picture; F1 again, Esc or B closes it. Up/Down (D-pad) pick a line, Left/Right change it, Enter or
 A applies the changes made (closing without Enter drops them); LB/RB, Q/E or Page Up/Down turn the page.
 While it is open the game gets no keys, no pad buttons and a still mouse (and after it closed, nothing until
@@ -338,51 +337,76 @@ those keys are let go); F1 never reaches the game.
 
 | Page | Lines |
 |---|---|
-| PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: fullscreen borderless, the default with nothing saved, or with a caption), LOD scale (`DILIH_LOD_SCALE`) |
-| PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
-| CONTROLS | Mouse sensitivity (**live**; `DILIH_MOUSE_LOOK`: steps 1 to 10, 5 = 0.075 the default; mouse look stays on at every step), Invert mouse Y (**live**; `DILIH_MOUSE_INVERT_Y`) |
-| INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
-| TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
+| STATUS | The page the menu opens on; nothing to change. ON NOW, as it runs and not as it was asked for: ray tracing (On (DXR), On (raycast, emulation) or Off), DLSS (its mode, with Ray Reconstruction when that is loaded; Off: the game's own upscaling), the picture (output lines and console profile), frame generation. RIGHT NOW: real frames a second, ms a frame, 1% low and worst frame; what limits the frame rate (the card, the CPU, or shaders being made); a PROBLEM line only while something is wrong. THIS PC: the card and its driver, its memory in use against the budget (and the PC memory shared with it), DILIH's memory, version and commit, native-RT structures, the card memory profile's tier, how mesh draws are drawn |
+| PICTURE | Ray tracing (Off, On (DXR); **restart+shaders**: it changes how the shaders are translated, a few minutes once), DLSS (Off to Performance), Ray reconstruction, Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **now**, on one-plane presents, Series X, and on Series S's two planes), Texture filtering (`DILIH_ANISO`), Texture sharpness (`DILIH_LOD_BIAS`), Motion blur (`DILIH_MOTION_BLUR`), Window (`DILIH_DISPLAY`: borderless, the default with nothing saved, or windowed) |
+| SMOOTHNESS | Stats on screen (F3) (**now**; Off, Compact, Full, see below), Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling: frames made between the real ones, so motion looks smoother but the game does not run or answer faster), Detail distance (`DILIH_LOD_SCALE`), Card memory profile (`DILIH_LOW_VRAM`: auto, off, on, tight, minimal) |
+| CONTROLS | Mouse sensitivity (**now**; `DILIH_MOUSE_LOOK`: steps 1 to 10, 5 = 0.075 the default; mouse look stays on at every step), Invert mouse Y (**now**; `DILIH_MOUSE_INVERT_Y`) |
+| TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the STATUS page, the settings saved and running, every `DILIH_` switch) |
+
+Each line says when its change takes effect: **now**, **restart** (read once when the game starts) or
+**restart+shaders**. A line shows what **runs now**; where the next start will use something else (a change made
+here, or a start by the script or the test harness, which read no `launcher.ini`), it shows both, the running one
+first: `WINDOW  BORDERLESS > NEXT: WINDOWED`. Colours: white is a value, grey a name or a tag, blue a heading and a choice picked but not
+applied yet (with a star), and orange only a problem: the STATUS page's PROBLEM line, and a change that could not be
+saved.
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
 (`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, `mouse_sens` and `mouse_invert`, which it turns into
-`DILIH_MOUSE_LOOK=<step>` and `DILIH_MOUSE_INVERT_Y=1`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
+`DILIH_MOUSE_LOOK=<step>` and `DILIH_MOUSE_INVERT_Y=1`, and `overlay`, which it turns into `DILIH_OVERLAY=1`: the stats' compact view; FSR 3 or Lossless
 Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
-Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL`, and for sharpening
+Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL=1` for the stats' full view, and for sharpening
 `DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
 would override a picture setting chosen in the menu is taken out. So the launcher shows the change and the next start uses it. Lines marked
-**next start** are read once when the game starts; the start script (`scripts\dilih.ps1`) does not read
-`launcher.ini`, so with it the menu's next-start choices apply only through the launcher. The menu costs
-nothing while it and the overlay are hidden; shown, it is one small blended draw onto the swap chain's
+**restart** are read once when the game starts; the start script (`scripts\dilih.ps1`) does not read
+`launcher.ini`, so with it the menu's restart choices apply only through the launcher. The menu costs
+nothing while it and the stats are hidden; shown, it is one small blended draw onto the swap chain's
 buffer after the game's frame (a built-in 5x7 dot font, scaled 1x at 720p to 4x at 2160p). Saved frames and frame
 captures of the diagnostics build are read before it is drawn, so they never show it.
 
-### F3 stats panel
+### F3: the stats on the screen
 
-**F3** shows or hides the stats panel, in every build (also STATS PANEL on the menu's PERFORMANCE page, which
-saves it as `DILIH_PANEL=1` for the next start; `DILIH_PANEL=1` shows it from the start). F3 never reaches the
-game, and works with the menu open or closed. In the top left corner (under the FPS overlay when that is on):
+**F3** steps through hidden, **compact** and **full**, in every build (also STATS ON SCREEN on the menu's
+SMOOTHNESS page, which saves the choice for the next start). `DILIH_OVERLAY=1` starts with the compact view,
+`DILIH_PANEL=1` with the full one. F3 never reaches the game, and works with the menu open or closed. Both
+views are in the top left corner, 40 characters wide.
 
-| Line | What it shows (and where the number comes from) |
+One colour rule for both: white is a figure, grey a name or something off or idle, blue a heading, and **orange
+only a problem**, with the words that say what. Nothing orange: nothing wrong. (What limits the frame rate is
+never orange: either the card or the CPU always does. Nor is the card-memory governor freeing memory: that is
+its work.) The DROPPED figure alone keeps an amber of its own for now.
+
+The compact view, four lines, for playing:
+
+| Line | What it shows |
 |---|---|
-| FPS, FRAME | frames presented a second and ms a frame (the frame-rate line, once a second) |
-| SHOWN, DLSS FG / FSR 3 FG | frames shown a second with frame generation, and frames shown a present (Streamline's line); FRAME GENERATION OFF without it |
-| 1% LOW, P99, WORST | the slowest hundredth of the last minute's frames as fps; 99th percentile and worst frame of the last 5 s, ms (the smoothness line) |
-| DRAWS, DROPPED | draws a frame, and draws dropped without a host pipeline (amber when any) |
-| GPU BUSY, GPU WAIT | the card's share of the frame with work of ours queued; ms a frame the submitting thread waited for it (the card's clock) |
-| SUBMIT BUSY, PREPARING | the submitting thread's share of the wall clock at work (preparing, copying back; not its waits); ms a frame preparing submissions |
-| CPU TITLE, OURS | ms of processor time a frame of the title's threads and of ours (the thread line, `DILIH_THREAD_CPU`, every 5 s) |
-| COPIES | MB of title memory copied for submissions a frame, and the ms they took |
-| RAM FREE, OURS | the PC's free memory (amber under 2 GB) and our commit |
-| VRAM | the card's memory in use against the budget Windows gives (amber at 100 %) |
-| GOVERNOR | the card-memory governor's line and whether it releases (`DILIH_VRAM_GOVERNOR`) |
-| LIMIT | what holds the frame rate (from Darner's advisor): N BUILDS (host pipelines still being made), THE CARD (busy 85 % of the frame, or waited on while busy half of it), else THE CPU |
-| WARN / RAM | the most pressing memory warning: COMMIT LOW (under 2 GB left), SHARED MEMORY (90 % of Windows' budget for memory shared with the card), else desktop RAM under its sticks' speed (`DILIH_RAM_CHECK`); NO MEMORY WARNINGS otherwise |
+| `31 FPS  32.2 MS` | real frames a second and ms a frame; with frame generation, `SHOWN 62 WITH FG` beside them, never in their place |
+| `SMOOTH  1% LOW 27   WORST 41 MS` | the stutter figures: the slowest hundredth of the last minute's frames as fps, and the worst frame of the last 5 s |
+| `LIMIT   THE CARD   BUSY 32 OF 32 MS` | what holds the frame rate: THE CARD, THE CPU (with the card's idle ms), or SHADERS BEING MADE |
+| `RT DXR  DLSS QUALITY+RR  1440P` | what is on, as it runs. While something is wrong this line is `PROBLEM: ...` in orange instead: COMMIT LOW (under 2 GB left to commit), RAM NEARLY FULL (under 2 GB free), SHARED MEMORY FULL (90 % of Windows' budget for memory shared with the card), CARD MEMORY OVER ITS BUDGET; the most pressing one |
 
-A dash is a number not given yet (the 5-second lines' first). The panel computes nothing of its own: the log's
-lines note their figures as they make them (a lock a second each, panel shown or not), and its picture is painted
-again from them at most twice a second; hidden, it adds nothing to a frame. Shown, it is one more small blended
-draw, like the overlay. It replaces the diagnostics build's earlier white-on-black panel, which F3 also toggled.
+The full view, for a bug report or a measurement: every figure, under headings.
+
+| Group | Line | What it shows (and where the number comes from) |
+|---|---|---|
+| FRAME | FPS, FRAME | frames presented a second and ms a frame (the frame-rate line, once a second) |
+| | SHOWN, DLSS FG / FSR 3 FG | frames shown a second with frame generation, and frames shown a present (Streamline's line); FRAME GEN OFF without it |
+| | 1% LOW, P99, WORST | the slowest hundredth of the last minute's frames as fps; 99th percentile and worst frame of the last 5 s, ms (the smoothness line) |
+| WHAT LIMITS THE FRAME RATE | | (from Darner's advisor) SHADERS BEING MADE (host pipelines still being made, and how many), THE CARD (busy 85 % of the frame, or waited on while busy half of it), else THE CPU |
+| CARD | DRAWS, DROPPED | draws a frame, and draws dropped without a host pipeline |
+| | GPU BUSY, GPU WAIT | the card's share of the frame with work of ours queued; ms a frame the submitting thread waited for it (the card's clock) |
+| | VRAM | the card's memory in use against the budget Windows gives (orange at 100 %) |
+| | VRAM SAVER | the card-memory governor's line and whether it is FREEING or IDLE (`DILIH_VRAM_GOVERNOR`) |
+| PROCESSOR | SUBMIT BUSY, PREPARING | the submitting thread's share of the wall clock at work (preparing, copying back; not its waits); ms a frame preparing submissions |
+| | COPIES | MB of title memory copied for submissions a frame, and the ms they took |
+| | GAME THREADS, OURS | ms of processor time a frame of the title's threads and of ours, all threads added up, so more than the frame's own time on many cores (the thread line, `DILIH_THREAD_CPU`, every 5 s) |
+| PC MEMORY | RAM FREE, OURS | the PC's free memory (orange under 2 GB) and our commit |
+| | (a warning, or empty) | COMMIT LOW (under 2 GB left) or SHARED MEMORY FULL, in orange; else, in grey, desktop RAM under its sticks' speed (`DILIH_RAM_CHECK`): advice, not a problem |
+| ON NOW | | the console profile, and the compact view's last line: ray tracing, DLSS mode and Ray Reconstruction, output lines |
+
+A dash is a number not given yet (the 5-second lines' first). The stats compute nothing of their own: the log's
+lines note their figures as they make them (a lock a second each, stats shown or not), and the picture is painted
+again from them at most twice a second; hidden, they add nothing to a frame. Shown, they are one small blended
+draw. (Before, there were two: a two-line FPS overlay and a 14-line stats panel, each with a switch of its own.)
 
 ## DLSS and frame generation (off by default)
 

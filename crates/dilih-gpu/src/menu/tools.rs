@@ -132,14 +132,14 @@ fn tail(path: &Path, most: u64) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The summary: the INFO page, the settings saved and running, and every
+/// The summary: the STATUS page, the settings saved and running, and every
 /// `DILIH_` switch of this run.
 fn summary() -> String {
     let menu = super::state().as_ref().and_then(|s| s.menu.clone());
     let mut out = String::from("DILIH report bundle\r\n\r\n");
     if let (Some(host), Some(menu)) = (crate::host::host(), menu.as_ref()) {
-        for (name, value) in super::info(host, menu) {
-            out += &format!("{name}: {value}\r\n");
+        for (name, value) in super::info(host) {
+            out += &if value.is_empty() { format!("\r\n{name}\r\n") } else { format!("{name}: {value}\r\n") };
         }
         out += "\r\nSettings (saved for the next start / this run):\r\n";
         for (i, s) in SETTINGS.iter().enumerate() {

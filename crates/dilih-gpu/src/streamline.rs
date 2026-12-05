@@ -843,6 +843,12 @@ pub fn upscaling() -> bool {
     PLAN.get().is_some_and(|p| p.dlss)
 }
 
+/// For the stats on the screen: DLSS's mode where DLSS takes the title's upscaling here, and
+/// whether Ray Reconstruction is loaded with it.
+pub(crate) fn upscaling_as() -> Option<(Mode, bool)> {
+    PLAN.get().filter(|p| p.dlss).map(|p| (p.asked.mode, p.rr))
+}
+
 /// The host device is made: Streamline is given it (`slSetD3DDevice`), the
 /// feature functions are fetched, and, for frame generation, the direct
 /// queue is made through Streamline's device proxy. The native queue to use

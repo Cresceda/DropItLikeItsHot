@@ -6,22 +6,23 @@ use super::keys::{BACK, DOWN, LEFT, NEXT, OK, PREV, RIGHT, TOGGLE, UP};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
+    /// What is on, how it runs now and this PC: no settings, the page the menu opens on.
+    Status,
     Picture,
-    Performance,
+    Smoothness,
     Controls,
-    Info,
     Tools,
 }
 
-pub(crate) const PAGES: [Page; 5] = [Page::Picture, Page::Performance, Page::Controls, Page::Info, Page::Tools];
+pub(crate) const PAGES: [Page; 5] = [Page::Status, Page::Picture, Page::Smoothness, Page::Controls, Page::Tools];
 
 impl Page {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Page::Status => "STATUS",
             Page::Picture => "PICTURE",
-            Page::Performance => "PERFORMANCE",
+            Page::Smoothness => "SMOOTHNESS",
             Page::Controls => "CONTROLS",
-            Page::Info => "INFO",
             Page::Tools => "TOOLS",
         }
     }
@@ -34,16 +35,16 @@ pub(crate) enum When {
     Live,
     /// At the next start.
     NextStart,
-    /// At the next start, and the shaders are translated again for it.
+    /// At the next start, and the shaders are translated again for it (minutes, once).
     Restart,
 }
 
 impl When {
     pub(crate) fn tag(self) -> &'static str {
         match self {
-            When::Live => "LIVE",
-            When::NextStart => "NEXT START",
-            When::Restart => "NEEDS RESTART",
+            When::Live => "NOW",
+            When::NextStart => "RESTART",
+            When::Restart => "RESTART+SHADERS",
         }
     }
 }
@@ -69,8 +70,7 @@ pub(crate) enum Id {
     LodBias,
     Window,
     LodScale,
-    Overlay,
-    Panel,
+    Stats,
     LowVram,
     MotionBlur,
     MouseLook,
@@ -108,10 +108,10 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "RAY TRACING",
         when: When::Restart,
         kept: Kept::Key("raytracing"),
-        choices: &[c("off", "OFF"), c("on", "NATIVE DXR")],
+        choices: &[c("off", "OFF"), c("on", "ON (DXR)")],
         clears: &[],
-        hint: "NATIVE DXR: THE CARD'S RAY TRACING HARDWARE ON STRUCTURES BUILT FROM THE TITLE'S GEOMETRY. \
-               CHANGES HOW SHADERS ARE TRANSLATED: TAKES EFFECT AFTER A RESTART.",
+        hint: "THE CARD TRACES THE GAME'S LIGHT AND REFLECTIONS (DXR). OFF IS THE LIGHTEST. CHANGING IT TRANSLATES \
+               THE SHADERS AGAIN AT THE NEXT START (A FEW MINUTES, ONCE).",
     },
     Setting {
         id: Id::Dlss,
@@ -127,7 +127,7 @@ pub(crate) const SETTINGS: &[Setting] = &[
             c("performance", "PERFORMANCE"),
         ],
         clears: &[],
-        hint: "NVIDIA DLSS IN PLACE OF THE TITLE'S OWN UPSCALING. NEEDS AN RTX CARD AND THE STREAMLINE FOLDER SET IN THE LAUNCHER.",
+        hint: "NVIDIA DLSS IN PLACE OF THE GAME'S OWN UPSCALING. NEEDS AN RTX CARD AND NVIDIA'S DLSS FILES SET UP IN THE LAUNCHER.",
     },
     Setting {
         id: Id::RayReconstruction,
@@ -137,25 +137,7 @@ pub(crate) const SETTINGS: &[Setting] = &[
         kept: Kept::Key("rr"),
         choices: &[c("off", "OFF"), c("on", "ON")],
         clears: &[],
-        hint: "DLSS RAY RECONSTRUCTION IN PLACE OF SUPER RESOLUTION. ONLY WITH DLSS AND RAY TRACING ON; EXPERIMENTAL.",
-    },
-    Setting {
-        id: Id::FrameGeneration,
-        page: Page::Picture,
-        label: "FRAME GENERATION",
-        when: When::NextStart,
-        kept: Kept::Key("framegen"),
-        choices: &[
-            c("0", "OFF"),
-            c("1", "DLSS 2X"),
-            c("3", "DLSS 3X"),
-            c("4", "DLSS 4X"),
-            c("fsr", "FSR 3"),
-            c("lossless", "LOSSLESS SCALING"),
-        ],
-        clears: &[],
-        hint: "DLSS FRAME GENERATION NEEDS DLSS ON AND AN RTX 40 OR LATER (3X AND 4X: RTX 50). FSR 3 NEEDS AMD'S FIDELITYFX FILES. \
-               FSR 3 AND LOSSLESS SCALING SET DLSS QUALITY AND DLAA TO BALANCED.",
+        hint: "DLSS RAY RECONSTRUCTION IN PLACE OF SUPER RESOLUTION: CLEANER RAY-TRACED LIGHT AND REFLECTIONS. ONLY WITH DLSS AND RAY TRACING ON.",
     },
     Setting {
         id: Id::Sharpening,
@@ -179,23 +161,33 @@ pub(crate) const SETTINGS: &[Setting] = &[
     Setting {
         id: Id::Aniso,
         page: Page::Picture,
-        label: "ANISOTROPIC FILTER",
+        label: "TEXTURE FILTERING",
         when: When::NextStart,
         kept: Kept::Key("aniso"),
-        choices: &[c("title", "TITLE'S OWN"), c("8", "8X"), c("16", "16X"), c("16t", "16X, TILING TOO")],
+        choices: &[c("title", "GAME'S OWN"), c("8", "8X"), c("16", "16X"), c("16t", "16X + TILING")],
         clears: &["DILIH_ANISO"],
-        hint: "THE SAMPLES SURFACES SEEN AT A SLANT TAKE AT LEAST (DILIH_ANISO; THE TITLE ASKS FOR 4 TO 8). \
-               TILING TOO: ALSO THE REPEATING TEXTURES IT ONLY BLENDS. THE PIPELINES IT CHANGES ARE COMPILED AT THE NEXT START.",
+        hint: "THE SAMPLES SURFACES SEEN AT A SLANT TAKE AT LEAST (DILIH_ANISO; THE GAME ASKS FOR 4 TO 8). \
+               + TILING: ALSO THE REPEATING TEXTURES IT ONLY BLENDS. THE PIPELINES IT CHANGES ARE COMPILED AT THE NEXT START.",
     },
     Setting {
         id: Id::LodBias,
         page: Page::Picture,
-        label: "TEXTURE LOD BIAS",
+        label: "TEXTURE SHARPNESS",
         when: When::NextStart,
         kept: Kept::Key("lodbias"),
-        choices: &[c("0", "TITLE'S OWN"), c("-0.5", "FINER (-0.5)"), c("-1", "FINEST (-1.0)")],
+        choices: &[c("0", "GAME'S OWN"), c("-0.5", "FINER"), c("-1", "FINEST")],
         clears: &["DILIH_LOD_BIAS"],
         hint: "A FINER LEVEL OF THE SAME TEXTURES (DILIH_LOD_BIAS): SHARPER SURFACES; FINEST CAN SHIMMER WHILE MOVING.",
+    },
+    Setting {
+        id: Id::MotionBlur,
+        page: Page::Picture,
+        label: "MOTION BLUR",
+        when: When::NextStart,
+        kept: Kept::Switch("DILIH_MOTION_BLUR"),
+        choices: &[c("", "ON"), c("0", "OFF")],
+        clears: &[],
+        hint: "OFF LEAVES THE GAME'S MOTION BLUR PASSES OUT (DILIH_MOTION_BLUR=0): A TASTE, AND A LITTLE LESS GPU WORK.",
     },
     Setting {
         id: Id::Window,
@@ -203,63 +195,64 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "WINDOW",
         when: When::NextStart,
         kept: Kept::Key("screen"),
-        choices: &[c("window", "WITH A CAPTION"), c("borderless", "FULLSCREEN BORDERLESS")],
+        choices: &[c("window", "WINDOWED"), c("borderless", "BORDERLESS")],
         clears: &["DILIH_DISPLAY"],
-        hint: "FULLSCREEN BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL \
+        hint: "BORDERLESS (DILIH_DISPLAY), THE DEFAULT: OVER THE WHOLE MAIN MONITOR, A PICTURE OF ITS SIZE SHOWN PIXEL \
                FOR PIXEL, NOT SCALED AND COMPOSED BY WINDOWS EVERY FRAME. ALT+F4 CLOSES THE GAME.",
+    },
+    // Kept as the launcher's `overlay` key (compact) and the `DILIH_PANEL` switch line (full):
+    // `super::write` and `super::saved_value`.
+    Setting {
+        id: Id::Stats,
+        page: Page::Smoothness,
+        label: "STATS ON SCREEN (F3)",
+        when: When::Live,
+        kept: Kept::Key("overlay"),
+        choices: &[c("off", "OFF"), c("compact", "COMPACT"), c("full", "FULL")],
+        clears: &[],
+        hint: "THE RUN'S NUMBERS IN THE TOP LEFT CORNER. COMPACT: FRAMES AND FRAME TIME, THE STUTTER FIGURES, WHAT LIMITS \
+               THE FRAME RATE, WHAT IS ON. FULL: EVERY FIGURE, FOR A BUG REPORT. F3 STEPS THROUGH THEM TOO. \
+               ORANGE THERE ALWAYS MEANS A PROBLEM.",
+    },
+    Setting {
+        id: Id::FrameGeneration,
+        page: Page::Smoothness,
+        label: "FRAME GENERATION",
+        when: When::NextStart,
+        kept: Kept::Key("framegen"),
+        choices: &[
+            c("0", "OFF"),
+            c("1", "DLSS 2X"),
+            c("3", "DLSS 3X"),
+            c("4", "DLSS 4X"),
+            c("fsr", "FSR 3"),
+            c("lossless", "LOSSLESS SCALING"),
+        ],
+        clears: &[],
+        hint: "FRAMES MADE BETWEEN THE REAL ONES: SMOOTHER MOTION, NOT A FASTER GAME. DLSS: RTX 40 OR LATER WITH DLSS ON \
+               (3X, 4X: RTX 50). FSR 3: AMD'S FIDELITYFX FILES. FSR 3 AND LOSSLESS SCALING SET DLSS QUALITY AND DLAA TO BALANCED.",
     },
     Setting {
         id: Id::LodScale,
-        page: Page::Picture,
-        label: "LOD SCALE",
+        page: Page::Smoothness,
+        label: "DETAIL DISTANCE",
         when: When::NextStart,
         kept: Kept::Switch("DILIH_LOD_SCALE"),
-        choices: &[c("", "STOCK"), c("0.5", "0.50"), c("0.35", "0.35"), c("0.25", "0.25")],
+        choices: &[c("", "GAME'S OWN"), c("0.5", "0.50"), c("0.35", "0.35"), c("0.25", "0.25")],
         clears: &[],
-        hint: "THE TITLE'S DETAIL DISTANCE SCALE (DILIH_LOD_SCALE; STOCK IS 0.50 ON SERIES S, 0.75 ON SERIES X). \
-               LOWER: LESS DETAIL FAR AWAY, LESS WORK.",
-    },
-    Setting {
-        id: Id::Overlay,
-        page: Page::Performance,
-        label: "FPS OVERLAY",
-        when: When::Live,
-        kept: Kept::Key("overlay"),
-        choices: &[c("off", "OFF"), c("on", "ON")],
-        clears: &[],
-        hint: "FRAMES A SECOND, MS A FRAME, THE CPU'S TIME PREPARING SUBMISSIONS AND ITS WAIT FOR THE GPU, \
-               IN THE TOP LEFT CORNER (DILIH_OVERLAY=1 AT THE START).",
-    },
-    Setting {
-        id: Id::Panel,
-        page: Page::Performance,
-        label: "STATS PANEL (F3)",
-        when: When::Live,
-        kept: Kept::Switch("DILIH_PANEL"),
-        choices: &[c("", "OFF"), c("1", "ON")],
-        clears: &[],
-        hint: "THE RUN'S NUMBERS IN THE TOP LEFT CORNER: FPS, FRAMES SHOWN WITH FRAME GENERATION, DRAWS, HOW BUSY THE GPU                AND THE SUBMIT THREAD ARE, COPIES, RAM AND VRAM. F3 SHOWS AND HIDES IT TOO (DILIH_PANEL=1 AT THE START).",
+        hint: "HOW FAR AWAY THE GAME DRAWS DETAIL (DILIH_LOD_SCALE; ITS OWN IS 0.50 ON SERIES S, 0.75 ON SERIES X). \
+               LOWER: LESS DETAIL FAR AWAY, LESS WORK FOR THE PROCESSOR.",
     },
     Setting {
         id: Id::LowVram,
-        page: Page::Performance,
-        label: "LOW-VRAM PROFILE",
+        page: Page::Smoothness,
+        label: "CARD MEMORY PROFILE",
         when: When::NextStart,
         kept: Kept::Switch("DILIH_LOW_VRAM"),
         choices: &[c("", "AUTO"), c("0", "OFF"), c("1", "ON"), c("tight", "TIGHT"), c("min", "MINIMAL")],
         clears: &[],
         hint: "SMALLER TEXTURE POOLS AND RAY TRACING STRUCTURES, MEMORY GIVEN BACK PAST THE CARD'S BUDGET \
                (DILIH_LOW_VRAM). AUTO: CHOSEN BY THE CARD'S MEMORY (MINIMAL: 6 GB CARDS AND LESS).",
-    },
-    Setting {
-        id: Id::MotionBlur,
-        page: Page::Performance,
-        label: "MOTION BLUR",
-        when: When::NextStart,
-        kept: Kept::Switch("DILIH_MOTION_BLUR"),
-        choices: &[c("", "ON"), c("0", "OFF")],
-        clears: &[],
-        hint: "OFF LEAVES THE TITLE'S MOTION BLUR PASSES OUT (DILIH_MOTION_BLUR=0): A TASTE, AND A LITTLE LESS GPU WORK.",
     },
     Setting {
         id: Id::MouseLook,
@@ -553,7 +546,7 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
             "" | "1" | "on" => Some(4),
             other => number(other).filter(|n| *n > 0.0).and_then(|n| nearest(0..setting.choices.len(), n)),
         },
-        Id::Overlay | Id::Panel | Id::RayReconstruction | Id::InvertY => Some(usize::from(v == "1" || v == "on")),
+        Id::Stats | Id::RayReconstruction | Id::InvertY => Some(usize::from(v == "1" || v == "on")),
         Id::Dlss => (v == "ultraperformance").then_some(4),
         Id::FrameGeneration => None,
     })
@@ -568,11 +561,11 @@ mod tests {
     }
 
     #[test]
-    fn every_page_but_info_has_rows_and_every_setting_a_page() {
+    fn every_page_but_status_has_rows_and_every_setting_a_page() {
         for page in PAGES {
             let rows = rows(page);
             assert_eq!(rows[0], Row::Tabs);
-            assert_eq!(rows.len() > 1, page != Page::Info, "{page:?}");
+            assert_eq!(rows.len() > 1, page != Page::Status, "{page:?}");
         }
         let shown: usize = PAGES.iter().map(|p| rows(*p).iter().filter(|r| matches!(r, Row::Setting(_))).count()).sum();
         assert_eq!(shown, SETTINGS.len());
@@ -595,6 +588,7 @@ mod tests {
         assert_eq!(m.press(DOWN), vec![], "closed: only the toggle counts");
         assert_eq!(m.press(TOGGLE), vec![Effect::Opened]);
         assert!(m.open);
+        m.press(NEXT);
         m.press(DOWN);
         m.press(RIGHT);
         assert_eq!(m.pending_count(), 1);
@@ -609,20 +603,22 @@ mod tests {
     fn the_cursor_moves_round_and_pages_turn() {
         let mut m = menu();
         m.press(TOGGLE);
-        assert_eq!((m.page(), m.row()), (Page::Picture, Row::Tabs));
+        assert_eq!((m.page(), m.row()), (Page::Status, Row::Tabs), "it opens on what is on and how it runs");
+        m.press(DOWN);
+        assert_eq!(m.row(), Row::Tabs, "the status page has no line to pick");
+        m.press(RIGHT);
+        assert_eq!(m.page(), Page::Picture, "right on the tabs turns the page");
         m.press(UP);
         assert_eq!(m.row(), *rows(Page::Picture).last().unwrap(), "up from the tabs: the last row");
         m.press(DOWN);
         assert_eq!(m.row(), Row::Tabs);
-        m.press(RIGHT);
-        assert_eq!(m.page(), Page::Performance, "right on the tabs turns the page");
         m.press(LEFT);
         m.press(LEFT);
         assert_eq!(m.page(), Page::Tools, "and round");
         m.press(DOWN);
         assert_eq!(m.row(), Row::Tool(Tool::OpenLogs));
         m.press(NEXT);
-        assert_eq!((m.page(), m.row()), (Page::Picture, Row::Tabs), "a page turn goes to its tabs");
+        assert_eq!((m.page(), m.row()), (Page::Status, Row::Tabs), "a page turn goes to its tabs");
         m.press(PREV);
         assert_eq!(m.page(), Page::Tools);
     }
@@ -631,6 +627,7 @@ mod tests {
     fn left_and_right_pick_and_enter_applies() {
         let mut m = menu();
         m.press(TOGGLE);
+        m.press(NEXT);
         m.press(DOWN);
         assert_eq!(m.row(), Row::Setting(index(Id::RayTracing)));
         m.press(LEFT);
@@ -689,7 +686,7 @@ mod tests {
         assert_eq!(choice_of(s(Id::LowVram), "min"), Some(4));
         assert_eq!(choice_of(s(Id::LowVram), "whatever"), Some(0));
         assert_eq!(choice_of(s(Id::MotionBlur), "1"), Some(0));
-        assert_eq!(choice_of(s(Id::Overlay), "1"), Some(1));
+        assert_eq!(choice_of(s(Id::Stats), "1"), Some(1), "the launcher's overlay key: compact");
         assert_eq!(choice_of(s(Id::MouseLook), ""), Some(4), "unset: step 5, 0.075");
         assert_eq!(choice_of(s(Id::MouseLook), "on"), Some(4));
         assert_eq!(choice_of(s(Id::MouseLook), "0.12"), Some(6), "a number of its own: the nearest step");

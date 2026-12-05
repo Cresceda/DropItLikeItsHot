@@ -1,19 +1,20 @@
-//! The in-game settings menu (F1, or View and Menu held a second on a pad),
-//! the frame-rate overlay and the stats panel (F3, [`panel`]).
+//! The in-game settings menu (F1, or View and Menu held a second on a pad)
+//! and the stats on the screen (F3: compact, full, hidden; [`panel`]).
 //!
 //! - Input: the input module's poll thread hands every poll's keys and pad
 //!   buttons to [`input`]; while the menu is open (and after it closed, until
 //!   its keys are let go) the title is given no keys, no pad buttons and a
 //!   still mouse. F1 never reaches the title.
 //! - Drawing: at the end of each present, after the title's frame is in the
-//!   swap chain's buffer, [`present`] blends the menu (and the overlay and
-//!   the panel) over it ([`draw`]). With all hidden it costs three atomic
-//!   loads.
+//!   swap chain's buffer, [`present`] blends the menu (and the stats) over
+//!   it ([`draw`]). With all hidden it costs two atomic loads.
 //! - Settings: every change applied is written to the launcher's
 //!   `launcher.ini` ([`ini`]), so the launcher and the next start agree.
-//!   Sharpening, the overlay and the mouse change at once ([`live`]); the others are
-//!   read once at the start and say "next start" (ray tracing "needs
-//!   restart": it changes how the shaders are translated).
+//!   Sharpening, the stats and the mouse change at once ([`live`]); the others are
+//!   read once at the start and say "restart" (ray tracing "restart+shaders":
+//!   it changes how the shaders are translated).
+//! - Colours ([`font`]): one of them, [`font::PROBLEM`], says that something
+//!   is wrong, and nothing else is ever in it.
 
 mod draw;
 mod font;
@@ -25,7 +26,7 @@ mod tools;
 mod view;
 mod zip;
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -62,16 +63,9 @@ fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Tells the menu which commit the binary was built from (its INFO page).
+/// Tells the menu which commit the binary was built from (its STATUS page).
 pub fn set_build(commit: &'static str) {
     let _ = BUILD.set(commit);
-}
-
-/// Whether the frame-rate overlay is shown (`DILIH_OVERLAY=1` at the start,
-/// then the menu's choice).
-fn overlay() -> &'static AtomicBool {
-    static ON: OnceLock<AtomicBool> = OnceLock::new();
-    ON.get_or_init(|| AtomicBool::new(crate::switch::on("DILIH_OVERLAY")))
 }
 
 /// Settings that change while the title runs.
@@ -161,10 +155,11 @@ pub fn input(keys: &[u8], pad: u32) -> bool {
     let now = state.start.elapsed().as_millis() as u64;
     let presses = state.reader.step(keys, pad, now);
     if presses & keys::PANEL != 0 {
-        let on = !panel::shown().fetch_xor(true, Relaxed);
-        tracing::info!("stats panel {} (F3)", if on { "shown" } else { "hidden" });
+        let to = panel::next_view(panel::view().load(Relaxed));
+        panel::view().store(to, Relaxed);
+        tracing::info!("stats on screen: {} (F3)", stats_value(to));
         if let Some(menu) = state.menu.as_mut() {
-            sync_panel(menu);
+            sync_stats(menu);
         }
         CHANGED.store(true, Relaxed);
     }
@@ -175,7 +170,7 @@ pub fn input(keys: &[u8], pad: u32) -> bool {
         for effect in menu.press(presses) {
             match effect {
                 Effect::Opened => {
-                    sync_panel(menu);
+                    sync_stats(menu);
                     tracing::info!("settings menu opened");
                 }
                 Effect::Closed => tracing::info!("settings menu closed"),
@@ -198,10 +193,19 @@ pub fn input(keys: &[u8], pad: u32) -> bool {
     swallow
 }
 
-/// The menu's STATS PANEL line follows the panel's state (F3 changes it
+/// The STATS ON SCREEN choice of a view of [`panel`]'s.
+fn stats_value(view: u8) -> &'static str {
+    match view {
+        panel::COMPACT => "compact",
+        panel::FULL => "full",
+        _ => "off",
+    }
+}
+
+/// The menu's STATS ON SCREEN line follows the view shown (F3 changes it
 /// without the menu).
-fn sync_panel(menu: &mut Menu) {
-    menu.set_saved(model::index(Id::Panel), if panel::shown().load(Relaxed) { "1" } else { "" });
+fn sync_stats(menu: &mut Menu) {
+    menu.set_saved(model::index(Id::Stats), stats_value(panel::view().load(Relaxed)));
 }
 
 /// Whether the title's input is held back now: mouse look lets the cursor
@@ -266,8 +270,7 @@ fn running_value(setting: &model::Setting) -> Option<String> {
         Id::Aniso => var("DILIH_ANISO").unwrap_or_else(|| "title".to_owned()),
         Id::LodBias => var("DILIH_LOD_BIAS").unwrap_or_else(|| "0".to_owned()),
         Id::Window => var("DILIH_DISPLAY").unwrap_or_else(|| "window".to_owned()),
-        Id::Overlay => (if on("DILIH_OVERLAY") { "on" } else { "off" }).to_owned(),
-        Id::Panel => (if on("DILIH_PANEL") { "1" } else { "" }).to_owned(),
+        Id::Stats => stats_value(panel::view().load(Relaxed)).to_owned(),
         Id::MouseLook => var("DILIH_MOUSE_LOOK").unwrap_or_default(),
         Id::InvertY => (if var("DILIH_MOUSE_INVERT_Y").is_some_and(|v| v.trim() == "1") { "on" } else { "off" }).to_owned(),
         Id::LodScale | Id::LowVram | Id::MotionBlur => match setting.kept {
@@ -281,6 +284,15 @@ fn running_value(setting: &model::Setting) -> Option<String> {
 /// switch line for it wins over the launcher's own key, as at the start.
 /// No `screen` key is the launcher's default, fullscreen borderless.
 fn saved_value(setting: &model::Setting, ini: &ini::Ini) -> Option<String> {
+    // The stats: full is a `DILIH_PANEL=1` line, compact the launcher's `overlay=on`.
+    if setting.id == Id::Stats {
+        return match (ini.switch("DILIH_PANEL").as_deref(), ini.get("overlay")) {
+            (Some("1"), _) => Some("full".to_owned()),
+            (_, Some(overlay)) => Some((if overlay == "on" { "compact" } else { "off" }).to_owned()),
+            (Some(_), None) => Some("off".to_owned()),
+            (None, None) => None,
+        };
+    }
     match setting.kept {
         Kept::Key(key) => setting
             .clears
@@ -319,8 +331,14 @@ fn apply(changes: &[(usize, usize)]) -> (String, bool) {
         let s = &SETTINGS[i];
         let value = s.choices[choice].value;
         match s.id {
-            Id::Overlay => overlay().store(value == "on", Relaxed),
-            Id::Panel => panel::shown().store(value == "1", Relaxed),
+            Id::Stats => panel::view().store(
+                match value {
+                    "compact" => panel::COMPACT,
+                    "full" => panel::FULL,
+                    _ => panel::HIDDEN,
+                },
+                Relaxed,
+            ),
             Id::Sharpening => live::set_sharpen(&sharpen_switch(value)),
             Id::MouseLook => live::set_mouse_look(value),
             Id::InvertY => live::set_invert_y(value == "on"),
@@ -368,6 +386,10 @@ fn write(ini: &mut ini::Ini, changes: &[(usize, usize)]) -> bool {
                 ini.set(key, "off");
                 ini.set_switch("DILIH_SHARPEN", Some(value));
             }
+            Kept::Key(key) if s.id == Id::Stats => {
+                ini.set(key, if value == "compact" { "on" } else { "off" });
+                ini.set_switch("DILIH_PANEL", (value == "full").then_some("1"));
+            }
             Kept::Key(key) => {
                 ini.set(key, value);
                 if s.id == Id::Sharpening && value == "off" {
@@ -387,27 +409,33 @@ fn write(ini: &mut ini::Ini, changes: &[(usize, usize)]) -> bool {
     lower
 }
 
-/// The INFO page: this build, the card and its memory, the PC's memory,
-/// the switches this run uses.
-fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
+/// The output's lines at the last present (the STATUS page's and the report's picture size).
+static HEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// The STATUS page (and the report bundle's summary): what is on and how it runs now
+/// ([`panel::status`]), then this PC and this build, as (name, value) lines; a heading has no
+/// value.
+fn info(host: &Host) -> Vec<(String, String)> {
     const GB: f64 = (1u64 << 30) as f64;
     let gb = |b: u64| b as f64 / GB;
-    let mut out = vec![(
-        "DILIH".to_owned(),
-        format!("{} (COMMIT {})", env!("CARGO_PKG_VERSION"), BUILD.get().copied().unwrap_or("UNKNOWN")),
-    )];
+    let mut out = panel::status(&panel::Machine::now(host, HEIGHT.load(Relaxed)));
+    out.push(("THIS PC".to_owned(), String::new()));
     if let Some(card) = host.card() {
-        out.push(("GPU".to_owned(), format!("{} (DRIVER {})", card.name, crate::host::driver_text(card.driver))));
+        out.push(("CARD".to_owned(), card.name.to_string()));
+        out.push(("DRIVER".to_owned(), crate::host::driver_text(card.driver)));
     }
     if let Some([budget, used, _, shared]) = host.video_memory() {
         let pct = (used * 100).checked_div(budget).unwrap_or(0);
-        out.push(("VRAM".to_owned(), format!("{:.1} OF {:.1} GB BUDGET ({pct}%), SHARED {:.1} GB", gb(used), gb(budget), gb(shared))));
+        out.push(("CARD MEMORY".to_owned(), format!("{:.1} OF {:.1} GB ({pct}%), SHARED {:.1} GB", gb(used), gb(budget), gb(shared))));
     }
+    let (working, private) = crate::memline::process_memory();
+    out.push(("DILIH USES".to_owned(), format!("{:.1} GB ({:.1} GB IN RAM)", gb(private), gb(working))));
+    out.push(("DILIH".to_owned(), format!("{} (COMMIT {})", env!("CARGO_PKG_VERSION"), BUILD.get().copied().unwrap_or("UNKNOWN"))));
     if let Some([all, blas, blas_budget, _]) = crate::hwrt::memory_figures() {
         out.push(("RT STRUCTURES".to_owned(), format!("{} MB (BLAS {} OF {} MB)", all >> 20, blas >> 20, blas_budget >> 20)));
     }
     let profile = crate::lowvram::profile();
-    out.push(("LOW-VRAM".to_owned(), format!("{:?} TIER ({:?})", profile.caps.tier, profile.mode)));
+    out.push(("MEMORY PROFILE".to_owned(), format!("{:?} TIER ({:?})", profile.caps.tier, profile.mode)));
     // (`crate::meshfall`, `crate::hostcaps`) How the title's mesh draws are drawn.
     let mesh = if crate::meshfall::active() {
         "MESH FALLBACK (COMPUTE, THEN A DRAW)"
@@ -418,26 +446,8 @@ fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
     };
     out.push(("MESH DRAWS".to_owned(), mesh.to_owned()));
     if crate::hostcaps::pretend_pascal() {
-        out.push(("PRETEND GPU".to_owned(), "GTX 1080 TI (DILIH_PRETEND_GPU=PASCAL)".to_owned()));
+        out.push(("PRETEND CARD".to_owned(), "GTX 1080 TI (DILIH_PRETEND_GPU=PASCAL)".to_owned()));
     }
-    let (working, private) = crate::memline::process_memory();
-    out.push(("RAM COMMIT".to_owned(), format!("{:.1} GB ({:.1} GB IN MEMORY)", gb(private), gb(working))));
-    let running: Vec<String> = SETTINGS
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.page != model::Page::Controls && !matches!(s.id, Id::Overlay | Id::Panel))
-        .map(|(i, s)| {
-            let label = match (s.id, menu.running(i)) {
-                (Id::RayTracing, None) => "RAYCAST (EMULATION)",
-                (_, Some(c)) => s.choices[c].label,
-                (_, None) => "?",
-            };
-            format!("{} {label}", s.label)
-        })
-        .collect();
-    out.push(("THIS RUN".to_owned(), running.join(", ")));
-    let switches = std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("DILIH_")).count();
-    out.push(("SWITCHES".to_owned(), format!("{switches} DILIH_ SWITCHES SET (ALL IN THE REPORT BUNDLE)")));
     out.into_iter().map(|(k, v)| (k, v.to_ascii_uppercase())).collect()
 }
 
@@ -456,96 +466,52 @@ fn running_words(menu: &Menu) -> Vec<Option<String>> {
         .collect()
 }
 
-/// Frames counted for the overlay.
-struct Frames {
-    since: Instant,
-    frames: u32,
-    prepare_us: u64,
-    wait_us: u64,
-}
-
-impl Frames {
-    fn new() -> Frames {
-        use crate::framelog::{T, total};
-        Frames { since: Instant::now(), frames: 0, prepare_us: total(T::PrepareUs), wait_us: total(T::CardWaitUs) }
-    }
-
-    /// Counts a frame; every half second the overlay's numbers.
-    fn frame(&mut self) -> Option<Vec<font::Line>> {
-        use crate::framelog::{T, total};
-        self.frames += 1;
-        let elapsed = self.since.elapsed();
-        if elapsed < Duration::from_millis(500) {
-            return None;
-        }
-        let (prepare, wait) = (total(T::PrepareUs), total(T::CardWaitUs));
-        let n = f64::from(self.frames);
-        let ms = elapsed.as_secs_f64() * 1e3 / n;
-        let per = |now: u64, then: u64| now.saturating_sub(then) as f64 / 1e3 / n;
-        let lines = view::overlay_lines(1e3 / ms, ms, per(prepare, self.prepare_us), per(wait, self.wait_us));
-        *self = Frames { since: Instant::now(), frames: 0, prepare_us: prepare, wait_us: wait };
-        Some(lines)
-    }
-}
-
 /// The presenting side: the GPU work and what was last drawn.
 struct Shown {
     painter: draw::Painter,
-    frames: Option<Frames>,
     menu_painted: Option<Instant>,
-    /// When the panel was painted, and [`panel::notes`] then.
-    panel_painted: Option<(Instant, u64)>,
+    /// When the stats were painted, [`panel::notes`] then, and the view.
+    stats_painted: Option<(Instant, u64, u8)>,
 }
 
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
-/// The panel's picture is painted again at most this often.
+/// The stats' picture is painted again at most this often.
 const PANEL_EVERY: Duration = Duration::from_millis(500);
 
-/// Blends the menu, the overlay and the panel, when shown, over `back`, a
+/// Blends the menu and the stats, when shown, over `back`, a
 /// buffer of the swap chain of that size and format in the state to be
 /// copied into, at the end of `list`; leaves it in that state.
 pub(crate) fn present(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D12Resource, size: (u32, u32), format: DXGI_FORMAT) {
     let open = OPEN.load(Relaxed);
-    let overlay_on = overlay().load(Relaxed);
-    let panel_on = panel::shown().load(Relaxed);
-    if !open && !overlay_on && !panel_on {
+    let view = panel::view().load(Relaxed);
+    if !open && view == panel::HIDDEN {
         return;
     }
+    HEIGHT.store(size.1, Relaxed);
     let mut guard = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let shown = guard.get_or_insert_with(|| Shown {
-        painter: draw::Painter::default(),
-        frames: None,
-        menu_painted: None,
-        panel_painted: None,
-    });
-    if overlay_on {
-        let frames = shown.frames.get_or_insert_with(Frames::new);
-        if let Some(lines) = frames.frame() {
-            shown.painter.overlay(host, &font::paint(&lines, view::OVERLAY_COLUMNS as u32, None));
-        }
-    } else {
-        shown.frames = None;
-    }
-    if panel_on {
+    let shown = guard.get_or_insert_with(|| Shown { painter: draw::Painter::default(), menu_painted: None, stats_painted: None });
+    if view != panel::HIDDEN {
         let notes = panel::notes();
-        let due = shown.panel_painted.is_none_or(|(at, seen)| at.elapsed() >= PANEL_EVERY && seen != notes);
+        let due = shown.stats_painted.is_none_or(|(at, seen, was)| was != view || (at.elapsed() >= PANEL_EVERY && seen != notes));
         if due {
-            let lines = panel::lines_now(&panel::Machine::now(host));
-            shown.painter.panel(host, &font::paint(&lines, panel::COLUMNS as u32, None));
-            shown.panel_painted = Some((Instant::now(), notes));
+            let lines = panel::lines_now(view, &panel::Machine::now(host, size.1));
+            let picture = font::paint(&lines, panel::COLUMNS as u32, None);
+            // (Each view has a picture of its own size: the painter's two slots.)
+            if view == panel::COMPACT { shown.painter.overlay(host, &picture) } else { shown.painter.panel(host, &picture) }
+            shown.stats_painted = Some((Instant::now(), notes, view));
         }
     } else {
-        shown.panel_painted = None;
+        shown.stats_painted = None;
     }
     if open {
-        // The INFO page's numbers change: painted again every second.
+        // The STATUS page's numbers change: painted again every second.
         let stale = shown.menu_painted.is_none_or(|at| at.elapsed() > Duration::from_secs(1));
         if CHANGED.swap(false, Relaxed) || stale {
             let taken = state().as_ref().and_then(|s| s.menu.clone().map(|m| (m, s.status.clone())));
             if let Some((menu, status)) = taken {
                 let extra = view::Extra {
-                    info: if menu.page() == model::Page::Info { info(host, &menu) } else { Vec::new() },
+                    info: if menu.page() == model::Page::Status { info(host) } else { Vec::new() },
                     status,
                     running: running_words(&menu),
                 };
@@ -557,7 +523,7 @@ pub(crate) fn present(host: &Host, list: &ID3D12GraphicsCommandList, back: &ID3D
     } else {
         shown.menu_painted = None;
     }
-    shown.painter.draw(host, list, back, size, format, draw::Layers { menu: open, overlay: overlay_on, panel: panel_on });
+    shown.painter.draw(host, list, back, size, format, draw::Layers { menu: open, overlay: view == panel::COMPACT, panel: view == panel::FULL });
 }
 
 #[cfg(test)]
@@ -579,7 +545,7 @@ mod tests {
             change(Id::Aniso, "16t"),
             change(Id::LodBias, "-0.5"),
             change(Id::Window, "borderless"),
-            change(Id::Overlay, "on"),
+            change(Id::Stats, "compact"),
             change(Id::LowVram, ""),
             change(Id::MotionBlur, "0"),
             change(Id::MouseLook, "0.13"),
@@ -597,6 +563,30 @@ mod tests {
             let s = &SETTINGS[i];
             assert_eq!(saved_value(s, &ini).and_then(|v| choice_of(s, &v)).unwrap_or(0), choice, "{}", s.label);
         }
+    }
+
+    /// The stats' three choices are kept where the launcher and the start read them: `overlay`
+    /// (which the launcher turns into `DILIH_OVERLAY=1`, the compact view) and a `DILIH_PANEL=1`
+    /// line (the full view).
+    #[test]
+    fn the_stats_view_is_kept_as_the_overlay_key_and_the_panel_switch() {
+        let stats = &SETTINGS[model::index(Id::Stats)];
+        let read = |ini: &ini::Ini| saved_value(stats, ini).and_then(|v| choice_of(stats, &v));
+        let mut ini = ini::Ini::parse("extra=AMBIENT=0.6\n");
+        assert_eq!(read(&ini), None, "nothing saved: what runs");
+        write(&mut ini, &[change(Id::Stats, "full")]);
+        assert_eq!((ini.get("overlay"), ini.get("extra")), (Some("off"), Some("AMBIENT=0.6\nDILIH_PANEL=1")));
+        assert_eq!(read(&ini), Some(2));
+        write(&mut ini, &[change(Id::Stats, "compact")]);
+        assert_eq!((ini.get("overlay"), ini.get("extra")), (Some("on"), Some("AMBIENT=0.6")));
+        assert_eq!(read(&ini), Some(1));
+        write(&mut ini, &[change(Id::Stats, "off")]);
+        assert_eq!((ini.get("overlay"), ini.get("extra")), (Some("off"), Some("AMBIENT=0.6")));
+        assert_eq!(read(&ini), Some(0));
+        // what an earlier build saved
+        assert_eq!(read(&ini::Ini::parse("overlay=on\nextra=DILIH_PANEL=1\n")), Some(2), "both: the full view");
+        assert_eq!(read(&ini::Ini::parse("extra=DILIH_PANEL=1\n")), Some(2));
+        assert_eq!([panel::HIDDEN, panel::COMPACT, panel::FULL].map(stats_value), ["off", "compact", "full"]);
     }
 
     #[test]

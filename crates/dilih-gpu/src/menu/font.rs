@@ -17,10 +17,12 @@ pub(crate) struct Rgba(pub(crate) [u8; 4]);
 
 pub(crate) const WHITE: Rgba = Rgba([0xF2, 0xF2, 0xF2, 0xFF]);
 pub(crate) const DIM: Rgba = Rgba([0x9A, 0xA0, 0xA8, 0xFF]);
+/// Headings, and a choice picked but not applied yet.
 pub(crate) const ACCENT: Rgba = Rgba([0x6C, 0xC4, 0xFF, 0xFF]);
-pub(crate) const GREEN: Rgba = Rgba([0x7C, 0xE0, 0x8A, 0xFF]);
+/// Only the stats' DROPPED figure (a rule of its own).
 pub(crate) const AMBER: Rgba = Rgba([0xFF, 0xC8, 0x5A, 0xFF]);
-pub(crate) const ORANGE: Rgba = Rgba([0xFF, 0x8C, 0x50, 0xFF]);
+/// Something is wrong, and only that: never a heading, a tag or a figure that is merely high.
+pub(crate) const PROBLEM: Rgba = Rgba([0xFF, 0x8C, 0x50, 0xFF]);
 /// The panel behind the text, and the bar behind the line picked.
 pub(crate) const PANEL: Rgba = Rgba([0x08, 0x0C, 0x12, 0xC8]);
 pub(crate) const BAR: Rgba = Rgba([0x1E, 0x4A, 0x78, 0xE6]);
@@ -311,7 +313,7 @@ mod tests {
 
     #[test]
     fn spans_start_at_their_columns() {
-        let line = Line::text("AB", WHITE).at(5, "C", AMBER).at(1, "D", GREEN);
+        let line = Line::text("AB", WHITE).at(5, "C", AMBER).at(1, "D", ACCENT);
         let text: String = line.cells().map(|(c, _)| c).collect();
         assert_eq!(text, "AB   CD");
         assert_eq!(line.cells().nth(5).unwrap().1, AMBER);
