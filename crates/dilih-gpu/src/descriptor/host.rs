@@ -13,6 +13,8 @@ mod list_made;
 /// A thread's view descriptors copied for its next lists (`DILIH_VIEW_REUSE`).
 pub(crate) mod view_reuse;
 pub(crate) mod placed_offset;
+/// (`DILIH_MAP_ONCE`) A page-mapping copy's notes for the texture pass recorded at its end.
+pub(crate) mod remap_gather;
 
 use std::sync::Mutex;
 
@@ -905,29 +907,45 @@ pub(crate) fn remapped(at: usize, len: usize) {
     // The hooked view heap's slots there changed with no hooked write, and
     // what shows them may have.
     crate::heap_hooks::changed(at, len);
+    // (`DILIH_MAP_ONCE`) Inside a page-mapping copy: into the list at its end.
+    if remap_gather::keep(at, len) {
+        return;
+    }
+    record_ranges(&[(at, len)]);
+}
+
+/// [`remapped`]'s ranges into [`REMAPPED`] in order, its lock taken once
+/// (for the first range in [`SPANNED`]): the ranges recorded, and the takes.
+fn record_ranges(spans: &[(usize, usize)]) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     /// Ranges kept until a pass takes them.
     const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
+    let mut ranges = None;
+    let mut recorded = 0;
+    for &(at, len) in spans {
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+            continue;
+        }
+        let ranges = ranges.get_or_insert_with(|| REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        recorded += 1;
+        STALE[1].fetch_add(1, Relaxed);
+        // Pages are mapped one after the other.
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+            ranges.clear();
+        }
+        ranges.push((start, end));
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
-    }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
+    (recorded, u64::from(ranges.is_some()))
 }
 
 /// Ranges of memory, those that touch made one.

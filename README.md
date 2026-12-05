@@ -175,6 +175,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
 | `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
+| `DILIH_MAP_ONCE` (`1`; off by default; `crates/dilih-hle/src/modules/xmem/maponce.rs`, `crates/dilih-gpu/src/descriptor/host/remap_gather.rs`) | once per page-mapping copy of many ranges (`CopyPageMappingsBatchX`), as it begins (a call is done wholly one way; both leave the same mappings, views and notes, and the gathered notes are in the texture pass's list before the call lets go of the change of mapping) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
 | `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes; each row's time is split in asking the write watch, walking the copy's pages, taking the bytes and the rest |
@@ -883,6 +884,16 @@ game run. Each names what turns it off.
   on (`dilih_gpu::commitahead`): commit left, requests, refused, growth that did not stay, MB grown, cushion.
 - `DILIH_MAP_DEFER=1` is now a live switch (`DILIH_LIVE_FILE`), for an A/B of unmappings applied on the `dilih-map`
   thread against in the call.
+- `DILIH_MAP_ONCE=1` (off unless set; a live switch; after readmet3xt-lab/foxhound 9d16e4d, itself after
+  VIctory-NVIDIA 59605c93): a page-mapping copy of many ranges done one page after the other (`DILIH_MAP_THREADS=1`,
+  soft copies, `DILIH_MAP_RUNS`) took the page table and the change of mapping (which waits for every read of title
+  memory in place) once a range, and every note for the texture pass took that list's lock, which DirectStorage's
+  workers take for every request. With `1` the call takes the page table and the change once and its notes go into
+  the list at its end under one take, before the change is let go; side by side (the default threads) each group of
+  64 pages gathers its notes the same way. Aimed at the frame log's "remapping: N calls X ms" (10-37 ms in long frames
+  while the camera turns); its "calls" count falls with it. Cost: readers in place wait for the whole call. Line every
+  10 s (`dilih_hle::modules::xmem::maponce`): `page-mapping copies the once-per-call way ...` with the calls and
+  ranges done once, the lock takes saved, the groups gathered, and the texture-pass notes' ranges against takes.
 - `DILIH_MAP_DISCARD_YIELD` (off unless set, to be measured; a live switch): the pool discard (`DILIH_POOL_DISCARD`)
   holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
   resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
