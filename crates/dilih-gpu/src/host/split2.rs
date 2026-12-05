@@ -43,8 +43,29 @@
 //! against the title's next writes (made by the preparing thread in every mode).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 use super::CardTake;
+
+/// What is on the drawing queue: the last send of title bytes to card copies there (its number,
+/// `QUEUE_ORDER`'s) and the host fence value of the last flight there. Raised under this lock as
+/// each goes there ([`super::Host::card_record`], [`super::Host::send_published`], the line's
+/// thread's sends): a relay fetch put on the drawing queue under it runs behind exactly those
+/// and ahead of everything later. With the split a send is numbered when it is taken, on the
+/// preparing thread, and put on the queue later by the sender; without this the fetch counted
+/// those taken and not sent as ahead of it and merged older card bytes over the title's newer
+/// ones. That is why the split needed `DILIH_RELAY_COPY=1` (AO245: that switch alone cost ~10 ms
+/// of frame, the title's waits for memory values 3 -> 10 ms a frame).
+static ON_QUEUE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+pub(super) fn on_queue() -> MutexGuard<'static, (u64, u64)> {
+    ON_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The sends a fetch put on the drawing queue now runs behind: of those numbered, those there.
+pub(super) fn fetch_behind(numbered: u64, on_queue: u64) -> u64 {
+    numbered.min(on_queue)
+}
 
 /// Whether this submission follows mode 2's rules. Read once per submission
 /// ([`super::Host::submit`]).
@@ -210,6 +231,15 @@ mod tests {
         // No take noted (sent on the preparing thread): as now.
         assert!(held(None, 40, true, true));
         assert!(!held(None, 40, false, true));
+    }
+
+    /// A fetch on the drawing queue runs behind the sends put there, not those only numbered
+    /// (taken 1..=5, the sender has put 1..=3 there); without the split the two are the same.
+    #[test]
+    fn a_fetch_runs_behind_what_is_on_the_queue_not_what_is_numbered() {
+        assert_eq!(fetch_behind(5, 3), 3);
+        assert_eq!(fetch_behind(3, 3), 3);
+        assert_eq!(fetch_behind(2, 3), 2);
     }
 
     #[test]

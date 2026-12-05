@@ -219,6 +219,25 @@ impl<T> Ready<T> {
         true
     }
 
+    /// Moves the first item `is` names to the very front of the line (urgent from then on),
+    /// ahead of the other urgent ones: whether it moved.
+    fn rush(&mut self, is: impl Fn(&T) -> bool) -> bool {
+        let Some(at) = self.line.iter().position(is) else {
+            return false;
+        };
+        if at == 0 {
+            return false;
+        }
+        let Some(item) = self.line.remove(at) else {
+            return false;
+        };
+        if at >= self.urgent {
+            self.urgent += 1;
+        }
+        self.line.push_front(item);
+        true
+    }
+
     fn pop(&mut self) -> Option<T> {
         let item = self.line.pop_front()?;
         self.urgent = self.urgent.saturating_sub(1);
@@ -249,7 +268,28 @@ fn urgent_on() -> bool {
 
 /// Since the last line of the log, with [`urgent_on`]: recordings put in the
 /// line at the front of it, and recordings in it moved ahead (submitted).
-static URGENT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// And recordings moved to its very front for a wait standing on them ([`rush`]).
+static URGENT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// (`DILIH_THIN_RUSH=1`; off by default; live, read each time the line stands) The thread that
+/// takes the title's submissions out of the line stands at a wait (a fence or a memory value)
+/// while another queue's submission, which may be what meets it, still has lists being
+/// translated (`crate::queue::behind`): those recordings go to the very front of the translating
+/// threads' line, ahead of the other submitted ones, which come later in the title's order and
+/// may themselves stand behind the wait. Only the order of translation changes. AO245: the
+/// thread stood 10.3 ms a frame at memory values, all of it with another queue's lists still
+/// being translated; the lists were 18 ms after their submission (6 threads, 82-86 % busy).
+pub(crate) fn rush_on() -> bool {
+    static ON: crate::live::Switch = crate::live::Switch::new("DILIH_THIN_RUSH", crate::live::one);
+    ON.on()
+}
+
+/// [`rush_on`]: `recording` goes to the front of the line, if it is in it and not there.
+pub(crate) fn rush(recording: &Arc<Recording>) {
+    if !recording.done() && held(&READY).rush(|r| Arc::ptr_eq(r, recording)) {
+        URGENT_STATS[2].fetch_add(1, Relaxed);
+    }
+}
 
 /// `recording` goes ahead of the recordings not urgent, if it is in the line.
 fn hurry(recording: &Arc<Recording>) {
@@ -657,7 +697,13 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
-    let [first, moved] = [0, 1].map(|i| URGENT_STATS[i].swap(0, Relaxed) as f64 / frames);
+    let [first, moved, rushed] = [0, 1, 2].map(|i| URGENT_STATS[i].swap(0, Relaxed) as f64 / frames);
+    if rush_on() || rushed > 0.0 {
+        tracing::info!(
+            "recordings rushed to the very front of the translating threads' line for a wait standing on them, per frame (DILIH_THIN_RUSH={}): {rushed:.1}",
+            u8::from(rush_on())
+        );
+    }
     if urgent_on() || first + moved > 0.0 {
         tracing::info!(
             "recordings a submission waits for, per frame (DILIH_THIN_URGENT=1): {first:.1} put in the translating threads' line at its front, \
@@ -1324,6 +1370,20 @@ mod tests {
         assert!(!line.hurry(|&n| n == 99));
         let order: Vec<i32> = std::iter::from_fn(|| line.pop()).collect();
         assert_eq!(order, vec![10, 11, 3, 1, 2, 4, 5]);
+        assert_eq!(line.urgent, 0);
+        // Rushed: to the very front, ahead of the urgent ones, from either part; urgent from then on.
+        for n in 1..=4 {
+            line.push(n, false);
+        }
+        line.push(10, true);
+        line.push(11, true);
+        assert!(line.rush(|&n| n == 3));
+        assert!(line.rush(|&n| n == 11));
+        assert!(!line.rush(|&n| n == 11));
+        assert!(!line.rush(|&n| n == 99));
+        assert_eq!(line.urgent, 3);
+        let order: Vec<i32> = std::iter::from_fn(|| line.pop()).collect();
+        assert_eq!(order, vec![11, 3, 10, 1, 2, 4]);
         assert_eq!(line.urgent, 0);
         // Off (nothing urgent): exactly as a plain queue.
         for n in 1..=3 {
