@@ -1923,10 +1923,26 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    // (`DILIH_CARD_MIPS=1`) A placed texture over a served level set takes the copy kept on the card (or the
+    // reads not made are made first): asked with this texture's lock let go, as below.
+    let adopted = if made.is_none() && make && crate::cardmips::any() && r.host.placed.load(Relaxed) {
+        drop(made);
+        let len = footprint(&r.desc).map_or(0, |f| f.size) as usize;
+        let adopted = crate::cardmips::before_make(r.data() as usize, len, card_mips_key(&r.desc));
+        // Its bytes are the card's: no upload from title memory, no sweep lets it go. (Said with the lock let
+        // go: what it tells asks for this texture's copy.)
+        if adopted.is_some() {
+            crate::texture::host_written(this);
+        }
+        made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        adopted
+    } else {
+        None
+    };
     // (`DILIH_ALIAS_SHARE=1`) A placed R9G9B9E5 texture takes the host copy of
     // the texture it lies over: looked up with this texture's lock let go (that
     // one's lock is taken alone, never under another's).
-    let shared = if made.is_none() && make && crate::texture::share::candidate(r.host.placed.load(Relaxed), pc_format(r.desc.format)) {
+    let shared = if adopted.is_none() && made.is_none() && make && crate::texture::share::candidate(r.host.placed.load(Relaxed), pc_format(r.desc.format)) {
         drop(made);
         let shared = shared_source(this);
         made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
@@ -1934,7 +1950,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     } else {
         None
     };
-    if let Some(shared) = shared.filter(|_| made.is_none()) {
+    if let Some(host) = adopted.filter(|_| made.is_none()) {
+        *made = Some((host, None));
+        crate::descriptor::texture_made(this as usize);
+    } else if let Some(shared) = shared.filter(|_| made.is_none()) {
         crate::texture::share::shared(this);
         *made = Some(shared);
         crate::descriptor::texture_made(this as usize);
@@ -3304,6 +3323,31 @@ pub(crate) fn card_whole(this: usize, held: u64) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(h, _)| h.filled && h.tiled.is_none())
 }
 
+/// (`DILIH_CARD_MIPS`) A placed texture's description words as the kept store names them (the filler words
+/// left out, as [`placed_known`] does).
+#[cfg(windows)]
+fn card_mips_key(desc: &ResourceDesc) -> u64 {
+    // SAFETY: 56 bytes in the description's layout.
+    let mut words = unsafe { std::ptr::from_ref(desc).cast::<[u32; 14]>().read_unaligned() };
+    words[1] = 0;
+    words[13] = 0;
+    crate::cardmips::desc_key(&words)
+}
+
+/// (`DILIH_CARD_MIPS`) Whether `host`, the copy of a placed texture of `desc`, holds the whole texture as one
+/// plain copy: every level from the title's level 0, last filled from all of them, no tiles of ours, no
+/// stand-in for want of room, no level found lacking.
+#[cfg(windows)]
+fn card_mips_whole(desc: &ResourceDesc, hosted: &Hosted, host: &HostTexture) -> bool {
+    fills(desc)
+        && host.filled
+        && host.tiled.is_none()
+        && host.base == 0
+        && hosted.small.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && host.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(level, _)| level == 0)
+        && crate::filled::shown_from(host.serial) == 0
+}
+
 /// (coder K, `DILIH_PAGE_KINDS` touch sampling) Whether a host copy of a placed texture covers address `at`.
 #[cfg(windows)]
 pub(crate) fn texture_copy_over(at: u64) -> bool {
@@ -4552,6 +4596,15 @@ impl Drop for Resource {
                     "a title texture was released while a list not yet reset names its host copy"
                 );
             }
+        }
+        // (`DILIH_CARD_MIPS`) A placed texture's whole copy may be kept on the card by its content.
+        if crate::cardmips::any()
+            && let Some((host, None)) = made.as_ref()
+            && self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let at = std::ptr::from_ref::<Resource>(self) as usize;
+            let whole = card_mips_whole(&self.desc, &self.host, host).then(|| host.clone());
+            crate::cardmips::released(self.data() as usize, card_mips_key(&self.desc), whole, host.bytes, crate::texture::host_wrote(at));
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).

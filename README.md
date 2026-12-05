@@ -777,6 +777,26 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   Each row's time is split: asking the write watch (with the waits for its locks), walking the copy's pages,
   taking the bytes, the rest. A row's MB per ms is not a copy's speed (AO165's 1.2 MB a ms for cached windows
   in card memory has the asking in it); "taking" is.
+- Streamed levels kept on the card by content (`DILIH_CARD_MIPS=count|1`, live within what the start allows; off
+  by default; `crates/dilih-gpu/src/cardmips.rs`, `crates/dilih-hle/src/modules/dstorage/cardmips.rs`; Ported from
+  larp (a VIctory fork), crates/larp-gpu/src/mips.rs:1-140, :615, :705, :1584, :1675 and apps/larp/src/mips.rs:1-60,
+  GPL-3.0-or-later). A pan reads 77-96 % of its level sets again within a minute (AO232). With `=1` the host copy
+  of a whole streamed level set (a placed texture at the start of one F25 level allocation, every level, plain, all
+  pages GPU-only by the title's table, never read by its CPU) is kept on the card at the texture's release and the
+  level's free, named by the reads that filled it (file object, offset, sizes, options, place). A new level
+  allocation whose first read matches a kept name gets that copy: its reads are not made (complete at once,
+  nothing written or told written, no RAM touched), and the texture at its start takes the copy as its host copy,
+  marked host-written (no upload ever, no sweep lets it go). Anything that does not fit (another read, another
+  description, a texture made before every read came, one not at the start, the CPU reading it) makes the reads
+  not made there and then ("made after all", must stay near 0). Hooks the F24 mapping call and F25 level
+  allocator as `DILIH_PAGE_KINDS` does, plus the title's CPU texel readers (`readback_once`, the level-0 block
+  reader, the colour ramp's address call); any whose bytes differ leaves `=1` counting only.
+  - `=count`: changes nothing; the 5 s line `card mips (DILIH_CARD_MIPS=count)` says what `=1` would keep and
+    serve ("would be served N units, reads would be not made N (MB)"). Run it first.
+  - `DILIH_MIP_STORE_MB` (1024): the most bytes kept; oldest out first. While the card has no room for new copies
+    (the room rule) or is over budget, 256 MB of the store go a second, and nothing is kept.
+  - Not ported: larp's first-pass buffer (a level set's first read lands in title memory as today; see
+    `DILIH_GPU_ONLY_CARD` for its pages). Commit does not fall.
 - GPU-only title memory on the card only (`DILIH_GPU_ONLY_CARD=1|verify|count`, live; off by default;
   `crates/dilih-gpu/src/cardonly.rs`). Pool pages the title maps into its GPU view alone (streamed texture
   levels) are never read by its CPU, yet each lies in the PC's memory besides its host copy on the card.
