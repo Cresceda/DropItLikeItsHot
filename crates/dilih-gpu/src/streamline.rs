@@ -852,8 +852,12 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    // NGX and CUDA reserve tens of GB of address space as they load; with
+    // `DILIH_DLSS_WINDOW_HOLD=1` none of it in the title's window.
+    let window = crate::titlewindow::hold();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
+    drop(window);
     if code != 0 {
         tracing::warn!(
             "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",

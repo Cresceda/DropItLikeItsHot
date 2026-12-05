@@ -1,7 +1,8 @@
 //! `dilih`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
-//! the user's cache directory (outside the repository).
+//! the user's cache directory (outside the repository); `nv-profile` alone
+//! writes a driver profile, and only when asked (from an administrator prompt).
 
 #[cfg(windows)]
 mod bench;
@@ -9,6 +10,8 @@ mod census;
 mod checks;
 mod gate;
 mod inspect;
+#[cfg(windows)]
+mod nvprofile;
 // The counters of an instrumented build, written while the title runs (`scripts\build-fast.ps1 -Pgo`).
 #[cfg(any(dilih_pgo, test))]
 mod pgo;
@@ -186,6 +189,25 @@ enum Command {
     ReplayBench(bench::ReplayBench),
     /// Show the resolved configuration and check it.
     Config,
+    /// Raise NVIDIA's shader heap for the title (512 MiB by default) to 2 GiB, or --mb 1024, in a
+    /// driver profile of its own: with ray tracing the device was lost (0x887A0005) once the heap
+    /// filled. Needs an administrator prompt; --status shows the setting, --remove deletes the
+    /// profile. Never run on its own: the launcher's "Shader heap" button asks first.
+    #[cfg(windows)]
+    NvProfile {
+        /// The shader heap's size, MiB: 1024 or 2048.
+        #[arg(long, default_value_t = 2048)]
+        mb: u32,
+        /// Delete the profile this made instead.
+        #[arg(long, conflicts_with = "status")]
+        remove: bool,
+        /// Only show what the driver applies now (no administrator needed).
+        #[arg(long)]
+        status: bool,
+        /// Another exe name the title runs as; may be given again.
+        #[arg(long = "exe", value_name = "NAME")]
+        exes: Vec<String>,
+    },
     /// What the launcher says before a start, a line each: `build <commit> <commit time>`, then
     /// `notice <text>` for desktop memory under its sticks' speed and for missing or damaged
     /// archives of the game in GAME (its folder or executable; only names, sizes and the first
@@ -281,6 +303,18 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::ReplayBench(options) => bench::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, status, exes } => {
+            let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            let exes = nvprofile::exe_names(own.as_deref(), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if status {
+                nvprofile::status(&exes)
+            } else {
+                nvprofile::install(mb, &exes)
+            }
+        }
         Command::Checks { game } => checks::run(game),
     }
 }

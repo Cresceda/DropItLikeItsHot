@@ -336,6 +336,12 @@ pub mod timeline;
 // DILIH_TITLE_WAITS: the title's threads' waits by thread (the line "title threads")
 #[cfg(windows)]
 pub mod titlewait;
+// DILIH_DLSS_WINDOW_HOLD: the title's address window held while NVIDIA's libraries load
+#[cfg(windows)]
+pub mod titlewindow;
+// DILIH_AMD_LOSS_GUARD, DILIH_AMD_GLASS_PREPASS: AMD-only defaults (Darner's)
+#[cfg(windows)]
+mod amdguard;
 #[cfg(windows)]
 pub mod prof; // Tracy zones (--features tracy), DILIH_PIX_MARKERS, DILIH_FRAME_CSV
 #[cfg(windows)]

@@ -127,6 +127,10 @@ fn leave_out() -> &'static [String] {
             tracing::info!(programs = blur.len(), "the title's motion blur left out (DILIH_MOTION_BLUR=0)");
             hashes.extend(blur.iter().map(|h| (*h).to_owned()));
         }
+        // (`DILIH_AMD_GLASS_PREPASS`) On AMD cards the glass's alpha prepass (`crate::amdguard`).
+        if crate::amdguard::glass_prepass_left_out() && !hashes.iter().any(|h| h == crate::amdguard::GLASS_PREPASS) {
+            hashes.push(crate::amdguard::GLASS_PREPASS.to_owned());
+        }
         hashes
     })
 }
