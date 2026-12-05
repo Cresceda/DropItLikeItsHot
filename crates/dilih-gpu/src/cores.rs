@@ -37,6 +37,166 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The slow cores' sets (a hybrid's E-cores), if there are four logical
+/// processors of them at least, so background work does not starve on a tiny
+/// E-cluster; empty otherwise and where all cores are of one class. (From
+/// JustCity's `hybrid_offload_sets`.)
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    if slow.len() >= 4 { slow } else { Vec::new() }
+}
+
+/// [`slow_of`] for this PC, on an Intel hybrid processor only
+/// (`dilih_core::cpu_budget::intel_hybrid`); `None` elsewhere.
+fn slow_sets() -> Option<&'static [u32]> {
+    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let slow = SLOW.get_or_init(|| if dilih_core::cpu_budget::intel_hybrid() { slow_of(&cpu_sets()) } else { Vec::new() });
+    (!slow.is_empty()).then_some(slow.as_slice())
+}
+
+/// Whether the hybrid switch `name` is asked for (`=1`) and can act here;
+/// asked where it cannot, it says so (each switch reads this once).
+fn hybrid_switch(name: &str) -> bool {
+    let asked = std::env::var_os(name).is_some_and(|v| v == "1");
+    if asked && slow_sets().is_none() {
+        tracing::info!(
+            switch = name,
+            pc = %dilih_core::cpu_budget::this_pc().describe(),
+            "asked for, no effect: not an Intel hybrid processor with 4 slow logical processors or more"
+        );
+    }
+    asked && slow_sets().is_some()
+}
+
+/// Asks the system to run the calling thread on the slow cores ([`slow_sets`]).
+fn put_on_slow_cores(what: &str, switch: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    let Some(slow) = slow_sets() else { return };
+    // SAFETY: our own thread and a list of the system's own set ids.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), slow.as_ptr(), slow.len() as u32) } == 0 {
+        tracing::warn!(what, switch, error = %std::io::Error::last_os_error(), "the thread could not be put on the slow cores");
+    } else {
+        tracing::info!(what, switch, slow = slow.len(), "the thread is put on the slow cores of the hybrid processor");
+    }
+}
+
+/// `DILIH_LIST_SLOW=1` (off by default; Intel hybrid only): the threads that
+/// translate lists (`dilih-list-*`) are kept on the slow cores, leaving the
+/// fast cores' second logical processors to the submitting thread and the
+/// title's. From JustCity (Nowa, i5-13500H, 4 fast cores with two threads,
+/// 8 slow): the submitting thread 21.2 ms a frame against 22.9-26.3, the
+/// frame the same (28.4 fps against 28.1-28.7), so it stays a switch.
+fn list_slow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hybrid_switch("DILIH_LIST_SLOW"))
+}
+
+/// Where a list-translating thread runs: the slow cores with
+/// [`list_slow`], else as [`keep_many_on_fast_cores`].
+pub(crate) fn keep_list_worker(what: &str) {
+    if list_slow() {
+        put_on_slow_cores(what, "DILIH_LIST_SLOW");
+    } else {
+        keep_many_on_fast_cores(what);
+    }
+}
+
+/// `DILIH_HYBRID_OFFLOAD=1` (off by default; Intel hybrid only): background
+/// work (pipeline makers, DirectStorage workers, the runtime's "D3D
+/// Background Thread" shader compiles) runs on the slow cores, and the
+/// submitting thread at the highest priority ([`submit_priority`]). From
+/// JustCity (`DARNER_HYBRID_OFFLOAD`).
+fn hybrid_offload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hybrid_switch("DILIH_HYBRID_OFFLOAD"))
+}
+
+/// A background thread (a pipeline maker, a DirectStorage worker) asks to be
+/// kept off the frame's cores: on the slow cores with [`hybrid_offload`],
+/// else nothing. The first such thread starts the watcher that moves the
+/// runtime's background compiles there too.
+pub fn keep_off_the_frames_cores(what: &str) {
+    if !hybrid_offload() {
+        return;
+    }
+    put_on_slow_cores(what, "DILIH_HYBRID_OFFLOAD");
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        let watch = std::thread::Builder::new().name("dilih-cores".to_owned()).spawn(|| loop {
+            keep_runtime_compiles_on_slow_cores();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        if let Err(error) = watch {
+            tracing::warn!(%error, "the runtime's background compiles stay where the system puts them");
+        }
+    });
+}
+
+/// The submitting thread's priority: highest with [`hybrid_offload`] (its
+/// background work moved off the fast cores), else above normal as before.
+pub(crate) fn submit_priority() -> windows_sys::Win32::System::Threading::THREAD_PRIORITY {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST};
+    if hybrid_offload() {
+        tracing::info!("the submitting thread runs at the highest priority (DILIH_HYBRID_OFFLOAD=1)");
+        THREAD_PRIORITY_HIGHEST
+    } else {
+        THREAD_PRIORITY_ABOVE_NORMAL
+    }
+}
+
+/// The runtime's "D3D Background Thread"s (shaders compiled again, for
+/// minutes after pipelines are made or loaded) onto the slow cores: as
+/// threads of the process they take its default sets. (JustCity's
+/// `keep_runtime_compiles_off_the_frames_cores`.)
+fn keep_runtime_compiles_on_slow_cores() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadSelectedCpuSets, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_LIMITED_INFORMATION,
+    };
+    static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(slow) = slow_sets() else { return };
+    let mut moved = 0;
+    // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            let thread = if entry.th32OwnerProcessID == own {
+                OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, entry.th32ThreadID)
+            } else {
+                std::ptr::null_mut()
+            };
+            if !thread.is_null() {
+                let mut name = std::ptr::null_mut();
+                if GetThreadDescription(thread, &mut name) >= 0 && !name.is_null() {
+                    let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                    LocalFree(name.cast());
+                    if text.starts_with("D3D") && text.to_lowercase().contains("background") {
+                        moved += usize::from(SetThreadSelectedCpuSets(thread, slow.as_ptr(), slow.len() as u32) != 0);
+                    }
+                }
+                CloseHandle(thread);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    if moved > MOVED.swap(moved, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(threads = moved, slow = slow.len(), "the runtime's background compiles run on the slow cores (DILIH_HYBRID_OFFLOAD=1)");
+    }
+}
+
 /// `DILIH_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
@@ -329,5 +489,39 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn the_slow_cores_are_those_below_the_best_class_four_at_least() {
+        // Core Ultra 9 275HX: 8 P-cores without SMT, 16 E-cores.
+        let arrow_lake: Vec<(u32, u8)> = (0..24u32).map(|i| (256 + i, u8::from(i < 8))).collect();
+        assert_eq!(slow_of(&arrow_lake), (264..280).collect::<Vec<u32>>());
+        // 4 P-cores with two threads and 8 slower ones of two classes (as on chips with LP E-cores): every class below the best counts.
+        let mut raptor: Vec<(u32, u8)> = (0..8u32).map(|i| (256 + i, 2)).collect();
+        raptor.extend((8..12u32).map(|i| (256 + i, 1)));
+        raptor.extend((12..16u32).map(|i| (256 + i, 0)));
+        assert_eq!(slow_of(&raptor), (264..272).collect::<Vec<u32>>());
+        // A tiny E-cluster (fewer than 4): nothing.
+        assert!(slow_of(&[(256, 1), (257, 1), (258, 0), (259, 0)]).is_empty());
+        // One class (AMD, Intel without E-cores) and nothing known: nothing.
+        assert!(slow_of(&(0..16u32).map(|i| (256 + i, 0)).collect::<Vec<_>>()).is_empty());
+        assert!(slow_of(&[]).is_empty());
+    }
+
+    #[test]
+    fn the_hybrid_switches_do_nothing_unasked() {
+        // (Neither switch is set in tests.) Neither placement nor priority changes.
+        assert!(!list_slow() && !hybrid_offload());
+        assert_eq!(submit_priority(), windows_sys::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
+        std::thread::spawn(|| {
+            keep_off_the_frames_cores("test");
+            keep_list_worker("test");
+        })
+        .join()
+        .unwrap();
+        // Off an Intel hybrid there are no slow sets to use.
+        if !dilih_core::cpu_budget::intel_hybrid() {
+            assert!(slow_sets().is_none());
+        }
     }
 }

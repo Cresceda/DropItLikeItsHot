@@ -3086,6 +3086,8 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`DILIH_REFRESH_WITHIN`, [`refreshwithin`]) Per host copy, what its refreshes since then cover.
+    refreshed_spans: ByCopy<Vec<(usize, usize)>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3093,6 +3095,8 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`DILIH_CONST_DEDUP`) Table constant fills since the list last wrote title memory.
+    constants: constdedup::Shared<ID3D12Resource>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// The last card-written source copied into each aliased host
@@ -3155,8 +3159,10 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refreshed_spans.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.constants.clear();
     }
 }
 
@@ -4817,6 +4823,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) mod constdedup; // (`DILIH_CONST_DEDUP`) table constant views of one range share one fill
 mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
 mod digest;
 pub(crate) mod inair;
@@ -4837,6 +4844,8 @@ mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
 mod sendmost; // (`DILIH_SEND_MOST_MB`, after Darner) a big submission's sends in pieces
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
+mod refreshwithin; // (`DILIH_REFRESH_WITHIN`) a refresh inside earlier ones of its copy pushes no step
+mod batchkeep; // (`DILIH_BATCH_KEEP`) the submitting thread's batch kept, emptied, for the next submission
 mod heldscratch; // (`DILIH_SCRATCH_HELD_KEEP`) chunks past the spare cap that slots still hold kept for reuse
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
@@ -7202,7 +7211,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7448,6 +7457,9 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        batch.give_back();
+        batchkeep::say();
+        refreshwithin::say();
         if let Some(preluding) = preluding {
             preluding.join(&mut lists);
         }
@@ -8939,14 +8951,6 @@ impl HostList {
         Some(gpu)
     }
 
-    /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
-    /// title heap's address, and the slot) shows.
-    pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
-        self.deferred()
-            .copies
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
-    }
-
     /// As [`HostList::defer_fill`], for the beginning of a buffer
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
@@ -8965,7 +8969,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        let new = deferred.refreshed.insert(key);
+        let new = deferred.refreshed.insert(key) && !refreshwithin::covered(&mut deferred.refreshed_spans, key.0, address, len);
         if new {
             deferred
                 .copies
@@ -9938,7 +9942,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be, and the title memory each reads (from, to).
-    textures: std::collections::HashMap<usize, (usize, usize)>,
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title

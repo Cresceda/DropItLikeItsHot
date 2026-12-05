@@ -1249,7 +1249,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1309,13 +1309,13 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: ViewMap<usize, Vec<u32>>,
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: ViewMap<Shape, u32>,
     /// Entries of views no resource releases (constant buffer and placed
     /// views that did not fit a record), oldest first, with the generation
     /// each was made at (`DILIH_OWNERLESS_VIEWS_MOST`, [`placed_pad`]).
@@ -1328,13 +1328,17 @@ struct Views {
 /// or shape) and a released resource take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
+    by_resource: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     free: Vec::new(),
     shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shape_index: ViewMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ownerless: std::collections::VecDeque::new(),
 });
+/// The table's maps: looked up only by key, never by range, so a hash of the
+/// words beats a tree walk comparing up to 30 of them a step (`record` 1.64 ms
+/// a frame in the shape tree, AO207).
+type ViewMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1785,6 +1789,11 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Most released resources were never named by a view: check under the shared lock so
+    // their release does not stall every `view_at` reader behind the exclusive one.
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -2218,11 +2227,11 @@ mod tests {
     fn ownerless_entries_are_capped() {
         let mut views = Views {
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
-            by_resource: std::collections::BTreeMap::new(),
+            index: ViewMap::default(),
+            by_resource: ViewMap::default(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: std::collections::BTreeMap::new(),
+            shape_index: ViewMap::default(),
             ownerless: std::collections::VecDeque::new(),
         };
         let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);

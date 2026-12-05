@@ -159,6 +159,9 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_TWIN_ASKED_ONLY` | by the heap mirror's thread each time it wakes (what covers a submission does not change; one not covered makes its own pass) |
 | `DILIH_LOOK_GEN` (`1`, `verify`) | per look (a stamp is checked against the watch's block numbers whenever it is asked, so stamps written before a change of the switch stay right; off, none is written or asked) |
 | `DILIH_ASK_HOLD_OWN` (`1`, `verify`) | at each of the two parts of a submission's write-watch asking (a part begun under one value ends under it; either way every page asked about is held until its answer is noted) |
+| `DILIH_ASK_FAST` (`1`, `verify`) | once as a submission's write-watch asking begins (an asking begun under one value ends under it; pages found without the reset are reset behind by a helper that notes them as any asking does) |
+| `DILIH_CLEAN_MIRROR` (`1`, `verify`) | per publishing and per guard's first look (the mirrors are kept in every mode, so either way reads true sets) |
+| `DILIH_GUARDS_FAST` (`1`, `verify`) | once per guard call (one begun under one value ends under it; no claim outlives the call) |
 | `DILIH_COPY_FANOUT` | per copy of 512 KiB and more (its threads are started when first wanted and kept; `0` leaves them asleep) |
 | `DILIH_RAY_TILE_SORT` | per dispatch of the title's ray-tile sort (it only reorders its list in place) |
 | `DILIH_RR_SKIP_DENOISE` (`all`, or groups `reflect`, `shadow`, `gi`, `history`, pass names or hashes; `rrdenoise.rs`) | per dispatch of a listed denoiser pass (a pass left out keeps its last output, so a half frame is a half-stale effect for one frame) |
@@ -188,7 +191,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
 | `DILIH_THIN_RUSH` (`1`) | each time the submit line stands at a wait (it only reorders the translating threads' line; every recording is translated either way) |
 | `DILIH_RELAY_COPY` (`1`; the launcher's default) | per fetch of the thread that lands flights (a fetch is whole on one queue, and what it ran behind is worked out for that queue) |
-| `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
+| `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (`DILIH_MEMORY_MAP=6`: every 30 s; no walk if unset), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
@@ -524,7 +527,7 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   eviction and the lines now add up what each takes of the card (about a quarter more than was asked).
 - RAM: what is paged out, whose the private memory is, and three switches (all off by default, all live;
   `crates/dilih-gpu/src/holders/who.rs`, `host/spareidle.rs`; research note 2026-12-04-ram-cut):
-  - Always, with the address-space walk (every 30 s, `DILIH_MEMORY_MAP`): the line `memory map, where committed
+  - With the address-space walk (`DILIH_MEMORY_MAP=6`: every 30 s; since 2026-12-04 no walk if unset): the line `memory map, where committed
     private memory lies` gives, for the title's heaps, the process heaps, the driver's and other private memory and
     write-combined memory, the MB in the working set / trimmed but still in RAM (standby or modified: a touch is a
     soft fault) / in a page file (a touch is a hard fault) / never touched, from `QueryWorkingSetEx` for one page in

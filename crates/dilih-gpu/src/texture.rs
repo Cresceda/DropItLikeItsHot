@@ -1937,17 +1937,15 @@ impl Staging {
         if last.asked == 0 || last.hash.is_none() && self.once.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
-        if let Some((_, written)) = crate::watch::writes(start, start + size, false) {
-            return written.iter().all(|&(_, w)| w <= last.asked);
+        // (Whether any page is newer, with no list of them made: exact.)
+        if let Some(none) = crate::watch::unwritten_since(start, start + size, false, last.asked) {
+            return none;
         }
         let hot = hot_textures() && crate::frame::current() < last.hot_until;
         if hot || last.hot_until == 0 {
             return false;
         }
-        match crate::watch::writes(start, start + size, true) {
-            Some((_, written)) => written.iter().all(|&(_, w)| w <= last.asked),
-            None => false,
-        }
+        crate::watch::unwritten_since(start, start + size, true, last.asked).unwrap_or(false)
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2788,6 +2786,52 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     (there, of)
 }
 
+/// [`host_mapped_bytes`] by 64 KiB block: the bytes of `[start, end)` in blocks whose page at
+/// the block's first byte in the range is there, by what [`readable`] says of that page, asked
+/// of 256 blocks in one working-set query (Darner's `mapped_blocks`; it was one query a block).
+/// Exact: the same answer as asking each block alone; a failed query asks them alone.
+fn mapped_blocks(start: usize, end: usize) -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const BLOCK: usize = 64 << 10;
+    const KERNEL_PAGE: usize = 4096;
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    let (mut block, mut there) = (start & !(BLOCK - 1), 0u64);
+    while block < end {
+        let n = (1 + (end - 1 - block) / BLOCK).min(info.len());
+        for (i, entry) in info[..n].iter_mut().enumerate() {
+            entry.VirtualAddress = ((block + i * BLOCK).max(start) & !(KERNEL_PAGE - 1)) as *mut _;
+        }
+        // SAFETY: `n` entries of the size given; our own process.
+        let asked = unsafe {
+            K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32)
+        } != 0;
+        for (i, entry) in info[..n].iter().enumerate() {
+            let at = block + i * BLOCK;
+            let (lo, hi) = (at.max(start), at.saturating_add(BLOCK).min(end));
+            let page = lo & !(KERNEL_PAGE - 1);
+            let mut byte = [0u8];
+            // As `readable` of the page: in the working set, else a view in the runtime's books
+            // alone, else a read of it that lands.
+            // SAFETY: plain data the query filled in.
+            let flags = unsafe { entry.VirtualAttributes.Flags };
+            let mapped = if asked {
+                flags & 1 != 0
+                    || crate::watch::soft_any(page, 1)
+                    || crate::host::read_into(page as *const u8, &mut byte)
+            } else {
+                readable(lo, 1, true).0 == 1
+            };
+            if mapped {
+                there += (hi - lo) as u64;
+            }
+        }
+        block = block.saturating_add(n * BLOCK);
+    }
+    there
+}
+
 fn committed_by_query(at: *const u8, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
@@ -2884,17 +2928,7 @@ fn host_mapped_bytes(at: *const u8, len: usize) -> u64 {
         // for each of its missing pages, every frame it stayed due: 1,663
         // textures "uploaded in part" kept the pass over the heap's views at
         // 90-160 ms a frame (run 81). `DILIH_MAPPED_BY_PAGE=1`: by page.
-        const BLOCK: usize = 64 << 10;
-        let mut there = 0u64;
-        let mut block = start & !(BLOCK - 1);
-        while block < end {
-            let (lo, hi) = (block.max(start), block.saturating_add(BLOCK).min(end));
-            if readable(lo, 1, true).0 == 1 {
-                there += (hi - lo) as u64;
-            }
-            block = block.saturating_add(BLOCK);
-        }
-        return there;
+        return mapped_blocks(start, end);
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
@@ -3087,6 +3121,38 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// Asked 256 blocks at a time, the bytes there are those asked block by block, across batches
+    /// and with the range's ends inside blocks (Darner's test).
+    #[test]
+    fn mapped_blocks_matches_individual_reads_across_batches() {
+        use super::{mapped_blocks, readable};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const BLOCK: usize = 64 << 10;
+        const PAGE: usize = 4096;
+        const SIZE: usize = 258 * BLOCK;
+        // SAFETY: a reservation of the test's own, freed at the end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert!(base != 0 && base.is_multiple_of(BLOCK));
+        let (start, end) = (base + PAGE + 17, base + SIZE - BLOCK + 23);
+        for page in [base + PAGE, base + 4 * BLOCK, base + 256 * BLOCK, base + 257 * BLOCK] {
+            // SAFETY: inside the reservation.
+            assert_eq!(unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, page);
+        }
+        let one_by_one: u64 = (base..end)
+            .step_by(BLOCK)
+            .map(|block| {
+                let lo = block.max(start);
+                if readable(lo, 1, true).0 == 1 { ((block + BLOCK).min(end) - lo) as u64 } else { 0 }
+            })
+            .sum();
+        assert_eq!(mapped_blocks(start, end), one_by_one);
+        // The first block from `start` on, blocks 4 and 256 (the second batch), and of block 257 the
+        // 23 bytes before `end`.
+        assert_eq!(one_by_one, (BLOCK - PAGE - 17 + 2 * BLOCK + 23) as u64);
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
 
     /// The readings that fill nothing are told one by one at first, then at
     /// every power of two.

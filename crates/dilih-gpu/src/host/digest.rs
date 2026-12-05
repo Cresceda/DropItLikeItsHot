@@ -265,10 +265,15 @@ pub(super) fn spans(runs: &[&HostList], wanted: impl Fn(&crate::shadow::Shadow) 
 /// at most ([`stale_under_flights`]).
 pub(super) fn pending_spans(runs: &[&HostList]) -> Vec<(CopyRef, usize, usize)> {
     // `pending`: whether shaders may be writing the copy, asked once per copy.
+    // Where each copy is in it: a frame has 20,000 refreshes of some 4,500 copies. The map is the
+    // thread's, emptied, with its room kept: made anew each preparing it rehashed as it grew.
+    thread_local! {
+        static PLACES: std::cell::RefCell<ByCopy<Option<usize>>> = std::cell::RefCell::default();
+    }
     let of = |digest: bool, pending: &mut dyn FnMut(usize, &CopyRef) -> bool| {
+        let mut places = PLACES.take();
+        places.clear();
         let mut spans: Vec<(CopyRef, usize, usize)> = Vec::new();
-        // Where each copy is in it: a frame has 20,000 refreshes of some 4,500 copies.
-        let mut places: ByCopy<Option<usize>> = ByCopy::default();
         for list in runs {
             each_refresh(&list.deferred(), digest, |shadow, key, from, to| {
                 let place = places.entry(key).or_insert_with(|| {
@@ -283,6 +288,7 @@ pub(super) fn pending_spans(runs: &[&HostList]) -> Vec<(CopyRef, usize, usize)> 
                 }
             });
         }
+        PLACES.set(places);
         spans
     };
     let mut live = |_: usize, shadow: &CopyRef| shadow.writes_pending();

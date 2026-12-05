@@ -876,6 +876,7 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    dilih_gpu::cores::keep_off_the_frames_cores("dstorage");
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {

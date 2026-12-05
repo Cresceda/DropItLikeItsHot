@@ -662,17 +662,40 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         // (`DILIH_CHECK_SPLIT`) Every thread's askings: wall, processor, pages.
         let check = crate::checklean::ask_begin();
         let zone = crate::timeline::span("write watch: an ask");
-        // SAFETY: the answer buffer holds `count` entries.
-        let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
+        let room = count;
+        // One call: `flags` 1 resets what it finds, 0 only finds.
+        let mut ask = |flags: u32, found: &mut Vec<usize>, count: &mut usize| {
+            *count = room;
+            // SAFETY: the answer buffer holds `room` entries.
+            let rc = unsafe {
+                GetWriteWatch(flags, (first * PAGE) as *const _, (last - first) * PAGE, found.as_mut_ptr().cast(), count, &mut granularity)
+            };
+            rc != 0
+        };
+        // (`DILIH_ASK_FAST`) Under a submission's asking: found without the reset (`1`), or both
+        // ways compared and the resetting call's answer used (`verify`).
+        let failed = match askfast::how() {
+            askfast::ON => {
+                let at = std::time::Instant::now();
+                let failed = ask(0, &mut found, &mut count);
+                if !failed && count > 0 {
+                    askfast::found_call(at.elapsed().as_nanos() as u64);
+                    // (The answer is in address order.)
+                    askfast::found_at(found[0] / PAGE, found[count - 1] / PAGE + 1);
+                }
+                failed
+            }
+            askfast::VERIFY => {
+                let failed = ask(0, &mut found, &mut count);
+                let named: Vec<usize> = if failed { Vec::new() } else { found[..count].to_vec() };
+                let failed = failed || ask(WRITE_WATCH_FLAG_RESET, &mut found, &mut count);
+                if !failed {
+                    askfast::checked(&named, &found[..count]);
+                }
+                failed
+            }
+            _ => ask(WRITE_WATCH_FLAG_RESET, &mut found, &mut count),
+        };
         zone.end();
         crate::host::prepsplit::ask_end(split, (last - first) as u64, if failed { 0 } else { count as u64 });
         crate::checklean::ask_end(check, (last - first) as u64, if failed { 0 } else { count as u64 });
@@ -747,6 +770,12 @@ mod cold;
 mod flat;
 /// What an asking made clean published under the guards' lock shared (`DILIH_FAST_PUBLISH`).
 mod fast_publish;
+/// (`DILIH_ASK_FAST`) The submission's asking without the reset; a helper resets behind it.
+mod askfast;
+/// (`DILIH_CLEAN_MIRROR`) Publishing, and the guard's first look, with no lock.
+mod cleanmirror;
+/// (`DILIH_GUARDS_FAST`) The guard's protections changed after the lock is let go.
+mod guardsfast;
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -1018,12 +1047,68 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     // (Fault tracking, being ported in another tree, answers for memory with no kernel
     // asking: once it lands, this is to be skipped while it is on, unless
     // `DILIH_ASK_QUIET_FAULT=1`, as in the source.)
+    // (`DILIH_ASK_FAST`) Found without the reset; reset behind on a helper once noted.
+    let fast = askfast::Scope::begin();
     if quiet_frames() > 0 {
         ask_once_quiet(ranges);
+    } else {
+        ask_ahead(ranges);
+        ask_rest(ranges);
+    }
+    reset_behind(fast.found());
+}
+
+/// (`DILIH_ASK_FAST`) The ranges (64 KiB pages) where the submission's asking found pages without
+/// resetting them, its answer in the journal and its holds let go: handed to the helper that
+/// resets them, or reset here if it cannot take them.
+fn reset_behind(found: Vec<(usize, usize)>) {
+    if found.is_empty() {
         return;
     }
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    let n = found.len();
+    match askfast::queue(found, reset_now) {
+        Ok(()) => askfast::handed(n, false),
+        Err(found) => {
+            askfast::handed(n, true);
+            reset_now(found);
+        }
+    }
+}
+
+/// (`DILIH_ASK_FAST`) Asks the kernel about `ranges` WITH the reset and notes every page it finds
+/// under a number of its own, each call's range held until its answer is in the journal: what any
+/// resetting asking does (the argument in [`askfast`]).
+fn reset_now(ranges: Vec<(usize, usize)>) {
+    for (first, last, parts) in askfast::group(ranges) {
+        let held = Asking::hold(first, last);
+        let written = match kernel_written(first, last) {
+            Some(pages) => pages,
+            // Memory that changed hands since (or a joined call refused): each range alone. One
+            // refused now is not write-watched any more: nothing of it to reset.
+            None if parts.len() > 1 => {
+                let mut written: Vec<(usize, u16)> = parts.iter().filter_map(|&(a, b)| kernel_written(a, b)).flatten().collect();
+                written.sort_unstable_by_key(|&(page, _)| page);
+                written.dedup_by(|b, a| {
+                    let same = a.0 == b.0;
+                    if same {
+                        a.1 |= b.1;
+                    }
+                    same
+                });
+                written
+            }
+            None => Vec::new(),
+        };
+        if !written.is_empty() {
+            note_hot(&written);
+            let mut j = journal_mut();
+            let now = next_asking();
+            for (page, parts) in written {
+                j.note(page, parts, now);
+            }
+        }
+        drop(held);
+    }
 }
 
 /// `DILIH_ASK_QUIET=<frames>` (0 or unset: off): memory nothing was found written in for that
@@ -1674,8 +1759,20 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(start, end, guarded, |j, first, last| j.written_in(first, last))
+}
+
+/// [`writes`] for whoever only needs to know whether a page of `[start, end)` was found written
+/// after asking `since`: `Some(true)` if none was, with no list of them made (Darner's
+/// `writes_since`). Asks, notes and guards exactly as [`writes`] does.
+pub(crate) fn unwritten_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<bool> {
+    writes_with(start, end, guarded, |j, first, last| j.written.range(first..last).all(|(_, &w)| w <= since)).map(|(_, none)| none)
+}
+
+/// [`writes`], its answer of the journal's pages `answer` makes (journal, first page, past the last).
+fn writes_with<T>(start: usize, end: usize, guarded: bool, answer: impl Fn(&Journal, usize, usize) -> T) -> Option<(u64, T)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written_in(first, last) };
+    let of = |j: &Journal| answer(j, first, last);
     // (coder K, `DILIH_GPU_ONLY=1`) Pages the title keeps GPU-only (F24): nothing but our own known writes
     // changes them, and those are in the journal (`crate::pagekinds::known`). No kernel, no guard.
     // With `DILIH_KNOWN_WRITES=1` a buffer copy's refresh reaches here only for the pages
@@ -2232,6 +2329,11 @@ fn view_forgotten(at: usize, len: usize) {
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
 
+/// (`DILIH_CLEAN_MIRROR`) The guards' clean and placeholder sets, mirrored by whoever changes
+/// them (in every mode), for [`cleanmirror`]'s lock-free reads.
+static CLEAN_BITS: Bits = Bits::new();
+static HELD_BITS: Bits = Bits::new();
+
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
 /// again. Who finds none set has no guard to open and need not wait for the
@@ -2657,6 +2759,16 @@ fn open_loose(block: usize) -> Loose {
         LOOSE.clear(block);
         return Loose::Locked;
     }
+    // (`DILIH_GUARDS_FAST`) An asking is making it read-only without the lock (this fault may be
+    // one from before an earlier opening, held up in the handler): its protection lands first,
+    // then this one's. (It looks at our bit after setting its own: `guardsfast::claim`.)
+    if guardsfast::ARMING.any(block, block + 1) {
+        guardsfast::wait_armed(block);
+        if !PROTECTED.any(block, block + 1) {
+            LOOSE.clear(block);
+            return Loose::Locked;
+        }
+    }
     let others: Vec<usize> = if ALIAS_SEEN.any(block, block + 1) {
         if !open_one_view() {
             LOOSE.clear(block);
@@ -2897,17 +3009,21 @@ pub(crate) fn fault_line(frames: f64) -> String {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    // (`DILIH_CLEAN_MIRROR`) With no lock, from the mirrors.
+    if cleanmirror::mode() != cleanmirror::OFF && cleanmirror::publish(pages) {
+        return;
+    }
     if fast_publish::mode() != 0 {
         return fast_publish::publish_shared(pages);
     }
     let g = guards();
     for &page in pages {
         // (Not a block being opened loose, nor another view of one: `LOOSE`.)
-        if (g.clean.contains(page) || g.held.contains(page)) && !loose_unsettled(page, page + 1) {
+        if (g.clean.contains(page) || g.held.contains(page)) && !loose_unsettled(page, page + 1) && !guardsfast::any(page, page + 1) {
             PUBLISHED.set(page);
             // (Put there since, or taken loose since: whoever did clears the
             // bit after this is set, or its own bit is found here.)
-            if BESIDE.any(page, page + 1) || loose_unsettled(page, page + 1) {
+            if BESIDE.any(page, page + 1) || loose_unsettled(page, page + 1) || guardsfast::any(page, page + 1) {
                 PUBLISHED.clear(page);
             }
         }
@@ -3089,7 +3205,13 @@ fn guards_timed() -> GuardsHeld {
 /// block there is. Of atomic words: a set can be read, and a block's bit
 /// changed, through a shared reference; who holds the guards' lock alone sees
 /// and changes them as before.
-struct Blocks(Bits);
+///
+/// (`DILIH_CLEAN_MIRROR`) The clean and placeholder sets keep a mirror each ([`CLEAN_BITS`],
+/// [`HELD_BITS`]), read with no lock.
+///
+/// (`DILIH_GUARDS_FAST`) The protected set waits, as a block leaves it, for an asking arming it
+/// without the lock ([`guardsfast`]).
+struct Blocks(Bits, Option<&'static Bits>, bool);
 
 impl Blocks {
     /// The blocks of 4 GiB (a piece of [`Bits`]).
@@ -3097,7 +3219,17 @@ impl Blocks {
     const IN_PIECE: usize = Bits::WORDS * 64;
 
     const fn new() -> Blocks {
-        Blocks(Bits::new())
+        Blocks(Bits::new(), None, false)
+    }
+
+    /// The protected set ([`guardsfast`]).
+    const fn armed() -> Blocks {
+        Blocks(Bits::new(), None, true)
+    }
+
+    /// One mirrored in `mirror` ([`cleanmirror`]).
+    const fn mirrored(mirror: &'static Bits) -> Blocks {
+        Blocks(Bits::new(), Some(mirror), false)
     }
 
     fn word(&self, word: usize) -> u64 {
@@ -3110,12 +3242,30 @@ impl Blocks {
 
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
-        self.0.set_was(block) == Some(false)
+        let new = self.0.set_was(block) == Some(false);
+        if let Some(mirror) = self.1 {
+            mirror.set(block);
+        }
+        new
     }
 
     /// Whether it was there.
     fn remove(&self, block: usize) -> bool {
-        self.0.clear_was(block)
+        // (`DILIH_GUARDS_FAST`) Not opened or forgotten while its protection is still landing.
+        if self.2 {
+            guardsfast::wait_armed(block);
+        }
+        let was = self.0.clear_was(block);
+        if let Some(mirror) = self.1 {
+            mirror.clear(block);
+            // (`DILIH_CLEAN_MIRROR`) Neither clean nor a placeholder now: unpublished, and no
+            // lock-free publisher still at it, before the caller can make it writable.
+            if !(CLEAN_BITS.any(block, block + 1) || HELD_BITS.any(block, block + 1)) {
+                PUBLISHED.clear(block);
+                cleanmirror::drain(block);
+            }
+        }
+        was
     }
 
     fn insert_all(&self, blocks: std::ops::Range<usize>) {
@@ -3379,10 +3529,10 @@ impl Guards {
 }
 
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
-    protected: Blocks::new(),
-    clean: Blocks::new(),
+    protected: Blocks::armed(),
+    clean: Blocks::mirrored(&CLEAN_BITS),
     absent: Blocks::new(),
-    held: Blocks::new(),
+    held: Blocks::mirrored(&HELD_BITS),
     foreign: BTreeSet::new(),
     kernel: Vec::new(),
     changing: Vec::new(),
@@ -3725,13 +3875,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         return None;
     }
     install();
+    // (`DILIH_CLEAN_MIRROR`) Nothing written, mapped or new since the range was last taken, read
+    // with no lock from the mirrors.
+    if cleanmirror::mode() != cleanmirror::OFF && cleanmirror::clean(first, last) {
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
     // The holes that an ordinary commit may have filled, with no word of the
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let g = guards_timed();
-        if g.clean.all(first, last) && !BESIDE.any(first, last) && !loose_unsettled(first, last) {
+        if g.clean.all(first, last) && !BESIDE.any(first, last) && !loose_unsettled(first, last) && !guardsfast::any(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -3755,6 +3912,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     let rest = rest();
+    // (`DILIH_GUARDS_FAST`) Protections noted under the lock, changed after it (dropped after `g`).
+    let fast = guardsfast::mode();
+    let mut arming = guardsfast::Arming::new(fast);
     let mut g = guards_timed();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
@@ -3770,13 +3930,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     for word in first / 64..last.div_ceil(64) {
         // (Blocks being opened loose, and the other views of their pages, are written whatever
         // the notes say: `LOOSE`.)
-        let loose = LOOSE.word(word) | LOOSE_TOLD.word(word);
+        // (`DILIH_GUARDS_FAST`) And blocks another asking is arming or fixing.
+        let loose = LOOSE.word(word) | LOOSE_TOLD.word(word) | guardsfast::unsure(word);
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !loose;
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
     // (Local, `DILIH_ARM_SPAN`) Runs waiting to be made read-only in one call.
-    let span_gap = arm_span();
+    let span_gap = if fast != guardsfast::OFF { 0 } else { arm_span() };
     let mut span: Vec<(usize, usize)> = Vec::new();
     for &block in &written {
         if let Some((from, to)) = run
@@ -3793,10 +3954,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 && known_view(block)
                 && (to..block).all(|b| g.protected.contains(b) && g.clean.contains(b) && !BESIDE.any(b, b + 1));
             if !joined {
-                protect_span(&mut g, &mut span);
+                protect_runs(&mut g, &mut span, &mut arming);
                 // Faults of the title's wait for the lock: each block is done on
                 // its own, and looked at anew below.
                 drop(g);
+                // (`DILIH_GUARDS_FAST`) No claim held while the lock is waited for.
+                arming.flush();
                 g = guards_timed();
             }
         }
@@ -3805,7 +3968,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // asking after the settling).
         if loose_unsettled(block, block + 1) {
             span.extend(run.take());
-            protect_span(&mut g, &mut span);
+            protect_runs(&mut g, &mut span, &mut arming);
             continue;
         }
         // Told as written by this, and read by the caller after.
@@ -3817,7 +3980,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             span.extend(run.take());
-            protect_span(&mut g, &mut span);
+            protect_runs(&mut g, &mut span, &mut arming);
             if g.clean.contains(block) {
                 continue;
             }
@@ -3828,15 +3991,27 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else {
             span.extend(run.take());
-            protect_span(&mut g, &mut span);
+            protect_runs(&mut g, &mut span, &mut arming);
         }
     }
     span.extend(run);
-    protect_span(&mut g, &mut span);
+    protect_runs(&mut g, &mut span, &mut arming);
     drop(g);
+    arming.flush();
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
     Some(written)
+}
+
+/// [`protect_span`] in [`guard`]; with `DILIH_GUARDS_FAST`, run by run, noted now and changed
+/// when `arming` is flushed ([`guardsfast::arm`]).
+fn protect_runs(g: &mut Guards, span: &mut Vec<(usize, usize)>, arming: &mut guardsfast::Arming) {
+    if !arming.on() {
+        return protect_span(g, span);
+    }
+    for (from, to) in span.drain(..) {
+        guardsfast::arm(g, from, to, arming);
+    }
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -7372,6 +7547,28 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<1>(0, true);
         writes_to_views_are_not_lost::<3>(0, true);
         writes_to_views_are_not_lost::<3>(50, true);
+    }
+
+    /// (`DILIH_CLEAN_MIRROR`, `DILIH_GUARDS_FAST`) The same with publishing and the guard's first
+    /// look made with no lock, and protections changed after the lock is let go, beside faults that
+    /// open blocks without it: five rounds, `verify` and `1` in turn (HotScarlett's stress test of
+    /// the arming crashed 2 of 5 runs before its claim was ported; a protection left on a block the
+    /// books opened crashes the writer here too).
+    #[test]
+    fn no_write_is_lost_with_lock_free_publish_and_late_arming() {
+        for round in 0..5 {
+            let mode = if round % 2 == 0 { "verify" } else { "1" };
+            crate::live::set_for_test("DILIH_CLEAN_MIRROR", Some(mode));
+            crate::live::set_for_test("DILIH_GUARDS_FAST", Some(mode));
+            writes_to_views_are_not_lost::<1>(0, true);
+            writes_to_views_are_not_lost::<3>(0, true);
+            writes_to_views_are_not_lost::<1>(50, true);
+            writes_to_views_are_not_lost::<1>(0, false);
+        }
+        crate::live::set_for_test("DILIH_CLEAN_MIRROR", None);
+        crate::live::set_for_test("DILIH_GUARDS_FAST", None);
+        assert_eq!(super::guardsfast::bad_ever(), 0, "armed blocks not as the books say");
+        assert_eq!(super::cleanmirror::mirror_ever(), 0, "mirrors apart from the sets");
     }
 
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, loose: bool) {

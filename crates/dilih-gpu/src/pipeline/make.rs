@@ -1064,6 +1064,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                 let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
+            crate::cores::keep_off_the_frames_cores("dilih-pipelines");
             let slot = super::driver_guard::enlist();
             loop {
                 let p = next(screens_only);
