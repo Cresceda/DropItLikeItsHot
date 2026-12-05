@@ -131,8 +131,8 @@ pub fn run(
 
     // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
     // patched image goes to a folder of its own, beside the stock one. On
-    // Series S its output reservation is grown too, so a Series S image
-    // differs from a Series X one: its folder ends in `-s`.
+    // Series S the output size goes into the title's settings instead, so a
+    // Series S image differs from a Series X one: its folder ends in `-s`.
     let render_1080p = std::env::var("DILIH_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("DILIH_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
@@ -143,9 +143,12 @@ pub fn run(
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none(), series_s)?;
         // SAFETY: nothing else runs yet; the title and the display mode list
-        // read these later.
+        // read these later. Series S keeps the stock 4K mode: its output
+        // comes from its settings (`native_1440p::prepare`).
         unsafe {
-            std::env::set_var("DILIH_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            if !series_s {
+                std::env::set_var("DILIH_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            }
             std::env::set_var("DILIH_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
