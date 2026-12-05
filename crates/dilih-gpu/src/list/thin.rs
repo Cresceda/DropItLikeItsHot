@@ -37,6 +37,9 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+/// (`DILIH_THIN_DIRECT`) Pieces translated holding the list's draw state.
+pub(crate) mod direct;
+
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 
@@ -402,7 +405,8 @@ impl Recording {
             let (began, cycles) = (std::time::Instant::now(), crate::checklean::thread_cycles());
             TRANSLATING.set(self.serial);
             crate::listrepeat::translating(&repeat);
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let left = || self.abandoned.load(Acquire);
+            let (calls, closed) = if direct::on() { direct::translate(back, &chunk, left) } else { translate(back, &chunk, left) };
             crate::listrepeat::translated(&mut repeat);
             TRANSLATING.set(0);
             STATS[0].fetch_add(calls, Relaxed);
@@ -685,6 +689,7 @@ pub(crate) fn line(frames: f64) {
         on_cpu * s[0] / 1000.0,
         (wall - on_cpu) * s[0] / 1000.0,
     );
+    direct::line(frames);
     crate::listreuse::line(frames);
     crate::listrepeat::line(frames);
     crate::tablerepeat::line(frames);
