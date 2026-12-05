@@ -299,6 +299,7 @@ mod bakesrc;
 // DILIH_BAKE_SYNC: the heaps' records brought up to date before a bake's pass
 #[cfg(windows)]
 mod bakesync;
+mod barscope; // DILIH_BARRIER_STATS / DILIH_BARRIER_SCOPE: the title's waits and ours, counted; ours cut to the title's scope
 /// (`DILIH_THIN_UPLOAD_EXACT`, off) A pass upload's own copy after the upload
 /// gate's: counted, read again, left out when the gate's copy holds its bytes.
 #[cfg(windows)]

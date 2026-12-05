@@ -1014,6 +1014,7 @@ pub(crate) fn bind_same_line(frames: f64) {
     crate::descriptor::shape_memo::line();
     crate::descriptor::placed_pad::line();
     crate::host::constdedup::line(frames);
+    crate::barscope::line(frames);
     if bind_same() == 0 {
         return;
     }
@@ -5964,6 +5965,7 @@ impl State {
             _ => false,
         };
         if every || tracer || std::mem::replace(&mut self.after_tracer, tracer) {
+            crate::barscope::full(crate::barscope::Origin::Dispatch, false);
             // SAFETY: an open list.
             unsafe { list.list.ResourceBarrier(&[crate::dxr_decode::uav_barrier()]) };
         }
@@ -8152,6 +8154,37 @@ impl State {
         kept
     }
 
+    /// (`DILIH_BARRIER_SCOPE`) Whether a full wait stands in `list` with nothing that may write
+    /// recorded since (`DILIH_QUIET_WAITS`' own record of it; false with that off).
+    pub(crate) fn wait_standing(&mut self, list: &HostList) -> bool {
+        if !quiet_waits() {
+            return false;
+        }
+        if list.first_use(QUIET_USE) {
+            self.quiet_since_wait = false;
+        }
+        self.quiet_since_wait
+    }
+
+    /// (`DILIH_BARRIER_SCOPE`) Before an argument clamp's pass: whether it leaves out its own wait
+    /// (one stands), handed to the clamp ([`crate::barscope::set_lead_skip`]).
+    fn clamp_lead(&mut self, list: &HostList) {
+        if !crate::barscope::active() {
+            return;
+        }
+        let standing = crate::barscope::clamp_lead(self.wait_standing(list));
+        crate::barscope::set_lead_skip(standing);
+    }
+
+    /// (`DILIH_BARRIER_SCOPE`) After an argument clamp's pass: what it wrote (the budget) is not
+    /// ordered by a later clamp's wait it may leave out, so the next full wait is kept.
+    fn clamp_done(&mut self) {
+        crate::barscope::set_lead_skip(false);
+        if crate::barscope::on() {
+            self.quiet_since_wait = false;
+        }
+    }
+
     /// (`DILIH_QUIET_WAITS`) A wait on every resource of the title's own was recorded in `list`:
     /// it counts as our full wait. `ours_folded`: the one we would have added for buffers in
     /// the same call was left out for it.
@@ -8225,7 +8258,9 @@ impl State {
         self.batch = None;
         #[cfg(feature = "diagnostics")]
         list.pass_begin(crate::host::passtimes::Kind::Clamp, || std::sync::Arc::from("indirect arguments clamped in a batch (DILIH_INDIRECT_BATCH)"));
+        self.clamp_lead(list);
         let opened = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args));
+        self.clamp_done();
         #[cfg(feature = "diagnostics")]
         list.pass_end();
         let (mut table, scratch) = opened?;
@@ -8498,11 +8533,13 @@ impl State {
                         "indirect arguments clamped on their own"
                     })
                 });
+                self.clamp_lead(list);
                 let bounded = if windowed && records > 1 {
                     crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
                 } else {
                     crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
                 };
+                self.clamp_done();
                 #[cfg(feature = "diagnostics")]
                 list.pass_end();
                 let Some(bounded) = bounded else {

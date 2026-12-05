@@ -683,9 +683,13 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // (`DILIH_BARRIER_SCOPE`) The title's own full wait stands with nothing written since.
+    let lead = usize::from(!waits || crate::barscope::take_lead_skip());
+    crate::barscope::count(crate::barscope::Origin::Clamp, &first[lead..]);
+    crate::barscope::count(crate::barscope::Origin::Clamp, &second[skip..]);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.ResourceBarrier(&first[lead..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);

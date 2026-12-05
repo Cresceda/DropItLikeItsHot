@@ -162,6 +162,7 @@ pub(super) fn read_by_who(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -
 /// # Safety
 /// An open list.
 pub(super) unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
+    crate::barscope::full(crate::barscope::Origin::Copy, false);
     static ENHANCED: OnceLock<bool> = OnceLock::new();
     let enhanced = *ENHANCED.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
