@@ -375,6 +375,9 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     Remapping, title_memory_remapping, title_memory_remapping_in, remap_notes_take, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
+// (`DILIH_MAP_ONCE`) A page-mapping copy's notes for the texture pass recorded at its end.
+#[cfg(windows)]
+pub use descriptor::host::remap_gather::{gathered as title_memory_notes_gathered, take_counts as title_memory_notes_gathered_counts};
 // (V2, `DILIH_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.
 #[cfg(windows)]
 pub use watch::{
