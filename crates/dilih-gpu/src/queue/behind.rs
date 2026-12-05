@@ -930,9 +930,9 @@ fn started() -> bool {
             return false;
         }
         let worker = || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-            // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // SAFETY: this thread's own priority (above normal; highest with DILIH_HYBRID_OFFLOAD=1).
+            unsafe { SetThreadPriority(GetCurrentThread(), crate::cores::submit_priority()) };
             crate::cores::keep_on_fast_cores("dilih-submit");
             OURS.set(true);
             LINE_THREAD.set(true);

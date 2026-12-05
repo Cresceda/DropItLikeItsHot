@@ -492,7 +492,7 @@ fn start() {
 /// `DILIH_THIN_MORE` ([`more`]), which translate only while the switch
 /// counts them in.
 fn worker(spare: Option<usize>) {
-    crate::cores::keep_many_on_fast_cores("dilih-list");
+    crate::cores::keep_list_worker("dilih-list");
     crate::queue::no_drain_here();
     loop {
         if let Some(i) = spare {
