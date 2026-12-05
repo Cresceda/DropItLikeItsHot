@@ -20,12 +20,15 @@
 //! they were dropped; that run had no lamps and no diffuse light to its end.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline, TargetFormats};
+
+/// (`DILIH_PIPE_BOOST`, `DILIH_PIPE_NO_WAIT_SLOW_MS`) Pipelines a draw waits for.
+mod boost;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -54,6 +57,8 @@ pub(crate) struct Pending {
     promoted: bool,
     /// A wait in play ended without it ([`super::playwait`]): not waited for again.
     outlasted: AtomicBool,
+    /// (`DILIH_PIPE_BOOST`) The thread id of the worker making it (0: none).
+    maker: AtomicU32,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -244,6 +249,7 @@ impl Pending {
             screen,
             promoted: screen && !runs_once,
             outlasted: AtomicBool::new(false),
+            maker: AtomicU32::new(0),
             scene_input,
             left_out,
             for_rays,
@@ -687,6 +693,10 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    // (`DILIH_PIPE_NO_WAIT_SLOW_MS`) Known to take longer than any frame's wait.
+    if boost::skip_slow(p, screen) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     // (`DILIH_PLAY_WAIT_MS=<ms>`, `DILIH_WAIT_ONCE=1`; both off unless given, and `play` is
     // then never true) In play a frame does not stand still for a pipeline: a short budget,
@@ -723,6 +733,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     // (For the hang watch: a frame that stands here is waiting for a compile.)
     let _site = crate::hangwatch::at(&"waiting for a host pipeline being made (pipeline::make::wait)");
+    let waiting = boost::Waiting::new(p);
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
@@ -733,6 +744,7 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    drop(waiting);
     let waited = started.elapsed().min(left);
     if play && !runs_once && p.made.get().is_none() && !p.outlasted.swap(true, Ordering::Relaxed) {
         super::playwait::outlasted();
@@ -1026,14 +1038,18 @@ fn workers() -> bool {
              before; =2: in the world too)"
         );
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let extra = boost::extra(boost::on(), workers + screens, std::thread::available_parallelism().map_or(2, |n| n.get()));
+        if boost::on() {
+            tracing::info!(extra, "pipeline workers for draws that wait, only while one waits; the maker of a pipeline a draw waits for raised (DILIH_PIPE_BOOST)");
+        }
         MAKERS.store(workers as u64, Ordering::Relaxed);
-        WORKERS.store((workers + screens) as u64, Ordering::Relaxed);
+        WORKERS.store((workers + screens + extra) as u64, Ordering::Relaxed);
         // Before the first worker: each one takes a slot of the guard as it starts.
         if super::driver_guard::wanted() {
             super::driver_guard::install(worker_lost);
         }
-        for i in 0..workers + screens {
-            running |= spawn_worker(i >= workers);
+        for i in 0..workers + screens + extra {
+            running |= spawn_worker(i >= workers && i < workers + screens, i >= workers + screens);
         }
         running
     })
@@ -1045,11 +1061,11 @@ static WORKER_NAMES: AtomicU64 = AtomicU64::new(0);
 /// With the driver compile guard: what each guarded worker is making now,
 /// and whether it makes passes over the screen alone (by its slot). Only the
 /// workers and the guard's watcher lock it, never its fault handler.
-static WORKER_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
+static WORKER_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool, bool)>>> = Mutex::new(Vec::new());
 
 /// Starts one worker (one for passes over the screen alone with
-/// `screens_only`); whether it started.
-fn spawn_worker(screens_only: bool) -> bool {
+/// `screens_only`; with `extra`, one of `DILIH_PIPE_BOOST`'s); whether it started.
+fn spawn_worker(screens_only: bool, extra: bool) -> bool {
     let i = WORKER_NAMES.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("dilih-pipelines-{i}"))
@@ -1057,17 +1073,22 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself
             // (`DILIH_PIPELINE_LOWEST=0`: level with it, as before).
-            let lowest = !screens_only && std::env::var_os("DILIH_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // (`DILIH_PIPE_BOOST`'s extra workers make only what a draw waits for.)
+            let lowest = !screens_only && !extra && std::env::var_os("DILIH_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let priority = {
+                use windows::Win32::System::Threading::*;
+                if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
+            };
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             crate::cores::keep_off_the_frames_cores("dilih-pipelines");
             let slot = super::driver_guard::enlist();
             loop {
-                let p = next(screens_only);
+                let p = if extra { boost::next() } else { next(screens_only) };
+                boost::making(&p, true, priority.0);
                 BUSY.fetch_add(1, Ordering::Relaxed);
                 // (If the driver's compile faults in here, this thread
                 // never comes back: `worker_lost` does the rest for it.)
@@ -1076,7 +1097,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                     if jobs.len() <= slot {
                         jobs.resize(slot + 1, None);
                     }
-                    jobs[slot] = Some((p.clone(), screens_only));
+                    jobs[slot] = Some((p.clone(), screens_only, extra));
                 }
                 // A creation that panics (translator or
                 // driver wrapper) would end this worker and leave the
@@ -1089,6 +1110,7 @@ fn spawn_worker(screens_only: bool) -> bool {
                 if let Some(slot) = slot {
                     WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner())[slot] = None;
                 }
+                boost::making(&p, false, priority.0);
                 if made.is_err() {
                     FAILED.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(shaders = ?p.shaders, "a host pipeline's creation panicked: it goes without one");
@@ -1132,13 +1154,13 @@ fn worker_lost(slot: usize) {
     static FAULTS: Mutex<Option<std::collections::HashMap<String, u32>>> = Mutex::new(None);
     let job = WORKER_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot).and_then(Option::take);
     let (at, code) = super::driver_guard::fault_of(slot);
-    let Some((p, screens_only)) = job else {
+    let Some((p, screens_only, extra)) = job else {
         tracing::error!(
             address = format_args!("{at:#x}"),
             code = format_args!("{code:#x}"),
             "driver compile guard: a worker faulted with no pipeline noted; another takes its place"
         );
-        let _ = spawn_worker(false);
+        let _ = spawn_worker(false, false);
         return;
     };
     let faults = {
@@ -1185,7 +1207,7 @@ fn worker_lost(slot: usize) {
             drained();
         }
     }
-    if !spawn_worker(screens_only) {
+    if !spawn_worker(screens_only, extra) {
         tracing::warn!("driver compile guard: no worker to take the parked one's place");
     }
 }
@@ -1328,7 +1350,7 @@ pub(crate) fn report(frames: f64) {
         .collect();
     tracing::info!(
         "pipelines pending: {pending} distinct ({requested} asked for by a draw; oldest {oldest:.0} s), failed since the start: {}, \
-         made in the last {:.1} frames: {}, queue: screen {} asked {} early {} slow {}, workers busy {} of {}; \
+         made in the last {:.1} frames: {}, queue: screen {} asked {} early {} slow {}, workers busy {} of {}{}; \
          draws and dispatches dropped per frame for want of a host pipeline: {:.1} of {distinct} pipelines, the most: {}",
         FAILED.load(Ordering::Relaxed),
         frames,
@@ -1339,6 +1361,7 @@ pub(crate) fn report(frames: f64) {
         lengths[3],
         BUSY.load(Ordering::Relaxed),
         WORKERS.load(Ordering::Relaxed),
+        boost::line(),
         total as f64 / frames,
         if shown.is_empty() { "none".to_owned() } else { shown.join(" ") }
     );

@@ -55,6 +55,7 @@ use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
 mod passcap; // DILIH_TEXTURE_PASS_FRAME_MS (live): a frame's texture passes within a cap
+mod texprefetch; // DILIH_TEX_PASS_PREFETCH (live): the texture pass's askings of title memory ahead, on the view threads (OP-lite)
 /// (`DILIH_ELSEWHERE_LOOKS`) Textures written through another view looked at every frame or two.
 mod elsewhere;
 use crate::pipeline::host::HostPipeline;
@@ -4940,6 +4941,8 @@ impl State {
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
             host.texture_slots_remapped(frame);
+            // (`DILIH_TEX_RECHECK=1`) Slots a whole hash found changed are due too.
+            crate::texrecheck::tick(host, frame);
             if baking {
                 host.texture_slots_bake_written(frame);
             }
@@ -5127,8 +5130,12 @@ impl State {
         // How far into `due` the pass got, for the slots handed back it did
         // not get to.
         let mut reached = 0usize;
+        // (`DILIH_TEX_PASS_PREFETCH`) The loop's askings of title memory, ahead and at once.
+        let prefetch = texprefetch::mode() != 0;
+        let prefetched = if prefetch { texprefetch::answers(heap, host, &due) } else { Vec::new() };
         for (index, write) in due {
             reached += 1;
+            let answer = prefetched.get(reached - 1);
             let spent = SPENT.load(Ordering::Relaxed);
             if spent >= bytes_at_most || began.elapsed() > span {
                 let small_go = began.elapsed() <= span && spent < bytes_at_most.saturating_add(small_room);
@@ -5193,7 +5200,8 @@ impl State {
             let mut cause = crate::texture::cause::OTHER;
             let checked = if handed_slot.is_some() { None } else { host.texture_slot_checked(index) };
             if let Some((at, len, print, looks, uploaded)) = checked {
-                if crate::texture::fingerprint(at, len) == print {
+                let ahead = answer.and_then(|a| a.0).map(|(a, l, p)| ((a, l), p));
+                if texprefetch::take(ahead, (at, len), || crate::texture::fingerprint(at, len)) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     crate::bakemap::note(|c| c.unchanged += 1);
                     // (`DILIH_RECHECK_ON`, `crate::requeue`) Past the last of
@@ -5212,6 +5220,8 @@ impl State {
                 }
                 cause = crate::texture::cause::CHANGED;
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                // Every one counted on the "texture rechecks" line (the warnings stop at 200).
+                crate::texrecheck::untold(looks, len);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
@@ -5246,7 +5256,8 @@ impl State {
                 if past_cap && !crate::residency::small_passes(placed_len) {
                     continue;
                 }
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let ahead = answer.and_then(|a| a.1).map(|(a, l, m)| ((a, l), m));
+                let mapped = texprefetch::take(ahead, (address, len), || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     crate::bakemap::note(|c| c.away += 1);
@@ -5255,6 +5266,7 @@ impl State {
                     // what the slot shows now, and null stays in what it bakes.
                     if crate::bakemap::let_go(baking || sync.is_some(), crate::bakemap::keep_away_on()) {
                         host.texture_slot_gone(index);
+                        crate::texrecheck::untrack(host, index);
                     } else {
                         crate::bakemap::kept();
                     }
@@ -5484,7 +5496,10 @@ impl State {
             };
             // (A slot handed back as one to upload is not read through again:
             // the pass that handed it back found it changed.)
-            let same = !tabled && handed_slot.is_none_or(|slot| slot.same) && crate::texture::unchanged(resource, first);
+            let ahead = answer.and_then(|a| a.2).map(|(r, f, same)| ((r, f), same));
+            let same = !tabled
+                && handed_slot.is_none_or(|slot| slot.same)
+                && texprefetch::take(ahead, (resource as usize, first), || crate::texture::unchanged(resource, first));
             // Its bytes are in, or on the way there in a list before: shown
             // after a list of ours, which the pass beside the lists has not.
             let after_list = same && late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource);
@@ -5519,6 +5534,7 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
+                        crate::texrecheck::track(host, index, at, len, frame, true);
                         let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                         host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                     }
@@ -5718,11 +5734,15 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
+                    crate::texrecheck::track(host, index, at, len, frame, false);
                     let again_in = elsewhere::first_wait(at, len, again_in, &RECHECK_FRAMES);
                     host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if prefetch {
+            texprefetch::looked(reached);
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);

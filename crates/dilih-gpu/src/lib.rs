@@ -288,6 +288,8 @@ mod filled;
 // DILIH_NO_COPY_RETRY / DILIH_TABLED_REMAP: slots the texture pass let go of with their texture not up to date stay in its queue
 #[cfg(windows)]
 mod requeue;
+#[cfg(windows)]
+mod texrecheck; // DILIH_TEX_RECHECK=1: whole hashes of textures picked by index on a worker (OP-lite)
 // DILIH_SLOT_AUDIT: texture slots that do not show the title's view, with nothing on its way, made due again
 #[cfg(windows)]
 mod slotaudit;
