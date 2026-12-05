@@ -228,6 +228,9 @@ mod sharedlean;
 // DILIH_REBAR: card memory the CPU maps for list scratch and write-combined copies (Darner's way)
 #[cfg(windows)]
 mod rebar;
+// DILIH_GPU_UPLOAD=1: the write-only pools (scratch, one copies, texture staging) in GPU upload heaps
+#[cfg(windows)]
+mod gpuupload;
 // DILIH_REFRESH_STALE=verify: the stale-page refresh's verify harness (W's hook calls it)
 mod stalecheck;
 // DILIH_HEAP_HEATMAP=1: compares, read-backs and uploads over title memory by 1 MiB bucket

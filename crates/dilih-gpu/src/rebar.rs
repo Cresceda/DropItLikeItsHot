@@ -72,10 +72,13 @@ fn parts_of(value: Option<&str>) -> Parts {
     }
 }
 
-/// `DILIH_REBAR`, read once.
+/// `DILIH_REBAR`, read once; not given, `DILIH_GPU_UPLOAD=1` asks for both parts.
 pub(crate) fn asked() -> Parts {
     static PARTS: OnceLock<Parts> = OnceLock::new();
-    *PARTS.get_or_init(|| parts_of(std::env::var("DILIH_REBAR").ok().as_deref()))
+    *PARTS.get_or_init(|| {
+        let given = std::env::var("DILIH_REBAR").ok();
+        parts_of(given.as_deref().or(crate::gpuupload::on().then_some("1")))
+    })
 }
 
 /// Whether the lists' scratch is made in card memory the CPU maps: asked,

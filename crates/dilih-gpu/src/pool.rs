@@ -1024,7 +1024,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         if speculative && !crate::residency::allow_staging_growth(false) {
             return None;
         }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+        let (buffer, data) = crate::gpuupload::staging(host, BLOCK).or_else(|| host.upload_buffer(BLOCK))?;
         crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::StagingBlock);
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))

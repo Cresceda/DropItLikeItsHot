@@ -681,6 +681,17 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   the copies count with the card copies of title buffers and their limit; the PC's memory they took is saved.
   Send buffers in card memory (`DILIH_SEND_BAR`) were removed: filling them took the submitting thread 8-9 ms a
   frame instead of 3 (stores through the bus cost more than stores into the PC's memory).
+- GPU upload heaps for the pools the CPU only writes (`DILIH_GPU_UPLOAD=1`, read at the start; off by default):
+  `DILIH_REBAR`'s two parts above (list scratch, one copy of write-combined title buffers shaders cannot write)
+  when `DILIH_REBAR` is not given, and texture staging (the pool's 64 MiB blocks and uploads' own buffers): the
+  CPU detiles into card memory (stores only), the card copies into the texture from its own memory instead of
+  over the bus. Any vendor whose driver offers GPU upload heaps; without them, with the card past 80 % of its
+  budget or the driver refusing, an ask takes upload memory as before, counted. What it cannot cut: the
+  panel's COPIES (the CPU reading title memory into our copies) stay, as the title's memory is the PC's; what
+  goes is the card's send-up of one copies and the bus reads of scratch and staging, and the PC's memory those
+  pools took (VRAM instead). Line every 5 s: `GPU upload heaps (DILIH_GPU_UPLOAD=1)` (MB written straight to
+  card memory by pool, copies avoided, card writes the title might read back, which must be 0, card memory
+  held, asks that fell back). Code: `crates/dilih-gpu/src/gpuupload.rs`.
 - Texture reads by cause (`crates/dilih-gpu/src/texture/blind.rs`; the line is always written, the switch
   `DILIH_TEXTURE_BLIND_SKIP=1` is live and off by default): the frame line's "textures" (4.6-5.5 ms and 30-37 MB
   a frame in AO185) are textures read whole at a submission. One a write was noted in is read and detiled. One

@@ -12194,6 +12194,7 @@ impl Meter {
         {
             let [passes, pieces, compares, compared] =
                 [0, 1, 2, 3].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            crate::gpuupload::line(frames);
             crate::rebar::line(frames);
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);

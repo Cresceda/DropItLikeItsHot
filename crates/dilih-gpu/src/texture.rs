@@ -3012,7 +3012,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(upload_bytes)?;
+            let (buffer, data) =
+                crate::gpuupload::staging(host, upload_bytes).or_else(|| host.upload_buffer(upload_bytes))?;
             crate::host::vidbook::kind(&buffer, crate::host::vidbook::Kind::TextureStaging);
             crate::host::name(&buffer, || {
                 format!(
@@ -3038,6 +3039,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(upload_bytes, std::sync::atomic::Ordering::Relaxed);
+    crate::gpuupload::staged(&buffer, upload_bytes);
     let s = Arc::new(Staging {
         buffer,
         base,
