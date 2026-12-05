@@ -3302,9 +3302,12 @@ fn heap_sync_first() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
+///
+/// A live switch, read at each fetch (each fetch is whole on one queue; what it ran behind is
+/// worked out for that queue).
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_RELAY_COPY").is_some_and(|v| v == "1"))
+    static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_RELAY_COPY", crate::live::one);
+    SWITCH.on()
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3323,6 +3326,13 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// fetch sent with the count at N ran behind sends 1..N and ahead of every
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+/// Of the sends [`QUEUE_ORDER`] numbered, those on the drawing queue now (with the split the
+/// sender puts them there after they are numbered, [`split2::on_queue`]).
+fn sends_on_queue() -> u64 {
+    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    split2::fetch_behind(*order, split2::on_queue().0)
+}
 
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
@@ -3446,8 +3456,10 @@ struct Sent {
 /// Whether a submission's preparing and its sending are done by two threads in a row
 /// (`DILIH_SUBMIT_SPLIT=1`; unset: one thread does both, exactly as before): the line's
 /// thread prepares the next submission while [`sender`] sends this one. Only with the relay's
-/// exact landings, its fetches on a copy queue of their own and the sends taken at preparing
-/// (`relay_exact`, `relay_copy`, `send::own`); without any of those the switch does nothing.
+/// exact landings and the sends taken at preparing (`relay_exact`, `send::own`); without
+/// either the switch does nothing. The relay's fetches go to the copy queue with
+/// `DILIH_RELAY_COPY=1`, else to the drawing queue behind what the sender has put there
+/// ([`split2::on_queue`]).
 ///
 /// One thread did both, 45 of a 47 ms frame there, some 7 ms of it after the submission was
 /// prepared (the list that sends to copies in the card's memory and the compare, the slots that
@@ -3494,13 +3506,11 @@ fn split_ready() -> bool {
     *ON.get_or_init(|| {
         // (Not with the tiled image, `DILIH_TILED`: its list in front waits on a fence value
         // given before the sends this defers; not measured together.)
-        let on = relay_exact()
-            && relay_copy()
-            && send::own()
-            && !crate::tiled::on()
-            && made_host().is_some_and(|h| h.relay_copying().is_some());
+        // (The relay's fetches may go to either queue: on the drawing queue they go behind what
+        // the sender has put there, [`split2::on_queue`]; `DILIH_RELAY_COPY` is not needed.)
+        let on = relay_exact() && send::own() && !crate::tiled::on();
         if !on {
-            tracing::warn!("DILIH_SUBMIT_SPLIT needs the relay's exact landings, its copy queue and sends of our own, and no tiled image: off");
+            tracing::warn!("DILIH_SUBMIT_SPLIT needs the relay's exact landings and sends of our own, and no tiled image: off");
         }
         on
     })
@@ -4441,9 +4451,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
-    list: Prelude,
-    /// With [`relay_copy`]: the card's copy queue, which `list` is for.
-    queue: Option<ID3D12CommandQueue>,
+    /// For the drawing queue, made when first wanted (with [`relay_copy`] the copy queue's own
+    /// list is used, [`Host::relay_copying`]; the switch is read at each fetch).
+    list: Option<Prelude>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
@@ -5625,7 +5635,9 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    let mut queued = split2::on_queue();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    queued.0 = queued.0.max(sent_as);
                     Ok(())
                 })()
             };
@@ -5633,6 +5645,10 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        } else {
+            // (Nothing sent: every send numbered before it is on the queue already.)
+            let mut queued = split2::on_queue();
+            queued.0 = queued.0.max(sent_as);
         }
         #[cfg(feature = "diagnostics")]
         lap(3);
@@ -5844,9 +5860,8 @@ impl Host {
 
     /// With [`relay_copy`]: the card's copy queue and a list for it, for the fetches of
     /// [`Host::relay_card_back`]; `None` if they could not be made (said once), and the fetches
-    /// go to the drawing queue. Made once, by whoever asks first: the thread that lands flights
-    /// at its first fetch, or [`split_send`] before anything is published, which must know the
-    /// fetches will not be on the drawing queue. Only the thread that lands flights uses the list.
+    /// go to the drawing queue. Made once, by the thread that lands flights at its first fetch,
+    /// which alone uses the list.
     fn relay_copying(&self) -> Option<&(Prelude, ID3D12CommandQueue)> {
         self.relay_copying
             .get_or_init(|| {
@@ -5875,17 +5890,12 @@ impl Host {
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let (list, queue) = match relay_copy().then(|| self.relay_copying()).flatten() {
-            Some((list, queue)) => (list.clone(), Some(queue.clone())),
-            None => (self.make_prelude()?, None),
-        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
-                list,
-                queue,
+                list: None,
                 fence,
                 event,
                 sent: 0,
@@ -5911,6 +5921,8 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
+        // (`DILIH_RELAY_COPY`, live) This fetch's queue: the copy queue, else the drawing queue.
+        let copying = relay_copy().then(|| self.relay_copying()).flatten();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -6000,7 +6012,7 @@ impl Host {
         }
         // On the copy queue a later flight may be at a piece while it is
         // fetched: the pieces come down whole, to be hashed.
-        let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
+        let check = (torn::on() && copying.is_some())
             .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
         if let Some(check) = &check {
             total = check.total;
@@ -6020,9 +6032,9 @@ impl Host {
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            let after = match copying.is_some() {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => sends_on_queue(),
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -6043,16 +6055,23 @@ impl Host {
             // Left out, as when there is nothing to fetch: the pieces stay as they are in title
             // memory until a later fetch of them ([`fetchstep`]).
             fetchstep::left_out("relay", total, pieces.len());
-            let after = match f.queue.is_some() {
+            let after = match copying.is_some() {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => sends_on_queue(),
             };
             crate::shadow::relay_fetched(after);
             return;
         };
+        let (list, copy_queue) = match copying {
+            Some((list, queue)) => (list.clone(), Some(queue.clone())),
+            None => match f.list.clone().or_else(|| self.make_prelude()) {
+                Some(list) => (f.list.insert(list).clone(), None),
+                None => fail(format_args!("no list to fetch what shaders wrote to the card's memory (DILIH_RELAY=1)")),
+            },
+        };
+        // (One fence for both queues: each fetch is waited for before the next.)
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
-        let copy_queue = f.queue.clone();
+        let ((allocator, list), fence, event, sent) = (list, f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
@@ -6060,6 +6079,8 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
+        // (Of the flights in the line, those on the queue when the fetch went there.)
+        let mut flights_on_queue = u64::MAX;
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -6085,9 +6106,14 @@ impl Host {
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
+                // (With the split those taken are put there later, by the
+                // sender: only those there now, [`split2::on_queue`].)
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let queued = split2::on_queue();
                 self.queue.ExecuteCommandLists(&lists);
-                let after = *order;
+                let after = split2::fetch_behind(*order, queued.0);
+                flights_on_queue = queued.1;
+                drop(queued);
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
@@ -6103,6 +6129,7 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, DILIH_RELAY=1)")),
         };
+        let ahead = ahead.min(flights_on_queue);
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         crate::checklean::card_wait(us);
@@ -6655,6 +6682,7 @@ impl Host {
         let cuts = sendcalls::cuts(&h.parts, &h.firsts);
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
+        let mut queued = split2::on_queue();
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
@@ -6665,6 +6693,8 @@ impl Host {
             crate::tiled::after_execute(&self.queue);
             self.queue.Signal(&self.fence, h.fence)
         };
+        queued.1 = h.fence;
+        drop(queued);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp);
@@ -7450,6 +7480,7 @@ impl Host {
             crate::pool_mirror::map_pending(&self.queue);
             let cuts = sendcalls::cuts(&parts, &firsts);
             // SAFETY: closed lists; the fence is ours.
+            let mut queued = split2::on_queue();
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
@@ -7460,6 +7491,8 @@ impl Host {
                 crate::tiled::after_execute(&self.queue);
                 self.queue.Signal(&self.fence, *submitted)
             };
+            queued.1 = *submitted;
+            drop(queued);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);

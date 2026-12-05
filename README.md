@@ -167,6 +167,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
 | `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
+| `DILIH_RELAY_COPY` (`1`; the launcher's default) | per fetch of the thread that lands flights (a fetch is whole on one queue, and what it ran behind is worked out for that queue) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
@@ -938,7 +939,8 @@ game run. Each names what turns it off.
   on the submitting thread, ms recorded on the worker and on the submitting thread, ms the submitting thread waited
   for the worker. Expect 1.5-2 ms of the submitting thread's frame off (AO207: preludes 2.25 ms, 1.41 in the driver).
   Not with `DILIH_REFRESH_OVERLAP=1`. After Darner's `DARNER_ASYNC_PRELUDES` (c655878).
-- `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs): the split of preparing and sending
+- `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs, which is no longer
+  `DILIH_RELAY_COPY`: with it off the relay's fetches go to the drawing queue behind what the sender has put there): the split of preparing and sending
   (`-SubmitSplit`, `=1`) with four rules after Darner's mode 2, each for a way `=1` can show a wrong frame: the slots
   steps on the card fill are written by the preparing thread, never left to the sender (with `DILIH_OFF_LINE=1`); a
   submission with bytes to send and no send memory of its own is recorded and sent by the preparing thread; one
