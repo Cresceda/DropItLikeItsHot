@@ -38,6 +38,8 @@ pub(crate) mod abi;
 pub mod plan;
 pub mod rr;
 pub(crate) mod rr_decode;
+// DILIH_EXPOSURE_BIAS, DILIH_HIGHLIGHT_ROLLOFF: the upscaled colour before the title's tone mapping
+pub(crate) mod highlights;
 
 pub use plan::Mode;
 
@@ -1299,6 +1301,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
         Ok(recorded) => recorded,
         Err(why) => return fail(&why) || decoded,
     };
+    if let Some((output, _)) = &textures[OUTPUT] {
+        highlights::record(&host.list, output, camera.output, id);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     // (The motion check) Recorded; with `DILIH_MOTION_PROBE=1` the motion vectors DLSS read, read
     // back on a grid.
@@ -1326,6 +1331,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
             auto_exposure = textures[EXPOSURE].is_none(),
+            pre_exposure = up.pre_exposure,
             reactive = textures[REACTIVE].is_some(),
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
