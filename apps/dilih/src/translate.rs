@@ -426,6 +426,15 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     // shader in are not read again while their length and time stay.
     let memo_dir = if crate::scanmemo::on() { cfg.cache_subdir("scan").ok() } else { None };
     let mut memo = crate::scanmemo::Memo::open(memo_dir.as_deref());
+    // (`DILIH_SHADER_SKIP_DONE`) Files a stopped pass finished cleanly under these translations
+    // are not read again.
+    #[cfg(windows)]
+    let key = if crate::shaderdone::on() { dilih_gpu::shader_cache::translation_hex() } else { String::new() };
+    #[cfg(not(windows))]
+    let key = String::new();
+    let done_dir = cfg.cache_subdir("shaders").ok().filter(|_| !key.is_empty());
+    let mut finished = crate::shaderdone::Done::open(done_dir.as_deref(), &key);
+    let failed_hashes = Mutex::new(HashSet::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
@@ -439,7 +448,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             let path = entry.path().to_string_lossy();
             let stamp = meta.as_ref().and_then(crate::scanmemo::stamp);
             if let Some((len, changed)) = stamp
-                && memo.holds_none(&path, len, changed)
+                && (memo.holds_none(&path, len, changed) || finished.holds(&path, len, changed))
             {
                 continue;
             }
@@ -453,13 +462,26 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 memo.note(&path, len, changed, jobs.len());
             }
             let next = AtomicUsize::new(0);
+            let unclean = std::sync::atomic::AtomicBool::new(false);
+            let workers = threads.min(jobs.len());
             std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
+                for slot in 0..workers {
+                    let (next, jobs, seen, done, failed, failed_hashes, unclean) = (&next, &jobs, &seen, &done, &failed, &failed_hashes, &unclean);
+                    s.spawn(move || {
+                        while let Some(job) = {
+                            // (The launcher's CPU-load presets and pause, `crate::gate`.)
+                            crate::gate::wait_turn(slot, workers);
+                            jobs.get(next.fetch_add(1, Ordering::Relaxed))
+                        } {
+                            let Some(bytes) = job.bytes() else {
+                                unclean.store(true, Ordering::Relaxed);
+                                continue;
+                            };
                             let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
+                            if !lock(seen).insert(hash) {
+                                if lock(failed_hashes).contains(&hash) {
+                                    unclean.store(true, Ordering::Relaxed);
+                                }
                                 continue;
                             }
                             match dilih_hle::modules::d3d12x::precompile(&bytes) {
@@ -470,7 +492,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                     }
                                 }
                                 Err(why) => {
-                                    let mut failed = lock(&failed);
+                                    unclean.store(true, Ordering::Relaxed);
+                                    lock(failed_hashes).insert(hash);
+                                    let mut failed = lock(failed);
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
@@ -478,6 +502,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     });
                 }
             });
+            if !jobs.is_empty()
+                && !unclean.load(Ordering::Relaxed)
+                && let Some((len, changed)) = stamp
+                && data.len() as u64 == len
+            {
+                finished.note(&path, len, changed);
+            }
         }
     }
     memo.save();
@@ -497,6 +528,13 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     if files > 0 {
         println!(
             "{files} files known to hold no shader were not read again ({} MB; DILIH_SHADER_SCAN_MEMO=0 reads every file)",
+            bytes >> 20
+        );
+    }
+    let (files, bytes) = finished.left_out();
+    if files > 0 {
+        println!(
+            "{files} files an earlier pass finished under these translations were not read again ({} MB; DILIH_SHADER_SKIP_DONE=0 reads them)",
             bytes >> 20
         );
     }

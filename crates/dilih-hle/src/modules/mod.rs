@@ -24,6 +24,7 @@ pub mod fidelityfx;
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
+pub(crate) mod titleprio; // DILIH_TITLE_PRIORITY_MAX (live): title threads held at a priority
 #[cfg(windows)]
 pub mod lifecycle;
 #[cfg(windows)]

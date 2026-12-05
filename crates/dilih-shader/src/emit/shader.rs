@@ -265,6 +265,12 @@ pub const DXR_MAP_INSTANCES: u32 = 1 << 14;
 /// has a top level bound at all (else no spliced trace traces), then the third's
 /// ([`SLOT_DXR_TLAS_C`]'s) address (low, high).
 pub const USER_DXR_BASES: u32 = 0x10A;
+/// (`DILIH_SAMPLE_MASK`, [`super::with_pixel_mask`]) `RootType::Other` code of a user-data dword
+/// the host sets at a draw of a pixel program translated for the console's sample mask: bit `i`
+/// set when pixel `i` of each 2x2 quad is drawn (`i` = x & 1 | (y & 1) << 1 in render-target
+/// pixels). The console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of one
+/// sample keeps a pixel when its sample 0 bit is set.
+pub const USER_PIXEL_MASK: u32 = 0x10B;
 /// (#127) Triangles the host's triangle buffer ([`SLOT_DXR_TRIS`]) holds, 8 bytes each: a spliced
 /// trace reads no further (a root view bounds nothing).
 pub const DXR_TRIS: u32 = 8 << 20;

@@ -12,8 +12,10 @@ in every report.
 2. Start `DILIH-Launcher.exe`. Windows may warn because it is not signed: "More info" > "Run anyway". On the
    first start, choose your game folder.
 3. When it starts, the launcher puts this package's settings in place once (`package.ini`): **Ray tracing:
-   RTX On** (native ray tracing), **Log: Full**, and the layer's low-VRAM profile on `auto` (any
-   `DILIH_LOW_VRAM` line in "Further switches" is removed). You can change any of them in the launcher later.
+   RTX On** (native ray tracing), **Log: Full**, **Window: Fullscreen borderless**, and the layer's low-VRAM
+   profile on `auto` (any `DILIH_LOW_VRAM` line in "Further switches" is removed). The resolution is the
+   launcher's default, **1440p** (the 1080p class on small cards). You can change any of them in the
+   launcher later.
 4. The first start translates the shaders (a few minutes, once), and the first session stutters while
    pipelines compile.
 
@@ -34,7 +36,7 @@ log; just send it.
 ## Things to try (one change per run, about 5 minutes in the same place)
 
 - **Ray tracing on and off**: in the launcher, set Ray tracing to **RTX On** (native ray tracing, the one we
-  are testing) or **RTX Off** (the lightest). Only try **Legacy DXR**, the older path, if we ask.
+  are testing) or **RTX Off** (the lightest).
 - **A tighter memory profile**: if RTX On falls to a few fps, add this line under "Further switches":
   `DILIH_LOW_VRAM=tight`, then play the same spot again. It uses smaller ray-tracing structures and texture
   pools. To go back, delete the line (the default is `auto`, chosen from your card's memory). Only use

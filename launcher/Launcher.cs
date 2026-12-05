@@ -652,10 +652,10 @@ namespace Dilih
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "1440s", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "1440p: Series S profile", "4K: Series X profile" },
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (default, tested)", "1440p: Series S profile (1080p output for now)", "Title's own output: Series X profile (not recommended)" },
                     "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. " +
-                    "1440p on the Series S profile: a native 2560x1440 output with the Series S profile's lighter settings; the title's buffer for its output and interface (82 MB on Series S, enough for 1080p only) is grown to 94 MB for it. Measured on another PC (RTX 2080 Ti, DLSS Performance): 21.5 fps against 19.7 for the Series X profile at 1440p; not tested on the development PC. " +
-                    "4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                    "1440p on the Series S profile: the Series S profile's lighter settings. Its native 2560x1440 output stops the title about 2 s after the start for now (a fix is under way), so until then it starts at the profile's own 1080p output. " +
+                    "The title's own output: the Series X profile's stock output size, for whoever wants it; more work for the card, not recommended."),
                 new Opt("dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
@@ -670,12 +670,11 @@ namespace Dilih
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("raytracing", "Ray tracing", false, RtDefault(card),
-                    new string[] { "on", "legacy", "off" },
-                    new string[] { "RTX On", "Legacy DXR", "RTX Off" },
+                    new string[] { "on", "off" },
+                    new string[] { "RTX On (Native DXR)", "RTX Off" },
                     "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
                     "RTX On: on a card with DirectX Raytracing 1.1, native ray tracing, DILIH's main ray tracing: the card's ray-tracing hardware traces the title's rays against structures built from the title's real geometry. " +
-                    "Legacy DXR: the earlier path, which decodes the title's console structures on the card each frame, with the settings measured best for it (at Jason's house 14.0 fps against 7.3 for the title's own ray casting, runs J1); kept for comparison. " +
-                    "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
+                    "On a card without DirectX Raytracing 1.1, RTX On is the title's own ray casting (slow). " +
                     "RTX Off: a lighting stand-in, the lightest, and the default on cards under 10 GB: there RTX On runs out of the card's memory and can fall to 2-3 fps. " +
                     "A 6 GB card has no room for ray tracing at all: leave RTX Off there (the layer's log says so too). " +
                     "The layer's low-VRAM profile (cards under 12 GB: smaller texture pools and ray-tracing structures, memory given back past the card's budget) is on either way; DILIH_LOW_VRAM=0 in Further switches turns it off. " +
@@ -684,7 +683,7 @@ namespace Dilih
                     new string[] { "off", "on" },
                     new string[] { "Off", "On: Ray reconstruction (DLSS, RTX)" },
                     "NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution: the card's network upscales the scene with the title's surface colours, normals and roughness as guides, which can sharpen ray-traced reflections and light. " +
-                    "Only with DLSS on and Ray tracing on (RTX On or Legacy DXR), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
+                    "Only with DLSS on and Ray tracing on (RTX On), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
                     "Experimental, not yet checked in the game: if anything it needs is missing, the layer says so in its log and DLSS Super Resolution upscales as before."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
@@ -722,16 +721,16 @@ namespace Dilih
         }
 
         // The picture options: taste settings past the console's picture, all off until chosen, in a window of
-        // their own (the settings' "Picture options" button). Each is a switch of the layer (README, "Picture
+        // their own (the settings' "Picture and mouse" button), with the mouse's two at the end. Each is a switch of the layer (README, "Picture
         // options"); none changes a shader's translation.
         public static Opt[] PictureOptions()
         {
             return new Opt[] {
-                new Opt("screen", "Window", false, "window",
+                new Opt("screen", "Window", false, "borderless",
                     new string[] { "window", "borderless" },
-                    new string[] { "With a caption (as before)", "Borderless, over the whole screen" },
+                    new string[] { "With a caption", "Fullscreen borderless (no caption, whole screen; default)" },
                     "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
-                    "Borderless covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, at no cost. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
+                    "Fullscreen borderless, the default, covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, and Windows can show each frame as it is (independent flip) instead of scaling and composing every one, which costs the card time. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
                 new Opt("sharpen", "Sharpening", false, "off",
                     new string[] { "off", "0.3", "0.5", "0.8" },
                     new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
@@ -760,6 +759,17 @@ namespace Dilih
                     "Only with Ray tracing: RTX On (native ray tracing). The reflections the card traces come in at half the picture's size from the title's low-detail world: blocks in windows, sparks and streaks of sky on glossy wood. " +
                     "With this they are evened out right after they are traced (a lone spark is held to its neighbours; texels on one surface are blended where they are about as bright, so edges in what is reflected stay), before the title's own filtering over time. " +
                     "\"Smoothed more\" softens what a mirror shows too. Experimental: not yet checked in the game. Cost on the card: about 0.15 ms a frame."),
+                // Mouse look is always on: no step turns it off (DILIH_MOUSE_LOOK=0 would). The same steps as the F1 menu's
+                // CONTROLS page (crates\dilih-gpu\src\menu\model.rs, MOUSE_STEPS), which changes both while playing.
+                new Opt("mouse_sens", "Mouse sensitivity", false, "0.075",
+                    new string[] { "0.03", "0.04", "0.05", "0.06", "0.075", "0.09", "0.11", "0.13", "0.16", "0.2" },
+                    new string[] { "1 (slowest)", "2", "3", "4", "5 (default)", "6", "7", "8", "9", "10 (fastest)" },
+                    "How far the camera turns for the mouse moved (DILIH_MOUSE_LOOK). 5 is the default; 1 is about 0.4 of it, 10 about 2.5 times. " +
+                    "In the game, F1 > CONTROLS changes it at once."),
+                new Opt("mouse_invert", "Invert mouse Y", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off", "On (mouse up looks down)" },
+                    "The mouse moved up turns the camera down (DILIH_MOUSE_INVERT_Y=1). In the game, F1 > CONTROLS changes it at once."),
             };
         }
 
@@ -779,23 +789,21 @@ namespace Dilih
         }
 
         /// The Ray tracing switch as it applies: where the card supports DirectX Raytracing 1.1, RTX On is native
-        /// ray tracing ("native") and Legacy DXR the earlier path that decodes the title's console structures
-        /// ("legacy"); on another card either is the title's own ray casting ("emulated"); RTX Off is off.
-        /// (Values saved by earlier launchers, auto, native and emulated, are On.)
+        /// ray tracing ("native"); on another card it is the title's own ray casting ("emulated"); RTX Off is off.
+        /// (Values saved by earlier launchers, auto, native, emulated and legacy (Legacy DXR, no longer a choice),
+        /// are On.)
         public static string RayTracing(Store s, Card card)
         {
             string v = s.Get("raytracing", RtDefault(card));
             if (v == "off") return "off";
-            if (NoRtHardware(card)) return "emulated";
-            return v == "legacy" ? "legacy" : "native";
+            return NoRtHardware(card) ? "emulated" : "native";
         }
 
         // The script's switches for a Ray tracing mode (RayTracing above): -RayTracing native ray tracing,
-        // -Dxr legacy DXR, -Raycast the title's own ray casting, none for off.
+        // -Raycast the title's own ray casting, none for off.
         static string RayTracingArgs(string rt)
         {
             if (rt == "native") return " -RayTracing";
-            if (rt == "legacy") return " -Dxr";
             if (rt == "emulated") return " -Raycast";
             return "";
         }
@@ -839,6 +847,8 @@ namespace Dilih
             // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
             // distance, and the older sharpening name)
             "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
+            // (the mouse's camera: read by the input module)
+            "DILIH_MOUSE_LOOK", "DILIH_MOUSE_INVERT_Y",
             // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
             // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
             "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",
@@ -940,11 +950,11 @@ namespace Dilih
             return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.dlss_d.dll")) && File.Exists(Path.Combine(dir, "nvngx_dlssd.dll"));
         }
 
-        // Ray reconstruction applies: DLSS usable and on, ray tracing on (native or legacy DXR), its files there.
+        // Ray reconstruction applies: DLSS usable and on, native ray tracing on, its files there.
         public static bool RrUsable(Store s, Card card)
         {
             string rt = RayTracing(s, card);
-            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && (rt == "native" || rt == "legacy") && RrFiles(s);
+            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && rt == "native" && RrFiles(s);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -955,8 +965,7 @@ namespace Dilih
             string mip = textureChoice == "sharp" || (textureChoice == "auto" && card.Gb >= 12) ? "0" : "1";
             // (#127) Ray tracing (no lighting stand-in with any of it): native ray tracing, the script's
             // -RayTracing, with the switches the test runs use (set here too, for a start without the script);
-            // legacy DXR, the script's -Dxr (the structure builder and the DXR mirror), with the layer's splices,
-            // each element's switch 0 where it keeps the title's walks; the title's own ray casting, -Raycast.
+            // the title's own ray casting, -Raycast.
             string rt = RayTracing(s, card);
             Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), SeriesS(s) ? "series-s" : "series-x", mip, rt);
             if (rt == "native")
@@ -965,47 +974,11 @@ namespace Dilih
                 env["DILIH_HEAP_HOOKS"] = "1";
                 env["DILIH_BARRIER_MERGE"] = "1";
             }
-            if (rt == "legacy")
-            {
-                env["DILIH_DXR_SPLICE"] = "1";
-                // Bottom levels decoded and built on the card at the title's builder call: coverage
-                // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
-                env["DILIH_DXR_DECODE"] = "1";
-                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4
-                // without the injection): every splice native with its candidate streams
-                // (reflections included: with the title's own reflection walk the water showed a
-                // black patch, run L0), and the title's other 64-bit ray walks driven by the card's
-                // ray queries. With the reflection splice off the injection took the reflection
-                // walks too and they flickered (run L1).
-                env["DILIH_DXR_STREAM"] = "1";
-                env["DILIH_RT_INJECT"] = "1";
-                // The title's unordered access barriers on a resource as barriers on every resource: its
-                // passes reach title buffers through the layer's copies, so a barrier on the named resource
-                // ordered nothing (a correctness fix; it did not cure the fading below, run X1).
-                env["DILIH_UAV_GLOBAL"] = "1";
-                // Dark patches that faded in and out on still walls (Jason's house): false shadows. The sun
-                // shadow, screen probe and irradiance-cache splices count any hit as a hit, with no alpha
-                // test, so cut-out geometry (leaves) shadowed as if solid. With them off the injection
-                // drives the title's own walks, its alpha tests included (runs F0 / SH1 / SA1 at the house,
-                // judged on screenshots: the black blocks gone; 16.3 -> 17.3 fps). The reflection splice
-                // stays (with it off the reflections flickered, run L1).
-                env["DILIH_RT_SHADOWS"] = "0";
-                env["DILIH_RT_PROBES"] = "0";
-                env["DILIH_RT_IRRADIANCE"] = "0";
-                // The compacted size a dynamic structure is copied by, answered at the build call with the
-                // builder's bound: the title read it before our answer landed, sized the copy by another
-                // structure's, and the copies overlapped (torn meshes beside Jason, runs ND1 / PB1).
-                env["DILIH_DXR_POST_EARLY"] = "1";
-                // The decode pass's table buffers reused (given back, taken again 32 frames later): each
-                // mesh build made a buffer of its own, a kernel allocation and a paging-fence wait on the
-                // recording threads, tens a frame (runs UB0 / UP1 at the house: 17.0 -> 18.7 fps).
-                env["DILIH_DECODE_UPLOAD_POOL"] = "1";
-                // The title's waits for every shader write left out where nothing that can store ran
-                // since the last (each drained the card; runs UG2 / BM1: 19.6 -> 20.6 fps, the card's
-                // time 45.7 -> 41.9 ms; picture checked).
-                env["DILIH_BARRIER_MERGE"] = "1";
-            }
-            if (res == "1440" || res == "1440s") env["DILIH_NATIVE_1440P"] = "1";
+            // Native 1440p output, the default (the start script's base set has it on Series X): the title's own output
+            // ("4k") leaves it out. shortcut: Series S ("1440s") stays at its own output, as native 1440p there stops the
+            // title ~2 s in; set it for "1440s" again when the fix (feature/series-s-1440p) lands.
+            if (res == "1440") env["DILIH_NATIVE_1440P"] = "1";
+            else env.Remove("DILIH_NATIVE_1440P");
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
@@ -1054,7 +1027,7 @@ namespace Dilih
             }
             // Picture options (all off until chosen): sharpening, texture filtering and detail; shade from what
             // stands around a point (the lighting stand-in: RTX Off); the traced reflections smoothed (RTX On).
-            if (s.Get("screen", "window") == "borderless") env["DILIH_DISPLAY"] = "borderless";
+            if (s.Get("screen", "borderless") == "borderless") env["DILIH_DISPLAY"] = "borderless";
             string sharpen = s.Get("sharpen", "off");
             if (sharpen != "off") env["DILIH_SHARPEN"] = "cas:" + sharpen;
             string aniso = s.Get("aniso", "title");
@@ -1114,6 +1087,12 @@ namespace Dilih
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
             // The in-game menu's FPS overlay (F1 > PERFORMANCE), saved by the game into launcher.ini.
             if (s.Get("overlay", "off") == "on") env["DILIH_OVERLAY"] = "1";
+            // Mouse look, always on: a sensitivity step (an unknown value: the default), and inverted y.
+            string sens = s.Get("mouse_sens", "0.075");
+            double sensValue;
+            bool sensOk = double.TryParse(sens, NumberStyles.Float, CultureInfo.InvariantCulture, out sensValue) && sensValue > 0;
+            env["DILIH_MOUSE_LOOK"] = sensOk ? sens : "0.075";
+            if (s.Get("mouse_invert", "off") == "on") env["DILIH_MOUSE_INVERT_Y"] = "1";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -1239,16 +1218,11 @@ namespace Dilih
                 res = "1080";
                 notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
             }
-            else if (card.Gb >= 15.5 && height >= 2160)
-            {
-                res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
-            }
             else
             {
+                // (1440p on every monitor: the title's own output is never recommended.)
                 res = "1440";
-                if (height > 0 && height < 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
-                else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
+                if (height > 0 && height != 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
             // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
@@ -1257,10 +1231,8 @@ namespace Dilih
             bool generate = false;
             if (usable)
             {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
-                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
-                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
-                    : res == "4k" ? "performance" : "balanced";
+                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced; 20 GB and more: Quality.
+                string mode = card.Gb > 0 && card.Gb < 10 ? "performance" : card.Gb >= 19.5 ? "quality" : "balanced";
                 picks.Add(new KeyValuePair<string, string>("dlss", mode));
                 // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
@@ -2182,7 +2154,7 @@ namespace Dilih
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             if (o.Key == "rr" && !Settings.RrUsable(store, card))
                 more = !Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off" ? " (Needs DLSS on.)"
-                    : Settings.RayTracing(store, card) != "native" && Settings.RayTracing(store, card) != "legacy" ? " (Needs Ray tracing on: RTX On or Legacy DXR, on a card with DirectX Raytracing 1.1.)"
+                    : Settings.RayTracing(store, card) != "native" ? " (Needs Ray tracing on: RTX On, on a card with DirectX Raytracing 1.1.)"
                     : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the Streamline folder.)";
             Help.Set(o.Label, o.Hint + more);
         }
@@ -2207,7 +2179,8 @@ namespace Dilih
     }
 
     // The picture options, in a window of their own: taste settings past the console's picture, all off until
-    // chosen (Settings.PictureOptions). Each takes effect at the next start of the game.
+    // chosen (Settings.PictureOptions), and the mouse's sensitivity and inverted y. Each takes effect at the next
+    // start of the game (the mouse's also at once from the F1 menu).
     class PictureForm : ScaledForm
     {
         public PictureForm(Store store, Card card)
@@ -2219,8 +2192,8 @@ namespace Dilih
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int m = 24, pad = 18, leftW = 500, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "Picture", "Past the console's picture, where the PC can afford it. All off until chosen.");
-            Section rows = new Section("Picture options");
+            Theme.Header(this, m, 20, "Picture and mouse", "Past the console's picture, where the PC can afford it; the mouse's camera.");
+            Section rows = new Section("Picture and mouse options");
             OptionsPanel panel = new OptionsPanel(store, card, false, leftW - 2 * pad, Settings.PictureOptions());
             panel.Location = new Point(pad, 38);
             rows.Controls.Add(panel);
@@ -2275,6 +2248,7 @@ namespace Dilih
             skip.Visible = false;
             skip.Click += delegate { skip.Enabled = false; if (Skipped != null) Skipped(); };
             Controls.AddRange(new Control[] { stage, percent, bar, detail, skip, cancel });
+            PreloadControls.Attach(this, x, 210);
         }
 
         // done < 0 or total <= 0: no known end (the bar runs to and fro).
@@ -2689,6 +2663,10 @@ namespace Dilih
             folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
             // (A tester package's package.ini beside the launcher: its settings, once per package.)
             PackageDefaults.Apply(store, here, Settings.TinyCard(card));
+            // (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
+            if (store.Get("raytracing", "") == "legacy") store.Set("raytracing", "on");
+            // (The title's own output is no longer recommended: one auto-apply set itself goes back to the 1440p default.)
+            if (store.Get("resolution", "") == "4k" && Recommended.Unchosen(store, "resolution")) Recommended.SetAuto(store, "resolution", "1440");
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);
@@ -2711,8 +2689,8 @@ namespace Dilih
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
             // The picture options (the window, sharpening, texture filtering and detail, shade, reflections) in a
             // window of their own: the rows above fill a 1080p screen as they are.
-            Button picture = Theme.Button("Picture options", false);
-            picture.SetBounds(leftW - pad - 132, 5, 132, 28);
+            Button picture = Theme.Button("Picture and mouse", false);
+            picture.SetBounds(leftW - pad - 150, 5, 150, 28);
             picture.Click += delegate { using (PictureForm f = new PictureForm(store, card)) f.ShowDialog(this); };
             rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, picture });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
@@ -2772,6 +2750,12 @@ namespace Dilih
             ShowPaths();
             panel.Fill();
             ShowNotice();
+            // Desktop RAM under its speed, the game's archives and the update check (Checks.cs), in the background.
+            string gameExe = store.Get("game_exe", "");
+            bool updateCheck = store.Get("update_check", "1") != "0" && Environment.GetEnvironmentVariable("DILIH_UPDATE_CHECK") != "0"
+                && !Regex.IsMatch(store.Get("extra", ""), @"(?m)^\s*DILIH_UPDATE_CHECK\s*=\s*0\s*$");
+            StartChecks.Begin(DILIH, here, gameExe.Length > 0 ? Path.GetDirectoryName(gameExe) : "", updateCheck, delegate { Ui(ShowNotice); });
+            Shown += delegate { ShowNotice(); };
         }
 
         // The notice under the settings for the settings now: RTX On's known issue (with RTX Off beside it), and
@@ -2798,6 +2782,7 @@ namespace Dilih
             // A card without mesh shaders: the layer's mesh fallback draws the world.
             if (Dxr.NoMeshShaders())
                 lines.Add("This card has no mesh shaders: the world is drawn through the mesh fallback (slower; not yet tested on such a card).");
+            lines.AddRange(StartChecks.Lines());
             bool warn = lines.Count > 0;
             if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
             notice.Text = string.Join("\n", lines.ToArray());
@@ -3076,6 +3061,9 @@ namespace Dilih
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd) toolEnv["DILIH_HOST_WAVE"] = "32";
+                // The loading window's CPU-load presets and Pause (Checks.cs).
+                PreloadControls.Reset();
+                toolEnv["DILIH_PRELOAD_GATE"] = PreloadControls.GateFile;
                 FileInfo layer = new FileInfo(DILIH);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
@@ -3105,16 +3093,28 @@ namespace Dilih
                     if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
                     File.WriteAllText(stampFile, stamp);
-                    if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
+                    // (A pass that left out files finished before counts fewer: the largest count stays.)
+                    if (last > total) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of DILIH or of the graphics driver.", -1, 0);
+                Stage("Compiling pipelines", "Every pipeline the title created, those earlier runs drew with first. Seconds; much longer after an update of DILIH or of the graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                // DILIH_WARM_USED_ONLY=1: only the pipelines earlier runs drew with (else every one the title created).
+                string usedOnly;
+                string ahead = "";
+                RunTool(toolEnv.TryGetValue("DILIH_WARM_USED_ONLY", out usedOnly) && usedOnly == "1" ? "warm --used" : "warm", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
+                    // (Said by `dilih warm` before it starts: a stopped warm-up it goes on from, its estimate.)
+                    if (line.StartsWith("resuming: ", StringComparison.Ordinal)) ahead = "Going on where the last warm-up stopped. " + ahead;
+                    Match est = Regex.Match(line, @"^estimate: about (\d+) min on \d+ processes and about ([\d.]+) GB");
+                    if (est.Success)
+                    {
+                        ahead += string.Format("Estimate: about {0} min, {1} GB of disk. ", est.Groups[1].Value, est.Groups[2].Value);
+                        Stage("Compiling pipelines", ahead, -1, 0);
+                    }
                     Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
                     if (!m.Success) return;
                     int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
@@ -3122,7 +3122,7 @@ namespace Dilih
                     double left = done > 0 ? spent * (all - done) / done : 0;
                     string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
                     string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
-                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
+                    Stage("Compiling pipelines", ahead + string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
@@ -3138,7 +3138,7 @@ namespace Dilih
             }
             catch (Exception e)
             {
-                string text = e.Message;
+                string text = Friendly.Explain(e);
                 Ui(delegate { BackToLauncher("Could not prepare: " + text); });
             }
         }
@@ -3242,7 +3242,7 @@ namespace Dilih
             }
             catch (Exception e)
             {
-                BackToLauncher("The title could not be started: " + e.Message);
+                BackToLauncher("The title could not be started: " + Friendly.Explain(e));
             }
         }
 

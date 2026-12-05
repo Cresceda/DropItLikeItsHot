@@ -2185,6 +2185,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             most: FG_MOST.load(Relaxed),
             tearing: framegen_presents_tear(),
             hags: fg_status::hags(),
+            // shortcut: rr::ready() now, not per upscaling of the period; frames that fell back to SR still say RR.
+            fed_by: fg_status::fed_by(PLAN.get().is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire), rr::ready()),
         };
         tracing::info!("{}", fg_status::line(&period, secs, &said));
     }
