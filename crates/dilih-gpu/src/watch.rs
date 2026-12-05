@@ -2059,6 +2059,37 @@ impl Tracked {
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
+/// Whether a protection found under a block (`old` of a `VirtualProtect`) is one the watch left or may
+/// take: read-write or read-only. With `DILIH_ALIAS_POOL_RESERVE=count` also with the alias pool's counting
+/// guard on top (`crate::aliaspool`): the watch's own protection takes its place. Refused, the block was
+/// never guarded and its copies were taken as written at every asking (run AO297: 1.4 GB a frame sent).
+pub(crate) fn ours_to_guard(old: u32) -> bool {
+    guardable(old, crate::aliaspool::counting())
+}
+
+fn guardable(old: u32, counting: bool) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE};
+    let old = if counting { old & !PAGE_GUARD } else { old };
+    matches!(old, PAGE_READWRITE | PAGE_READONLY)
+}
+
+#[cfg(test)]
+mod guardable_tests {
+    use super::guardable;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
+
+    #[test]
+    fn the_pool_count_guard_does_not_keep_a_block_unguarded() {
+        assert!(guardable(PAGE_READWRITE, false) && guardable(PAGE_READONLY, false));
+        // Without the count, a guard page is not the watch's (the load-read meter's, say).
+        assert!(!guardable(PAGE_READWRITE | PAGE_GUARD, false));
+        // With it, the pool's counting guard gives way to the watch's protection.
+        assert!(guardable(PAGE_READWRITE | PAGE_GUARD, true) && guardable(PAGE_READONLY | PAGE_GUARD, true));
+        // Other memory stays as it is either way.
+        assert!(!guardable(PAGE_EXECUTE_READ, true) && !guardable(PAGE_NOACCESS | PAGE_GUARD, true));
+    }
+}
+
 /// Whether the refreshes of host copies go the light way
 /// (`DILIH_LIGHT_REFRESH=0`: as before): view memory nothing wrote since
 /// it was last asked about is known by its bits ([`PUBLISHED`]), a copy
@@ -2752,7 +2783,7 @@ fn took_over(done: bool, old: u32) -> bool {
 /// Opens guarded block `block` for a write fault without the guards' lock ([`fault_unlocked`]).
 fn open_loose(block: usize) -> Loose {
     use std::sync::atomic::Ordering::SeqCst;
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     // No change of mapping until the block is listed: the change takes the guards' lock after
     // that, and settles it first. (Not waited for: the locked way then.)
     let Some(_fence) = title_memory_reading_now_in(block * BLOCK, BLOCK) else {
@@ -2806,7 +2837,7 @@ fn open_loose(block: usize) -> Loose {
     let mut old = 0;
     // SAFETY: a block we made read-only; only its protection changes.
     let mut done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0;
-    if done && !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+    if done && !ours_to_guard(old) {
         // Not what we left there (as in `unguard`): it keeps its protection.
         // SAFETY: as above, as it was.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
@@ -4117,7 +4148,7 @@ pub(crate) static ARM_SPANS: [std::sync::atomic::AtomicU64; 3] = [const { std::s
 /// over all of it, or run by run where that is refused. Leaves `span` empty.
 fn protect_span(g: &mut Guards, span: &mut Vec<(usize, usize)>) {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     if span.len() >= 2 {
         let (from, to) = (span[0].0, span[span.len() - 1].1);
         if !soft_any(from * BLOCK, (to - from) * BLOCK) {
@@ -4135,7 +4166,7 @@ fn protect_span(g: &mut Guards, span: &mut Vec<(usize, usize)>) {
                 tally(5, span.iter().map(|r| (r.1 - r.0) as u64).sum());
                 tally(8, started.elapsed().as_nanos() as u64);
             }
-            if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+            if done && ours_to_guard(old) {
                 ARM_SPANS[0].fetch_add(1, Relaxed);
                 ARM_SPANS[1].fetch_add(span.len() as u64, Relaxed);
                 for (a, b) in span.drain(..) {
@@ -4291,7 +4322,7 @@ fn block_runs(blocks: &[usize]) -> Vec<(usize, usize)> {
 /// earlier protection is not known). Counts into `n` as [`PROTECT_RUNS`]; nanoseconds in its calls.
 fn by_runs(blocks: &[usize], new: u32, n: &[std::sync::atomic::AtomicU64], each: &mut dyn FnMut(usize, bool)) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::VirtualProtect;
     let mut ns = 0;
     for (from, to) in block_runs(blocks) {
         n[0].fetch_add(1, Relaxed);
@@ -4304,7 +4335,7 @@ fn by_runs(blocks: &[usize], new: u32, n: &[std::sync::atomic::AtomicU64], each:
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
         let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, new, &mut old) } != 0;
-        let fits = done && matches!(old, PAGE_READWRITE | PAGE_READONLY);
+        let fits = done && ours_to_guard(old);
         if done && !fits {
             // SAFETY: as above, as it was.
             unsafe { VirtualProtect((from * BLOCK) as *const _, BLOCK, old, &mut old) };
@@ -4448,7 +4479,7 @@ fn alias_ready(g: &mut Guards, block: usize) -> Option<bool> {
 
 /// [`protect_alias`]'s change of protection, its looks passed.
 fn alias_call(g: &mut Guards, block: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
@@ -4461,7 +4492,7 @@ fn alias_call(g: &mut Guards, block: usize) -> bool {
         tally(5, 1);
         tally(8, started.elapsed().as_nanos() as u64);
     }
-    if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && ours_to_guard(old) {
         alias_taken(g, block);
         return true;
     }
@@ -4486,7 +4517,7 @@ fn alias_taken(g: &mut Guards, block: usize) {
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
@@ -4500,7 +4531,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 &mut old,
             ) != 0
         };
-        if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+        if done && !ours_to_guard(old) {
             // What is there is not for us to guard (code, or memory the
             // title protects itself): as it was.
             // SAFETY: as above.
@@ -4751,7 +4782,7 @@ pub(crate) fn remap_marks_line() {
 
 /// Gives write access back to `blocks`, guarded ones.
 fn unguard(g: &Guards, blocks: &[usize]) {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // All of them before the first can be written: a write through one is a
@@ -4766,7 +4797,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         // SAFETY: a block we made read-only.
         unsafe {
             if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
+                && !ours_to_guard(old)
             {
                 // Not what we left there: the address is other memory's
                 // (code's, say), which keeps its protection.

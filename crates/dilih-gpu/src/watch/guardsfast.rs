@@ -184,11 +184,11 @@ fn claim(from: usize, to: usize) -> Vec<(usize, usize)> {
 
 /// Read-only `[from, to)`; whether it is (a protection not ours put back as it was).
 fn set_read_only(from: usize, to: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, PAGE_READONLY, &mut old) } != 0;
-    if done && !matches!(old, PAGE_READWRITE | PAGE_READONLY) {
+    if done && !super::ours_to_guard(old) {
         // SAFETY: as above, as it was.
         unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
         return false;

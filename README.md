@@ -475,7 +475,7 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
 - Alias pool reserved (`DILIH_ALIAS_POOL_RESERVE=count|1`, off unless set; ported from larp): the title's
   alias pool (0x2C60 physical pages, 710 MiB, for render targets and buffers aliased by render step) is never
   committed. `count` first: the pool is committed as before, its views are mapped guarded, and the first
-  access to each 4 KiB page of a view is counted ("alias pool (DILIH_ALIAS_POOL_RESERVE): an access of its
+  access to each 4 KiB page of a view (before the watch's own guard of its block takes the place of ours) is counted ("alias pool (DILIH_ALIAS_POOL_RESERVE): an access of its
   memory" warnings, and a 5 s line "N pages of 4 KiB touched in title views (MB), by the title's code, by
   kernel writes; 64 KiB pages written through our own views"). `1`: the pool's sections stay reserved and its
   views uncommitted; any access commits its page with the same warning and line, a kernel write commits its
