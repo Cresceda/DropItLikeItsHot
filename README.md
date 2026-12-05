@@ -167,6 +167,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_SCRATCH_HELD_KEEP` (`1`) | per scratch chunk given back past the spare cap (off again: what it kept past the cap goes at the once-a-second sweep once nothing else holds it) |
 | `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
+| `DILIH_THIN_RUSH` (`1`) | each time the submit line stands at a wait (it only reorders the translating threads' line; every recording is translated either way) |
 | `DILIH_RELAY_COPY` (`1`; the launcher's default) | per fetch of the thread that lands flights (a fetch is whole on one queue, and what it ran behind is worked out for that queue) |
 | `DILIH_MEMORY_BREAKDOWN` (`1`), `DILIH_PAGE_BACK` (MB) | per walk of the address space (every 30 s, `DILIH_MEMORY_MAP`), on the walk's thread |
 | `DILIH_LETGO_BOUNDS` (`1`, `verify`) | per note of a mapping change (each note stands alone; the bounds are kept whatever the switch says) |
@@ -979,6 +980,13 @@ game run. Each names what turns it off.
   is the number of a slot with a texture view. Costs a lock at every mapping call and, at the frame looked at, a read
   of up to 128 MB of texture memory: not for a run that measures frame rate.
 
+- `DILIH_THIN_RUSH=1` (off, to be tried; live): when the thread that takes the title's submissions out of the line
+  stands at a wait (a memory value, a fence) while another queue's submission, which may meet it, still has lists
+  being translated, those lists go to the very front of the translating threads' line, ahead of the other submitted
+  ones (which come later in the title's order and may stand behind the same wait). AO245: that thread stood 10.3 ms a
+  frame at memory values, all of it with another queue's lists still being translated (lists 18 ms behind their
+  submission, the 6 translating threads 82-86 % busy). Line: `recordings rushed to the very front ...
+  (DILIH_THIN_RUSH=..)`; the time stood is on `our thread stood, per frame ... at a memory value`.
 - `DILIH_ASYNC_PRELUDES=1` (off, to be tried; live): each list's prelude (the barriers that move its textures to
   the states the list starts in, the twins' copies, the uploads copied ahead) is planned by the submitting thread
   in the lists' order, as before, and recorded into its list by a thread of its own (`dilih-prelude`; two or more
