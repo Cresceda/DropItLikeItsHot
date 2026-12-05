@@ -997,8 +997,16 @@ game run. Each names what turns it off.
   - `DILIH_DSTORAGE_CACHE_MB=<n>`: the last n MB of decompressed results are kept by file, offset and sizes, and a
     request for the same source again is copied from there. Worth it only if the streaming line below counts many
     sources decompressed again.
+  - `DILIH_DSTORAGE_DISK_CACHE_GB=<n>` (0 or unset: off; 4 is a fair size): decoded results kept on disk across
+    runs, at most n GB, in `<DILIH_CACHE_DIR or %LOCALAPPDATA%\dilih\cache>\dstorage` (`data.bin`, `index.bin`). Key:
+    the source file's path, size and time written, offset, sizes and compression, so an updated game finds nothing
+    old. A lookup never waits (index busy: a miss) and never reads the destination; a miss decodes as before; results
+    are written by one thread below normal priority from a bounded queue (full: dropped), never while the drive has
+    under 20 GB free. The oldest go once the cap is reached; the index is saved every 30 s (renamed over) and checked
+    on start, and every hit's hash is checked, so a crash costs results, never wrong bytes. Line every 5 s
+    (`dilih_hle::modules::dstorage::disk`): hits and MB, misses, MB written, decoding ms saved, lookup p99, drops.
 
-  Any of the last three makes a request decompress into a buffer of the worker's and then copy it (one copy more); on
+  Any of the last four makes a request decompress into a buffer of the worker's and then copy it (one copy more); on
   a bad stream that leaves the destination unwritten where before it held what was written. The streaming line says,
   for the requests of each second: mean and longest time from the title's submit to done (what pop-in waits for), the
   mean time to a worker's start, the time held back for late frames, the workers' time inflating and unpacking, the
