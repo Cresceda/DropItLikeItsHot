@@ -4410,6 +4410,7 @@ impl HwRtManager {
         }
         // (`DILIH_HW_RT_AABB_STRIDE=1`: a stride DXR takes, the bytes up to the last box's end)
         let (bytes, stride) = checks::aabb_layout(count, stride)?;
+        crate::rtarena::ours(start_address, bytes, "BLAS boxes");
         let sh = crate::shadow::find(start_address, bytes)?;
         sh.refresh(list, start_address, bytes);
         list.keep(&sh.buffer);
@@ -4555,6 +4556,7 @@ impl HwRtManager {
                 .saturating_mul(vstride)
                 .saturating_add(fmt_sz.max(vstride))
                 .max(16);
+            crate::rtarena::ours(vertex_buffer, vbytes, "BLAS vertices");
             let sh = crate::shadow::find(vertex_buffer, vbytes)?;
             sh.refresh(list, vertex_buffer, vbytes);
             list.keep(&sh.buffer);
@@ -4625,6 +4627,7 @@ impl HwRtManager {
                 let icount = (index_count / 3) * 3;
                 let isize = if ifmt == DXGI_FORMAT_R16_UINT { 2u64 } else { 4u64 };
                 let ibytes = u64::from(icount).saturating_mul(isize).max(4);
+                crate::rtarena::ours(index_buffer, ibytes, "BLAS indices");
                 let sh = crate::shadow::find(index_buffer, ibytes)?;
                 sh.refresh(list, index_buffer, ibytes);
                 list.keep(&sh.buffer);
@@ -4879,6 +4882,7 @@ impl HwRtManager {
             let mut records_used: Option<ID3D12Resource> = None;
             if n > 0 && b.instance_descs_va != 0 && crate::hwrt_isolate::tlas_instances_on() {
                 let ibytes = u64::from(n) * 64;
+                crate::rtarena::ours(b.instance_descs_va, ibytes, "TLAS instances");
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
                     tracing::warn!(
                         va = format_args!("{:#x}", b.instance_descs_va),
