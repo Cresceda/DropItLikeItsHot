@@ -55,7 +55,7 @@ Add these to the start command.
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
 | `-MipDrop N` | Top levels left out of large textures (0 to 3; `DILIH_TEXTURE_MIP_DROP`). Not given, the layer decides by the card's memory: full detail (`0`) with 12 GB or more, `1` on smaller cards. |
 | `-RayTracing` | Native ray tracing, DILIH's main ray tracing (`DILIH_RT_NATIVE=1`, with `DILIH_HEAP_HOOKS=1` and `DILIH_BARRIER_MERGE=1`): the card's ray-tracing hardware traces the title's rays against structures built from its real geometry. Needs DirectX Raytracing 1.1. |
-| `-Dxr` | Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each frame (`DILIH_DXR`, `DILIH_BVH_BUILDER`, the `DILIH_DXR_SPLICE` / `DILIH_DXR_STREAM` / `DILIH_DXR_DECODE` / `DILIH_RT_INJECT` set). Wins over `-RayTracing`. |
+| `-Dxr` | Kept for old command lines: the same as `-RayTracing`, with a warning. Legacy DXR is no longer a start option (its `DILIH_DXR*` switches still work set by hand). |
 | `-Raycast` | The title's own ray casting (`DILIH_BVH_BUILDER=1`): its builder and software walk on the card, much slower. For a card without DirectX Raytracing 1.1. |
 | `-Prewarm` | Translates all shaders again before the start. Without it they are translated automatically whenever this build, the game folder or the switches changed (a stamp in `%LOCALAPPDATA%\dilih`), and the pipelines earlier runs asked for are compiled on every start. |
 | `-NoPrewarm` | Skips the automatic shader translation and pipeline compile (the first scenes then compile while playing, with objects missing for a while). |
@@ -84,7 +84,6 @@ Options for measuring and A/B tests (all off unless given; they change speed or 
 | `-LowVram auto\|0\|1\|tight\|min` | The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM`, see below); `auto` by default. |
 | `-MeshFallback auto\|0\|1` | Mesh draws without mesh shaders (`DILIH_MESH_FALLBACK`, see below); `auto` by default: only on a card that has none. |
 | `-PretendGpu pascal` | Takes this PC's card for a GeForce GTX 1080 Ti (`DILIH_PRETEND_GPU`, see below): no mesh shaders, ray-tracing hardware, DLSS, VRS or GPU upload heaps, an 11 GB budget. |
-| `-DxrReplace <hashes>` | With `-Dxr`: counts the dispatches of the trace programs with those hashes (comma-separated, from the `dxr: trace program` lines) on the ten-second `dxr:` line (`DILIH_DXR_REPLACE`). Not swapped yet. |
 
 **Threads by the PC (`DILIH_THREADS_AUTO=1`, off for now).** Off, every pool keeps its fixed size. On, the pools
 are sized from the PC's cores (`crates/dilih-core/src/cpu_budget.rs`): one fast core is kept for the submitting
@@ -211,8 +210,9 @@ What was called "RT v2" (or "hardware RT") is now **native ray tracing**, DILIH'
 `DILIH_RT_NATIVE=1`. Its earlier names `DILIH_RT_V2=1` and `DILIH_HW_RT=1` still work, with the same effect,
 and share its translated shaders. The older path that decodes the title's console structures
 (`DILIH_DXR_SPLICE`, `DILIH_DXR_STREAM`, `DILIH_DXR_DECODE`, `DILIH_RT_INJECT`, ...), once called "native DXR"
-or "RTX On", is now **legacy DXR**. In the launcher, Ray tracing "RTX On" is native ray tracing and
-"Legacy DXR" the older path; on a card without DirectX Raytracing 1.1 both are the title's own ray casting.
+or "RTX On", is now **legacy DXR**; it is no longer a choice in the launcher, the F1 menu, the start command or
+a tester package (a saved `raytracing=legacy` is read as on). In the launcher, Ray tracing "RTX On" is native ray
+tracing; on a card without DirectX Raytracing 1.1 it is the title's own ray casting.
 
 ### Ray tracing light (off unless set, except where noted)
 
@@ -280,7 +280,7 @@ It builds `dilih.exe` (release, `--locked`, without this PC's paths) and the lau
 commit) and a `package.ini` the launcher applies once (Ray tracing RTX On = native ray tracing, Log full, no
 `DILIH_LOW_VRAM` left in Further switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
 DLLs: it refuses to zip anything else. `-Exe <path>` packages an already built `dilih.exe`; `-RayTracing
-legacy|off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
+off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
 
 ## F1 menu
 
@@ -292,7 +292,7 @@ those keys are let go); F1 never reaches the game.
 
 | Page | Lines |
 |---|---|
-| PICTURE | Ray tracing (Off, Native DXR, Legacy DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
+| PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
 | PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |

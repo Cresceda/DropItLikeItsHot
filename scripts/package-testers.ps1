@@ -9,14 +9,14 @@
 #       builds dilih.exe from the checked-out commit (cargo build --release --locked -p dilih into
 #       target\package) and the launcher, then makes target\testers\DILIH-testers-<branch>-<commit>\ and its .zip
 #   -Exe <path>       package an already built dilih.exe instead of building one (no cargo run)
-#   -RayTracing on|legacy|off
+#   -RayTracing on|off
 #                     the launcher's Ray tracing for the package (default on: RTX On, native ray tracing)
 #   -AllowDirty       package with uncommitted changes (BUILD.txt then says so)
 #
 # Do not run it while dilih.exe runs or another cargo build is going: a release build takes several GB of RAM.
 param(
     [string]$Exe = '',
-    [ValidateSet('on', 'legacy', 'off')][string]$RayTracing = 'on',
+    [ValidateSet('on', 'off')][string]$RayTracing = 'on',
     [switch]$AllowDirty
 )
 $ErrorActionPreference = 'Stop'
@@ -75,7 +75,7 @@ $id = "$branch-$commit-$(Get-Date -Format 'yyyyMMddHHmm')"
     'log=full'
     'extra_drop=DILIH_LOW_VRAM'
 ) | Set-Content -Path (Join-Path $dir 'package.ini') -Encoding ASCII
-$rtText = @{ on = 'RTX On (native ray tracing, DILIH_RT_NATIVE=1)'; legacy = 'Legacy DXR'; off = 'RTX Off' }[$RayTracing]
+$rtText = @{ on = 'RTX On (native ray tracing, DILIH_RT_NATIVE=1)'; off = 'RTX Off' }[$RayTracing]
 @(
     "DILIH tester package $name"
     "Built $stamp from branch $branch, commit $commit$(if ($dirty) { ' with uncommitted changes' })."

@@ -104,10 +104,10 @@ pub(crate) const SETTINGS: &[Setting] = &[
         label: "RAY TRACING",
         when: When::Restart,
         kept: Kept::Key("raytracing"),
-        choices: &[c("off", "OFF"), c("on", "NATIVE DXR"), c("legacy", "LEGACY DXR")],
+        choices: &[c("off", "OFF"), c("on", "NATIVE DXR")],
         clears: &[],
         hint: "NATIVE DXR: THE CARD'S RAY TRACING HARDWARE ON STRUCTURES BUILT FROM THE TITLE'S GEOMETRY. \
-               LEGACY DXR: THE EARLIER PATH. CHANGES HOW SHADERS ARE TRANSLATED: TAKES EFFECT AFTER A RESTART.",
+               CHANGES HOW SHADERS ARE TRANSLATED: TAKES EFFECT AFTER A RESTART.",
     },
     Setting {
         id: Id::Dlss,
@@ -455,8 +455,8 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
         })
     };
     exact.or_else(|| match setting.id {
-        // values earlier launchers saved: every one but off and legacy is on
-        Id::RayTracing => Some(if v == "off" { 0 } else if v == "legacy" { 2 } else { 1 }),
+        // values earlier launchers saved (auto, native, emulated, legacy): every one but off is on
+        Id::RayTracing => Some(if v == "off" { 0 } else { 1 }),
         Id::Sharpening => {
             let (kind, amount) = match (v.split_once(':'), number(&v)) {
                 (Some((kind, a)), _) => (kind, number(a).unwrap_or(0.5)),
@@ -591,16 +591,15 @@ mod tests {
         assert_eq!(m.pending_count(), 0, "the first choice stays the first");
         m.press(RIGHT);
         m.press(RIGHT);
-        m.press(RIGHT);
         let rt = index(Id::RayTracing);
-        assert_eq!(m.shown(rt), 2, "the last choice stays the last");
+        assert_eq!(m.shown(rt), 1, "the last choice stays the last");
         assert!(m.is_pending(rt));
         m.press(DOWN);
         m.press(RIGHT);
         m.press(LEFT);
         assert_eq!(m.pending_count(), 1, "back to the saved choice: nothing waits");
-        assert_eq!(m.press(OK), vec![Effect::Apply(vec![(rt, 2)])]);
-        assert_eq!((m.saved(rt), m.pending_count()), (2, 0));
+        assert_eq!(m.press(OK), vec![Effect::Apply(vec![(rt, 1)])]);
+        assert_eq!((m.saved(rt), m.pending_count()), (1, 0));
         assert_eq!(m.press(OK), vec![], "nothing more to apply");
     }
 
@@ -623,6 +622,7 @@ mod tests {
         let s = |id| &SETTINGS[index(id)];
         assert_eq!(choice_of(s(Id::RayTracing), "auto"), Some(1));
         assert_eq!(choice_of(s(Id::RayTracing), "native"), Some(1));
+        assert_eq!(choice_of(s(Id::RayTracing), "legacy"), Some(1), "legacy DXR is no choice now: native");
         assert_eq!(choice_of(s(Id::Dlss), "Quality"), Some(2));
         assert_eq!(choice_of(s(Id::FrameGeneration), "2"), None);
         assert_eq!(choice_of(s(Id::Sharpening), "cas:0.6"), Some(2));

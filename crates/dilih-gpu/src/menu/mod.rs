@@ -206,8 +206,6 @@ fn sharpen_value(sharpen: Option<&str>, strength: Option<&str>, cas: Option<&str
 fn running_ray_tracing() -> Option<&'static str> {
     if crate::hwrt::rt_native_switch() {
         Some("on")
-    } else if crate::switch::on("DILIH_DXR") || crate::switch::on("DILIH_DXR_SPLICE") {
-        Some("legacy")
     } else if crate::switch::on("DILIH_BVH_BUILDER") {
         None
     } else {
@@ -536,7 +534,7 @@ mod tests {
     fn changes_are_kept_where_the_launcher_reads_them() {
         let mut ini = ini::Ini::parse("dlss=balanced\nextra=AMBIENT=0.6\\nDILIH_ANISO=8\\nDILIH_CAS=0.5\\nDILIH_LOW_VRAM=1\nresolution=1440\n");
         let changes = [
-            change(Id::RayTracing, "legacy"),
+            change(Id::RayTracing, "on"),
             change(Id::Sharpening, "nis:0.8"),
             change(Id::Aniso, "16t"),
             change(Id::LodBias, "-0.5"),
@@ -546,7 +544,7 @@ mod tests {
             change(Id::MotionBlur, "0"),
         ];
         assert!(!write(&mut ini, &changes));
-        assert_eq!(ini.get("raytracing"), Some("legacy"));
+        assert_eq!(ini.get("raytracing"), Some("on"));
         assert_eq!(ini.get("overlay"), Some("on"));
         assert_eq!(ini.get("resolution"), Some("1440"), "the rest stays");
         assert_eq!(ini.get("extra"), Some("AMBIENT=0.6\nDILIH_SHARPEN=nis:0.8\nDILIH_MOTION_BLUR=0"));
