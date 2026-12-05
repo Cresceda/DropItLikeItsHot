@@ -155,7 +155,7 @@ fn library_dir() -> Option<&'static std::path::Path> {
         if !keyed() {
             return Some(dir.clone());
         }
-        let name = key_folder(&crate::shader_cache::translation());
+        let name = key_folder(&super::samplers::library_key(crate::shader_cache::translation()));
         let at = dir.join(&name);
         if std::fs::create_dir_all(&at).is_err() {
             return Some(dir.clone());

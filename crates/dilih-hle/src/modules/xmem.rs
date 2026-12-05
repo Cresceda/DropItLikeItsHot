@@ -87,6 +87,24 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU protections (as in `winnt.h`) that let shaders read pages
+/// but not write them, and those that let them write.
+const PAGE_GRAPHICS_RO: u32 = 0x1000 | 0x4000 | 0x8000; // READONLY, EXECUTE, EXECUTE_READ
+const PAGE_GRAPHICS_RW: u32 = 0x2000 | 0x1_0000; // READWRITE, EXECUTE_READWRITE
+
+/// (`DILIH_GPU_RO_SKIP`) Tells the GPU side the GPU protection the title asked
+/// `[at, at + size)` to have: read-only pages are left out of declared shader
+/// writes; any other protection cuts what was noted there (only more declared).
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    if at == 0 || size == 0 || !dilih_gpu::gpu_ro::noted() {
+        return;
+    }
+    if asked & PAGE_GRAPHICS_RO != 0 && asked & PAGE_GRAPHICS_RW == 0 {
+        dilih_gpu::gpu_ro::readonly(at, size);
+    } else {
+        dilih_gpu::gpu_ro::writable(at, size);
+    }
+}
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -184,10 +202,12 @@ pub extern "system" fn XMemVirtualAlloc(
         && let Some(at) = private_heap(size)
     {
         note_protection(protect, kind, flags, at, size);
+        note_gpu_protection(at, size, protect);
         return at as *mut c_void;
     }
     // One of its parts given its protection: it is there already.
     if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        note_gpu_protection(base as usize, size, protect);
         return base;
     }
     // (V2, `DILIH_SOFT_VIEWS`) The host acts on what it has mapped there.
@@ -217,7 +237,9 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its GPU
+            // protection is noted all the same: the parts may differ in it.
+            note_gpu_protection(base as usize, size, asked);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -319,6 +341,7 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    note_gpu_protection(at as usize, size, asked);
     at
 }
 

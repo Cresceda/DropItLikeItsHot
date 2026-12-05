@@ -1187,6 +1187,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // (`DILIH_SAMPLERS_FIRST`) Before anything else has a static sampler.
+        crate::pipeline::samplers_at_device(&device);
         // (`DILIH_AMD_LOSS_GUARD`) Before anything reads the relay.
         crate::amdguard::decide(&device);
         // (`DILIH_POOL_SMALL=auto`) The card small textures' placement follows, before any is placed.
@@ -2924,6 +2926,7 @@ impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
+        self.gpu_readonly_found(differs);
         for r in self.ranges.iter().filter(|r| r.picked) {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
             if let Some(p) = changed {
@@ -3092,6 +3095,8 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`DILIH_INDIRECT_BATCH=3|4`, [`batchlog`]) Ranges declared written by shaders since the open batched clamp.
+    batch_writes: Option<crate::indirect::batch::WriteLog>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -4879,6 +4884,8 @@ pub(crate) mod walk;
 mod shape;
 mod standby;
 mod torn;
+mod batchlog; // (`DILIH_INDIRECT_BATCH=3|4`) what shaders were declared to write since a batched clamp
+mod rocheck; // (`DILIH_GPU_RO_CHECK`) changed pieces in read-only GPU memory warned of
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
@@ -12238,6 +12245,8 @@ impl Meter {
             crate::rebar::line(frames);
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);
+            crate::gpu_ro::line(frames);
+            crate::draw::batch_told_line(frames);
             crate::texture::blind::line(frames);
             crate::texture::share::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

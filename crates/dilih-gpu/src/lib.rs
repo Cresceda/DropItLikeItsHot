@@ -41,6 +41,7 @@ mod copystep; // (coder W) DILIH_REFRESH_ACCOUNT=1 (per-copy refresh account)
 mod regionacct; // (plan step 0) DILIH_REFRESH_ACCOUNT=1: the per-region table
 mod askcut; // (plan step 1) DILIH_ASK_CUT: the submission's asking leaves out what the rules answer
 pub mod coherent; // (plan step 3) DILIH_COHERENT_SET: no copy-back outside the coherent set
+pub mod gpu_ro; // DILIH_GPU_RO_SKIP / _CHECK: read-only GPU memory left out of declared shader writes (foxhound)
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

@@ -769,6 +769,32 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     draws are missing for the compile's length.
   - The pipelines line (diagnostics builds) ends with "DILIH_PIPE_BOOST: extra workers made N, makers raised
     N; DILIH_PIPE_NO_WAIT_SLOW_MS=..: draws not waited for as known slow N" when either is on.
+- Read-only GPU memory out of shader writes (`DILIH_GPU_RO_SKIP=1`, off; from foxhound's `VICTORY_GPU_RO_SKIP`):
+  `XMemVirtualAlloc` notes which title memory was asked for with a read-only GPU protection
+  (`PAGE_GRAPHICS_READONLY`, `_EXECUTE`, `_EXECUTE_READ`; also the parts of a split placeholder and of the graphics
+  heap, which returned early before), and the ranges unordered-access views declare written leave it out: the
+  graphics heap's read-only constant ring under the raw view over the whole heap is no longer snapshotted,
+  compared and waited on. Any other GPU protection asked for later cuts the noted range (only ever declares more).
+  Line: "MB per frame declared written by shaders in read-only GPU memory, left out". foxhound's 3080 A/B: +16 %
+  median fps, card_steps fills -74 %, flight waits -69..-94 %. `DILIH_GPU_RO_CHECK=1` (verify): ranges stay whole
+  and the card compare warns for every changed piece in read-only memory (none expected). Not its guard.
+- Indirect clamps in batches, levels 3 and 4 (`DILIH_INDIRECT_BATCH=3|4`; the start command sets `2`): from
+  OP-lite, after ProjectLeonida/mandy. `4` (exact) keeps a batch open past every program whose buffer stores all
+  go through views its bind declares (looked at once per shader on a thread of its own), clamps a record anew
+  only when a range declared since the batch's pass touches it, and ends the batch at any other storing program
+  or a bind that left a storing view undeclared. Their notes: level 2 clamped records before the culling passes
+  wrote them (the sea's surface missing for a frame). With it: `DILIH_BATCH_HEAP_READS=1` keeps the batch open
+  past programs that pick views from the heap by an index when their stores are still all declared (mandy: 928
+  clamp passes a frame to ~180, card -3.67 ms on an RTX 4060 Ti); `DILIH_BATCH_CHARGE_ONCE=1` (any level) reads
+  a pass's job and budget at once and charges a one-group pass's records with one atomic (same records and
+  budget). Line with 4: "indirect batches per frame (DILIH_INDIRECT_BATCH=4): kept open past ... ended by ...".
+- Static samplers placed when the device is made (`DILIH_SAMPLERS_FIRST=1`, off; with `DILIH_SAMPLERS_FIXED`):
+  the samplers written down get their places before Streamline or our own passes make any static sampler, so
+  their places are those of every process (the warm-up's too). The pipeline library and the warm-up's
+  fingerprint get keys of their own with it (one compile of the library's pipelines the first time). From
+  OP-lite's `VICTORY_SAMPLERS_KEEP` / VIctory-NVIDIA's `VICTORY_SAMPLER_ORDER`.
+- `DILIH_LEVELS_ON_DEMAND=1` works again: a texture asked for reserved is no longer cut from a texture block
+  first (which left every such texture made whole). From OP-lite (after ScarlettPort 1deb0be).
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 

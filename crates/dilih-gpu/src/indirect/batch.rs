@@ -62,6 +62,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
+    // With CHARGE_ONCE (`super::charge_once`) everything the pass reads before the records is
+    // read at once: this thread's job (inside the table for every thread: the pass has JOBS
+    // threads) and the budget as the pass begins, not each behind the one before.
+    uint seen = 0;
+    if (CHARGE_ONCE) {
+        job = jobs.Load4(16 + id.x * 16);
+        seen = budget.Load(0);
+    }
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -74,7 +82,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
+        if (!CHARGE_ONCE) {
+            job = jobs.Load4(16 + id.x * 16);
+        }
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -135,10 +145,39 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // With CHARGE_ONCE and at most one group's jobs this group is the only one that charges
+        // the budget (every pass begins with a full wait, `record`, so no other pass charges it
+        // meanwhile) and what it read at its start is what is there: when every record fits in
+        // what is left it adds them all with one atomic it does not wait for. Otherwise it
+        // charges as before. The budget and the records come out the same either way.
+        bool charged = false;
+        if (CHARGE_ONCE && count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
@@ -311,6 +350,51 @@ impl Table {
     }
 }
 
+/// (`DILIH_INDIRECT_BATCH=3|4`) Title ranges shaders were declared to write since a pass was
+/// recorded: a record in none of them is as the pass read it. Past [`WriteLog::MOST`] ranges
+/// every record counts as written. From OP-lite (after ProjectLeonida/mandy), GPL-3.0-or-later.
+#[derive(Default)]
+pub(crate) struct WriteLog {
+    /// Start and end of each range.
+    ranges: Vec<(u64, u64)>,
+    full: bool,
+}
+
+impl WriteLog {
+    const MOST: usize = 4096;
+
+    /// Shaders may write `len` bytes from `address` on.
+    pub(crate) fn note(&mut self, address: u64, len: u64) {
+        let end = address.saturating_add(len);
+        if self.full || end == address {
+            return;
+        }
+        // The same views are declared by dispatch after dispatch.
+        if let Some(last) = self.ranges.last_mut()
+            && address <= last.1
+            && last.0 <= end
+        {
+            *last = (last.0.min(address), last.1.max(end));
+            return;
+        }
+        if self.ranges.iter().any(|&(a, b)| a <= address && end <= b) {
+            return;
+        }
+        if self.ranges.len() == Self::MOST {
+            self.ranges = Vec::new();
+            self.full = true;
+            return;
+        }
+        self.ranges.push((address, end));
+    }
+
+    /// Whether shaders may have written any of `len` bytes from `address` on.
+    pub(crate) fn touches(&self, address: u64, len: u64) -> bool {
+        let end = address.saturating_add(len);
+        self.full || self.ranges.iter().any(|&(a, b)| address < b && a < end)
+    }
+}
+
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
@@ -349,5 +433,41 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);
+    }
+}
+
+#[cfg(test)]
+mod write_log_tests {
+    use super::WriteLog;
+
+    #[test]
+    fn write_log() {
+        let mut log = WriteLog::default();
+        assert!(!log.touches(0x1000, 16));
+        log.note(0x1000, 0x100);
+        log.note(0x1000, 0x100);
+        log.note(0x1080, 0x100);
+        assert_eq!(log.ranges, [(0x1000, 0x1180)]);
+        assert!(log.touches(0x1170, 16));
+        assert!(log.touches(0xff8, 16));
+        assert!(!log.touches(0x1180, 16));
+        assert!(!log.touches(0xff0, 16));
+        log.note(0x8000, 0);
+        assert!(!log.touches(0x8000, 4));
+        log.note(0x9000, 0x10);
+        log.note(0x1010, 0x10);
+        assert_eq!(log.ranges, [(0x1000, 0x1180), (0x9000, 0x9010)]);
+    }
+
+    #[test]
+    fn write_log_full() {
+        let mut log = WriteLog::default();
+        for i in 0..WriteLog::MOST as u64 {
+            log.note(i * 0x100, 0x10);
+        }
+        assert!(!log.touches(0x80, 16));
+        log.note(u64::MAX - 0x100, 0x10);
+        assert!(log.full);
+        assert!(log.touches(0x80, 16));
     }
 }

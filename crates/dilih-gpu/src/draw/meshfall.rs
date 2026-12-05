@@ -175,7 +175,7 @@ impl State {
         if f.expand.stages.iter().any(|stage| stage.translated().stores) {
             self.uav_clean = false;
             self.quiet_since_wait = false;
-            self.buffers_written();
+            self.dispatched(&f.expand);
         }
         // The draw: the title's targets and state, its pixel stage's bindings, the buffer.
         if !self.prepare_for(list, false, true) {

@@ -464,13 +464,106 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
-fn batches() -> u8 {
+///
+/// `DILIH_INDIRECT_BATCH=3`: as 2, but neither the title's waits nor its
+/// draws end the batch: an execution whose record lies in a range shaders
+/// were declared to write since the pass (`HostList::batch_written`)
+/// opens a new one. After a shader that stores by address (it may write
+/// anywhere) the batch ends as with 2.
+///
+/// `DILIH_INDIRECT_BATCH=4` (exact; from OP-lite, ported there from
+/// ProjectLeonida/mandy 120ffc2a): as 3, but a batch ends at once at a
+/// program that can store to buffers otherwise than through the views its
+/// bind declares (by address, scalar stores, views picked from the heap or at
+/// offsets it computes, past the first view of a range, code not known, the
+/// structure builder: [`stores_declared`]) or whose bind did not go through
+/// all its views of unordered access ([`State::views_untold`]); past every
+/// other storing program it stays open, and a record is clamped anew in a
+/// batch behind its writer if a range declared since the batch's pass
+/// touches it. Their notes: level 2 got that wrong there, records clamped
+/// before the culling passes wrote them (the sea's surface missing for a
+/// frame). The list's epoch moves when a batch opens, so the memos of tables
+/// and views declare every view again behind the pass.
+pub(crate) fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("DILIH_INDIRECT_BATCH").as_deref() {
+    *ON.get_or_init(|| match std::env::var("DILIH_INDIRECT_BATCH").as_deref().map(str::trim) {
         Ok("0") => 0,
         Ok("2") => 2,
+        Ok("3") => 3,
+        Ok("4") => 4,
         _ => 1,
     })
+}
+
+/// Whether all that the shaders of `p` can store to buffers goes through views bound to it,
+/// which a list is told of at every bind (`crate::shadow::Shadow::gpu_writes`): no stage that
+/// stores does so otherwise than through a buffer view
+/// (`crate::pipeline::Translated::stores_past_views`) or picks its views from the heap or a
+/// table by a number it computes, and every store of every stage goes through a table entry or
+/// root view that the bind declares (`crate::pipeline::stores_bound`; no until a thread of its
+/// own has looked). `builder`: the structure builder's.
+///
+/// With [`heap_reads_declared`] a stage that picks views from the heap or a table by a number it
+/// computes is asked like any other: `stores_bound` already says no of every store through a
+/// descriptor it did not find at a fixed place of a table or around a root view.
+fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    use dilih_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES, SLOT_WALK};
+    let heap_reads = heap_reads_declared();
+    !builder
+        && p.stages.iter().all(|stage| {
+            let t = stage.translated();
+            !t.stores
+                || (!(t.stores_past_views
+                    || t.stores_by_address
+                    || t.host.root_srvs.iter().any(|&s| {
+                        s == SLOT_WALK || (!heap_reads && (s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES))
+                    }))
+                    && crate::pipeline::stores_bound(&stage.shader, t))
+        })
+}
+
+/// Whether a stage of `p` that stores picks buffer views from the heap or a table by a number it
+/// computes (for [`BATCH_TOLD`]).
+fn picks_views(p: &HostPipeline) -> bool {
+    use dilih_shader::emit::{SLOT_STRIDES, SLOT_TABLE_STRIDES};
+    p.stages.iter().any(|stage| {
+        let t = stage.translated();
+        t.stores && t.host.root_srvs.iter().any(|&s| s == SLOT_STRIDES || s == SLOT_TABLE_STRIDES)
+    })
+}
+
+/// Whether a program that picks buffer views from the heap (or a table) by a number it computes
+/// keeps a batch of indirect records open past it when every store it makes goes through views
+/// its bind declares ([`stores_declared`], `DILIH_INDIRECT_BATCH=4`):
+/// `DILIH_BATCH_HEAP_READS=1` (off by default). Off, any such program ends the batch.
+///
+/// From OP-lite's `VICTORY_BATCH_HEAP_READS`, ported there from ProjectLeonida/mandy 19d3484d7
+/// and 955e7d9cf (`LEONIDA_BATCH_HEAP_READS`, NotRexed): 928 clamp passes a frame became 175 to
+/// 186, the card -3.67 +-0.43 ms a frame, the frame's median -2.11 +-0.69 (RTX 4060 Ti 16 GB).
+/// The walk meter's root view (`SLOT_WALK`, a store of its own) still ends the batch.
+pub(crate) fn heap_reads_declared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DILIH_BATCH_HEAP_READS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What level 4 of [`batches`] did since the last frame-rate line: batches kept open past a
+/// storing program whose stores are all declared, and batches ended by one whose are not.
+/// The third: of those kept open, past programs that pick views by a number they compute
+/// (`DILIH_BATCH_HEAP_READS=1`).
+static BATCH_TOLD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line ([`BATCH_TOLD`]).
+pub(crate) fn batch_told_line(frames: f64) {
+    if batches() != 4 {
+        return;
+    }
+    let [kept, ended, picked] = BATCH_TOLD.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    let said = crate::pipeline::BOUND_SAID.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "indirect batches per frame (DILIH_INDIRECT_BATCH=4): kept open past {kept:.1} storing programs with declared stores          ({picked:.1} picking views, DILIH_BATCH_HEAP_READS), ended by {ended:.1} with undeclared ones; shaders looked at          since: {} store through bound views alone, {} not",
+        said[0],
+        said[1]
+    );
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -480,6 +573,8 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`DILIH_INDIRECT_BATCH=2`).
     wrote: bool,
+    /// A shader since that stores by address (`DILIH_INDIRECT_BATCH=3`).
+    anywhere: bool,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -597,6 +692,11 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The last bind left a view of unordered access of a storing stage
+    /// that its tables were not gone through for: what the stage writes
+    /// there was declared nowhere (`DILIH_INDIRECT_BATCH=4`,
+    /// [`State::stores_told`]).
+    views_untold: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -3607,6 +3707,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        self.views_untold = false;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -3645,6 +3746,9 @@ impl State {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                    if let Some(b) = &mut self.batch {
+                        b.anywhere = true;
+                    }
                     crate::memory::Use::Builds { back: writes }
                 } else {
                     crate::memory::Use::Reads
@@ -6011,7 +6115,7 @@ impl State {
         list.pass_end();
         #[cfg(feature = "diagnostics")]
         self.walked(list, p);
-        self.buffers_written();
+        self.dispatched(p);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         // (`DILIH_RT_REFLECT_FILTER`: the miss program is followed for it too, `crate::reflect`.)
         if crate::reflect::on() {
@@ -7048,6 +7152,7 @@ impl State {
     /// is remembered now.
     fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) -> Option<[u64; 4]> {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            self.untold(u.kind);
             return None;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -7056,7 +7161,18 @@ impl State {
             return Some(bytes);
         }
         let view = self.table_entry_whole(list, u, handle);
+        if view.is_none() {
+            self.untold(u.kind);
+        }
         self.entry_end(list, memo, view.as_ref())
+    }
+
+    /// (`DILIH_INDIRECT_BATCH=4`) An entry of `kind` was not gone through: if it is a view of
+    /// unordered access of a storing stage, what the stage writes there was declared nowhere.
+    fn untold(&mut self, kind: ResourceType) {
+        if kind == ResourceType::Uav && STORES.get() {
+            self.views_untold = true;
+        }
     }
 
     /// An entry of a table made afresh, whose slots another draw of the list
@@ -7068,8 +7184,9 @@ impl State {
             return Some(bytes);
         }
         let view = crate::descriptor::view(handle);
-        if let Some(view) = &view {
-            readable(list, u.kind, view, handle);
+        match &view {
+            Some(view) => readable(list, u.kind, view, handle),
+            None => self.untold(u.kind),
         }
         self.entry_end(list, memo, view.as_ref())
     }
@@ -7344,16 +7461,22 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            // (`views_untold`: a storing stage's views of unordered access not gone through.)
+            let untold = group.has_uav && STORES.get();
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                self.views_untold |= untold;
                 continue;
             };
             let Some(heap) = self.heap_of(table) else {
+                self.views_untold |= untold;
                 continue;
             };
             if heap.samplers() || (table - heap.start) % 32 != 0 {
+                self.views_untold |= untold;
                 continue;
             }
             let Some(host) = heap.host() else {
+                self.views_untold |= untold;
                 continue;
             };
             let mut selected: Vec<u32> = group
@@ -7378,6 +7501,7 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                self.views_untold |= untold;
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -7430,7 +7554,10 @@ impl State {
                     let title_first = heap.index(table).filter(|first| first + n <= host.count());
                     self.build_slots(list, heap, host, table, first, slot, group, &selected, &half, title_first, &fill, &mut ts);
                 }
-                let Some(known) = self.fresh_tables.get_mut(&key) else { continue };
+                let Some(known) = self.fresh_tables.get_mut(&key) else {
+                    self.views_untold |= untold;
+                    continue;
+                };
                 if table_named_only() == 2
                     && let Some(built) = known.built.as_ref()
                 {
@@ -7718,9 +7845,16 @@ impl State {
                         // nothing changed since.
                         let handle = table + u64::from(k) * 32;
                         let memo = if table_memo_slots() { self.entry_begin(list, handle, kind) } else { EntryMemo::Off };
-                        if !matches!(memo, EntryMemo::Skip(_))
-                            && let Some(view) = crate::descriptor::host::listed_view(recording, words, &listed)
-                        {
+                        let view = if matches!(memo, EntryMemo::Skip(_)) {
+                            None
+                        } else {
+                            let view = crate::descriptor::host::listed_view(recording, words, &listed);
+                            if view.is_none() {
+                                self.untold(kind);
+                            }
+                            view
+                        };
+                        if let Some(view) = view {
                             let _ = crate::residency::take_staging_deferred();
                             let tested = TESTED_DEPTH.get();
                             TESTED_DEPTH.set((tested.0, false));
@@ -7811,8 +7945,9 @@ impl State {
                 }
                 None => {
                     host.make_null(index);
-                    if used.is_some() {
+                    if let Some(u) = used {
                         once!(slot, "a table entry without a view");
+                        self.untold(u.kind);
                     }
                 }
             }
@@ -8128,15 +8263,51 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
+            Some(batch) if batches() >= 2 => batch.wrote = true,
             batch => *batch = None,
         }
     }
 
+    /// A dispatch of `p` was recorded ([`State::buffers_written`], or with
+    /// `DILIH_INDIRECT_BATCH=4` [`State::stores_told`]).
+    fn dispatched(&mut self, p: &HostPipeline) {
+        if !self.stores_told(p) {
+            self.buffers_written();
+        }
+    }
+
+    /// With `DILIH_INDIRECT_BATCH=4`: a dispatch or draw of `p` was recorded whose shaders
+    /// may store to buffers. Whether the open batch stays open past it (true: the caller does
+    /// nothing more): only if all it can store goes through views the list was told of when it
+    /// was bound ([`stores_declared`]), and the bind went through all of them
+    /// ([`State::views_untold`]); what it may have written is then known by address when a
+    /// record is asked for. Else the batch ends here.
+    fn stores_told(&mut self, p: &HostPipeline) -> bool {
+        if batches() != 4 {
+            return false;
+        }
+        if !self.views_untold && stores_declared(p, crate::pipeline::is_builder(self.pipeline as This)) {
+            if let Some(batch) = &mut self.batch {
+                batch.wrote = true;
+                BATCH_TOLD[0].fetch_add(1, Ordering::Relaxed);
+                if heap_reads_declared() && picks_views(p) {
+                    BATCH_TOLD[2].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        } else {
+            if self.batch.is_some() {
+                BATCH_TOLD[1].fetch_add(1, Ordering::Relaxed);
+            }
+            self.batch = None;
+        }
+        true
+    }
+
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
-    /// if its shaders can store to buffers).
+    /// if its shaders can store to buffers; with `DILIH_INDIRECT_BATCH=4` a
+    /// known pipeline's stores are told apart by address if they are all declared).
     fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) && !p.is_some_and(|p| self.stores_told(p)) {
             self.batch = None;
         }
     }
@@ -8246,7 +8417,8 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        // (3 and 4: what shaders were declared to write is looked at by address, `batched`.)
+        if self.batch.as_ref().is_some_and(|b| b.wrote && (!matches!(batches(), 3 | 4) || b.anywhere)) {
             self.batch = None;
         }
     }
@@ -8273,6 +8445,11 @@ impl State {
         if kind != DISPATCH {
             self.synced();
         }
+        // (3 and 4) A record in a range shaders were declared to write since the pass: clamped
+        // anew, behind its writer.
+        if matches!(batches(), 3 | 4) && self.batch.is_some() && list.batch_written(arguments, u64::from(crate::indirect::batch::words(kind)?) * 4) {
+            self.batch = None;
+        }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place_with(id, offset, kind, extra)
@@ -8291,7 +8468,15 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place_with(id, offset, kind, extra)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, anywhere: false });
+        if matches!(batches(), 3 | 4) {
+            list.batch_opened();
+        }
+        // (4) What memos of this list's tables and views took as declared was declared before
+        // the pass: every view is declared again behind it.
+        if batches() == 4 {
+            list.changed_something();
+        }
         Some((scratch, at))
     }
 
@@ -8661,7 +8846,7 @@ impl State {
             self.mesh_scissor(list, false);
         }
         if kind == DISPATCH {
-            self.buffers_written();
+            self.dispatched(p);
         } else {
             self.drew(Some(p));
         }

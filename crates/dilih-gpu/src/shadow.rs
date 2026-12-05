@@ -4556,6 +4556,11 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (`DILIH_INDIRECT_BATCH=3|4`) Every range shaders may write is noted for the open batch,
+        // whatever is done about copying it back.
+        if matches!(crate::draw::batches(), 3 | 4) {
+            list.note_batch_write(address, len.min(self.left(address)));
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4570,7 +4575,7 @@ impl Shadow {
         // (`DILIH_WC_NO_BACK`, and always for `DILIH_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+        if self.writes_stay_on_card() {
             let first = !self.written.swap(true, Ordering::Relaxed);
             self.left.store(true, Ordering::Relaxed);
             let left = len.min(self.left(address));
@@ -4599,12 +4604,31 @@ impl Shadow {
         if self.place.is_none() && !self.window {
             let len = len.min(self.left(address));
             if crate::coherent::leave_on_card(address as usize, len as usize) {
+                if matches!(crate::draw::batches(), 3 | 4) {
+                    list.note_batch_write(address, len);
+                }
                 self.written.store(true, Ordering::Relaxed);
                 self.left.store(true, Ordering::Relaxed);
                 return;
             }
         }
+        // (`DILIH_GPU_RO_SKIP`) Shaders cannot store to read-only GPU memory: left out.
+        if crate::gpu_ro::skip() && self.place.is_none() && !self.writes_stay_on_card() {
+            let len = len.min(self.left(address));
+            if let Some(parts) = crate::gpu_ro::writable_parts(address, len) {
+                for (a, b) in parts {
+                    self.gpu_writes(list, a, b - a);
+                }
+                return;
+            }
+        }
         self.gpu_writes(list, address, len);
+    }
+
+    /// Whether what shaders write into the copy stays on the card
+    /// ([`Shadow::gpu_writes`]' write-combined case).
+    fn writes_stay_on_card(&self) -> bool {
+        self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined()
     }
 
     /// Whether the copy is a write-combined title buffer's one copy in card
