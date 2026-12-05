@@ -97,6 +97,8 @@ pub(crate) struct Runs {
     resolved: u32,
     /// Runs that would have started past the room.
     missed: u64,
+    /// (`DILIH_ASYNC_COMPUTE`) Its last submission's side and number ([`tag`]).
+    tag: Option<(bool, u64)>,
 }
 
 // SAFETY: free-threaded objects, used behind the list's lock.
@@ -128,7 +130,16 @@ fn make() -> Option<Runs> {
         runs: Vec::new(),
         resolved: 0,
         missed: 0,
+        tag: None,
     })
+}
+
+/// (`DILIH_ASYNC_COMPUTE`) The list goes to the card in submission `number` of the title's
+/// compute queue (`compute`) or of a graphics queue: its card time is counted so at its reset.
+pub(crate) fn tag(slot: &Slot, compute: bool, number: u64) {
+    if let Some(Some(r)) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.tag = Some((compute, number));
+    }
 }
 
 /// A command of the run `(key, class)` is about to be recorded into `list`,
@@ -276,6 +287,7 @@ pub(crate) fn reset(slot: &Slot) {
     let n = std::mem::take(&mut r.resolved) as usize;
     let runs = std::mem::take(&mut r.runs);
     let missed = std::mem::take(&mut r.missed);
+    let tag = r.tag.take();
     let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Sums::default);
     sums.missed += missed;
@@ -302,6 +314,9 @@ pub(crate) fn reset(slot: &Slot) {
         sums.lists += 1;
         sums.spans += span;
         sums.longest_list = sums.longest_list.max(span);
+        if let Some((compute, number)) = tag {
+            super::async_compute::card(compute, number, (span as f64 * 1000.0 / ticks_per_ms().max(1e-9)) as u64);
+        }
     }
     let mut list_longest: (u64, Option<(Class, Arc<str>)>) = (0, None);
     let per_ms = ticks_per_ms();
