@@ -50,6 +50,7 @@ pub(crate) use words::{inline_constants, tell as tell_inline_constants};
 use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
+mod passcap; // DILIH_TEXTURE_PASS_FRAME_MS (live): a frame's texture passes within a cap
 use crate::pipeline::host::HostPipeline;
 use texaside::{End, How};
 
@@ -5040,6 +5041,8 @@ impl State {
             }
             None => (span, per_frame),
         };
+        // (`DILIH_TEXTURE_PASS_FRAME_MS`) The frame's passes together within a cap.
+        let span = if aside { span } else { passcap::span(frame, span, required) };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
         // (`DILIH_SMALL_PAST_CAP`) Past the cut, small textures only, up to `small_room` more;
@@ -5673,6 +5676,9 @@ impl State {
             let mut back = host.handed.lock().unwrap_or_else(|e| e.into_inner());
             back.release(&handed[..upto]);
             back.put_back(&handed[upto..]);
+        }
+        if !aside {
+            passcap::spent(frame, began.elapsed());
         }
         (served, end)
     }
