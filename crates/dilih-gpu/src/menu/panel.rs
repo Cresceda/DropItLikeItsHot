@@ -46,7 +46,10 @@ pub(crate) struct Second {
     pub(crate) copy_ms: f64,
     pub(crate) copy_mb: f64,
     pub(crate) draws: f64,
+    /// Draws and dispatches not run for a fault (amber), and those left out on purpose (dim): the
+    /// ray-tracing structure builder's while it is off, as with native DXR.
     pub(crate) dropped: f64,
+    pub(crate) skipped: f64,
     /// The card's clock: the share of the frame it had work of ours (%).
     pub(crate) card_busy: f64,
 }
@@ -270,12 +273,12 @@ fn lines(f: &Figures, m: &Machine) -> Vec<Line> {
         None => row("1% LOW -", DIM, "P99 - WORST -", DIM),
     });
     out.push(match s {
-        Some(s) => row(
-            format!("DRAWS {:.0}", s.draws),
-            WHITE,
-            format!("DROPPED {:.1}", s.dropped),
-            if s.dropped >= 0.5 { AMBER } else { WHITE },
-        ),
+        Some(s) => {
+            let dropped = format!("DROPPED {:.1}", s.dropped);
+            let line = row(format!("DRAWS {:.0}", s.draws), WHITE, &dropped, if s.dropped >= 0.5 { AMBER } else { WHITE });
+            let at = (AT + dropped.len() + 1).min(COLUMNS);
+            if s.skipped >= 0.5 { line.at(at, fit(&format!("SKIP {:.0}", s.skipped), COLUMNS - at), DIM) } else { line }
+        }
         None => row("DRAWS -", DIM, "DROPPED -", DIM),
     });
     out.push(match s {
@@ -353,6 +356,7 @@ mod tests {
             copy_mb: 12.34,
             draws: 5123.0,
             dropped: 3.0,
+            skipped: 1.0,
             card_busy: 92.4,
         };
         let f = Figures {
@@ -376,9 +380,12 @@ mod tests {
         check(&lines(&f, &m));
         assert_eq!(t[1], " FPS 58.3            FRAME 17.1 MS");
         assert_eq!(t[2], " SHOWN 116.7 FPS     DLSS FG 2.0X");
+        // Skipped on purpose shown apart and dim; amber only for real drops.
+        assert_eq!(t[4], " DRAWS 5123          DROPPED 3.0 SKIP 1");
+        assert_eq!(lines(&f, &m)[4].spans.last().map(|s| s.1), Some(DIM));
         assert_eq!(t[10], " VRAM 9.0/11.0 GB    81% OF BUDGET");
         // the largest numbers are cut, never past the edge
-        let huge = Second { fps: 99999.0, ms: 99999.0, prepare_ms: 99999.0, gpu_wait_ms: 99999.0, copy_ms: 99999.0, copy_mb: 99999.0, draws: 1e9, dropped: 1e9, card_busy: 100.0 };
+        let huge = Second { fps: 99999.0, ms: 99999.0, prepare_ms: 99999.0, gpu_wait_ms: 99999.0, copy_ms: 99999.0, copy_mb: 99999.0, draws: 1e9, dropped: 1e9, skipped: 1e9, card_busy: 100.0 };
         let f = Figures { second: Some(huge), smooth: Some([99999.0; 3]), cpu: Some([99999.0; 2]), framegen: Framegen::Dlss(4.0), ..f };
         let m = Machine {
             ram_free: Some(1 << 50),

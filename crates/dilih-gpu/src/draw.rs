@@ -1662,6 +1662,11 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
+/// Of [`take_dropped`]'s, those left out on purpose (the ray-tracing structure builder while it
+/// is off, as with native DXR; shaders skipped by hash): the stats panel shows them apart.
+pub(crate) fn take_skipped() -> u64 {
+    SKIPPED.swap(0, Ordering::Relaxed)
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -2111,6 +2116,8 @@ pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new
 /// budget of bytes or time with slots still due, and that found no room on the card.
 pub(crate) static HEAP_PASS_SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Of [`DROPPED`]: left out on purpose ([`take_skipped`]), since the last line.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// (#75) Of [`DROPPED`]: those whose host pipeline was still being made, since the last line.
 pub(crate) static DROPPED_MAKING: AtomicU64 = AtomicU64::new(0);
 /// (#75) Of [`DROPPED_MAKING`]: the compute dispatches (the skinning passes are compute: one
@@ -2133,6 +2140,10 @@ fn root_uav_retry() -> bool {
 /// Counts a draw or dispatch of `pipeline` not run on the host.
 fn note_dropped(pipeline: usize, dispatch: bool) {
     DROPPED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if crate::pipeline::is_skipped(pipeline as This) {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
     let making = crate::pipeline::being_made(pipeline as This);
     crate::cullwatch::dropped(crate::pipeline::cull_role(pipeline as This), making);
     if making {
@@ -5793,6 +5804,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -5803,6 +5815,7 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             DROPPED_BY[0].fetch_add(1, Ordering::Relaxed);
+            SKIPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());

@@ -12077,6 +12077,7 @@ impl Meter {
         let [present_cpu, in_present, in_submit, paced, pipeline_wait, fence_ms, fence_n, faults_n, faults_ms] =
             outside_per_frame(&mut self.outside, outside_now(), frames);
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let skipped = crate::draw::take_skipped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -12102,7 +12103,7 @@ impl Meter {
         crate::live::second(began, frames, cpu, copy_ms, draws);
         // (The stats panel's figures, F3: `crate::menu::panel`.)
         crate::menu::panel::note_second(
-            crate::menu::panel::Second { fps, ms, prepare_ms: cpu, gpu_wait_ms: gpu, copy_ms, copy_mb, draws, dropped, card_busy },
+            crate::menu::panel::Second { fps, ms, prepare_ms: cpu, gpu_wait_ms: gpu, copy_ms, copy_mb, draws, dropped: (dropped - skipped).max(0.0), skipped, card_busy },
             worked(),
         );
         #[cfg(feature = "diagnostics")]
