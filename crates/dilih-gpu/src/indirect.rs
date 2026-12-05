@@ -443,14 +443,26 @@ pub(crate) fn mesh_x() -> u32 {
     u32::from(std::env::var("DILIH_MESH_X_ONLY").map_or(true, |v| v != "0"))
 }
 
+/// Whether the batched clamp ([`batch`]) reads its job and budget at once, and a pass of one
+/// group whose records all fit charges the budget with one atomic it does not wait for
+/// (`DILIH_BATCH_CHARGE_ONCE=1`; off by default). What it writes and charges is the same (every
+/// batched pass begins with a full wait, so no other pass charges the budget meanwhile). From
+/// OP-lite's `VICTORY_BATCH_CHARGE_ONCE`, ported from ProjectLeonida/mandy 19d3484d7: about 930
+/// passes a frame there stood behind four trips to memory each. Read once: the pipeline is made once.
+fn charge_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DILIH_BATCH_CHARGE_ONCE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let amd = amd(device);
     let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n#define MESH_X {}\n#define SPLIT {}\n#define WIDE_AT {WIDE_AT}u\n{}",
+        "#define WIDEST {}u\n#define REST {}\n#define CHARGE_ONCE {}\n#define MESH_X {}\n#define SPLIT {}\n#define WIDE_AT {WIDE_AT}u\n{}",
         widest(amd),
         rest(),
+        u32::from(charge_once()),
         mesh_x(),
         u32::from(split(amd)),
         source.replacen("WIDE_RECORD", WIDE_RECORD, 1)
@@ -3462,7 +3474,15 @@ void main(uint3 group : SV_GroupID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        // As built, and with `DILIH_BATCH_CHARGE_ONCE=1` (`CHARGE_ONCE` on): the same records
+        // and the same charge.
+        for once in [false, true] {
+        let source = if once {
+            batch::SOURCE.replace("(CHARGE_ONCE)", "(true)").replace("(!CHARGE_ONCE)", "(false)").replace("(CHARGE_ONCE &&", "(true &&")
+        } else {
+            batch::SOURCE.to_string()
+        };
+        let pass = make_from(&warp.device, &source).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3506,7 +3526,8 @@ void main(uint3 group : SV_GroupID) {
             // only with `rest` on; off, it takes nothing.
             let job = (1u32 << 26) * times;
             let fitted = job * (BUDGET / job).min(records as u32);
-            assert_eq!(spent, if rest() == 1 { BUDGET.min(job * records as u32) } else { fitted });
+            assert_eq!(spent, if rest() == 1 { BUDGET.min(job * records as u32) } else { fitted }, "once {once}");
+        }
         }
     }
 

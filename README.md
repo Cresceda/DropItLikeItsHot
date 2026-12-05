@@ -741,6 +741,16 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   Line: "MB per frame declared written by shaders in read-only GPU memory, left out". foxhound's 3080 A/B: +16 %
   median fps, card_steps fills -74 %, flight waits -69..-94 %. `DILIH_GPU_RO_CHECK=1` (verify): ranges stay whole
   and the card compare warns for every changed piece in read-only memory (none expected). Not its guard.
+- Indirect clamps in batches, levels 3 and 4 (`DILIH_INDIRECT_BATCH=3|4`; the start command sets `2`): from
+  OP-lite, after ProjectLeonida/mandy. `4` (exact) keeps a batch open past every program whose buffer stores all
+  go through views its bind declares (looked at once per shader on a thread of its own), clamps a record anew
+  only when a range declared since the batch's pass touches it, and ends the batch at any other storing program
+  or a bind that left a storing view undeclared. Their notes: level 2 clamped records before the culling passes
+  wrote them (the sea's surface missing for a frame). With it: `DILIH_BATCH_HEAP_READS=1` keeps the batch open
+  past programs that pick views from the heap by an index when their stores are still all declared (mandy: 928
+  clamp passes a frame to ~180, card -3.67 ms on an RTX 4060 Ti); `DILIH_BATCH_CHARGE_ONCE=1` (any level) reads
+  a pass's job and budget at once and charges a one-group pass's records with one atomic (same records and
+  budget). Line with 4: "indirect batches per frame (DILIH_INDIRECT_BATCH=4): kept open past ... ended by ...".
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 

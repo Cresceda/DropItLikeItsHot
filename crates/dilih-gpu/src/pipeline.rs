@@ -184,9 +184,15 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store to buffer memory otherwise than through a buffer view
+    /// ([`storesbound::stores_past_views`]); true when its code is not known.
+    pub(crate) stores_past_views: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Whether all it stores to buffers goes through views bound to it, once asked
+    /// ([`stores_bound`]; `DILIH_INDIRECT_BATCH=4`).
+    pub(crate) bound: std::sync::atomic::AtomicU8,
 }
 
 #[cfg(windows)]
@@ -291,6 +297,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let stores_past_views = programs.is_empty() || programs.iter().any(storesbound::stores_past_views);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -311,7 +318,9 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        stores_past_views,
         picks: Default::default(),
+        bound: Default::default(),
     })
 }
 
@@ -1109,6 +1118,11 @@ pub mod known;
 pub(crate) mod library;
 /// Static samplers in one order in every process (`DILIH_SAMPLERS_FIXED`).
 mod samplers;
+/// (`DILIH_INDIRECT_BATCH=4`) Whether a shader's buffer stores all go through views its bind declares.
+#[cfg(windows)]
+mod storesbound;
+#[cfg(windows)]
+pub(crate) use storesbound::{BOUND_SAID, stores_bound};
 #[cfg(windows)]
 mod make;
 /// A program's name as its container carries it (`..._Wrapped`), if any.

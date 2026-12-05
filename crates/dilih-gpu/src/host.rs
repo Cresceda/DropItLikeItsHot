@@ -3093,6 +3093,8 @@ struct Deferred {
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
     gpu_written: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`DILIH_INDIRECT_BATCH=3|4`, [`batchlog`]) Ranges declared written by shaders since the open batched clamp.
+    batch_writes: Option<crate::indirect::batch::WriteLog>,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
@@ -4868,6 +4870,7 @@ pub(crate) mod walk;
 mod shape;
 mod standby;
 mod torn;
+mod batchlog; // (`DILIH_INDIRECT_BATCH=3|4`) what shaders were declared to write since a batched clamp
 mod rocheck; // (`DILIH_GPU_RO_CHECK`) changed pieces in read-only GPU memory warned of
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -12209,6 +12212,7 @@ impl Meter {
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);
             crate::gpu_ro::line(frames);
+            crate::draw::batch_told_line(frames);
             crate::texture::blind::line(frames);
             crate::texture::share::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
