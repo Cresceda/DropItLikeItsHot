@@ -1068,6 +1068,11 @@ game run. Each names what turns it off.
   from request to request instead of allocating them for each. The number of workers scales with the PC:
   - `DILIH_DSTORAGE_WORKERS=<n>`, `physical` or `all` (unset: half the logical processors, 2 to 8; 8 on an 8-core,
     16-thread PC, where it was 16 before): how many workers run; `all` is one per logical processor, as before.
+  - `DILIH_BCPACK_AVX2` (on unless `0`; read once): BCPack's lanes on AVX2 (from foxhound, Texbirds' 2262afb),
+    byte for byte what the scalar lanes give (tests on every layout, valid and damaged streams), 1.6x the lanes and
+    1.4x the whole unpack on synthetic streams (`bcpack_avx2_speedup`, `bcpack_throughput`); `0` the scalar
+    lanes; `verify` runs both, keeps the scalar result and counts streams that differ (`bcpack_avx2_mismatches` on
+    the `dstorage: last 5.0 s` line, must stay 0). A CPU without AVX2 takes the scalar lanes.
 
   The switches below are off unless set and have not been through a game run:
   - `DILIH_DSTORAGE_PRIORITY=below` (or `lowest`): workers inflate and unpack below normal priority, so the title's
