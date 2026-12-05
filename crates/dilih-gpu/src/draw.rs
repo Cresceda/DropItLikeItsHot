@@ -6688,6 +6688,48 @@ impl State {
         crate::dxr_frame::record(&list.list, u64::from(b0) | u64::from(b1) << 32, u64::from(lo) | u64::from(hi) << 32, count, leaves, budget)
     }
 
+    /// Series S with a 1440p output (`DILIH_NATIVE_1440P=1`, set by the app
+    /// when it patches the image for it): the interface composite
+    /// ([`crate::streamline::interface_composite`]) is drawn in output pixels,
+    /// but some screens project it against the legacy 3840x2160 interface
+    /// canvas; for that draw the viewport is the canvas, so the projection
+    /// lands on the 2560x1440 target. Scissor and target stay 1440p. (Port of
+    /// jaxe++'s `native_frontend_viewport`.)
+    fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("DILIH_NATIVE_1440P").as_deref() == Ok("1")
+                && crate::console::current() == crate::console::Console::SeriesS
+        }) || self.depth != 0
+        {
+            return None;
+        }
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+            return None;
+        }
+        if !crate::streamline::interface_composite(crate::pipeline::host_pipeline(self.pipeline as This)?) {
+            return None;
+        }
+        let Root::Table(table) = self.roots_ref(false).first()? else {
+            return None;
+        };
+        let View::Constant(address, 480) = crate::descriptor::view(table.checked_add(64)?)? else {
+            return None;
+        };
+        let mut matrix = [0u8; 64];
+        if !crate::host::read_into(address.checked_add(64)? as *const u8, &mut matrix) {
+            return None;
+        }
+        legacy_projection(&matrix).then(|| {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!("the interface's legacy 4K projection drawn on the 1440p target"));
+            D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport }
+        })
+    }
+
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -7754,11 +7796,18 @@ impl State {
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
             list.pass_begin(crate::host::passtimes::Kind::Draw, || crate::pipeline::label(self.pipeline as This));
+            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            if let Some(viewport) = frontend {
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if frontend.is_some() {
+                viewports(list, &self.viewports);
+            }
             #[cfg(feature = "diagnostics")]
             list.pass_end();
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
@@ -9110,6 +9159,19 @@ const QUADS: u32 = 19;
 const QUAD_STRIP: u32 = 20;
 
 /// Fixed-function state, straight onto the host list.
+/// Whether `matrix` (16 little-endian floats) is the interface's projection
+/// onto the legacy 3840x2160 canvas.
+fn legacy_projection(matrix: &[u8; 64]) -> bool {
+    #[rustfmt::skip]
+    let legacy: [f32; 16] = [
+        2.0 / 3840.0, 0.0, 0.0, 0.0,
+        0.0, -2.0 / 2160.0, 0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        -1.0, 1.0, 0.0, 1.0,
+    ];
+    matrix.as_chunks::<4>().0.iter().zip(legacy).all(|(word, expected)| f32::from_le_bytes(*word) == expected)
+}
+
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
@@ -9198,6 +9260,17 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// Only the projection onto the 3840x2160 canvas is the legacy one; a
+    /// 2560x1440 one (drawn right as it is) is not.
+    #[test]
+    fn knows_the_legacy_interface_projection() {
+        let bytes = |m: [f32; 16]| -> [u8; 64] { std::array::from_fn(|i| m[i / 4].to_le_bytes()[i % 4]) };
+        let projection = |w: f32, h: f32| [2.0 / w, 0.0, 0.0, 0.0, 0.0, -2.0 / h, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 1.0, 0.0, 1.0];
+        assert!(super::legacy_projection(&bytes(projection(3840.0, 2160.0))));
+        assert!(!super::legacy_projection(&bytes(projection(2560.0, 1440.0))));
+        assert!(!super::legacy_projection(&[0; 64]));
     }
 
     /// A table's named slots: what the code reads and what the used-resource list
