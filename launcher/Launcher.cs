@@ -670,12 +670,11 @@ namespace Dilih
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("raytracing", "Ray tracing", false, RtDefault(card),
-                    new string[] { "on", "legacy", "off" },
-                    new string[] { "RTX On", "Legacy DXR", "RTX Off" },
+                    new string[] { "on", "off" },
+                    new string[] { "RTX On (Native DXR)", "RTX Off" },
                     "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
                     "RTX On: on a card with DirectX Raytracing 1.1, native ray tracing, DILIH's main ray tracing: the card's ray-tracing hardware traces the title's rays against structures built from the title's real geometry. " +
-                    "Legacy DXR: the earlier path, which decodes the title's console structures on the card each frame, with the settings measured best for it (at Jason's house 14.0 fps against 7.3 for the title's own ray casting, runs J1); kept for comparison. " +
-                    "On a card without DirectX Raytracing 1.1, both are the title's own ray casting (slow). " +
+                    "On a card without DirectX Raytracing 1.1, RTX On is the title's own ray casting (slow). " +
                     "RTX Off: a lighting stand-in, the lightest, and the default on cards under 10 GB: there RTX On runs out of the card's memory and can fall to 2-3 fps. " +
                     "A 6 GB card has no room for ray tracing at all: leave RTX Off there (the layer's log says so too). " +
                     "The layer's low-VRAM profile (cards under 12 GB: smaller texture pools and ray-tracing structures, memory given back past the card's budget) is on either way; DILIH_LOW_VRAM=0 in Further switches turns it off. " +
@@ -684,7 +683,7 @@ namespace Dilih
                     new string[] { "off", "on" },
                     new string[] { "Off", "On: Ray reconstruction (DLSS, RTX)" },
                     "NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution: the card's network upscales the scene with the title's surface colours, normals and roughness as guides, which can sharpen ray-traced reflections and light. " +
-                    "Only with DLSS on and Ray tracing on (RTX On or Legacy DXR), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
+                    "Only with DLSS on and Ray tracing on (RTX On), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
                     "Experimental, not yet checked in the game: if anything it needs is missing, the layer says so in its log and DLSS Super Resolution upscales as before."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
@@ -779,23 +778,21 @@ namespace Dilih
         }
 
         /// The Ray tracing switch as it applies: where the card supports DirectX Raytracing 1.1, RTX On is native
-        /// ray tracing ("native") and Legacy DXR the earlier path that decodes the title's console structures
-        /// ("legacy"); on another card either is the title's own ray casting ("emulated"); RTX Off is off.
-        /// (Values saved by earlier launchers, auto, native and emulated, are On.)
+        /// ray tracing ("native"); on another card it is the title's own ray casting ("emulated"); RTX Off is off.
+        /// (Values saved by earlier launchers, auto, native, emulated and legacy (Legacy DXR, no longer a choice),
+        /// are On.)
         public static string RayTracing(Store s, Card card)
         {
             string v = s.Get("raytracing", RtDefault(card));
             if (v == "off") return "off";
-            if (NoRtHardware(card)) return "emulated";
-            return v == "legacy" ? "legacy" : "native";
+            return NoRtHardware(card) ? "emulated" : "native";
         }
 
         // The script's switches for a Ray tracing mode (RayTracing above): -RayTracing native ray tracing,
-        // -Dxr legacy DXR, -Raycast the title's own ray casting, none for off.
+        // -Raycast the title's own ray casting, none for off.
         static string RayTracingArgs(string rt)
         {
             if (rt == "native") return " -RayTracing";
-            if (rt == "legacy") return " -Dxr";
             if (rt == "emulated") return " -Raycast";
             return "";
         }
@@ -940,11 +937,11 @@ namespace Dilih
             return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.dlss_d.dll")) && File.Exists(Path.Combine(dir, "nvngx_dlssd.dll"));
         }
 
-        // Ray reconstruction applies: DLSS usable and on, ray tracing on (native or legacy DXR), its files there.
+        // Ray reconstruction applies: DLSS usable and on, native ray tracing on, its files there.
         public static bool RrUsable(Store s, Card card)
         {
             string rt = RayTracing(s, card);
-            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && (rt == "native" || rt == "legacy") && RrFiles(s);
+            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && rt == "native" && RrFiles(s);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -955,54 +952,13 @@ namespace Dilih
             string mip = textureChoice == "sharp" || (textureChoice == "auto" && card.Gb >= 12) ? "0" : "1";
             // (#127) Ray tracing (no lighting stand-in with any of it): native ray tracing, the script's
             // -RayTracing, with the switches the test runs use (set here too, for a start without the script);
-            // legacy DXR, the script's -Dxr (the structure builder and the DXR mirror), with the layer's splices,
-            // each element's switch 0 where it keeps the title's walks; the title's own ray casting, -Raycast.
+            // the title's own ray casting, -Raycast.
             string rt = RayTracing(s, card);
             Dictionary<string, string> env = BaseSwitches(s.Get("game_exe", ""), SeriesS(s) ? "series-s" : "series-x", mip, rt);
             if (rt == "native")
             {
                 env["DILIH_RT_NATIVE"] = "1";
                 env["DILIH_HEAP_HOOKS"] = "1";
-                env["DILIH_BARRIER_MERGE"] = "1";
-            }
-            if (rt == "legacy")
-            {
-                env["DILIH_DXR_SPLICE"] = "1";
-                // Bottom levels decoded and built on the card at the title's builder call: coverage
-                // 74-92% from the start, and DXR 12.1 fps against raycast's 10.0 (runs B6, 70% save).
-                env["DILIH_DXR_DECODE"] = "1";
-                // The measured-best set (run I2, 2026-12-02: 16.4 fps at the house, against 13.4
-                // without the injection): every splice native with its candidate streams
-                // (reflections included: with the title's own reflection walk the water showed a
-                // black patch, run L0), and the title's other 64-bit ray walks driven by the card's
-                // ray queries. With the reflection splice off the injection took the reflection
-                // walks too and they flickered (run L1).
-                env["DILIH_DXR_STREAM"] = "1";
-                env["DILIH_RT_INJECT"] = "1";
-                // The title's unordered access barriers on a resource as barriers on every resource: its
-                // passes reach title buffers through the layer's copies, so a barrier on the named resource
-                // ordered nothing (a correctness fix; it did not cure the fading below, run X1).
-                env["DILIH_UAV_GLOBAL"] = "1";
-                // Dark patches that faded in and out on still walls (Jason's house): false shadows. The sun
-                // shadow, screen probe and irradiance-cache splices count any hit as a hit, with no alpha
-                // test, so cut-out geometry (leaves) shadowed as if solid. With them off the injection
-                // drives the title's own walks, its alpha tests included (runs F0 / SH1 / SA1 at the house,
-                // judged on screenshots: the black blocks gone; 16.3 -> 17.3 fps). The reflection splice
-                // stays (with it off the reflections flickered, run L1).
-                env["DILIH_RT_SHADOWS"] = "0";
-                env["DILIH_RT_PROBES"] = "0";
-                env["DILIH_RT_IRRADIANCE"] = "0";
-                // The compacted size a dynamic structure is copied by, answered at the build call with the
-                // builder's bound: the title read it before our answer landed, sized the copy by another
-                // structure's, and the copies overlapped (torn meshes beside Jason, runs ND1 / PB1).
-                env["DILIH_DXR_POST_EARLY"] = "1";
-                // The decode pass's table buffers reused (given back, taken again 32 frames later): each
-                // mesh build made a buffer of its own, a kernel allocation and a paging-fence wait on the
-                // recording threads, tens a frame (runs UB0 / UP1 at the house: 17.0 -> 18.7 fps).
-                env["DILIH_DECODE_UPLOAD_POOL"] = "1";
-                // The title's waits for every shader write left out where nothing that can store ran
-                // since the last (each drained the card; runs UG2 / BM1: 19.6 -> 20.6 fps, the card's
-                // time 45.7 -> 41.9 ms; picture checked).
                 env["DILIH_BARRIER_MERGE"] = "1";
             }
             if (res == "1440" || res == "1440s") env["DILIH_NATIVE_1440P"] = "1";
@@ -2182,7 +2138,7 @@ namespace Dilih
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             if (o.Key == "rr" && !Settings.RrUsable(store, card))
                 more = !Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off" ? " (Needs DLSS on.)"
-                    : Settings.RayTracing(store, card) != "native" && Settings.RayTracing(store, card) != "legacy" ? " (Needs Ray tracing on: RTX On or Legacy DXR, on a card with DirectX Raytracing 1.1.)"
+                    : Settings.RayTracing(store, card) != "native" ? " (Needs Ray tracing on: RTX On, on a card with DirectX Raytracing 1.1.)"
                     : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the Streamline folder.)";
             Help.Set(o.Label, o.Hint + more);
         }
@@ -2689,6 +2645,8 @@ namespace Dilih
             folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
             // (A tester package's package.ini beside the launcher: its settings, once per package.)
             PackageDefaults.Apply(store, here, Settings.TinyCard(card));
+            // (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
+            if (store.Get("raytracing", "") == "legacy") store.Set("raytracing", "on");
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);

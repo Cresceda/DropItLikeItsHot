@@ -28,10 +28,10 @@ param(
     # Native ray tracing, DILIH's main ray tracing (DILIH_RT_NATIVE=1; its earlier names DILIH_RT_V2 and
     # DILIH_HW_RT still work): the card's ray-tracing hardware traces the title's rays against structures built
     # from its real geometry. With DILIH_HEAP_HOOKS=1 and DILIH_BARRIER_MERGE=1, as the test runs use; no
-    # lighting stand-in. Needs DirectX Raytracing 1.1. With -Dxr, -Dxr wins (legacy DXR).
+    # lighting stand-in. Needs DirectX Raytracing 1.1.
     [switch]$RayTracing,
     # The title's own ray casting: its structure builder and its software walk on the card (DILIH_BVH_BUILDER=1;
-    # slow), for a card without DirectX Raytracing 1.1. No lighting stand-in. -RayTracing or -Dxr win over it.
+    # slow), for a card without DirectX Raytracing 1.1. No lighting stand-in. -RayTracing wins over it.
     [switch]$Raycast,
     # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
     [switch]$ComputeFirst,
@@ -42,7 +42,7 @@ param(
     # (#86) A title copy flushes refreshes and re-checks textures over the bytes it writes only.
     [switch]$NarrowWrites,
     # NVIDIA DLSS Ray Reconstruction in place of Super Resolution (DILIH_DLSS_RR=1, with DILIH_DLSS=1): only with
-    # -RayTracing or -Dxr, and the Streamline folder (DILIH_STREAMLINE_DIR) holding sl.dlss_d.dll and
+    # -RayTracing, and the Streamline folder (DILIH_STREAMLINE_DIR) holding sl.dlss_d.dll and
     # nvngx_dlssd.dll. Without any of that the layer says so in its log and DLSS Super Resolution upscales.
     [switch]$RayReconstruction,
     # NVIDIA DLSS Frame Generation (DILIH_FRAMEGEN=1), with DLSS on (DILIH_DLSS=1, Balanced) and the Streamline
@@ -52,17 +52,10 @@ param(
     # focus. Every 5 s the log says "frame generation: base fps X, presented fps Y, generated per present Z, status ...".
     [switch]$FrameGen,
     [ValidateRange(2, 4)][int]$FrameGenFrames = 2,
-    # (#127) Legacy DXR, the earlier ray tracing that decodes the title's console structures on the card each
-    # frame: the title's structure builder, the DXR mirror (logs the tier, a ten-second `dxr:` line), and the
-    # splice set the launcher's Legacy DXR choice uses. No lighting stand-in. With or without -RayTracing.
+    # Legacy DXR is no longer a choice: -Dxr, which test scripts still pass, is -RayTracing (native), with a warning.
     [switch]$Dxr,
-    # (#127) With -Dxr: trace program hashes (from the `dxr: trace program` lines, comma-separated) whose
-    # dispatches the ten-second `dxr:` line counts (DILIH_DXR_REPLACE). Not swapped yet.
-    [string]$DxrReplace = '',
     # (#93) T-pose A/B: what shaders write is copied back into title memory whatever its size.
     [switch]$BackAll,
-    # (#93) T-pose A/B: the title's 32-bit graphics heap as a tracked copy, not in place (the default now).
-    [switch]$NoPort,
     # The title's 32-bit graphics heap in place in the PC's memory (renderer port #1), as before.
     [switch]$Port,
     # (#93) T-pose A/B: a root UAV bound null (no host copy yet) is looked up again at its next bind in the list.
@@ -109,7 +102,7 @@ param(
     # draws no world).
     [ValidateSet('auto', '0', '1')][string]$MeshFallback = 'auto',
     # Take this PC's card for another (DILIH_PRETEND_GPU), to try that card's ways here: pascal, a GeForce GTX 1080 Ti
-    # (no mesh shaders: the mesh fallback; no ray-tracing hardware: -RayTracing and -Dxr are left out; no DLSS: the
+    # (no mesh shaders: the mesh fallback; no ray-tracing hardware: -RayTracing is left out; no DLSS: the
     # title's own FidelityFX; no variable-rate shading, no GPU upload heaps, legacy barriers; 11 GB: the card's
     # budget held to 10,496 MB and this script's sizes for an 11 GB card). Not its speed.
     [ValidateSet('', 'pascal')][string]$PretendGpu = '',
@@ -154,6 +147,10 @@ param(
     [switch]$PrintEnv
 )
 $ErrorActionPreference = 'Stop'
+if ($Dxr) {
+    Write-Host "-Dxr: legacy DXR is no longer a choice; native ray tracing (-RayTracing) instead." -ForegroundColor Yellow
+    $RayTracing = $true
+}
 
 # Card copies and windows sized by the card's memory unless given: the 1024 / 512 MB above are for 8 GB cards.
 # With 12 GB or more, 4096 / 4096: RTX 5080 16 GB, Series X (4K output), prison cell, port off: 1024 / 512 MB
@@ -169,10 +166,9 @@ try {
 # -PretendGpu pascal: an 11 GB card, without ray-tracing hardware.
 if ($PretendGpu -eq 'pascal') {
     $cardMB = 11264
-    if ($RayTracing -or $Dxr) {
-        Write-Host "-PretendGpu pascal: a GTX 1080 Ti has no ray-tracing hardware; -RayTracing / -Dxr left out (RTX Off, the launcher's default on such a card)." -ForegroundColor Yellow
+    if ($RayTracing) {
+        Write-Host "-PretendGpu pascal: a GTX 1080 Ti has no ray-tracing hardware; -RayTracing left out (RTX Off, the launcher's default on such a card)." -ForegroundColor Yellow
         $RayTracing = $false
-        $Dxr = $false
     }
 }
 # The PC's memory (MB; 0: not known), for the low-RAM side of the low-VRAM profile (#48).
@@ -242,21 +238,15 @@ $set = [ordered]@{
     DILIH_JOIN_COPIES          = '1'
     DILIH_REFRESH_ONCE         = '0'   # merged build: 1 stretched meshes and corrupted posters
     DILIH_CARD_REHASH_RUNS     = '1'
-    DILIH_BACK_OWN_VIEW        = '1'
     DILIH_WIDE_MERGE           = '1'
-    DILIH_MIRROR_FAST          = '1'
     DILIH_PIPELINE_WAIT_MS     = '20'
     DILIH_NO_WATCHDOG          = '1'   # LOCAL: the title's own watchdog does not end a long frame
     DILIH_ASYNC_SUBMIT         = '1'
-    DILIH_QUEUE2               = '1'
     DILIH_INDIRECT_WINDOW      = '1'
     DILIH_TEXTURE_NO_WAIT      = '1'
-    DILIH_COPY_PLAIN           = '1'
     DILIH_WIDE_TEXTURES        = '1'
-    DILIH_INDIRECT_GATHER      = '1'
     DILIH_LATE_WAIT_LISTS      = '256'
     DILIH_CARD_FILLS_BATCH     = '0'
-    DILIH_GATHER_DISPATCH      = '0'
     DILIH_RELAY                = '2'
     DILIH_WIDE_BACK            = '1'
     DILIH_RELAY_COPY           = '1'
@@ -367,71 +357,42 @@ if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_ROOM_FOR_TARGETS_MB 
 # less) before the upscaler's 24 MB network is made, which then runs from PC memory. 256 MB past the
 # cap for buffers of 16 MiB or more there; not on bigger cards (cost fps on a 5080).
 if ($cardMB -gt 0 -and $cardMB -lt 12000) { $set.DILIH_CARD_BIG_ROOM = '256' }
-# Ray tracing, one mode: legacy DXR (-Dxr), else native ray tracing (-RayTracing), else the title's own ray
-# casting (-Raycast). Any of them leaves the lighting stand-in out.
-$rtNative = $RayTracing -and -not $Dxr
-$rtRaycast = $Raycast -and -not $Dxr -and -not $RayTracing
-$rtAny = $Dxr -or $RayTracing -or $Raycast
+# Ray tracing, one mode: native ray tracing (-RayTracing), else the title's own ray casting (-Raycast). Either
+# leaves the lighting stand-in out.
+$rtNative = $RayTracing
+$rtRaycast = $Raycast -and -not $RayTracing
+$rtAny = $RayTracing -or $Raycast
 if ($LowVram -ne 'auto') { $set.DILIH_LOW_VRAM = $LowVram }
 if ($MeshFallback -ne 'auto') { $set.DILIH_MESH_FALLBACK = $MeshFallback }
 if ($PretendGpu) { $set.DILIH_PRETEND_GPU = $PretendGpu }
-# (#48) Ray tracing is asked for by hand here (it is off unless -RayTracing / -Dxr / -Raycast is given): on a card
+# (#48) Ray tracing is asked for by hand here (it is off unless -RayTracing / -Raycast is given): on a card
 # under 10 GB it runs out of the card's memory and can fall to 2-3 fps. Said, not overruled.
 if ($rtAny -and $tinyCard -and $LowVram -ne '0') {
     # A 6 GB card: said louder, still not overruled (the layer's log says it too).
-    Write-Host ("Ray tracing on a {0:0} GB card: this card has no room for it. Its structures take what the textures need and the game falls to a few fps once the card's memory runs out. Leave out -RayTracing / -Dxr / -Raycast (RTX Off, the launcher's default on this card)." -f ($cardMB / 1024)) -ForegroundColor Red
+    Write-Host ("Ray tracing on a {0:0} GB card: this card has no room for it. Its structures take what the textures need and the game falls to a few fps once the card's memory runs out. Leave out -RayTracing / -Raycast (RTX Off, the launcher's default on this card)." -f ($cardMB / 1024)) -ForegroundColor Red
 }
 elseif ($rtAny -and $cardMB -gt 0 -and $cardMB -lt 10000 -and $LowVram -ne '0') {
-    Write-Host ("Ray tracing on a {0:0} GB card: once the card's memory runs out it can fall to 2-3 fps. The layer's low-VRAM profile caps its structures; leave out -RayTracing / -Dxr / -Raycast if it still falls (the launcher's default under 10 GB)." -f ($cardMB / 1024)) -ForegroundColor Yellow
+    Write-Host ("Ray tracing on a {0:0} GB card: once the card's memory runs out it can fall to 2-3 fps. The layer's low-VRAM profile caps its structures; leave out -RayTracing / -Raycast if it still falls (the launcher's default under 10 GB)." -f ($cardMB / 1024)) -ForegroundColor Yellow
 }
 if ($rtNative) {
     $set.DILIH_RT_NATIVE = '1'
     $set.DILIH_HEAP_HOOKS = '1'
     $set.DILIH_BARRIER_MERGE = '1'
 }
-if ($Dxr) {
-    $set.DILIH_DXR = '1'
-    $set.DILIH_BVH_BUILDER = '1'
-    # The launcher's Legacy DXR set (its comments say what each measured): every splice native with its
-    # candidate streams, bottom levels decoded at the builder call, the other walks driven by ray queries,
-    # the shadow / probe / irradiance splices left to the injection (alpha tests), early compacted sizes,
-    # pooled decode tables, merged waits.
-    $set.DILIH_DXR_SPLICE = '1'
-    $set.DILIH_DXR_DECODE = '1'
-    $set.DILIH_DXR_STREAM = '1'
-    $set.DILIH_RT_INJECT = '1'
-    $set.DILIH_UAV_GLOBAL = '1'
-    $set.DILIH_RT_SHADOWS = '0'
-    $set.DILIH_RT_PROBES = '0'
-    $set.DILIH_RT_IRRADIANCE = '0'
-    $set.DILIH_DXR_POST_EARLY = '1'
-    $set.DILIH_DECODE_UPLOAD_POOL = '1'
-    $set.DILIH_BARRIER_MERGE = '1'
-    # (#131) The dxr: lines (structures listed and built, self-check, trace programs and their dispatches) are
-    # logged at info by these modules; DILIH_LOG=error left them all out of the report.
-    $dxrLog = 'dilih_gpu::dxr=info,dilih_gpu::dxr_build=info,dilih_gpu::pipeline=info,dilih_gpu::host=info'
-    $set.DILIH_LOG = if ($set.Contains('DILIH_LOG') -and $set.DILIH_LOG) { "$($set.DILIH_LOG),$dxrLog" } else { $dxrLog }
-}
 if ($RayReconstruction) {
-    if (-not ($rtNative -or $Dxr)) {
-        Write-Host "-RayReconstruction needs -RayTracing or -Dxr: the layer will use DLSS Super Resolution instead." -ForegroundColor Yellow
+    if (-not $rtNative) {
+        Write-Host "-RayReconstruction needs -RayTracing: the layer will use DLSS Super Resolution instead." -ForegroundColor Yellow
     }
     $set.DILIH_DLSS = '1'
     $set.DILIH_DLSS_RR = '1'
     if ($streamlineDir) { $set.DILIH_STREAMLINE_DIR = $streamlineDir }
 }
-if ($DxrReplace) {
-    $set.DILIH_DXR_REPLACE = $DxrReplace
-}
 if ($BackAll) {
     $set.Remove('DILIH_GPU_BACK_MAX_KB')
     $set.DILIH_WC_NO_BACK = '0'
 }
-if ($Port -and -not $NoPort) {
+if ($Port) {
     $set.DILIH_PORT_CONSTANTS = '1'
-}
-if ($NoPort) {
-    $set.DILIH_PORT_CONSTANTS = '0'
 }
 if ($UavRetry) {
     $set.DILIH_ROOT_UAV_RETRY = '1'

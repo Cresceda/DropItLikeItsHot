@@ -31,9 +31,8 @@ What it does
   run slowly with objects missing while their pipelines compile.
 - Ray tracing: RTX On by default: native ray tracing (DILIH_RT_NATIVE=1, once called "RT v2"), the
   card's ray-tracing hardware tracing the title's rays against structures built from its real geometry.
-  Legacy DXR: the earlier path (once called "native DXR"), which decodes the title's console structures
-  on the card each frame (DILIH_DXR_SPLICE, DILIH_DXR_STREAM, DILIH_DXR_DECODE, DILIH_RT_INJECT, ...).
-  On a card without DirectX Raytracing 1.1 both are the title's own ray casting (a software walk on the
+  (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
+  On a card without DirectX Raytracing 1.1 RTX On is the title's own ray casting (a software walk on the
   card, slow). RTX Off: a lighting stand-in, the lightest.
 - Resolution: 1080p class (Series S profile), 1440p (Series X profile with a native 2560x1440 output),
   1440p on the Series S profile (its output reservation grown from 82 to 94 MB for 1440p buffers; not

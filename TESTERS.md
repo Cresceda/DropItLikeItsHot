@@ -34,7 +34,7 @@ log; just send it.
 ## Things to try (one change per run, about 5 minutes in the same place)
 
 - **Ray tracing on and off**: in the launcher, set Ray tracing to **RTX On** (native ray tracing, the one we
-  are testing) or **RTX Off** (the lightest). Only try **Legacy DXR**, the older path, if we ask.
+  are testing) or **RTX Off** (the lightest).
 - **A tighter memory profile**: if RTX On falls to a few fps, add this line under "Further switches":
   `DILIH_LOW_VRAM=tight`, then play the same spot again. It uses smaller ray-tracing structures and texture
   pools. To go back, delete the line (the default is `auto`, chosen from your card's memory). Only use
