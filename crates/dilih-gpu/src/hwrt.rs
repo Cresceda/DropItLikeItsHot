@@ -43,6 +43,7 @@ use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
 /// BLAS buffers placed in shared heaps (`DILIH_HW_RT_BLAS_HEAPS`, after Darner).
 mod blasheap;
+mod budgetms;
 mod checks;
 mod gather;
 mod given;
@@ -1585,11 +1586,14 @@ struct Budget {
     bytes: u64,
     refits: u32,
     deferred: u32,
+    /// (`DILIH_HW_RT_BUILD_BUDGET_MS`, [`budgetms`]) Estimated card µs given; the cap (0: none).
+    us: u64,
+    us_cap: u64,
 }
 
 impl Budget {
     fn new(caps: Caps) -> Self {
-        Budget { caps, frame: u64::MAX, builds: 0, bytes: 0, refits: 0, deferred: 0 }
+        Budget { caps, frame: u64::MAX, builds: 0, bytes: 0, refits: 0, deferred: 0, us: 0, us_cap: 0 }
     }
 
     /// At `frame`: a new one starts afresh. The builds and deferrals of the
@@ -1603,23 +1607,26 @@ impl Budget {
         ended
     }
 
-    /// Whether `job` of `bytes` of inputs fits, counted if so.
-    fn admit(&mut self, job: BlasJob, bytes: u64) -> bool {
+    /// Whether `job` of `bytes` of inputs and an estimated `us` fits, counted if so.
+    fn admit(&mut self, job: BlasJob, bytes: u64, us: u64) -> bool {
         let fits = match job {
             BlasJob::Refit => self.refits < self.caps.refits,
             _ => {
                 self.builds == 0
-                    || (self.builds < self.caps.builds && self.bytes.saturating_add(bytes) <= self.caps.bytes)
+                    || (self.builds < self.caps.builds
+                        && self.bytes.saturating_add(bytes) <= self.caps.bytes
+                        && (self.us_cap == 0 || self.us.saturating_add(us) <= self.us_cap))
             }
         };
         if fits {
-            self.force(job, bytes);
+            self.force(job, bytes, us);
         }
         fits
     }
 
     /// Counted whether it fits or not.
-    fn force(&mut self, job: BlasJob, bytes: u64) {
+    fn force(&mut self, job: BlasJob, bytes: u64, us: u64) {
+        self.us = self.us.saturating_add(us);
         if job == BlasJob::Refit {
             self.refits += 1;
         } else {
@@ -1681,9 +1688,14 @@ impl<T> Backlog<T> {
         Some((w.item, w.job, w.bytes))
     }
 
-    /// Those that `budget` admits, oldest first. Builds (with rehydrates) and
-    /// refits each stop at their first refused: none passes one older.
+    #[cfg(test)]
     fn take(&mut self, budget: &mut Budget) -> Vec<(u64, T, BlasJob)> {
+        self.take_by(budget, |_| 0)
+    }
+
+    /// Those that `budget` admits (each of `us_of` estimated µs), oldest first. Builds (with
+    /// rehydrates) and refits each stop at their first refused: none passes one older.
+    fn take_by(&mut self, budget: &mut Budget, us_of: impl Fn(&T) -> u64) -> Vec<(u64, T, BlasJob)> {
         let mut out = Vec::new();
         let (mut builds_stopped, mut refits_stopped) = (false, false);
         let mut kept = std::collections::VecDeque::with_capacity(self.order.len());
@@ -1692,12 +1704,12 @@ impl<T> Backlog<T> {
                 kept.push_back(key);
                 continue;
             }
-            let (job, bytes) = match self.items.get(&key) {
-                Some(w) => (w.job, w.bytes),
+            let (job, bytes, us) = match self.items.get(&key) {
+                Some(w) => (w.job, w.bytes, us_of(&w.item)),
                 None => continue,
             };
             let stopped = if job == BlasJob::Refit { &mut refits_stopped } else { &mut builds_stopped };
-            if !*stopped && budget.admit(job, bytes) {
+            if !*stopped && budget.admit(job, bytes, us) {
                 if let Some(w) = self.items.remove(&key) {
                     out.push((key, w.item, job));
                 }
@@ -2457,6 +2469,7 @@ pub(crate) fn report_line(frames: f64) {
         keep::report(),
     );
     lean::line(frames);
+    budgetms::line(crate::frame::current());
     tracing::info!("{}", checks::report());
     crate::hwrt_tx::log_counts();
     keep::prune(|va| {
@@ -3779,13 +3792,19 @@ impl HwRtManager {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
         let new = self.skip_updates(new, frame);
+        // (`DILIH_HW_RT_BUILD_BUDGET_MS`) Size questions answered for builds that wait: the
+        // sizes told at prebuild.
+        let mut answers: Vec<(u64, Vec<(u64, u32)>)> = Vec::new();
+        let ms_on = budgetms::cap_us() != 0;
         let (moved, from_backlog) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting, given: given_keys } = &mut *q;
             let mut moved = false;
             // Keys taken from the backlog, given in this list ([`given`]).
             let mut from_backlog: Vec<u64> = Vec::new();
+            let used_us = budget.us;
             if let Some((given, deferred)) = budget.roll(frame) {
+                budgetms::frame_done(used_us);
                 // (The motion check) Updates still waiting as this frame begins: a frame late each.
                 let late = waiting.items.values().filter(|w| w.item.flags & UPDATE_FLAG != 0).count();
                 crate::motionline::add(crate::motionline::M::UpdatesLate, late as u64);
@@ -3801,6 +3820,7 @@ impl HwRtManager {
                 for (key, recipe) in wanted {
                     LRU[3].fetch_add(1, Ordering::Relaxed);
                     let (job, bytes) = (self.job_of(&recipe), input_bytes(&recipe));
+                    budgetms::deferred(key, frame, false, false);
                     moved |= waiting.push(key, recipe, job, bytes);
                 }
                 let held: std::collections::HashSet<u64> = waiting.keys().collect();
@@ -3808,8 +3828,9 @@ impl HwRtManager {
                 // Lists the title never submitted: their keys are let go.
                 moved |= given_keys.expire(frame);
             }
+            budget.us_cap = budgetms::cap_us();
             let mut taken: HashMap<u64, usize> = HashMap::new();
-            for (key, b, job) in waiting.take(budget) {
+            for (key, b, job) in waiting.take_by(budget, budgetms::cost_us) {
                 moved = true;
                 from_backlog.push(key);
                 taken.insert(key, go.len());
@@ -3834,7 +3855,7 @@ impl HwRtManager {
                 }
                 moving
             };
-            for (b, moving) in new.into_iter().zip(moving) {
+            for (mut b, moving) in new.into_iter().zip(moving) {
                 if b.dest_va == 0 || b.is_tlas {
                     continue;
                 }
@@ -3846,6 +3867,17 @@ impl HwRtManager {
                 motion(crate::motionline::M::Moving);
                 let (job, bytes) = (self.job_of(&b), input_bytes(&b));
                 let key = b.dest_va;
+                let update = b.flags & UPDATE_FLAG != 0;
+                // (`DILIH_HW_RT_BUILD_BUDGET_MS`) A build asked only for sizes may wait: answered now.
+                let answerable = ms_on
+                    && !update
+                    && !b.postbuild.is_empty()
+                    && crate::hwrt_isolate::size_answers_only(&b.postbuild).len() == b.postbuild.len();
+                let mut answer = |b: &mut OwnedBuild| {
+                    if answerable && let Some(told) = blas_told_size(&self.device5, b.flags, &b.geometries) {
+                        answers.push((told, std::mem::take(&mut b.postbuild)));
+                    }
+                };
                 if let Some(&at) = taken.get(&key) {
                     // Taken from the backlog just now: the newer request
                     // in its place.
@@ -3854,6 +3886,7 @@ impl HwRtManager {
                     continue;
                 }
                 if waiting.contains(key) {
+                    answer(&mut b);
                     if b.postbuild.is_empty() {
                         waiting.push(key, b, job, bytes);
                         motion(crate::motionline::M::MovingReplaced);
@@ -3864,15 +3897,34 @@ impl HwRtManager {
                     from_backlog.push(key);
                     moved = true;
                 }
-                if !b.postbuild.is_empty() {
-                    budget.force(job, bytes);
-                    BUDGET[5].fetch_add(1, Ordering::Relaxed);
+                let us = budgetms::cost_us(&b);
+                // Updates of structures in use go past the estimate: masked, what moves would blink.
+                let update_past = ms_on && update && job != BlasJob::Refit;
+                if (!b.postbuild.is_empty() && !answerable) || update_past {
+                    budget.force(job, bytes, us);
+                    if update_past {
+                        budgetms::update_given();
+                    } else {
+                        BUDGET[5].fetch_add(1, Ordering::Relaxed);
+                    }
                     go.push((b, job, bytes));
                     motion(crate::motionline::M::MovingNow);
-                } else if budget.admit(job, bytes) {
+                } else if budget.admit(job, bytes, us) {
                     go.push((b, job, bytes));
                     motion(crate::motionline::M::MovingNow);
                 } else {
+                    let by_ms = budget.us_cap != 0;
+                    let had = !b.postbuild.is_empty();
+                    answer(&mut b);
+                    if !b.postbuild.is_empty() {
+                        // Its size could not be worked out: given, as before.
+                        budget.force(job, bytes, us);
+                        BUDGET[5].fetch_add(1, Ordering::Relaxed);
+                        go.push((b, job, bytes));
+                        motion(crate::motionline::M::MovingNow);
+                        continue;
+                    }
+                    budgetms::deferred(key, frame, by_ms, had);
                     motion(crate::motionline::M::MovingDeferred);
                     let i = match job {
                         BlasJob::Build => 0,
@@ -3885,6 +3937,7 @@ impl HwRtManager {
                 }
             }
             BUDGET[8].fetch_max(waiting.len() as u64, Ordering::Relaxed);
+            budgetms::given(&from_backlog, frame);
             // Out of `waiting` now and not shown before this list is submitted: masked
             // meanwhile, under the same lock (no top level filled between sees neither).
             if !given::on() {
@@ -3906,6 +3959,13 @@ impl HwRtManager {
         if moved {
             // The remap table masks those waiting, names those built.
             self.as_map_version.fetch_add(1, Ordering::Release);
+        }
+        if !answers.is_empty()
+            && let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>()
+        {
+            for (told, descs) in &answers {
+                self.emit_postbuild(list, &list4, 0, *told, descs);
+            }
         }
         if go.is_empty() {
             return;
@@ -3983,9 +4043,24 @@ impl HwRtManager {
         let mut out = Vec::new();
         let (from, dropped) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let from = q.waiting.remove(src);
-            if let Some((_, job, bytes)) = &from {
-                q.budget.force(*job, *bytes);
+            let mut from = q.waiting.remove(src);
+            // (`DILIH_HW_RT_BUILD_BUDGET_MS`) The waiting request moves to the copy's address
+            // and keeps waiting (masked there until built), its place in the order the copy's.
+            if budgetms::cap_us() != 0
+                && dest != src
+                && let Some((mut b, job, bytes)) = from.take()
+            {
+                b.dest_va = dest;
+                q.waiting.remove(dest);
+                q.waiting.push(dest, b, job, bytes);
+                drop(q);
+                budgetms::moved(dest, src);
+                self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
+                self.as_map_version.fetch_add(1, Ordering::Release);
+                return out;
+            }
+            if let Some((b, job, bytes)) = &from {
+                q.budget.force(*job, *bytes, budgetms::cost_us(b));
                 BUDGET[5].fetch_add(1, Ordering::Relaxed);
                 out.push(src);
             }
@@ -5076,113 +5151,25 @@ pub fn prebuild_info(
     let Some(mgr) = manager() else { return };
     // SAFETY: checked non-null inputs.
     let inp = unsafe { inputs.read_unaligned() };
-    let mut host_geoms = Vec::new();
-    let host_inputs = if inp.kind == 0 {
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    if inp.kind != 0 {
+        // SAFETY: title passed valid geometry descriptors for `num_descs`.
+        let geoms = unsafe { read_geometries(&inp, &mut txspan::Span::default()) };
+        let Some(told) = blas_told_size(&mgr.device5, inp.flags, &geoms) else { return };
+        out.result_data_max_size = told;
+    } else {
+        let host_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
             Flags: pc_build_flags(inp.flags, false),
             NumDescs: inp.num_descs,
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                InstanceDescs: 0,
-            },
-        }
-    } else {
-        // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp, &mut txspan::Span::default()) };
-        host_geoms.reserve(geoms.len());
-        for g in geoms {
-            match g {
-                OwnedGeometry::Triangles {
-                    flags,
-                    transform3x4,
-                    index_format,
-                    vertex_format,
-                    index_count,
-                    vertex_count,
-                    vertex_stride,
-                    ..
-                } => {
-                    let vfmt = pc_vertex_format(vertex_format);
-                    if dxr_vertex_align(vfmt).is_none() || vertex_count == 0 {
-                        continue;
-                    }
-                    let ifmt_raw = pc_index_format(index_format);
-                    let (ifmt, icount) = if index_count > 0 {
-                        if !matches!(ifmt_raw, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
-                            continue;
-                        }
-                        (ifmt_raw, (index_count / 3) * 3)
-                    } else {
-                        (DXGI_FORMAT_UNKNOWN, 0)
-                    };
-                    host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
-                        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                                // Only non-zero vs zero matters for prebuild sizing.
-                                Transform3x4: if transform3x4 != 0 { 16 } else { 0 },
-                                IndexFormat: ifmt,
-                                VertexFormat: vfmt,
-                                IndexCount: icount,
-                                VertexCount: vertex_count,
-                                IndexBuffer: 0,
-                                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                                    StartAddress: 0,
-                                    StrideInBytes: if vertex_format == TITLE_QUANT24_VFMT {
-                                        12
-                                    } else {
-                                        (vertex_stride & 0x7FFF).max(format_bytes(vfmt))
-                                    },
-                                },
-                            },
-                        },
-                    });
-                }
-                OwnedGeometry::Aabbs {
-                    flags,
-                    count,
-                    stride,
-                    ..
-                } => {
-                    if count == 0 || stride < 24 {
-                        continue;
-                    }
-                    host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
-                        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
-                        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                            AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
-                                AABBCount: count,
-                                AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                                    StartAddress: 0,
-                                    StrideInBytes: stride,
-                                },
-                            },
-                        },
-                    });
-                }
-            }
-        }
-        if host_geoms.is_empty() {
-            return;
-        }
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: pc_build_flags(inp.flags, false),
-            NumDescs: host_geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: host_geoms.as_ptr(),
-            },
-        }
-    };
-    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: valid inputs and out pointer.
-    unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
-    // Return aligned sizes; keep title scratch tiny since host manages its own VRAM scratch.
-    out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0 },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid inputs and out pointer.
+        unsafe { mgr.device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
+        out.result_data_max_size = told_size(info.ResultDataMaxSizeInBytes);
+    }
+    // Keep title scratch tiny since host manages its own VRAM scratch.
     out.scratch_data_size = 256;
     out.update_scratch_data_size = 256;
     #[cfg(feature = "diagnostics")]
@@ -5192,6 +5179,101 @@ pub fn prebuild_info(
         { let _ = inputs; None },
         [out.result_data_max_size, out.scratch_data_size, out.update_scratch_data_size],
     );
+}
+
+/// The size a BLAS of `geometries` built with the title's `flags` is told at prebuild
+/// ([`told_size`]); `None` when none of them can be given. Also the size a build waiting
+/// for a later frame answers its size questions with (`DILIH_HW_RT_BUILD_BUDGET_MS`).
+fn blas_told_size(device5: &ID3D12Device5, build_flags: u32, geometries: &[OwnedGeometry]) -> Option<u64> {
+    let mut host_geoms = Vec::with_capacity(geometries.len());
+    for g in geometries {
+        match *g {
+            OwnedGeometry::Triangles {
+                flags,
+                transform3x4,
+                index_format,
+                vertex_format,
+                index_count,
+                vertex_count,
+                vertex_stride,
+                ..
+            } => {
+                let vfmt = pc_vertex_format(vertex_format);
+                if dxr_vertex_align(vfmt).is_none() || vertex_count == 0 {
+                    continue;
+                }
+                let ifmt_raw = pc_index_format(index_format);
+                let (ifmt, icount) = if index_count > 0 {
+                    if !matches!(ifmt_raw, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
+                        continue;
+                    }
+                    (ifmt_raw, (index_count / 3) * 3)
+                } else {
+                    (DXGI_FORMAT_UNKNOWN, 0)
+                };
+                host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                        Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                            // Only non-zero vs zero matters for prebuild sizing.
+                            Transform3x4: if transform3x4 != 0 { 16 } else { 0 },
+                            IndexFormat: ifmt,
+                            VertexFormat: vfmt,
+                            IndexCount: icount,
+                            VertexCount: vertex_count,
+                            IndexBuffer: 0,
+                            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                StartAddress: 0,
+                                StrideInBytes: if vertex_format == TITLE_QUANT24_VFMT {
+                                    12
+                                } else {
+                                    (vertex_stride & 0x7FFF).max(format_bytes(vfmt))
+                                },
+                            },
+                        },
+                    },
+                });
+            }
+            OwnedGeometry::Aabbs {
+                flags,
+                count,
+                stride,
+                ..
+            } => {
+                if count == 0 || stride < 24 {
+                    continue;
+                }
+                host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                        AABBs: D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
+                            AABBCount: count,
+                            AABBs: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                StartAddress: 0,
+                                StrideInBytes: stride,
+                            },
+                        },
+                    },
+                });
+            }
+        }
+    }
+    if host_geoms.is_empty() {
+        return None;
+    }
+    let host_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: pc_build_flags(build_flags, false),
+        NumDescs: host_geoms.len() as u32,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: host_geoms.as_ptr() },
+    };
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: valid inputs and out pointer; `host_geoms` lives past the call.
+    unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&host_inputs, &mut info) };
+    Some(told_size(info.ResultDataMaxSizeInBytes))
 }
 
 /// The size the title is told a structure takes: the host's, at least
@@ -5652,6 +5734,29 @@ mod tests {
         assert_eq!(order(q.take(&mut budget)), [2], "alone in its frame, whatever its size");
         budget.roll(3);
         assert_eq!(order(q.take(&mut budget)), [3]);
+    }
+
+    #[test]
+    fn the_estimate_bounds_a_frame_but_one_build_always_goes() {
+        let mut budget = Budget::new(Caps { builds: 100, bytes: 1 << 30, refits: 100 });
+        let mut q: Backlog<u64> = Backlog::new();
+        for (k, us) in [(1, 900), (2, 300), (3, 500), (4, 5000)] {
+            q.push(k, us, BlasJob::Build, 1);
+        }
+        budget.roll(1);
+        budget.us_cap = 1500;
+        // 1 and 2 fit; 3 would pass 1500; 4 does not pass 3.
+        assert_eq!(order(q.take_by(&mut budget, |&us| us)), [1, 2]);
+        budget.roll(2);
+        budget.us_cap = 1500;
+        assert_eq!(order(q.take_by(&mut budget, |&us| us)), [3]);
+        budget.roll(3);
+        budget.us_cap = 1500;
+        assert_eq!(order(q.take_by(&mut budget, |&us| us)), [4], "alone in its frame, past the cap");
+        // Off: only the counts and bytes.
+        budget.roll(4);
+        budget.us_cap = 0;
+        assert!(budget.admit(BlasJob::Build, 1, u64::MAX) && budget.admit(BlasJob::Build, 1, u64::MAX));
     }
 
     #[test]
