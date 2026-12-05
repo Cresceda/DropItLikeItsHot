@@ -130,6 +130,8 @@ mod probe_tests;
 mod packed_store_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
+#[cfg(test)]
+mod top_passes_tests;
 #[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]

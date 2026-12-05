@@ -61,6 +61,8 @@ const ENGINE_VERSION: &CStr = c"DILIH 0.1";
 /// The viewport of the upscaling; frame generation wants 0.
 const VIEWPORT_DLSS: u32 = 1;
 const VIEWPORT_FG: u32 = 0;
+/// The pipeline profile's name for the upscaler's work in a title list.
+const EVALUATE_RUN: &str = "the layer's DLSS evaluate (and frame generation's inputs)";
 
 /// What the user asked for, read from the environment once.
 #[derive(Clone, Debug)]
@@ -1100,7 +1102,12 @@ fn upscale_counted(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id, seen);
             }
-            dlss && evaluate(host, &up, id, seen)
+            // (`DILIH_PSO_PROF`) A run of its own: unmarked, its card time went to the title's
+            // run before it (likely the 2.4 ms "composite" draw of AO259).
+            host.prof_ours(EVALUATE_RUN);
+            let done = dlss && evaluate(host, &up, id, seen);
+            host.prof_back(EVALUATE_RUN);
+            done
         }),
     );
     if !asked {
