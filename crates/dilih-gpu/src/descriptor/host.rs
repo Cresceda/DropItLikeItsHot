@@ -30,6 +30,10 @@ mod neutral;
 pub(crate) mod dyn_back;
 /// A dynamic slot's constant buffer view made in place (`DILIH_DIRECT_DYNAMIC_CBV=1`).
 mod direct_cbv;
+/// (Leila V2) A late flip whose memory went queues its slot again (`DILIH_FLIP_REQUEUE=1`).
+mod flip_requeue;
+#[cfg(test)]
+mod span_hash_tests;
 use neutral::neutral_for;
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
@@ -561,15 +565,18 @@ pub(crate) struct Spans {
     /// When a newer view makes an older one stale.
     rule: Rule,
     by_start: std::collections::BTreeMap<u64, (u64, std::collections::BTreeSet<u32>)>,
-    by_slot: std::collections::HashMap<u32, u64>,
+    by_slot: std::collections::HashMap<u32, u64, SpanHash>,
     /// The level each slot's view starts at, and where what it is read from
     /// ends ([`Spans::shows`]).
-    first: std::collections::HashMap<u32, (u32, u64)>,
+    first: std::collections::HashMap<u32, (u32, u64), SpanHash>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
     /// descriptions, thousands of times a frame).
-    sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
+    sizes: std::collections::HashMap<[u32; 14], Option<u64>, SpanHash>,
 }
+
+/// (Leila V2) [`crate::host::AddressHash`] for the span tables: our own keys, asked for every view written.
+type SpanHash = std::hash::BuildHasherDefault<crate::host::AddressHash>;
 
 /// When a view the title writes makes an older view of other memory stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3123,7 +3130,8 @@ impl HostHeap {
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
             };
-            // Its memory went meanwhile: the texture pass finds that.
+            // Its memory went meanwhile: the texture pass finds that
+            // (`DILIH_FLIP_REQUEUE`: once the slot is back in its queue).
             if f.late.is_some()
                 && let View::Placed(_, resource, desc) = &view
             {
@@ -3131,6 +3139,10 @@ impl HostHeap {
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     LATE[4].fetch_add(1, Relaxed);
+                    if flip_requeue::on() {
+                        drop(_made);
+                        self.texture_slot_sampled_again(f.index);
+                    }
                     continue;
                 }
             }
@@ -3155,10 +3167,11 @@ impl HostHeap {
                     let most = LATE[2].fetch_max(frames, Relaxed).max(frames);
                     if n == 1 || n.is_multiple_of(5000) {
                         tracing::info!(
-                            "slots shown after their texture's upload (DILIH_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then",
+                            "slots shown after their texture's upload (DILIH_SHOW_AFTER=1), since the start: {n}, {:.2} frames after they were asked for, the longest {most}; the neutral texture meanwhile in {}; {} not shown any more by then, {} of them queued again (DILIH_FLIP_REQUEUE)",
                             all as f64 / n as f64,
                             LATE[3].load(Relaxed),
-                            LATE[4].load(Relaxed)
+                            LATE[4].load(Relaxed),
+                            flip_requeue::REQUEUED.load(Relaxed)
                         );
                     }
                 } else {

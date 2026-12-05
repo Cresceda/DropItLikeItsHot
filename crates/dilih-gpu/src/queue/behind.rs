@@ -513,6 +513,23 @@ impl<W: Work> Lane<W> {
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
 
+/// `DILIH_LET_GO_ASIDE` (live, off; `=1` on; from Leila V2, tshadofr/Leila, GPL-3.0): a
+/// submission's recordings, once unfolded, are freed on a thread of their own instead of under
+/// the line's lock (their freeing is counted in the line's "unfolding" time).
+static LET_GO_ASIDE: crate::live::Switch = crate::live::Switch::new("DILIH_LET_GO_ASIDE", crate::live::set_not_zero);
+
+/// Frees `recordings` on the let-go thread; inline where it could not be started.
+fn let_go(recordings: Recordings) {
+    static TO: OnceLock<Option<std::sync::mpsc::Sender<Recordings>>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Recordings>();
+        std::thread::Builder::new().name("dilih-let-go".into()).spawn(move || from.into_iter().for_each(drop)).ok().map(|_| to)
+    });
+    if let Some(Err(back)) = to.as_ref().map(|to| to.send(recordings)) {
+        drop(back.0);
+    }
+}
+
 /// What the title's queues put in the line.
 enum Job {
     /// The queue waits for the fence (its address) to reach the value.
@@ -576,6 +593,9 @@ impl Work for Job {
         QUEUED.fetch_add(runs, Relaxed);
         QUEUED.fetch_sub(1, Relaxed);
         STATS[RUNS].fetch_add(runs, Relaxed);
+        if LET_GO_ASIDE.on() {
+            let_go(recordings);
+        }
         jobs
     }
 
@@ -1244,6 +1264,28 @@ mod tests {
         // Set: that, whatever the frames; never none.
         assert_eq!(room_for(Some(96), 2), 96);
         assert_eq!(room_for(Some(0), 3), 1);
+    }
+
+    /// Recordings let go aside are freed by the let-go thread, not the caller.
+    #[test]
+    fn recordings_let_go_aside_are_freed_off_the_line() {
+        let one = Arc::new(crate::list::thin::Recording::new(0));
+        let recordings: Recordings = vec![one.clone()].into();
+        let_go(recordings);
+        let until = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&one) > 1 && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert_eq!(Arc::strong_count(&one), 1);
+    }
+
+    #[test]
+    fn let_go_aside_is_off_unless_set() {
+        crate::live::set_for_test("DILIH_LET_GO_ASIDE", None);
+        assert!(!LET_GO_ASIDE.on());
+        crate::live::set_for_test("DILIH_LET_GO_ASIDE", Some("1"));
+        assert!(LET_GO_ASIDE.on());
+        crate::live::set_for_test("DILIH_LET_GO_ASIDE", None);
     }
 
     type Log = Arc<Mutex<Vec<String>>>;

@@ -330,7 +330,7 @@ struct Inner {
 }
 
 impl Recording {
-    fn new(kind: u32) -> Self {
+    pub(crate) fn new(kind: u32) -> Self {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         Recording {
             kind,
