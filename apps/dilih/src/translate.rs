@@ -429,12 +429,20 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     // (`DILIH_SHADER_SKIP_DONE`) Files a stopped pass finished cleanly under these translations
     // are not read again.
     #[cfg(windows)]
-    let key = if crate::shaderdone::on() { dilih_gpu::shader_cache::translation_hex() } else { String::new() };
+    let translations = if crate::shaderdone::on() || crate::shaderdone::unchanged_on() {
+        dilih_gpu::shader_cache::translation_hex()
+    } else {
+        String::new()
+    };
     #[cfg(not(windows))]
-    let key = String::new();
-    let done_dir = cfg.cache_subdir("shaders").ok().filter(|_| !key.is_empty());
+    let translations = String::new();
+    let key = if crate::shaderdone::on() { translations.clone() } else { String::new() };
+    let shaders_dir = cfg.cache_subdir("shaders").ok();
+    let done_dir = shaders_dir.clone().filter(|_| !key.is_empty());
     let mut finished = crate::shaderdone::Done::open(done_dir.as_deref(), &key);
     let failed_hashes = Mutex::new(HashSet::new());
+    // Every file to look through: its length, and its length and time when the system gives them.
+    let mut files: Vec<(PathBuf, u64, Option<(u64, u64)>)> = Vec::new();
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
@@ -442,25 +450,102 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             }
             // (A file whose length the system does not give is read, as before.)
             let meta = entry.metadata().ok();
-            if meta.as_ref().map_or(0, std::fs::Metadata::len) > MAX_FILE {
+            let len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+            if len > MAX_FILE {
                 continue;
             }
-            let path = entry.path().to_string_lossy();
             let stamp = meta.as_ref().and_then(crate::scanmemo::stamp);
-            if let Some((len, changed)) = stamp
-                && (memo.holds_none(&path, len, changed) || finished.holds(&path, len, changed))
-            {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
+            files.push((entry.into_path(), len, stamp));
+        }
+    }
+    // (`DILIH_SHADER_SKIP_UNCHANGED`) A pass whose translations, switches and files are all as they
+    // were when one ended would find every shader in the cache: it is left out.
+    let print = if crate::shaderdone::unchanged_on() {
+        let stamps: Vec<_> = files.iter().map(|(path, _, stamp)| (path.clone(), *stamp)).collect();
+        crate::shaderdone::pass_print(&translations, &stamps, std::env::vars_os())
+    } else {
+        None
+    };
+    if let (Some(dir), Some(print)) = (&shaders_dir, &print)
+        && crate::shaderdone::pass_was_done(dir, print)
+    {
+        println!(
+            "shaders: nothing changed, pass skipped ({:.1} s; DILIH_SHADER_SKIP_UNCHANGED=0 runs it)",
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+    // What is left to read, with where its shaders are when an earlier pass found them
+    // (`DILIH_SHADER_INDEX`).
+    let mut todo = Vec::new();
+    for (path, len, stamp) in &files {
+        let name = path.to_string_lossy();
+        if let Some((len, changed)) = *stamp
+            && (memo.holds_none(&name, len, changed) || finished.holds(&name, len, changed))
+        {
+            continue;
+        }
+        let index = stamp
+            .filter(|_| crate::scanmemo::index_on())
+            .and_then(|(len, changed)| memo.index(&name, len, changed));
+        todo.push((path.as_path(), *len, *stamp, index));
+    }
+    // (`DILIH_SHADER_READERS`, 4; `=1`: one file at a time, as before) Files are read and looked
+    // through on a few threads, at most `READ_BUDGET` bytes of them held at once.
+    let readers = std::env::var("DILIH_SHADER_READERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 16)
+        .min(todo.len().max(1));
+    let budget = Budget::default();
+    let next_file = AtomicUsize::new(0);
+    let mut read_failed = false;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<(u64, Vec<u8>, crate::scanmemo::Index)>)>();
+    std::thread::scope(|readers_scope| {
+        for slot in 0..readers {
+            let (tx, todo, next_file, budget) = (tx.clone(), &todo, &next_file, &budget);
+            readers_scope.spawn(move || loop {
+                crate::gate::wait_turn(slot, readers);
+                let i = next_file.fetch_add(1, Ordering::Relaxed);
+                let Some((path, len, _, index)) = todo.get(i) else { break };
+                budget.take(*len);
+                let looked = look(path, *len, index.as_ref());
+                // A file without shaders is let go here; one with shaders when it is translated.
+                let looked = looked.map(|(data, index)| {
+                    let read = data.len() as u64;
+                    if index.at.is_empty() {
+                        drop(data);
+                        budget.give(*len);
+                        (read, Vec::new(), index)
+                    } else {
+                        (read, data, index)
+                    }
+                });
+                if looked.is_none() {
+                    budget.give(*len);
+                }
+                if tx.send((i, looked)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        for (i, looked) in rx {
+            let (path, len, stamp, _) = &todo[i];
+            let Some((read, data, index)) = looked else {
+                read_failed = true;
                 continue;
             };
-            let jobs = sources(&data);
-            if let Some((len, changed)) = stamp
-                && data.len() as u64 == len
-            {
-                memo.note(&path, len, changed, jobs.len());
+            let name = path.to_string_lossy();
+            let stamp = stamp.filter(|&(l, _)| l == read);
+            if let Some((l, changed)) = stamp {
+                memo.note(&name, l, changed, index.clone());
             }
+            if data.is_empty() {
+                continue;
+            }
+            let jobs = crate::shader::indexed(&data, &index).unwrap_or_default();
             let next = AtomicUsize::new(0);
             let unclean = std::sync::atomic::AtomicBool::new(false);
             let workers = threads.min(jobs.len());
@@ -502,16 +587,26 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                     });
                 }
             });
-            if !jobs.is_empty()
+            if jobs.len() == index.at.len()
                 && !unclean.load(Ordering::Relaxed)
-                && let Some((len, changed)) = stamp
-                && data.len() as u64 == len
+                && let Some((l, changed)) = stamp
             {
-                finished.note(&path, len, changed);
+                finished.note(&name, l, changed);
             }
+            drop(jobs);
+            drop(data);
+            budget.give(*len);
         }
-    }
+    });
     memo.save();
+    // A pass that read every file and met no error of the disk is one the next can leave out
+    // (a shader that does not translate does not translate the next time either).
+    if let (Some(dir), Some(print)) = (&shaders_dir, &print)
+        && !read_failed
+        && !lock(&failed).keys().any(|why| why.contains("os error"))
+    {
+        crate::shaderdone::pass_done(dir, print);
+    }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -1026,6 +1121,47 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
                 t.lane_branches += 1;
             }
         }
+    }
+}
+
+/// A file's bytes and where its shaders are: only `index`'s spans when they give its sources back,
+/// else the whole file, looked through; `None` if it does not read.
+fn look(path: &Path, len: u64, index: Option<&crate::scanmemo::Index>) -> Option<(Vec<u8>, crate::scanmemo::Index)> {
+    if let Some(index) = index
+        && let Ok(data) = crate::shader::read_indexed(path, len, index)
+        && crate::shader::indexed(&data, index).is_some()
+    {
+        return Some((data, index.clone()));
+    }
+    let data = std::fs::read(path).ok()?;
+    let index = crate::shader::index_of(&sources(&data), data.len() as u64);
+    Some((data, index))
+}
+
+/// Bytes of title files `dilih shaders` holds at once (a larger file is read alone): as much as
+/// the one file at a time of before could take.
+const READ_BUDGET: u64 = MAX_FILE;
+
+/// The bytes of title files held now, for [`READ_BUDGET`].
+#[derive(Default)]
+struct Budget {
+    held: Mutex<u64>,
+    freed: std::sync::Condvar,
+}
+
+impl Budget {
+    /// Waits until `n` more bytes may be held.
+    fn take(&self, n: u64) {
+        let mut held = lock(&self.held);
+        while *held > 0 && *held + n > READ_BUDGET {
+            held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += n;
+    }
+
+    fn give(&self, n: u64) {
+        *lock(&self.held) -= n;
+        self.freed.notify_all();
     }
 }
 

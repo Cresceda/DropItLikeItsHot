@@ -27,6 +27,14 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// The bytes [`record_at`] reads to find this record again (from the name's length byte, or
+    /// from the NUL before the kind when there is no name, to the end of the packed stream):
+    /// `(start, end)` in the file.
+    pub fn span(&self) -> (usize, usize) {
+        let start = self.offset - 6 - self.name.map_or(0, |n| n.len() + 1);
+        (start, self.offset + 12 + self.packed.len())
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
@@ -88,6 +96,13 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
     memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+}
+
+/// The record whose marker is at `at`, as [`records`] finds it; `None` if there is none there.
+/// The same record whenever the bytes of its [`Record::span`] are the file's and every byte
+/// outside them is the file's or zero.
+pub fn record_at(file: &[u8], at: usize) -> Option<Record<'_>> {
+    (file.get(at..at + 4)? == MARKER).then(|| record(file, at)).flatten()
 }
 
 fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
@@ -174,6 +189,30 @@ mod tests {
         assert!(is_sgd5(&archive));
         assert_eq!(records(&archive).count(), 2);
         assert!(!is_sgd5(&archive[..0x1000]));
+    }
+
+    /// A record read from its span alone, the rest of the file zero, is the record.
+    #[test]
+    fn a_record_reads_back_from_its_span() {
+        let long = format!("PS_{}_Wrapped", "y".repeat(40));
+        let mut file = MAGIC.to_vec();
+        file.extend_from_slice(b"printable!");
+        file.extend(record_bytes(&long, 0x41, &[3; 200]));
+        file.extend_from_slice(b"ab");
+        file.extend(record_bytes("VS_x", 0x32, b"second"));
+        let mut nameless = record_bytes("CS_y", 0x3c, b"third");
+        nameless[5] = 0x01; // the name no longer reads
+        file.extend(nameless);
+        let found: Vec<_> = records(&file).collect();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[2].name, None);
+        for r in &found {
+            let (start, end) = r.span();
+            let mut sparse = vec![0; file.len()];
+            sparse[start..end].copy_from_slice(&file[start..end]);
+            assert_eq!(record_at(&sparse, r.offset), Some(*r), "{:?}", r.name);
+        }
+        assert_eq!(record_at(&file, found[0].offset + 1), None);
     }
 
     #[test]
