@@ -147,7 +147,7 @@ mod tests {
         // A root argument set after the reset is the only one there, as in a new state.
         kept.set_constants(false, 0, &[9], 0);
         old_way.set_constants(false, 0, &[9], 0);
-        assert!(matches!((&kept.graphics[..], &old_way.graphics[..]), ([Root::Constants(a)], [Root::Constants(b)]) if a == b && a == &[9]));
+        assert!(matches!((&kept.graphics[..], &old_way.graphics[..]), ([Root::Constants(a)], [Root::Constants(b)]) if a[..] == b[..] && a[..] == [9]));
         // A fresh table's first reader takes a spare list.
         let mut table = FreshTable { first: 0, built: None, epoch: 0, ready: Vec::new() };
         State::spare_for(&mut kept.spare_ready, &mut table);

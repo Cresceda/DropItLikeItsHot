@@ -44,6 +44,10 @@ mod sources;
 /// (`DILIH_LIST_REUSE`) A reset that keeps the state's memory.
 mod reuse;
 mod tablecount;
+/// (`DILIH_THIN_DIRECT`) Root constants kept in place.
+mod words;
+pub(crate) use words::{inline_constants, tell as tell_inline_constants};
+use words::Words;
 /// (`DILIH_HEAP_TEXTURES_ASIDE`) The texture pass beside the lists.
 pub(crate) mod texaside;
 use crate::pipeline::host::HostPipeline;
@@ -186,7 +190,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(Words),
     /// A root view's GPU address.
     View(u64),
 }
@@ -2581,14 +2585,10 @@ impl State {
         let roots = self.roots(compute);
         let s = slot as usize;
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
+            set(roots, slot, Root::Constants(Words::new(crate::list::thin::direct::on())));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
-            }
-            c[offset as usize..end].copy_from_slice(values);
+            c.write(offset as usize, values);
         }
     }
 
@@ -6641,7 +6641,7 @@ impl State {
         crate::dxr::rehydrated(name.contains("LeafRehydration"), &views);
         // (LeafRehydration reads its buffers' addresses at user-data byte 0x4c, past its 19
         // constants: its first two root views, which name one buffer, rewritten in place.)
-        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
+        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.to_vec()) } else { None }).unwrap_or_default();
         crate::dxr::rehydration_constants(name.contains("LeafRehydration"), &constants, &views);
     }
 
@@ -6655,7 +6655,7 @@ impl State {
         }
         let views: Vec<(usize, u64)> =
             self.compute.iter().enumerate().filter_map(|(slot, r)| if let Root::View(a) = r { Some((slot, *a)) } else { None }).collect();
-        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.clone()) } else { None }).unwrap_or_default();
+        let constants: Vec<u32> = self.compute.iter().find_map(|r| if let Root::Constants(c) = r { Some(c.to_vec()) } else { None }).unwrap_or_default();
         crate::dxr::top_build_dispatch(&name, &constants, &views, groups);
         // (Run D16: ComputeInstanceBounds' constant dwords 2-3 name the instance descriptions,
         // dword 6 counts them.)
