@@ -1011,9 +1011,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        let on_buffers = barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        });
+        let on_buffer = |b: &Barrier| b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some();
+        let mut on_buffers = barriers.iter().any(on_buffer);
+        // (`DILIH_BARRIER_SCOPE`) Not for buffer entries that order nothing (read-only transitions,
+        // split-barrier begins).
+        if on_buffers
+            && crate::barscope::active()
+            && barriers.iter().filter(|b| on_buffer(b)).all(|b| {
+                crate::barscope::buffer_entry_quiet(b.kind, b.flags, (b.second >> 32) as u32, b.last as u32)
+            })
+        {
+            on_buffers = crate::barscope::buffers_wait_kept();
+        }
+        crate::barscope::title_barrier(barriers.iter().map(|b| (b.kind, !b.first.is_null(), on_buffer(b))));
+        let translated = host.len();
         if crate::draw::quiet_waits() {
             // (`DILIH_QUIET_WAITS`) A wait on every resource the call holds already is that wait
             // too; else ours is left out when nothing wrote since the last in the list.
@@ -1047,6 +1058,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
+            crate::barscope::count(crate::barscope::Origin::TitleBarrier, &host[..translated]);
+            crate::barscope::count(crate::barscope::Origin::TitleBuffers, &host[translated..]);
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
@@ -1061,6 +1074,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+        crate::barscope::count(crate::barscope::Origin::State, std::slice::from_ref(&barrier));
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
@@ -1877,12 +1891,16 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleSync, "sync");
     #[cfg(windows)]
     {
-        let mut needed = true;
+        crate::barscope::title_sync(flags, control);
+        // (`DILIH_BARRIER_SCOPE`) Not for a sync without flush bits: decided first, so a wait left
+        // out does not count as one recorded.
+        let mut needed = crate::barscope::sync_kept(flags);
         with_state(this, |host, state| {
             state.synced();
-            needed = state.full_wait_kept(host, true);
+            needed = needed && state.full_wait_kept(host, true);
         });
         if let Some(list) = host_list(this).filter(|_| needed) {
+            crate::barscope::full(crate::barscope::Origin::TitleSync, false);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
@@ -2484,7 +2502,13 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    barrier_groups_as(this, count, crate::barscope::Groups::read(count, groups));
+}
+
+/// [`barrier_groups`] with what the groups ask, read where the title made the call
+/// (`DILIH_BARRIER_STATS`, `DILIH_BARRIER_SCOPE`; unread otherwise).
+pub(super) fn barrier_groups_as(this: This, count: u32, groups: crate::barscope::Groups) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleBarrier, "barrier_groups");
     // Diagnostics: counted, and left out under `DILIH_BARRIER_TEST=groups`.
@@ -2500,21 +2524,31 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        let mut needed = true;
+        let mut wait = None;
         with_state(this, |host, state| {
             state.synced();
-            needed = state.full_wait_kept(host, true);
+            // (`DILIH_BARRIER_SCOPE`) Decided first: a wait left out does not count as one recorded.
+            wait = crate::barscope::groups_wait(&groups, || !state.wait_standing(host));
+            // A narrowed wait (compute to compute) is not a full one: the quiet and merge records
+            // are left as they are, so a later full wait is not taken for done.
+            if wait == Some(false) && !state.full_wait_kept(host, true) {
+                wait = None;
+            }
         });
-        if !needed {
+        let Some(narrow) = wait else {
+            return;
+        };
+        if narrow && crate::barscope::record_scoped_wait(&list.list, &groups) {
             return;
         }
+        crate::barscope::full(crate::barscope::Origin::TitleGroups, false);
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

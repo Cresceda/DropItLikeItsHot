@@ -330,11 +330,13 @@ pub(super) fn record(
     );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
+    let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+    // (`DILIH_BARRIER_SCOPE`) The title's own full wait stands with nothing written since.
+    let first = &first[usize::from(crate::barscope::take_lead_skip())..];
+    crate::barscope::count(crate::barscope::Origin::Clamp, first);
+    crate::barscope::count(crate::barscope::Origin::Clamp, std::slice::from_ref(&after));
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(first);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {
