@@ -1552,6 +1552,11 @@ fn dispatch_barrier() -> u8 {
 }
 
 impl State {
+    /// (`DILIH_TABLES_EARLY`) The dynamic slots of a list the card has run, taken to be given back by the caller.
+    pub(crate) fn take_dynamic(&mut self) -> Vec<(usize, u32, u32)> {
+        std::mem::take(&mut self.dynamic)
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -4063,10 +4068,7 @@ impl State {
                     1,
                     |k| host.dynamic(k),
                     |k| {
-                        host.dynamic(k).or_else(|| {
-                            crate::host::settle_for_fence();
-                            host.dynamic(k)
-                        })
+                        host.dynamic(k).or_else(|| crate::host::tables_early::slots(|| host.dynamic(k)))
                     },
                     &mut self.dynamic,
                 ) else {
@@ -4157,10 +4159,7 @@ impl State {
                     1,
                     |k| host.dynamic(k),
                     |k| {
-                        host.dynamic(k).or_else(|| {
-                            crate::host::settle_for_fence();
-                            host.dynamic(k)
-                        })
+                        host.dynamic(k).or_else(|| crate::host::tables_early::slots(|| host.dynamic(k)))
                     },
                     &mut self.dynamic,
                 ) else {
@@ -7441,10 +7440,7 @@ impl State {
                 n,
                 |k| host.dynamic(k),
                 |k| {
-                    host.dynamic(k).or_else(|| {
-                        crate::host::settle_for_fence();
-                        host.dynamic(k)
-                    })
+                    host.dynamic(k).or_else(|| crate::host::tables_early::slots(|| host.dynamic(k)))
                 },
                 &mut self.dynamic,
             ) else {
