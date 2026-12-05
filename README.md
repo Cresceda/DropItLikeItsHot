@@ -52,6 +52,7 @@ Add these to the start command.
 | Option | What it does |
 |---|---|
 | `-Console series-x` | Runs the title as an Xbox Series X: better picture, more work for the card. The default is Series S. The optimisations work in both; on a higher-end GPU choose Series X. |
+| `-TitleOutput` | Keeps the title's own output size (not recommended). Without it the start command gives the Series X profile a native 2560x1440 output (`DILIH_NATIVE_1440P=1`), the default; the Series S profile keeps its own 1080p output for now (native 1440p stops it about 2 s in; a fix is under way). |
 | `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
 | `-MipDrop N` | Top levels left out of large textures (0 to 3; `DILIH_TEXTURE_MIP_DROP`). Not given, the layer decides by the card's memory: full detail (`0`) with 12 GB or more, `1` on smaller cards. |
 | `-RayTracing` | Native ray tracing, DILIH's main ray tracing (`DILIH_RT_NATIVE=1`, with `DILIH_HEAP_HOOKS=1` and `DILIH_BARRIER_MERGE=1`): the card's ray-tracing hardware traces the title's rays against structures built from its real geometry. Needs DirectX Raytracing 1.1. |
@@ -63,6 +64,11 @@ Add these to the start command.
 | `-Borderless`, `-Sharpen 0.5`, `-Aniso 16` (`-AnisoTiled`), `-LodBias -0.5`, `-AmbientOcclusion 0.6`, `-ReflectFilter 0.5` | The picture options (below), each off unless given: `DILIH_DISPLAY=borderless`, `DILIH_SHARPEN=cas:0.5`, `DILIH_ANISO=16` (`16,tiled`), `DILIH_LOD_BIAS=-0.5`, `DILIH_AMBIENT_OCCLUSION=0.6` (without ray tracing), `DILIH_RT_REFLECT_FILTER=0.5` (with `-RayTracing`). |
 
 Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `F3` (the stats panel), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
+
+Mouse look: the mouse turns the stand-in pad's right stick. `DILIH_MOUSE_LOOK` unset, `1` or `on`: on at 0.075 (stick
+travel per pixel a poll); a number: that sensitivity; `0`: off. The launcher and the F1 menu offer ten steps, all on:
+1 to 10 = 0.03, 0.04, 0.05, 0.06, **0.075** (5, the default), 0.09, 0.11, 0.13, 0.16, 0.2. `DILIH_MOUSE_INVERT_Y=1`:
+the mouse moved up turns the camera down. The F1 menu's CONTROLS page changes both while playing.
 
 The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
 to build, fat LTO) and `target\release\dilih.exe`.
@@ -267,11 +273,13 @@ elease\DILIH-Launcher.exe
 ```
 
 It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
-choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
+choices (resolution and console profile, 1440p on the Series X profile by default, DLSS, frame generation, texture detail, water, dark areas, frame rate,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
 in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`. The picture options above have a window of their own
-there (the "Picture options" button of the settings): Window, Sharpening, Texture filtering, Texture detail,
-Shade (RTX Off) and Reflections (RTX On), all off until chosen.
+there (the "Picture and mouse" button of the settings): Window (fullscreen borderless by default, so the
+picture is shown at the monitor's size pixel for pixel; "With a caption" stays a choice), Sharpening, Texture
+filtering, Texture detail, Shade (RTX Off) and Reflections (RTX On), all off until chosen, then Mouse sensitivity (1 to 10, 5 the default:
+`DILIH_MOUSE_LOOK`, see above) and Invert mouse Y (`DILIH_MOUSE_INVERT_Y=1`).
 
 A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
 
@@ -296,13 +304,15 @@ those keys are let go); F1 never reaches the game.
 
 | Page | Lines |
 |---|---|
-| PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
+| PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: fullscreen borderless, the default with nothing saved, or with a caption), LOD scale (`DILIH_LOD_SCALE`) |
 | PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| CONTROLS | Mouse sensitivity (**live**; `DILIH_MOUSE_LOOK`: steps 1 to 10, 5 = 0.075 the default; mouse look stays on at every step), Invert mouse Y (**live**; `DILIH_MOUSE_INVERT_Y`) |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
-(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
+(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, `mouse_sens` and `mouse_invert`, which it turns into
+`DILIH_MOUSE_LOOK=<step>` and `DILIH_MOUSE_INVERT_Y=1`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
 Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
 Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL`, and for sharpening
 `DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
@@ -360,6 +370,7 @@ Nothing changes unless one of these is set:
 | `DILIH_FRAMEGEN_SLEEP=0` / `DILIH_FRAMEGEN_TEARING=0` | Frame generation without Reflex's sleep at each frame's start / with its swap chain not allowing tearing (both on by default). |
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
 | `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D`) about 2 s in. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output, the default of the launcher and of the start command on the Series X profile (`-TitleOutput` and the launcher's "Title's own output" leave it out; not recommended). On Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB; that stops the title about 2 s in for now, so the launcher and the start command leave Series S at its own output until the fix lands. |
 | `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, or run `powershell -ExecutionPolicy Bypass -File .\scripts\get-nvidia-dlss.ps1`, which downloads that release from NVIDIA's GitHub, checks the archive's SHA-256 against the digest GitHub publishes, keeps only what DILIH loads (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.dlss_d.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) with NVIDIA's licence texts in `%LOCALAPPDATA%\dilih\streamline\v2.14.16`, checks each file's size and NVIDIA signature, writes their SHA-256 to `SHA256SUMS.txt` there and prints how to set this switch. `-DryRun` prints the URL and the folder only; `-Verify` checks a fetched folder again; `-To <folder>` another folder (never inside the repository). |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the

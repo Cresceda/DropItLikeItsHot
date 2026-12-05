@@ -12,8 +12,10 @@ in every report.
 2. Start `DILIH-Launcher.exe`. Windows may warn because it is not signed: "More info" > "Run anyway". On the
    first start, choose your game folder.
 3. When it starts, the launcher puts this package's settings in place once (`package.ini`): **Ray tracing:
-   RTX On** (native ray tracing), **Log: Full**, and the layer's low-VRAM profile on `auto` (any
-   `DILIH_LOW_VRAM` line in "Further switches" is removed). You can change any of them in the launcher later.
+   RTX On** (native ray tracing), **Log: Full**, **Window: Fullscreen borderless**, and the layer's low-VRAM
+   profile on `auto` (any `DILIH_LOW_VRAM` line in "Further switches" is removed). The resolution is the
+   launcher's default, **1440p** (the 1080p class on small cards). You can change any of them in the
+   launcher later.
 4. The first start translates the shaders (a few minutes, once), and the first session stutters while
    pipelines compile.
 

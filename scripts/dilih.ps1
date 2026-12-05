@@ -1,6 +1,9 @@
 param(
     [Parameter(Mandatory)][string]$Game,
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
+    # The output: a native 2560x1440 (DILIH_NATIVE_1440P=1) on Series X by default; -TitleOutput keeps the title's
+    # own output size (not recommended). Series S keeps its own 1080p output for now (see below).
+    [switch]$TitleOutput,
     # Top texture levels left out of large textures. -1 (the default): the layer decides by the card's memory,
     # none with 12 GB or more (full detail), one below (DILIH_TEXTURE_MIP_DROP is then not set).
     [ValidateRange(-1, 3)][int]$MipDrop = -1,
@@ -487,6 +490,9 @@ if ($rtRaycast) { $set.DILIH_BVH_BUILDER = '1' }
 # Picture options (off unless given; none of them changes a shader's translation).
 $invariant = [System.Globalization.CultureInfo]::InvariantCulture
 if ($Borderless) { $set.DILIH_DISPLAY = 'borderless' }
+# shortcut: Series S is left at its own output: native 1440p there stops the title ~2 s in; add it when the fix
+# (feature/series-s-1440p) lands.
+if (-not $TitleOutput -and $Console -eq 'series-x') { $set.DILIH_NATIVE_1440P = '1' }
 if ($Sharpen -gt 0) { $set.DILIH_SHARPEN = 'cas:' + $Sharpen.ToString($invariant) }
 if ($Aniso -gt 1) { $set.DILIH_ANISO = if ($AnisoTiled) { "$Aniso,tiled" } else { "$Aniso" } }
 elseif ($AnisoTiled -and $LodBias -ne 0) { $set.DILIH_ANISO = '1,tiled' }   # only who gets the bias changes
