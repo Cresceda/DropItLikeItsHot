@@ -1044,7 +1044,7 @@ fn digest_of<const ANY: bool>(bytes: &[u8]) -> (Digest, bool) {
 
 /// See [`digest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Digest(u128);
+pub(crate) struct Digest(pub(crate) u128);
 
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and

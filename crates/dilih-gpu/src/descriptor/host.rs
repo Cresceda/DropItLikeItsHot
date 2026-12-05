@@ -2656,6 +2656,20 @@ impl HostHeap {
         made_due
     }
 
+    /// (`DILIH_TEX_RECHECK`, `crate::texrecheck`) Slots whose texture's memory a whole hash
+    /// found changed since its upload: due at once (slots tables read lately are left to their
+    /// draws). Returns how many it made due.
+    pub(crate) fn texture_slots_rechecked(&self, slots: &mut Vec<u32>, frame: u64) -> usize {
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut textures = self.queue();
+        for &slot in slots.iter() {
+            textures.changed(slot, frame, frame);
+        }
+        slots.len()
+    }
+
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
