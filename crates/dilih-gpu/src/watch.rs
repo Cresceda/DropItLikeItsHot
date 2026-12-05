@@ -1304,6 +1304,19 @@ pub(crate) fn ported_line(frames: f64) {
             v[1],
         );
     }
+    if runs_joined() {
+        let r: Vec<f64> = PROTECT_RUNS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "protection changed by runs per frame (DILIH_PROTECT_RUNS): other views {:.0} calls for {:.0} blocks made read-only, \
+             {:.1} runs refused (then block by block); opened {:.0} calls for {:.0} blocks, {:.1} runs refused",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+            r[5],
+        );
+    }
     let spans = ARM_SPANS[0].load(Relaxed);
     if spans != 0 || arm_span() != 0 {
         tracing::info!(
@@ -4174,7 +4187,10 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// it), a write through it would not be seen: that block is not clean, and
 /// told as written at every asking, until it can. Whether all are covered.
 fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
+    let runs = runs_joined();
     let mut all = true;
+    // (`DILIH_PROTECT_RUNS`) Guarded blocks and their other views that wait for the calls below.
+    let mut waiting: Vec<(usize, Vec<usize>)> = Vec::new();
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -4184,15 +4200,209 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
         ALIASES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         g.alias(block);
         let mut covered = true;
+        let mut wait = Vec::new();
         for other in others {
-            covered &= protect_alias(g, other / BLOCK);
+            if !runs {
+                covered &= protect_alias(g, other / BLOCK);
+                continue;
+            }
+            match alias_ready(g, other / BLOCK) {
+                Some(done) => covered &= done,
+                None => wait.push(other / BLOCK),
+            }
         }
         if !covered {
             all = false;
             g.clean.remove(block);
         }
+        if !wait.is_empty() {
+            waiting.push((block, wait));
+        }
+    }
+    if waiting.is_empty() {
+        return all;
+    }
+    // shortcut: a block of `[from, to)` that `protect_here` left out yet is another view of one
+    // here is guarded below without its own other views (block by block it would get them);
+    // unlikely, as the same call refused it there. Upgrade: a second pass over such blocks.
+    let mut blocks: Vec<usize> = waiting.iter().flat_map(|(_, wait)| wait.iter().copied()).collect();
+    blocks.sort_unstable();
+    blocks.dedup();
+    // Ahead of the protection, as in `alias_call` (which a block done one by one goes through).
+    blocks.iter().for_each(|&block| PROTECTED.set(block));
+    #[cfg(feature = "diagnostics")]
+    let mut taken = 0;
+    let _ns = by_runs(&blocks, windows_sys::Win32::System::Memory::PAGE_READONLY, &PROTECT_RUNS[..3], &mut |block, done| {
+        if done {
+            alias_taken(g, block);
+            #[cfg(feature = "diagnostics")]
+            {
+                taken += 1;
+            }
+        } else {
+            alias_call(g, block);
+        }
+    });
+    #[cfg(feature = "diagnostics")]
+    {
+        tally(5, taken);
+        tally(8, _ns);
+    }
+    for (block, wait) in waiting {
+        if !wait.iter().all(|&other| g.protected.contains(other)) {
+            all = false;
+            g.clean.remove(block);
+        }
     }
     all
+}
+
+/// (`DILIH_PROTECT_RUNS=1`, off unless given, read once) [`cover`] and [`unguard`] change the
+/// protection of a run of adjacent blocks in one call, not block by block. AO288: some 400 calls a
+/// frame on camera pans, each holding the process's address-space lock (2.6 ms a frame in the
+/// kernel; `cover` 53 %, `unguard` 22 %). Only blocks chosen one by one are joined, never across
+/// a block that is not (a fault may be opening that one loose meanwhile), so it works with
+/// `DILIH_FAULT_UNLOCKED`, which `DILIH_ARM_SPAN` cannot.
+fn runs_joined() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("DILIH_PROTECT_RUNS"))
+}
+
+/// (`DILIH_PROTECT_RUNS`) Since the last frame line, for [`cover`] then [`unguard`]: calls, blocks
+/// in them, runs of several blocks refused (then block by block).
+pub(crate) static PROTECT_RUNS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `blocks` (sorted, no repeats) as runs `[from, to)` of adjacent blocks.
+fn block_runs(blocks: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &block in blocks {
+        match runs.last_mut() {
+            Some(run) if run.1 == block => run.1 += 1,
+            _ => runs.push((block, block + 1)),
+        }
+    }
+    runs
+}
+
+/// Gives each run of `blocks` (sorted, no repeats) protection `new` in one call, then tells
+/// `each` of every block whether that was done (`true`) or the block is to be done alone
+/// (`false`): a single block, or a run whose call was refused or that was not read-only or
+/// read-write (its first block given back what it had, as [`protect_here`] does; the others'
+/// earlier protection is not known). Counts into `n` as [`PROTECT_RUNS`]; nanoseconds in its calls.
+fn by_runs(blocks: &[usize], new: u32, n: &[std::sync::atomic::AtomicU64], each: &mut dyn FnMut(usize, bool)) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    let mut ns = 0;
+    for (from, to) in block_runs(blocks) {
+        n[0].fetch_add(1, Relaxed);
+        n[1].fetch_add((to - from) as u64, Relaxed);
+        if to - from == 1 {
+            each(from, false);
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let mut old = 0;
+        // SAFETY: title view memory; only its protection changes.
+        let done = unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, new, &mut old) } != 0;
+        let fits = done && matches!(old, PAGE_READWRITE | PAGE_READONLY);
+        if done && !fits {
+            // SAFETY: as above, as it was.
+            unsafe { VirtualProtect((from * BLOCK) as *const _, BLOCK, old, &mut old) };
+        }
+        ns += started.elapsed().as_nanos() as u64;
+        if !fits {
+            n[2].fetch_add(1, Relaxed);
+        }
+        (from..to).for_each(|block| each(block, fits));
+    }
+    ns
+}
+
+#[cfg(test)]
+mod protect_runs_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    };
+
+    fn protection(block: usize) -> u32 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        assert_ne!(unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) }, 0);
+        info.Protect
+    }
+
+    /// `blocks` blocks reserved, the first `committed` of them committed read-write; the first block.
+    fn blocks(blocks: usize, committed: usize) -> usize {
+        // SAFETY: fresh memory of ours (allocations start on 64 KiB, a block's size at most).
+        let p = unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualAlloc(p as *const _, committed * BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize, 0);
+        assert_eq!(p % BLOCK, 0);
+        p / BLOCK
+    }
+
+    fn free(first: usize) {
+        // SAFETY: the reservation of `blocks`.
+        unsafe { VirtualFree((first * BLOCK) as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `by_runs` over `set`: what `each` was told, and the counts.
+    fn run(set: &[usize], new: u32) -> (Vec<(usize, bool)>, [u64; 3]) {
+        let n = [const { AtomicU64::new(0) }; 3];
+        let mut told = Vec::new();
+        by_runs(set, new, &n, &mut |block, done| told.push((block, done)));
+        (told, n.map(|n| n.load(Relaxed)))
+    }
+
+    #[test]
+    fn runs_join_adjacent_blocks_and_split_at_gaps() {
+        assert_eq!(block_runs(&[1, 2, 3, 7, 9, 10]), [(1, 4), (7, 8), (9, 11)]);
+        assert_eq!(block_runs(&[5]), [(5, 6)]);
+        assert!(block_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn runs_change_only_the_chosen_blocks() {
+        let b = blocks(6, 6);
+        let set = [b, b + 1, b + 3, b + 4];
+        let (told, n) = run(&set, PAGE_READONLY);
+        assert_eq!(told, set.map(|block| (block, true)));
+        assert_eq!(n, [2, 4, 0]);
+        let got: Vec<u32> = (b..b + 6).map(protection).collect();
+        assert_eq!(got, [PAGE_READONLY, PAGE_READONLY, PAGE_READWRITE, PAGE_READONLY, PAGE_READONLY, PAGE_READWRITE]);
+        // A block alone is left to the caller, no call made.
+        let (told, n) = run(&[b + 2], PAGE_READONLY);
+        assert_eq!((told, n), (vec![(b + 2, false)], [1, 1, 0]));
+        assert_eq!(protection(b + 2), PAGE_READWRITE);
+        let (told, _) = run(&set, PAGE_READWRITE);
+        assert!(told.iter().all(|t| t.1));
+        assert!((b..b + 6).all(|block| protection(block) == PAGE_READWRITE));
+        free(b);
+    }
+
+    #[test]
+    fn runs_fall_back_block_by_block() {
+        // Refused: the second block is not committed. Nothing changes.
+        let b = blocks(2, 1);
+        let (told, n) = run(&[b, b + 1], PAGE_READONLY);
+        assert_eq!((told, n), (vec![(b, false), (b + 1, false)], [1, 2, 1]));
+        assert_eq!(protection(b), PAGE_READWRITE);
+        free(b);
+        // Not ours at its start: that block gets its protection back.
+        let b = blocks(2, 2);
+        let mut old = 0;
+        // SAFETY: our own memory.
+        assert_ne!(unsafe { VirtualProtect((b * BLOCK) as *const _, BLOCK, PAGE_NOACCESS, &mut old) }, 0);
+        let (told, n) = run(&[b, b + 1], PAGE_READONLY);
+        assert_eq!((told, n), (vec![(b, false), (b + 1, false)], [1, 2, 1]));
+        assert_eq!(protection(b), PAGE_NOACCESS);
+        free(b);
+    }
 }
 
 /// Makes `block` read-only: another view of a page a copy is about to take
@@ -4202,18 +4412,22 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
+    alias_ready(g, block).unwrap_or_else(|| alias_call(g, block))
+}
+
+/// [`protect_alias`]'s looks: its answer, or `None` where the change of protection is to be made.
+fn alias_ready(g: &mut Guards, block: usize) -> Option<bool> {
     g.alias(block);
     // (After its `ALIAS_SEEN` bit: a fault opening it loose that did not see that bit is seen
     // here.) Being opened loose: writable, whatever the notes say, as a resting block.
     if loose_unsettled(block, block + 1) {
-        return false;
+        return Some(false);
     }
     if g.protected.contains(block) {
-        return true;
+        return Some(true);
     }
     if g.left_alone(block) {
-        return false;
+        return Some(false);
     }
     // (V2, `DILIH_SOFT_VIEWS`) A view in the runtime's books alone: nothing
     // writes through it before it is made real, read-only then since it is
@@ -4224,11 +4438,17 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         PROTECTED.set(block);
         g.protected.insert(block);
         soft_count(SN_GUARD_ALIAS, 1);
-        return true;
+        return Some(true);
     }
     if g.rests(block, rest()) {
-        return false;
+        return Some(false);
     }
+    None
+}
+
+/// [`protect_alias`]'s change of protection, its looks passed.
+fn alias_call(g: &mut Guards, block: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     // Ahead of the protection.
     PROTECTED.set(block);
     let mut old = 0;
@@ -4242,12 +4462,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
         tally(8, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
-        g.protected.insert(block);
-        if view_known() {
-            VIEWED.set(block);
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
+        alias_taken(g, block);
         return true;
     }
     if done {
@@ -4257,6 +4472,16 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
     }
     PROTECTED.clear(block);
     false
+}
+
+/// Notes other view `block` made read-only by our hand.
+fn alias_taken(g: &mut Guards, block: usize) {
+    g.protected.insert(block);
+    if view_known() {
+        VIEWED.set(block);
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
 }
 
 /// [`protect`] for one range, without the other views of its pages.
@@ -4536,7 +4761,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
     }
-    for &block in blocks {
+    let open = |block: usize| {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -4548,7 +4773,22 @@ fn unguard(g: &Guards, blocks: &[usize]) {
                 VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
             }
         }
-        PROTECTED.clear(block);
+    };
+    if runs_joined() {
+        let mut sorted = blocks.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        by_runs(&sorted, PAGE_READWRITE, &PROTECT_RUNS[3..], &mut |block, done| {
+            if !done {
+                open(block);
+            }
+            PROTECTED.clear(block);
+        });
+    } else {
+        for &block in blocks {
+            open(block);
+            PROTECTED.clear(block);
+        }
     }
     #[cfg(feature = "diagnostics")]
     if !blocks.is_empty() {
