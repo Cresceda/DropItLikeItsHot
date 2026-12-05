@@ -343,6 +343,8 @@ game, and works with the menu open or closed. In the top left corner (under the 
 | RAM FREE, OURS | the PC's free memory (amber under 2 GB) and our commit |
 | VRAM | the card's memory in use against the budget Windows gives (amber at 100 %) |
 | GOVERNOR | the card-memory governor's line and whether it releases (`DILIH_VRAM_GOVERNOR`) |
+| LIMIT | what holds the frame rate (from Darner's advisor): N BUILDS (host pipelines still being made), THE CARD (busy 85 % of the frame, or waited on while busy half of it), else THE CPU |
+| WARN / RAM | the most pressing memory warning: COMMIT LOW (under 2 GB left), SHARED MEMORY (90 % of Windows' budget for memory shared with the card), else desktop RAM under its sticks' speed (`DILIH_RAM_CHECK`); NO MEMORY WARNINGS otherwise |
 
 A dash is a number not given yet (the 5-second lines' first). The panel computes nothing of its own: the log's
 lines note their figures as they make them (a lock a second each, panel shown or not), and its picture is painted
@@ -372,6 +374,7 @@ Nothing changes unless one of these is set:
 | `DILIH_FSR_FRAMEGEN=1` | AMD FSR 3 frame generation (any card); needs AMD's FidelityFX DLLs in a `fidelityfx` folder beside `dilih.exe`. |
 | `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D`) about 2 s in. |
 | `DILIH_NATIVE_1440P=1` | A native 2560x1440 output, the default of the launcher and of the start command on the Series X profile (`-TitleOutput` and the launcher's "Title's own output" leave it out; not recommended). On Series S (`--console series-s`) instead of 1080p, with the title's output reservation grown from 82 to 94 MiB; that stops the title about 2 s in for now, so the launcher and the start command leave Series S at its own output until the fix lands. |
+| `DILIH_NATIVE_1440P=1` | A native 2560x1440 output: on Series X instead of 4K; on Series S (`--console series-s`) instead of 1080p. On Series S the 1440p output goes into the title's own settings (its HUD keeps the 3840x2160 layout it has there, scaled onto 1440p), its output reservation grows from 82 to 94 MiB, its render-target pool takes the Series X size (1277 to 2199 MiB: about 0.9 GB more memory), and with DLSS or FSR the scene is that mode's share of 2560x1440 (Quality: 1706x960). Before this, Series S with this switch stopped at the title's own assert (`0x80000003` at image `+0x247AF2D` about 2 s in, then at `+0x2219650`, the render-target pool out of room, while the world loaded). |
 | `DILIH_STREAMLINE_DIR` | The folder with `sl.interposer.dll`. NVIDIA's Streamline SDK is not shipped (its licence): download `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>, or run `powershell -ExecutionPolicy Bypass -File .\scripts\get-nvidia-dlss.ps1`, which downloads that release from NVIDIA's GitHub, checks the archive's SHA-256 against the digest GitHub publishes, keeps only what DILIH loads (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, `sl.dlss_g.dll`, `sl.dlss_d.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlss.dll`, `nvngx_dlssg.dll`, `nvngx_dlssd.dll`) with NVIDIA's licence texts in `%LOCALAPPDATA%\dilih\streamline\v2.14.16`, checks each file's size and NVIDIA signature, writes their SHA-256 to `SHA256SUMS.txt` there and prints how to set this switch. `-DryRun` prints the URL and the folder only; `-Verify` checks a fetched folder again; `-To <folder>` another folder (never inside the repository). |
 
 Anything missing (the folder, a signature, the feature on this card) leaves the title's own upscaling and the
@@ -638,6 +641,46 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
   none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
+
+### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
+
+- `dilih warm` (the launcher's "Compiling pipelines") makes every pipeline the title created (the pipeline book:
+  93,656 on the development PC, 2026-12-04), those earlier runs drew with first. `DILIH_WARM_USED_ONLY=1` (a
+  further switch, off): the launcher passes `--used`, only those earlier runs drew with (about 4,000; the rest are
+  compiled when first drawn, which can stutter). Within each group the pipelines `slow-pipelines.txt` has a time
+  for go first, the longest first (`DILIH_WARM_SLOW_FIRST`, on; `=0`: by key, as before). Before it starts it
+  prints an estimate (`estimate: about N min ... and about X GB more in the graphics driver's cache`: recorded
+  times of the slow ones, the last warm-up's mean for the others, `warm-pace.txt`, else 60 ms; 85 KB a
+  pipeline, as the host pipeline library measured); the launcher shows it. A warm-up that stopped (Skip,
+  Cancel) leaves `warm-running.txt`; the next one says `resuming:` and goes on from `warm-done.txt` as before.
+- `dilih shaders` leaves out title files an earlier pass finished cleanly under the same translations
+  (`DILIH_SHADER_SKIP_DONE`, on; `=0` reads every file): `precompiled-<key>.txt` in the shader cache folder.
+- CPU-load presets and Pause: the launcher's loading window has "CPU: all / most / half / low" (100, 75, 50, 25 %
+  of the step's threads) and Pause / Resume, written to the file `DILIH_PRELOAD_GATE` names; `dilih shaders`
+  and `dilih warm` ask it before new work (work under way finishes; a paused warm process says `paused` every
+  second so it is not taken for hung). Without the switch: all threads, as before.
+- LOD fades (`DILIH_SAMPLE_MASK=1`, off by default): the title fades between levels of detail by drawing the old
+  and the new object under complementary console sample masks (`OMSetSampleMaskX`, list method 0x470, ignored
+  before). With the switch a draw under a mask that leaves pixels out takes a second pipeline whose pixel shader
+  is translated to discard those pixels (by their place in each 2x2 quad, from a user-data dword the host sets),
+  once it is made; meanwhile, and without the switch, the plain one draws every pixel. The masked translation is
+  cached under its own key; a pipeline an earlier run drew masked has its masked variant started at creation
+  (`DILIH_MASKED_EARLY`, on with the switch; `=0`: at its first masked draw, ~440 ms there).
+- RAM speed (`DILIH_RAM_CHECK`, on; `=0` off): desktop DDR4/DDR5 running 200 MT/s or more under the speed its
+  sticks are made for (part number, or the speed they report; SMBIOS) is said in the log at the start, on the F3
+  panel and in the launcher: turn on XMP or EXPO in the BIOS. Laptops and mixed kits are left alone.
+- Archives (`DILIH_ARCHIVE_CHECK`, on; `=0` off): before the start the launcher (`dilih checks <game folder>`)
+  and the run's log name the game's `.rpf` archives missing beside the executable (with a look-alike such as
+  `appdata0 (1).rpf`) and those that do not start as RPF9 archives (only their first four bytes are read).
+  Only told; never stops a start.
+- Update check: at its start the launcher asks GitHub's public API for the newest release of
+  RicerBoy/DropItLikeItsHot and, when one was published after this build's commit and does not name it, says
+  so with the releases page. Nothing is downloaded. Off: `update_check=0` in `launcher.ini`, or
+  `DILIH_UPDATE_CHECK=0` in the environment or the further switches.
+- Smart App Control: a start Windows refuses (error 4551 or 1260 at the launcher's start of `dilih.exe`, 4551
+  at the load of the game's code copy) says so plainly. A `%LOCALAPPDATA%\dilih` that cannot be written (access
+  denied) moves `dilih.exe`'s caches and saves to `%USERPROFILE%\AppData\LocalLow\dilih` and says so;
+  `DILIH_CACHE_DIR` / `DILIH_DATA_DIR` still win.
 
 ## Streaming
 

@@ -581,6 +581,9 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// (`DILIH_SAMPLE_MASK`) The console's sample mask later draws are made under
+    /// (`OMSetSampleMaskX`); `None` while it keeps every sample ([`State::pixel_mask`]).
+    sample_mask: Option<u64>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -2772,6 +2775,21 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    /// (`DILIH_SAMPLE_MASK`) `OMSetSampleMaskX(mask)`: the mask later draws are made under
+    /// ([`State::pixel_mask`]). Nothing goes onto the host list: a draw picks its pipeline by it.
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// The pixels of each 2x2 quad the sample mask keeps, as the masked pixel shaders read them
+    /// (`dilih_shader::emit::USER_PIXEL_MASK`): bit `i` is sample 0 of pixel `i` (16 mask bits a
+    /// pixel). `None` when it keeps all four.
+    fn pixel_mask(&self) -> Option<u32> {
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -2862,6 +2880,9 @@ impl State {
         use dilih_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == dilih_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
         }
         // All of every group, unless the dispatch says otherwise. The groups as the host
         // numbers them, unless a wide dispatch says otherwise (`wide_dispatch`).
@@ -3112,7 +3133,14 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
+        // (`DILIH_SAMPLE_MASK=1`) Under a sample mask: the pipeline whose pixel shader discards
+        // the pixels it leaves out, once made (the plain one meanwhile).
+        let masked = if self.sample_mask.is_some() && crate::pipeline::sample_mask_on() && self.pixel_mask().is_some() {
+            crate::pipeline::host_pipeline_masked(self.pipeline as This, &self.target_formats)
+        } else {
+            None
+        };
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -3391,6 +3419,7 @@ impl State {
                 || !h.half_views.is_empty()
                 || !h.root_indexed_views.is_empty()
                 || stage.shader.ambient.is_some()
+                || stage.shader.masked
                 || (t.stores && crate::picked::on())
             {
                 return None;
@@ -9235,6 +9264,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    /// (`DILIH_SAMPLE_MASK`) The masked pixel shaders' dword: sample 0 of each pixel of a quad
+    /// (16 mask bits a pixel); a mask that keeps every pixel is none.
+    #[test]
+    fn the_sample_mask_keeps_sample_zero_of_each_pixel() {
+        let mut s = super::State::default();
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(u64::MAX);
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(0x0000_ffff_0000_ffff);
+        assert_eq!(s.pixel_mask(), Some(0b0101));
+        s.set_sample_mask(!1);
+        assert_eq!(s.pixel_mask(), Some(0b1110));
+        // Samples past the first of a pixel do not count.
+        s.set_sample_mask(0x0001_0001_0001_0001);
+        assert_eq!(s.pixel_mask(), None);
+        s.set_sample_mask(0);
+        assert_eq!(s.pixel_mask(), Some(0));
+    }
 
     /// The full-card sweeps run at the first ask, then not again until the
     /// interval has passed; with 0, at every ask.
