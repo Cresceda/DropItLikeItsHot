@@ -11,7 +11,7 @@
 //!   loads.
 //! - Settings: every change applied is written to the launcher's
 //!   `launcher.ini` ([`ini`]), so the launcher and the next start agree.
-//!   Sharpening and the overlay change at once ([`live`]); the others are
+//!   Sharpening, the overlay and the mouse change at once ([`live`]); the others are
 //!   read once at the start and say "next start" (ray tracing "needs
 //!   restart": it changes how the shaders are translated).
 
@@ -75,8 +75,8 @@ fn overlay() -> &'static AtomicBool {
 }
 
 /// Settings that change while the title runs.
-pub(crate) mod live {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+pub mod live {
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
     use crate::nis::Sharpen;
 
@@ -111,6 +111,38 @@ pub(crate) mod live {
             Sharpen::Nis(v) => (3, v),
         };
         SHARPEN.store((kind << 32) | u64::from(amount.to_bits()), Relaxed);
+    }
+
+    /// Mouse look's sensitivity the menu chose, as f32 bits; 0: none (the
+    /// input module's `DILIH_MOUSE_LOOK`).
+    static MOUSE_LOOK: AtomicU32 = AtomicU32::new(0);
+    /// Mouse look's inverted y the menu chose: 0 none, 1 off, 2 on.
+    static INVERT_Y: AtomicU8 = AtomicU8::new(0);
+
+    /// The mouse look sensitivity the menu chose, if it chose one.
+    pub fn mouse_look() -> Option<f32> {
+        let bits = MOUSE_LOOK.load(Relaxed);
+        (bits != 0).then(|| f32::from_bits(bits))
+    }
+
+    /// Whether the menu chose mouse look's y inverted, if it chose.
+    pub fn invert_y() -> Option<bool> {
+        match INVERT_Y.load(Relaxed) {
+            0 => None,
+            v => Some(v == 2),
+        }
+    }
+
+    /// Takes a sensitivity step's value into use (a value that is no
+    /// positive number is ignored: mouse look stays on).
+    pub(crate) fn set_mouse_look(value: &str) {
+        if let Some(v) = value.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0) {
+            MOUSE_LOOK.store(v.to_bits(), Relaxed);
+        }
+    }
+
+    pub(crate) fn set_invert_y(on: bool) {
+        INVERT_Y.store(if on { 2 } else { 1 }, Relaxed);
     }
 }
 
@@ -236,6 +268,8 @@ fn running_value(setting: &model::Setting) -> Option<String> {
         Id::Window => var("DILIH_DISPLAY").unwrap_or_else(|| "window".to_owned()),
         Id::Overlay => (if on("DILIH_OVERLAY") { "on" } else { "off" }).to_owned(),
         Id::Panel => (if on("DILIH_PANEL") { "1" } else { "" }).to_owned(),
+        Id::MouseLook => var("DILIH_MOUSE_LOOK").unwrap_or_default(),
+        Id::InvertY => (if var("DILIH_MOUSE_INVERT_Y").is_some_and(|v| v.trim() == "1") { "on" } else { "off" }).to_owned(),
         Id::LodScale | Id::LowVram | Id::MotionBlur => match setting.kept {
             Kept::Switch(name) => var(name).unwrap_or_default(),
             Kept::Key(_) => return None,
@@ -284,6 +318,8 @@ fn apply(changes: &[(usize, usize)]) -> (String, bool) {
             Id::Overlay => overlay().store(value == "on", Relaxed),
             Id::Panel => panel::shown().store(value == "1", Relaxed),
             Id::Sharpening => live::set_sharpen(&sharpen_switch(value)),
+            Id::MouseLook => live::set_mouse_look(value),
+            Id::InvertY => live::set_invert_y(value == "on"),
             _ => {}
         }
         tracing::info!(setting = s.label, value, when = s.when.tag(), "settings menu: changed");
@@ -385,7 +421,7 @@ fn info(host: &Host, menu: &Menu) -> Vec<(String, String)> {
     let running: Vec<String> = SETTINGS
         .iter()
         .enumerate()
-        .filter(|(_, s)| !matches!(s.id, Id::Overlay | Id::Panel))
+        .filter(|(_, s)| s.page != model::Page::Controls && !matches!(s.id, Id::Overlay | Id::Panel))
         .map(|(i, s)| {
             let label = match (s.id, menu.running(i)) {
                 (Id::RayTracing, None) => "RAYCAST (EMULATION)",
@@ -542,10 +578,13 @@ mod tests {
             change(Id::Overlay, "on"),
             change(Id::LowVram, ""),
             change(Id::MotionBlur, "0"),
+            change(Id::MouseLook, "0.13"),
+            change(Id::InvertY, "on"),
         ];
         assert!(!write(&mut ini, &changes));
         assert_eq!(ini.get("raytracing"), Some("on"));
         assert_eq!(ini.get("overlay"), Some("on"));
+        assert_eq!((ini.get("mouse_sens"), ini.get("mouse_invert")), (Some("0.13"), Some("on")));
         assert_eq!(ini.get("resolution"), Some("1440"), "the rest stays");
         assert_eq!(ini.get("extra"), Some("AMBIENT=0.6\nDILIH_SHARPEN=nis:0.8\nDILIH_MOTION_BLUR=0"));
         assert_eq!(["sharpen", "aniso", "lodbias", "screen"].map(|k| ini.get(k).unwrap()), ["off", "16t", "-0.5", "borderless"]);
@@ -554,6 +593,36 @@ mod tests {
             let s = &SETTINGS[i];
             assert_eq!(saved_value(s, &ini).and_then(|v| choice_of(s, &v)).unwrap_or(0), choice, "{}", s.label);
         }
+    }
+
+    #[test]
+    fn mouse_sensitivity_round_trips_and_takes_over_a_further_switch() {
+        let mut ini = ini::Ini::parse("extra=DILIH_MOUSE_LOOK=0.3
+DILIH_MOUSE_INVERT_Y=1
+");
+        let sens = &SETTINGS[model::index(Id::MouseLook)];
+        assert_eq!(saved_value(sens, &ini).and_then(|v| choice_of(sens, &v)), Some(9), "a further switch line is read first");
+        for (step, choice) in sens.choices.iter().enumerate() {
+            write(&mut ini, &[(model::index(Id::MouseLook), step)]);
+            assert_eq!(ini.get("mouse_sens"), Some(choice.value));
+            assert_eq!(saved_value(sens, &ini).and_then(|v| choice_of(sens, &v)), Some(step));
+        }
+        assert_eq!(ini.get("extra"), Some("DILIH_MOUSE_INVERT_Y=1"), "the line that would override it is gone");
+        write(&mut ini, &[change(Id::InvertY, "off")]);
+        assert_eq!((ini.get("mouse_invert"), ini.get("extra")), (Some("off"), Some("")));
+        assert_eq!(saved_value(sens, &ini::Ini::parse("")), None, "nothing saved: the run's own (0.075 unset)");
+    }
+
+    #[test]
+    fn mouse_changes_are_live_and_never_turn_mouse_look_off() {
+        live::set_mouse_look("0.13");
+        assert_eq!(live::mouse_look(), Some(0.13));
+        live::set_mouse_look("0");
+        assert_eq!(live::mouse_look(), Some(0.13), "0 would be off: ignored");
+        live::set_invert_y(true);
+        assert_eq!(live::invert_y(), Some(true));
+        live::set_invert_y(false);
+        assert_eq!(live::invert_y(), Some(false));
     }
 
     #[test]

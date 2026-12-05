@@ -8,17 +8,19 @@ use super::keys::{BACK, DOWN, LEFT, NEXT, OK, PREV, RIGHT, TOGGLE, UP};
 pub(crate) enum Page {
     Picture,
     Performance,
+    Controls,
     Info,
     Tools,
 }
 
-pub(crate) const PAGES: [Page; 4] = [Page::Picture, Page::Performance, Page::Info, Page::Tools];
+pub(crate) const PAGES: [Page; 5] = [Page::Picture, Page::Performance, Page::Controls, Page::Info, Page::Tools];
 
 impl Page {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Page::Picture => "PICTURE",
             Page::Performance => "PERFORMANCE",
+            Page::Controls => "CONTROLS",
             Page::Info => "INFO",
             Page::Tools => "TOOLS",
         }
@@ -71,6 +73,8 @@ pub(crate) enum Id {
     Panel,
     LowVram,
     MotionBlur,
+    MouseLook,
+    InvertY,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -256,6 +260,41 @@ pub(crate) const SETTINGS: &[Setting] = &[
         clears: &[],
         hint: "OFF LEAVES THE TITLE'S MOTION BLUR PASSES OUT (DILIH_MOTION_BLUR=0): A TASTE, AND A LITTLE LESS GPU WORK.",
     },
+    Setting {
+        id: Id::MouseLook,
+        page: Page::Controls,
+        label: "MOUSE SENSITIVITY",
+        when: When::Live,
+        kept: Kept::Key("mouse_sens"),
+        choices: &MOUSE_STEPS,
+        clears: &["DILIH_MOUSE_LOOK"],
+        hint: "HOW FAR THE CAMERA TURNS FOR THE MOUSE MOVED (DILIH_MOUSE_LOOK: STICK TRAVEL A PIXEL).                5 IS THE DEFAULT (0.075); 1 ABOUT 0.4 OF IT, 10 ABOUT 2.5 TIMES.",
+    },
+    Setting {
+        id: Id::InvertY,
+        page: Page::Controls,
+        label: "INVERT MOUSE Y",
+        when: When::Live,
+        kept: Kept::Key("mouse_invert"),
+        choices: &[c("off", "OFF"), c("on", "ON")],
+        clears: &["DILIH_MOUSE_INVERT_Y"],
+        hint: "ON: THE MOUSE MOVED UP TURNS THE CAMERA DOWN (DILIH_MOUSE_INVERT_Y=1).",
+    },
+];
+
+/// Mouse look's ten steps (`DILIH_MOUSE_LOOK` values): 5 is the default,
+/// about 0.4x to 2.5x of it. None is off: mouse look stays on.
+pub(crate) const MOUSE_STEPS: [Choice; 10] = [
+    c("0.03", "1"),
+    c("0.04", "2"),
+    c("0.05", "3"),
+    c("0.06", "4"),
+    c("0.075", "5 (DEFAULT)"),
+    c("0.09", "6"),
+    c("0.11", "7"),
+    c("0.13", "8"),
+    c("0.16", "9"),
+    c("0.2", "10"),
 ];
 
 /// The index of the setting `id` in [`SETTINGS`].
@@ -507,7 +546,12 @@ pub(crate) fn choice_of(setting: &Setting, value: &str) -> Option<usize> {
             _ => 0,
         }),
         Id::MotionBlur => Some(usize::from(v == "0")),
-        Id::Overlay | Id::Panel | Id::RayReconstruction => Some(usize::from(v == "1" || v == "on")),
+        // (`DILIH_MOUSE_LOOK`: unset, 1 or on is the default; 0 or off no step)
+        Id::MouseLook => match v.as_str() {
+            "" | "1" | "on" => Some(4),
+            other => number(other).filter(|n| *n > 0.0).and_then(|n| nearest(0..setting.choices.len(), n)),
+        },
+        Id::Overlay | Id::Panel | Id::RayReconstruction | Id::InvertY => Some(usize::from(v == "1" || v == "on")),
         Id::Dlss => (v == "ultraperformance").then_some(4),
         Id::FrameGeneration => None,
     })
@@ -644,5 +688,20 @@ mod tests {
         assert_eq!(choice_of(s(Id::LowVram), "whatever"), Some(0));
         assert_eq!(choice_of(s(Id::MotionBlur), "1"), Some(0));
         assert_eq!(choice_of(s(Id::Overlay), "1"), Some(1));
+        assert_eq!(choice_of(s(Id::MouseLook), ""), Some(4), "unset: step 5, 0.075");
+        assert_eq!(choice_of(s(Id::MouseLook), "on"), Some(4));
+        assert_eq!(choice_of(s(Id::MouseLook), "0.12"), Some(6), "a number of its own: the nearest step");
+        assert_eq!(choice_of(s(Id::MouseLook), "3"), Some(9));
+        assert_eq!(choice_of(s(Id::MouseLook), "0"), None, "off is no step");
+        assert_eq!(choice_of(s(Id::InvertY), "1"), Some(1));
+    }
+
+    #[test]
+    fn mouse_steps_run_from_slow_to_fast_round_the_default() {
+        let v: Vec<f32> = MOUSE_STEPS.iter().map(|c| c.value.parse().unwrap()).collect();
+        assert_eq!(v.len(), 10);
+        assert!(v.windows(2).all(|w| w[0] < w[1]) && v[0] > 0.0, "{v:?}");
+        assert_eq!(v[4], 0.075, "step 5 is mouse look's own default");
+        assert!(v[0] / v[4] > 0.35 && v[9] / v[4] < 2.7);
     }
 }

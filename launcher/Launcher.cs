@@ -721,7 +721,7 @@ namespace Dilih
         }
 
         // The picture options: taste settings past the console's picture, all off until chosen, in a window of
-        // their own (the settings' "Picture options" button). Each is a switch of the layer (README, "Picture
+        // their own (the settings' "Picture and mouse" button), with the mouse's two at the end. Each is a switch of the layer (README, "Picture
         // options"); none changes a shader's translation.
         public static Opt[] PictureOptions()
         {
@@ -759,6 +759,17 @@ namespace Dilih
                     "Only with Ray tracing: RTX On (native ray tracing). The reflections the card traces come in at half the picture's size from the title's low-detail world: blocks in windows, sparks and streaks of sky on glossy wood. " +
                     "With this they are evened out right after they are traced (a lone spark is held to its neighbours; texels on one surface are blended where they are about as bright, so edges in what is reflected stay), before the title's own filtering over time. " +
                     "\"Smoothed more\" softens what a mirror shows too. Experimental: not yet checked in the game. Cost on the card: about 0.15 ms a frame."),
+                // Mouse look is always on: no step turns it off (DILIH_MOUSE_LOOK=0 would). The same steps as the F1 menu's
+                // CONTROLS page (crates\dilih-gpu\src\menu\model.rs, MOUSE_STEPS), which changes both while playing.
+                new Opt("mouse_sens", "Mouse sensitivity", false, "0.075",
+                    new string[] { "0.03", "0.04", "0.05", "0.06", "0.075", "0.09", "0.11", "0.13", "0.16", "0.2" },
+                    new string[] { "1 (slowest)", "2", "3", "4", "5 (default)", "6", "7", "8", "9", "10 (fastest)" },
+                    "How far the camera turns for the mouse moved (DILIH_MOUSE_LOOK). 5 is the default; 1 is about 0.4 of it, 10 about 2.5 times. " +
+                    "In the game, F1 > CONTROLS changes it at once."),
+                new Opt("mouse_invert", "Invert mouse Y", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off", "On (mouse up looks down)" },
+                    "The mouse moved up turns the camera down (DILIH_MOUSE_INVERT_Y=1). In the game, F1 > CONTROLS changes it at once."),
             };
         }
 
@@ -836,6 +847,8 @@ namespace Dilih
             // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
             // distance, and the older sharpening name)
             "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
+            // (the mouse's camera: read by the input module)
+            "DILIH_MOUSE_LOOK", "DILIH_MOUSE_INVERT_Y",
             // (Picture options: passes of the layer's own and the samplers' descriptions. Pipelines whose static
             // samplers DILIH_ANISO or DILIH_LOD_BIAS changes are other pipelines: the pipeline warm-up compiles them.)
             "DILIH_SHARPEN", "DILIH_SHARPEN_STRENGTH", "DILIH_SHARPEN_EARLY", "DILIH_ANISO", "DILIH_LOD_BIAS",
@@ -1070,6 +1083,12 @@ namespace Dilih
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
             // The in-game menu's FPS overlay (F1 > PERFORMANCE), saved by the game into launcher.ini.
             if (s.Get("overlay", "off") == "on") env["DILIH_OVERLAY"] = "1";
+            // Mouse look, always on: a sensitivity step (an unknown value: the default), and inverted y.
+            string sens = s.Get("mouse_sens", "0.075");
+            double sensValue;
+            bool sensOk = double.TryParse(sens, NumberStyles.Float, CultureInfo.InvariantCulture, out sensValue) && sensValue > 0;
+            env["DILIH_MOUSE_LOOK"] = sensOk ? sens : "0.075";
+            if (s.Get("mouse_invert", "off") == "on") env["DILIH_MOUSE_INVERT_Y"] = "1";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -2163,7 +2182,8 @@ namespace Dilih
     }
 
     // The picture options, in a window of their own: taste settings past the console's picture, all off until
-    // chosen (Settings.PictureOptions). Each takes effect at the next start of the game.
+    // chosen (Settings.PictureOptions), and the mouse's sensitivity and inverted y. Each takes effect at the next
+    // start of the game (the mouse's also at once from the F1 menu).
     class PictureForm : ScaledForm
     {
         public PictureForm(Store store, Card card)
@@ -2175,8 +2195,8 @@ namespace Dilih
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int m = 24, pad = 18, leftW = 500, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "Picture", "Past the console's picture, where the PC can afford it. All off until chosen.");
-            Section rows = new Section("Picture options");
+            Theme.Header(this, m, 20, "Picture and mouse", "Past the console's picture, where the PC can afford it; the mouse's camera.");
+            Section rows = new Section("Picture and mouse options");
             OptionsPanel panel = new OptionsPanel(store, card, false, leftW - 2 * pad, Settings.PictureOptions());
             panel.Location = new Point(pad, 38);
             rows.Controls.Add(panel);
@@ -2669,8 +2689,8 @@ namespace Dilih
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
             // The picture options (the window, sharpening, texture filtering and detail, shade, reflections) in a
             // window of their own: the rows above fill a 1080p screen as they are.
-            Button picture = Theme.Button("Picture options", false);
-            picture.SetBounds(leftW - pad - 132, 5, 132, 28);
+            Button picture = Theme.Button("Picture and mouse", false);
+            picture.SetBounds(leftW - pad - 150, 5, 150, 28);
             picture.Click += delegate { using (PictureForm f = new PictureForm(store, card)) f.ShowDialog(this); };
             rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, picture });
             rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);

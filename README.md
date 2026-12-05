@@ -64,6 +64,11 @@ Add these to the start command.
 
 Test harnesses: `DILIH_PRESS_FILE=<file>` presses what is appended to the file, one line at a time, in release builds too: pad names (`A`, `DOWN,DOWN,A`, `LB`, `MENU`), `F1` (the settings menu), `F3` (the stats panel), `+LT` / `-LT` to hold and let go, `LSUP:5000` (a stick or trigger held for that many ms; `LS`/`RS` with `UP`/`DOWN`/`LEFT`/`RIGHT`, `LT`, `RT`).
 
+Mouse look: the mouse turns the stand-in pad's right stick. `DILIH_MOUSE_LOOK` unset, `1` or `on`: on at 0.075 (stick
+travel per pixel a poll); a number: that sensitivity; `0`: off. The launcher and the F1 menu offer ten steps, all on:
+1 to 10 = 0.03, 0.04, 0.05, 0.06, **0.075** (5, the default), 0.09, 0.11, 0.13, 0.16, 0.2. `DILIH_MOUSE_INVERT_Y=1`:
+the mouse moved up turns the camera down. The F1 menu's CONTROLS page changes both while playing.
+
 The start command runs the newest of `target\fast\dilih.exe` (`cargo build --profile fast -p dilih`: slower
 to build, fat LTO) and `target\release\dilih.exe`.
 
@@ -257,8 +262,9 @@ It starts the title with this repository's launcher settings (`scripts\dilih.ps1
 choices (resolution and console profile, DLSS, frame generation, texture detail, water, dark areas, frame rate,
 profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
 in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`. The picture options above have a window of their own
-there (the "Picture options" button of the settings): Window, Sharpening, Texture filtering, Texture detail,
-Shade (RTX Off) and Reflections (RTX On), all off until chosen.
+there (the "Picture and mouse" button of the settings): Window, Sharpening, Texture filtering, Texture detail,
+Shade (RTX Off) and Reflections (RTX On), all off until chosen, then Mouse sensitivity (1 to 10, 5 the default:
+`DILIH_MOUSE_LOOK`, see above) and Invert mouse Y (`DILIH_MOUSE_INVERT_Y=1`).
 
 A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
 
@@ -285,11 +291,13 @@ those keys are let go); F1 never reaches the game.
 |---|---|
 | PICTURE | Ray tracing (Off, Native DXR; **needs restart**: it changes how the shaders are translated), DLSS (Off to Performance), Ray reconstruction, Frame generation (DLSS 2x/3x/4x, FSR 3, Lossless Scaling), Sharpening (`DILIH_SHARPEN`: off, CAS or NIS at three strengths; **live**, on one-plane presents, Series X, and on Series S's two planes), Anisotropic filter (`DILIH_ANISO`), Texture LOD bias (`DILIH_LOD_BIAS`), Window (`DILIH_DISPLAY`: with a caption or borderless), LOD scale (`DILIH_LOD_SCALE`) |
 | PERFORMANCE | FPS overlay (**live**; frames a second, ms a frame, the CPU's ms preparing submissions and waiting for the GPU, in the top left corner), Stats panel (F3) (**live**; `DILIH_PANEL`, see below), Low-VRAM profile (`DILIH_LOW_VRAM`: auto, off, on, tight), Motion blur (`DILIH_MOTION_BLUR`) |
+| CONTROLS | Mouse sensitivity (**live**; `DILIH_MOUSE_LOOK`: steps 1 to 10, 5 = 0.075 the default; mouse look stays on at every step), Invert mouse Y (**live**; `DILIH_MOUSE_INVERT_Y`) |
 | INFO | DILIH version and commit, the GPU and its driver, VRAM in use against the budget (and the PC memory shared with the card), native-RT structures, the low-VRAM tier, the process's RAM commit, what this run uses |
 | TOOLS | Open the logs folder (the launcher's `%LOCALAPPDATA%\dilih\logs`, or the repository's `runs`, whichever has the newest log), open the cache folder, write a **report bundle**: `dilih-report-<date>-<time>.zip` on the Desktop with the newest log (its last 256 MB), `launcher.ini` and a summary (the INFO page, the settings saved and running, every `DILIH_` switch) |
 
 Every change applied is written to `%LOCALAPPDATA%\dilih\launcher.ini` at once: the launcher's own keys
-(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
+(`raytracing`, `dlss`, `rr`, `framegen`, `sharpen`, `aniso`, `lodbias`, `screen`, `mouse_sens` and `mouse_invert`, which it turns into
+`DILIH_MOUSE_LOOK=<step>` and `DILIH_MOUSE_INVERT_Y=1`, and `overlay`, which it turns into `DILIH_OVERLAY=1`; FSR 3 or Lossless
 Scaling sets DLSS Quality or DLAA to Balanced, as in the launcher) or a line of its
 Further switches (`extra`: `DILIH_LOD_SCALE`, `DILIH_LOW_VRAM`, `DILIH_MOTION_BLUR`, `DILIH_PANEL`, and for sharpening
 `DILIH_SHARPEN=nis:...` or, with Off, `DILIH_CAS=0`; the default choice removes the line). A line there that
