@@ -78,6 +78,8 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+/// (`DILIH_RETIRE_SHARDS`) The same, in queues of their own per group of threads.
+static RETIRED_SHARDS: retireshards::Shards<Retired> = retireshards::Shards::new();
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -545,6 +547,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let entry = (started, Retired::Any(Box::new(object), std::any::type_name::<T>()));
+    if retireshards::on() {
+        return RETIRED_SHARDS.push(entry);
+    }
     burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), entry);
 }
 
@@ -558,6 +563,9 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    if retireshards::on() {
+        return RETIRED_SHARDS.push((started, Retired::Resource(object)));
+    }
     burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), (started, Retired::Resource(object)));
 }
 
@@ -574,6 +582,9 @@ pub(crate) fn retire_stamp() -> Option<u64> {
 /// (`DILIH_KEEP_LEAN`) Resources [`retire_stamp`] numbered, retired under one
 /// lock (none is dropped before its number's submissions have finished).
 pub(crate) fn retire_resources(batch: &mut Vec<(u64, ID3D12Resource)>) {
+    if retireshards::on() {
+        return RETIRED_SHARDS.push_all(batch.drain(..).map(|(at, object)| (at, Retired::Resource(object))));
+    }
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     for (at, object) in batch.drain(..) {
         burypace::push(&mut retired, (at, Retired::Resource(object)));
@@ -599,18 +610,21 @@ pub(crate) fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    // (`DILIH_RETIRE_SHARDS`) What is due of the queues per group of threads, whatever the switch says.
+    let mut done = Vec::new();
+    RETIRED_SHARDS.take_due(finished, &mut done);
     // (`DILIH_BURY_PACE`) Dropped by a thread of ours, a slice at a time.
-    if burypace::on() && burypace::bury(&RETIRED, finished) {
+    if burypace::on() && burypace::bury(&RETIRED, finished, &mut done) {
         return;
     }
-    let done: Vec<(u64, Retired)> = {
+    {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+        done.extend(retired.drain(..n));
+    }
+    if done.is_empty() {
+        return;
+    }
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
     let (count, began) = (done.len(), std::time::Instant::now());
     drop(done);
@@ -1637,6 +1651,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (`DILIH_LOCK_FLAGS`) A twin of `twins` is marked written (set and cleared under its lock).
+    twin_writing: std::sync::atomic::AtomicBool,
     /// Depth planes used since the last draw or dispatch before the pass
     /// that gives them their twin's contents ([`HostList::twin_use`]): for
     /// the log, and with `DILIH_PLANE_NOW=1` the pass recorded at once
@@ -4814,6 +4830,8 @@ pub(crate) mod bench; // the submit bench (DILIH_SUBMIT_RECORD, `dilih replay-be
 pub(crate) mod prepsplit;
 /// (`DILIH_ASK_AHEAD`) The next submission's asking made beside this one's steps.
 mod askahead;
+mod retireshards; // (`DILIH_RETIRE_SHARDS`, after Darner) retired objects in 16 ordered queues
+pub(crate) mod present_round; // (`DILIH_PRESENT_NO_ROUND`) the present's list without a heaps' round or mirror pass
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 /// Whether sends to card sides go through send buffers (`DILIH_SEND_OWN`, on by default).
 pub(crate) fn sends_own() -> bool {
@@ -5262,6 +5280,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twin_writing: Default::default(),
                 plane_late: Mutex::default(),
                 prelude,
                 pipelines,
@@ -7013,7 +7032,9 @@ impl Host {
         let was_working = working(true);
         submitting(1, runs.len());
         // (`DILIH_TWIN_EARLY`) The graphics heap mirror's pass asked for now, beside the preparing.
-        let twin_ticket = crate::heap_twin::early_pass(crate::heap_twin::needed(runs));
+        // (`DILIH_PRESENT_NO_ROUND`) The present's own list reads no title heap: no round, no mirror pass.
+        let present = late && present_round::skip();
+        let twin_ticket = (!present).then(|| crate::heap_twin::early_pass(crate::heap_twin::needed(runs)));
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         turn.locked();
@@ -7031,7 +7052,7 @@ impl Host {
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
         // With `DILIH_HEAP_SYNC_FIRST=1`: begin the heaps' records round now,
         // beside planning card steps and waiting for flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let first_heaps = (late && heaps_mark == 0 && !present && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         // (Coder W, `DILIH_FILL_FROM_PLACED`) Fills that read a copy at its place read its source.
         if late && place::fill_from_placed() != 0 {
             let written = line().written.clone();
@@ -7083,7 +7104,9 @@ impl Host {
                 if let Some(first) = first {
                     std::mem::forget(first);
                 }
-                if heaps_mark != 0 && !waited_for_flights {
+                if present {
+                    crate::descriptor::no_sync_heaps()
+                } else if heaps_mark != 0 && !waited_for_flights {
                     crate::descriptor::begin_sync_heaps_after(heaps_mark)
                 } else {
                     crate::descriptor::begin_sync_heaps()
@@ -7454,7 +7477,9 @@ impl Host {
         crate::descriptor::make_waiting();
         // (`DILIH_HEAP_TWIN`) What the CPU wrote in the graphics heap goes
         // into its mirror before the lists run (nothing without the mirror).
-        crate::heap_twin::sync_from(crate::heap_twin::needed(runs), twin_ticket);
+        if let Some(ticket) = twin_ticket {
+            crate::heap_twin::sync_from(crate::heap_twin::needed(runs), ticket);
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -8196,6 +8221,7 @@ impl HostList {
         crate::heap_twin::list_reset(&self.twin_seq);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twin_writing.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8410,7 +8436,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twin_writing.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8568,12 +8597,16 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if crate::lockflags::skip(&self.twin_writing, crate::lockflags::TWINS) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        self.twin_writing.store(false, Ordering::Release);
     }
 
     /// (`DILIH_THIN_UPLOAD_ORDER`) At submission, before the list's steps:
@@ -12758,7 +12791,7 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = present_round::sending(|| self.execute_own(copy));
                     p.ahead[i].1 = flown;
                     inair::present_sent(flown);
                     flown

@@ -61,6 +61,8 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// (`DILIH_LOCK_FLAGS`) `pending` may hold a range (set before one goes in, under its lock).
+    has_pending: std::sync::atomic::AtomicBool,
     /// (Coder W, `DILIH_CLEAN_STAMP`) The last range [`Shadow::nothing_new`] found clean,
     /// with `crate::watch::block_seq_now` read before it looked: (number, from, to, from the
     /// journal); 0 = none. ([`clean_stamp_holds`])
@@ -4502,6 +4504,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             unwatched_why: AtomicU8::new(3),
             pending: Mutex::default(),
+            has_pending: Default::default(),
             clean: Mutex::new((0, 0, 0, false)),
             stamps: Default::default(),
             looked: AtomicU64::new(0),
@@ -4678,6 +4681,7 @@ impl Shadow {
         self.tiles_written();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_pending.store(true, Ordering::Release);
         // (Coder W) Shaders may write it now: what was found clean is not known any more.
         *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, false);
         // With the copy-back on its own thread: counted for this submission
@@ -5022,6 +5026,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         // (`DILIH_TILED`: no snapshot to keep or give back.)
         if !pending.is_empty() || self.card.is_some() || self.tiled.is_some() {
             return;
@@ -5080,13 +5085,15 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !crate::lockflags::skip(&self.has_pending, crate::lockflags::PENDING)
+            && !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        !crate::lockflags::skip(&self.has_pending, crate::lockflags::PENDING)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -5516,7 +5523,7 @@ impl Shadow {
     fn stamp_clean(&self, from: usize, to: usize) -> Option<u64> {
         let mut over = self.stamps.over(from, to).peekable();
         over.peek()?;
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.writes_pending_in(from, to) {
             return None;
         }
         over.find(|&(number, _)| crate::watch::clean_since(from, to, number)).map(|(_, note)| note)
@@ -5543,7 +5550,7 @@ impl Shadow {
         // (CPU round 2) Timed and counted only for the line that tells of it.
         let looked = crate::copystep::looks_counted().then(std::time::Instant::now);
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.writes_pending_in(from, to) {
             if let Some(looked) = looked {
                 crate::copystep::stamp_looked(stamped, false, looked);
             }
@@ -7172,6 +7179,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
