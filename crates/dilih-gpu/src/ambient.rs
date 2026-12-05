@@ -283,6 +283,11 @@ fn rt_band() -> Option<(Band, f32)> {
     })
 }
 
+/// `DILIH_AMBIENT_RT_RAISE` (live, on unless `0`): with `DILIH_AMBIENT_RT` set at the start,
+/// `=0` leaves the resolve's light as the title left it, so one walk compares band and no band
+/// (the band's shader is made at the start; this only skips its raise).
+static BAND_RAISE: crate::live::Switch = crate::live::Switch::new("DILIH_AMBIENT_RT_RAISE", crate::live::unless_zero);
+
 /// The band, when it runs: native RT on and `DILIH_AMBIENT_RT` taken.
 fn banding() -> Option<(Band, f32)> {
     if crate::hwrt::active() { rt_band() } else { None }
@@ -394,6 +399,13 @@ fn source() -> String {
     format!("#define FLOOR {:?}\n#define HOLD {:?}\n{text}", floor(), hold())
 }
 
+/// `DILIH_AMBIENT_CHROMA_SCRUB=1` (live, off unless `1`; ported from Darner's raise pass, which
+/// always does it): where the estimate raises the title's diffuse light (`DILIH_AMBIENT`, or with
+/// native RT `DILIH_AMBIENT_RT` / `DILIH_RT_DARK_LIFT`), the light the title left is first cleared
+/// of acid green, cyan and magenta (probes that hold no light). The band has no hue test of its
+/// own, so without this such light passes it.
+static SCRUB: crate::live::Switch = crate::live::Switch::new("DILIH_AMBIENT_CHROMA_SCRUB", crate::live::one);
+
 /// The band's text: the traced light is real light, so no hue test; above, it is bounded by `most`
 /// times the estimate (the cbuffer's `most`, brightness only), below raised to `LEAST` times it.
 fn band_source(band: Band) -> String {
@@ -431,7 +443,7 @@ fn floor() -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -441,6 +453,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    uint scrub;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -741,6 +754,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = max(found, float3(1.0, 0.98, 0.94) * FLOOR * open);
     float3 was = unpack(light[p]);
+    // (`DILIH_AMBIENT_CHROMA_SCRUB`, after Darner's raise pass) The acid green, cyan and
+    // magenta of probes that hold no light are left out.
+    if (scrub != 0) {
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -972,6 +993,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // The band: the keep and the resolve's raise only; reflections and the air stay the title's.
         match (role, rt_spec) {
             (Role::Radiance, _) => (0.0, 0.0),
+            // (`DILIH_AMBIENT_RT_RAISE=0`, live) the title's light as it left it, the keep still running.
+            (Role::Resolve, _) if !BAND_RAISE.on() => return false,
             (Role::Resolve, _) => (share, 0.0f32),
             (Role::Miss, Some(sp)) => (sp.share, sp.sky),
             _ => return false,
@@ -1025,7 +1048,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -1035,6 +1058,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = band.map_or(4.0f32, |(b, _)| b.most).to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = u32::from(SCRUB.on());
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1042,7 +1066,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1213,6 +1237,9 @@ mod tests {
         assert!(!text.contains("hue_was"));
         assert!(text.contains("was *= min(1.0, top / max(has, 1e-6));"));
         assert!(text.contains("float3 now = max(was, found * LEAST);"));
+        // The scrub (`DILIH_AMBIENT_CHROMA_SCRUB`) is in the band's text, before the bound.
+        let scrub = text.find("if (scrub != 0)").expect("the scrub");
+        assert!(scrub < text.find("float top = max(dot(found, LUMA) * most").unwrap());
         // Without the band the floor is the estimate itself.
         assert!(SOURCE.contains("#define LEAST 1.0"));
         for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("RAISE", s!("raise"))] {

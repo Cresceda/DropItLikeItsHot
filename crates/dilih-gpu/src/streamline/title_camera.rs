@@ -1,4 +1,4 @@
-//! (`DILIH_DLSS_CAMERA=1`, off by default) The title's own camera for
+//! (`DILIH_DLSS_CAMERA=1`, off by default; live) The title's own camera for
 //! Streamline's constants, read from the constant buffer it keeps a view's
 //! matrices in, in place of the placeholders of [`plan::Camera::constants`]
 //! (an identity view, no camera motion).
@@ -38,7 +38,7 @@
 //! products, or it is passed over (memory being written again).
 
 use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use super::{abi, plan};
@@ -75,9 +75,12 @@ const SAME_MOVE: f64 = 0.5;
 const GIVEN_UP: u64 = 300;
 const SELDOM: u64 = 16;
 
+/// Live: turned on mid-run, the buffers are kept from then on and found from the next
+/// frame; a change resets the upscaler's history (`super::rr::inputs_changed`).
+static ON: crate::live::Switch = crate::live::Switch::new("DILIH_DLSS_CAMERA", crate::live::one);
+
 pub(super) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("DILIH_DLSS_CAMERA"))
+    ON.on()
 }
 
 // The buffers of the size viewed, oldest first and round again; how many
