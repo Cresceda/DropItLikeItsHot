@@ -370,6 +370,8 @@ mod watch;
 pub mod loadmeter; // (coder G) DILIH_LOAD_READ_METER
 #[cfg(windows)]
 pub mod cardonly; // DILIH_GPU_ONLY_CARD: GPU-only title memory on the card only
+#[cfg(windows)]
+pub mod cardmips; // DILIH_CARD_MIPS: streamed levels kept on the card by content, repeats served from there (from larp)
 pub mod pagekinds; // (coder G) DILIH_PAGE_KINDS (F24/F25)
 #[cfg(windows)]
 mod texback;

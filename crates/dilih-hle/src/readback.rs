@@ -208,6 +208,9 @@ pub unsafe fn install(base: usize) {
     // (coder G, F25) `DILIH_PAGE_KINDS`: the texture-level allocator.
     // SAFETY: the caller's promise.
     unsafe { crate::modules::pagekinds::install(base) };
+    // (`DILIH_CARD_MIPS`) The title's CPU readers of texels.
+    // SAFETY: the caller's promise.
+    unsafe { crate::modules::dstorage::card_mips_install(base) };
     // (`DILIH_WC_HEAP_ON_DEMAND`) The write-combined heap's allocator entries.
     // SAFETY: the caller's promise.
     unsafe { crate::wcheap::install(base) };

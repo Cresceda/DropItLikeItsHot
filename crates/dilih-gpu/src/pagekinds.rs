@@ -35,7 +35,7 @@ pub fn gpu_only_mode() -> u8 {
 
 /// Whether the runtime keeps the page kinds (the meter, B, or `DILIH_GPU_ONLY_CARD`).
 pub fn tracked() -> bool {
-    on() || gpu_only_mode() != 0 || crate::cardonly::any()
+    on() || gpu_only_mode() != 0 || crate::cardonly::any() || crate::cardmips::any()
 }
 
 /// The runtime's count of legitimate changes of the pool page at a title address: our DirectStorage writes into
@@ -352,7 +352,7 @@ pub fn set_gpu_only(f: GpuOnly) {
     GPU_ONLY.store(f as usize, Relaxed);
 }
 
-fn table_gpu_only(at: usize, len: usize) -> bool {
+pub(crate) fn table_gpu_only(at: usize, len: usize) -> bool {
     match GPU_ONLY.load(Relaxed) {
         0 => false,
         f => {
@@ -688,6 +688,7 @@ pub(crate) static LIFE: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 /// The title's free 0x1403716a0 of a level at `[at, at + len)` (under the title's lock: short).
 pub fn level_freed(at: usize, len: usize) {
     crate::cardonly::level_freed(at, len);
+    crate::cardmips::level_freed(at, len);
     if gpu_only_mode() != 1 || len == 0 || !table_gpu_only(at, len) {
         return;
     }
@@ -737,6 +738,7 @@ pub(crate) fn lifetime_mode() -> u8 {
 /// The title's alloc 0x14034bc70 returned `[at, at + len)`: a new level there, never "unchanged": the copies
 /// over it take its pages again (its bytes arrive with our dstorage write, noted again then).
 pub fn level_allocated(at: usize, len: usize) {
+    crate::cardmips::level_allocated(at, len);
     if gpu_only_mode() != 1 || len == 0 {
         return;
     }

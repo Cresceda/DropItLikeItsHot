@@ -520,6 +520,10 @@ pub(crate) fn pinned(start: usize) -> bool {
 /// Whether title memory of the copy at `[start, start + len)` holds nothing to read: the copy is the
 /// master and no known write came since. The refresh then reads nothing (as "unchanged").
 pub(crate) fn spared(start: usize, len: usize) -> bool {
+    // (`DILIH_CARD_MIPS=1`) A copy a served level set took: nothing in title memory to read.
+    if crate::cardmips::master(start) {
+        return true;
+    }
     if !near(start, len) {
         return false;
     }
@@ -560,7 +564,7 @@ impl Drop for Reading {
 
 /// Whether a copy taken lies over `[at, at + len)` (the safety net leaves those alone).
 pub(crate) fn holds(at: usize, len: usize) -> bool {
-    near(at, len) && book().as_ref().is_some_and(|b| !b.over(at, at.saturating_add(len)).is_empty())
+    crate::cardmips::master(at) || near(at, len) && book().as_ref().is_some_and(|b| !b.over(at, at.saturating_add(len)).is_empty())
 }
 
 thread_local! {
