@@ -1414,6 +1414,10 @@ game run. Each names what turns it off.
     other threads' waits behind the asking by whether they were for pages it asked about (would still wait) or
     other memory (would go on) (`asking holds` line). With `=1` the line counts kernel calls made while another
     thread held pages of them: **must be 0**.
+- The frame log's `usual frame` and `long frame` lines (with `DILIH_FRAME_LOG=1` and `DILIH_ASYNC_SUBMIT`) end with the
+  present's wait for the one before it to be sent, split by what the submit line's thread stood at meanwhile (nothing in
+  the line, lists being translated, a fence behind flights sent, another fence, a memory value, other) and the rest
+  (its own work): `the present waited X ms ...` (`crates/dilih-gpu/src/queue/presentsplit.rs`; always kept, no switch).
 - `DILIH_PREP_SPLIT=1` (off; a measurement, live): the frame log's `usual frame` and `long frame` lines (with
   `DILIH_FRAME_LOG=1`) end with the submitting thread's turn taken apart for that frame: the write-watch asking, the
   title's bytes put under flights' writes, the lists' steps, snapshots, copies in the card's memory, the wait for the

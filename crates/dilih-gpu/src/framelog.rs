@@ -261,6 +261,15 @@ pub enum T {
     PrepAskNs,
     PrepAskPages,
     PrepAskFound,
+    /// (`crate::queue::presentsplit`) A present's wait for the one before it
+    /// to be sent, and what the submit line's thread stood at meanwhile.
+    PresentWaitUs,
+    PresentStoodEmpty,
+    PresentStoodLists,
+    PresentStoodFenceSent,
+    PresentStoodFence,
+    PresentStoodValue,
+    PresentStoodOther,
     Count,
 }
 
@@ -687,7 +696,8 @@ fn text(f: &Frame, fia_max: f64) -> String {
             t(T::ReadWaitFlights),
             t(T::ReadWaitLists),
             inside_text(&|x| f.t[x as usize], fia_max)
-        ) + &crate::host::prepsplit::text(&|x| f.t[x as usize]),
+        ) + &crate::host::prepsplit::text(&|x| f.t[x as usize])
+            + &crate::queue::presentsplit::text(&|x| f.t[x as usize]),
     )
 }
 
