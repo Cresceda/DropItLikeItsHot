@@ -170,6 +170,8 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// (`DILIH_WINDOWS_TILED`) A window whose card side is a reserved buffer: its tiles.
+    tiles: Option<crate::wintiles::Tiles>,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -697,7 +699,8 @@ static WINDOWS_BAR_REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// without card memory the CPU maps.
 pub(crate) fn windows_room_kept() -> u64 {
     let cap = crate::sharedlean::reserve_cap();
-    if cap == 0 || !crate::host::made_host().is_some_and(|h| h.mapped_card_memory()) {
+    // (`DILIH_WINDOWS_TILED=1`: windows go tile by tile, not to the BAR.)
+    if cap == 0 || crate::wintiles::before_bar() || !crate::host::made_host().is_some_and(|h| h.mapped_card_memory()) {
         return 0;
     }
     crate::sharedlean::windows_kept(window_mapped_most(), WINDOW_MAPPED_BYTES.load(Ordering::Relaxed), cap)
@@ -3757,7 +3760,10 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                // (`DILIH_WINDOWS_TILED`: never counted; its tiles are `crate::wintiles`'.)
+                if card.tiles.is_none() {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -4550,6 +4556,8 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // (Before the return below for what stays on the card: its stores need memory too.)
+        self.tiles_written();
         // Write-combined title memory, which the title's CPU does not read
         // (`DILIH_WC_NO_BACK`, and always for `DILIH_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -4667,6 +4675,7 @@ impl Shadow {
         if self.place.is_some() || self.bar_copy() {
             return;
         }
+        self.tiles_written();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // (Coder W) Shaders may write it now: what was found clean is not known any more.
@@ -6479,6 +6488,20 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+        self.tiles_written();
+    }
+
+    /// (`DILIH_WINDOWS_TILED`) Shaders may write it: a byte is marked changed the first time, so
+    /// that the next send gives every tile memory before the submission runs.
+    fn tiles_written(&self) {
+        if self.wintiles().is_some_and(crate::wintiles::Tiles::want_all) {
+            self.card_changed(0, (self.len as usize).min(4));
+        }
+    }
+
+    /// (`DILIH_WINDOWS_TILED`) A window's tiles, if its card side is a reserved buffer.
+    pub(crate) fn wintiles(&self) -> Option<&crate::wintiles::Tiles> {
+        self.card.as_ref()?.tiles.as_ref()
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -6856,6 +6879,7 @@ pub(crate) fn plain_card_copy_for_tests(card: ID3D12Resource, len: u64) -> Optio
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        tiles: None,
     });
     Some((Arc::new(shadow), data))
 }
@@ -6877,6 +6901,7 @@ impl Shadow {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
+                tiles: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -7038,6 +7063,7 @@ mod land_tests {
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
+            tiles: None,
         });
         Some(shadow)
     }
@@ -7624,6 +7650,7 @@ fn lookup_in_maps(address: u64, len: u64, any: bool, quick: bool, span: bool) ->
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
+                    tiles: None,
                 };
                 (on_card, Some(card))
             }
@@ -7922,6 +7949,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
+        tiles: None,
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
@@ -8031,6 +8059,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         WINDOWS_MADE[1].fetch_add(len, Ordering::Relaxed);
         return Some(shadow);
     }
+    // (`DILIH_WINDOWS_TILED`) On the card tile by tile, the CPU's side in plain memory: in place
+    // of the BAR (`=1`), or of the PC's memory once the BAR turns the window down (`=2`).
+    let tiled = |first: bool| if crate::wintiles::before_bar() == first { tiled_window(start, len) } else { None };
+    if let Some(shadow) = tiled(true) {
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        WINDOWS_MADE[0].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_MADE[1].fetch_add(len, Ordering::Relaxed);
+        return Some(shadow);
+    }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -8040,6 +8078,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        WINDOWS_MADE[0].fetch_add(1, Ordering::Relaxed);
+        WINDOWS_MADE[1].fetch_add(len, Ordering::Relaxed);
+        return Some(shadow);
+    }
+    if let Some(shadow) = tiled(false) {
         note(&shadow);
         map.insert((start, len), shadow.clone());
         WINDOWS_MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -8062,6 +8107,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,
+                tiles: None,
             };
             (on_card, Some(card))
         }
@@ -8088,6 +8134,36 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     map.insert((start, len), shadow.clone());
     WINDOWS_MADE[0].fetch_add(1, Ordering::Relaxed);
     WINDOWS_MADE[1].fetch_add(len, Ordering::Relaxed);
+    Some(shadow)
+}
+
+/// (`DILIH_WINDOWS_TILED`) A window of `[start, start + len)` whose card side is a reserved
+/// buffer given memory tile by tile (`crate::wintiles`), its CPU's side plain memory; none with
+/// the switch off or when either is refused (the window is made as before).
+fn tiled_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if !crate::wintiles::on() || !cards() || !host()?.card_ready() {
+        return None;
+    }
+    let (buffer, tiles) = crate::wintiles::window(len)?;
+    let plain = plain::Plain::new(len)?;
+    let data = plain.data();
+    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card tile by tile"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.card = Some(Card {
+        staging: plain::CpuSide::Plain(plain),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        me: std::sync::OnceLock::new(),
+        size: len,
+        tiles: Some(tiles),
+    });
+    let shadow = Arc::new(shadow);
+    carded(&shadow);
     Some(shadow)
 }
 

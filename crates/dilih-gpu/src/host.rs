@@ -5472,6 +5472,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         lap(1);
+        // (`DILIH_WINDOWS_TILED`) Tiles the sends need get memory, mapped on the queue ahead of them.
+        crate::wintiles::step(&self.queue, &mut dirty);
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -12247,6 +12249,7 @@ impl Meter {
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
             );
             crate::tiles::status();
+            crate::wintiles::line();
             crate::thinorder::line();
             crate::compose::line();
             digest::line();

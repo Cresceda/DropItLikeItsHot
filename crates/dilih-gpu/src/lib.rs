@@ -242,6 +242,9 @@ mod rrdenoise; // DILIH_RR_SKIP_DENOISE: the title's denoisers left out under DL
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
+// Windows of title memory on the card tile by tile (`DILIH_WINDOWS_TILED`; blackbebec's sparse windows).
+#[cfg(windows)]
+mod wintiles;
 // (mem step 2) The write-combined pool mirrored on the card, kept by region (`DILIH_POOL_MIRROR`).
 #[cfg(windows)]
 mod pool_mirror;

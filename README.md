@@ -515,6 +515,17 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
     up through send buffers, and with plain sides a send never falls back to copying out of the CPU side (it
     waits for memory of another kind, and stops the process with a message after 2 s). Same bytes and commit,
     about 0.8 GB less counted as shared. The owners line counts them.
+  - `DILIH_WINDOWS_TILED=1` (after blackbebec's sparse windows): each window of title memory is a reserved
+    buffer on the card, and a 64 KiB tile of it gets memory (heaps of 64 MiB) only when a send first brings it a
+    byte that is not zero; shaders read zeros elsewhere, as before. The CPU's side is plain memory (pages only
+    where refreshes wrote; needs `DILIH_SEND_OWN`, on). `=1`: every window, in place of the BAR and the PC's
+    memory (`DILIH_WINDOWS_BAR_RESERVE` keeps no room then): the most card memory saved, the CPU's sides in RAM.
+    `=2`: only the windows the BAR turns down, which went whole to the PC's memory. The tiles are mapped on the host's queue by
+    the thread that takes the sends, ahead of them; a newly mapped tile goes up whole. A window shaders are
+    declared to write in any way (also `DILIH_WC_NO_BACK`'s) has every tile mapped before that submission runs;
+    undeclared stores into a tile without memory are lost. A line every 5 s: windows, tiles mapped of reserved,
+    MB saved, tiles given and mapping calls, whole-tile MB sent, the submit thread's ms in tile work, tiles mapped
+    late (no heap could be had: their bytes wait a submission).
   - `DILIH_SHARED_LEAN=1`: both where the switch of its own is not given (`DILIH_WINDOWS_BAR_RESERVE=1`,
     `DILIH_CPU_SIDE_PLAIN=1`). The spare caps of step A (`DILIH_SEND_SPARE_MB=64`, `DILIH_STAGING_SPARE_BLOCKS=1`,
     `DILIH_TRIM_IDLE=1`) and `DILIH_REBAR=scratch` are not part of it: run AO126 had them, shared memory stayed at
