@@ -2924,6 +2924,7 @@ impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
+        self.gpu_readonly_found(differs);
         for r in self.ranges.iter().filter(|r| r.picked) {
             let changed = (0..r.span.pieces).find(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
             if let Some(p) = changed {
@@ -4867,6 +4868,7 @@ pub(crate) mod walk;
 mod shape;
 mod standby;
 mod torn;
+mod rocheck; // (`DILIH_GPU_RO_CHECK`) changed pieces in read-only GPU memory warned of
 #[cfg(feature = "diagnostics")]
 mod traffic;
 pub(crate) mod upcheck;
@@ -12206,6 +12208,7 @@ impl Meter {
             crate::rebar::line(frames);
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);
+            crate::gpu_ro::line(frames);
             crate::texture::blind::line(frames);
             crate::texture::share::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;

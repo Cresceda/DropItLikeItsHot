@@ -732,6 +732,15 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   while the commit left and the free memory, less what the running compiles are expected to take (learned),
   stay above `DILIH_COMPILE_COMMIT_FLOOR_MB` (4096) and `DILIH_COMPILE_RAM_FLOOR_MB` (1024). One always runs and
   none is refused: a compile that waited past its patience (60 s on a pipeline worker) starts anyway.
+- Read-only GPU memory out of shader writes (`DILIH_GPU_RO_SKIP=1`, off; from foxhound's `VICTORY_GPU_RO_SKIP`):
+  `XMemVirtualAlloc` notes which title memory was asked for with a read-only GPU protection
+  (`PAGE_GRAPHICS_READONLY`, `_EXECUTE`, `_EXECUTE_READ`; also the parts of a split placeholder and of the graphics
+  heap, which returned early before), and the ranges unordered-access views declare written leave it out: the
+  graphics heap's read-only constant ring under the raw view over the whole heap is no longer snapshotted,
+  compared and waited on. Any other GPU protection asked for later cuts the noted range (only ever declares more).
+  Line: "MB per frame declared written by shaders in read-only GPU memory, left out". foxhound's 3080 A/B: +16 %
+  median fps, card_steps fills -74 %, flight waits -69..-94 %. `DILIH_GPU_RO_CHECK=1` (verify): ranges stay whole
+  and the card compare warns for every changed piece in read-only memory (none expected). Not its guard.
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 

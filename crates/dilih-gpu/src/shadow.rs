@@ -4570,7 +4570,7 @@ impl Shadow {
         // (`DILIH_WC_NO_BACK`, and always for `DILIH_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+        if self.writes_stay_on_card() {
             let first = !self.written.swap(true, Ordering::Relaxed);
             self.left.store(true, Ordering::Relaxed);
             let left = len.min(self.left(address));
@@ -4604,7 +4604,23 @@ impl Shadow {
                 return;
             }
         }
+        // (`DILIH_GPU_RO_SKIP`) Shaders cannot store to read-only GPU memory: left out.
+        if crate::gpu_ro::skip() && self.place.is_none() && !self.writes_stay_on_card() {
+            let len = len.min(self.left(address));
+            if let Some(parts) = crate::gpu_ro::writable_parts(address, len) {
+                for (a, b) in parts {
+                    self.gpu_writes(list, a, b - a);
+                }
+                return;
+            }
+        }
         self.gpu_writes(list, address, len);
+    }
+
+    /// Whether what shaders write into the copy stays on the card
+    /// ([`Shadow::gpu_writes`]' write-combined case).
+    fn writes_stay_on_card(&self) -> bool {
+        self.bar_copy() || self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined()
     }
 
     /// Whether the copy is a write-combined title buffer's one copy in card

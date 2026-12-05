@@ -5312,6 +5312,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
         crate::baketrace::unmapped(at, if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) });
     }
     crate::shadow::write_combined_freed(at, len);
+    // (`DILIH_GPU_RO_SKIP`) Read-only intervals of neighbouring allocations were merged: a whole one to its end.
+    let whole = len == 0 && crate::gpu_ro::noted();
+    crate::gpu_ro::freed(at, if whole { allocation_end(at, at).saturating_sub(at) } else { len });
     // (`DILIH_STREAM_BOUND`) Textures whose memory went end no stream; a whole allocation
     // (no length) to the end found before it goes.
     if crate::streambound::kept() {
