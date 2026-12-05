@@ -76,6 +76,8 @@ this list and the licence to stay with every copy of DILIH and its source.
 | Darner (`DARNER_SHADOW_RAYS_LIT`, its `crates/darner-shader/src/emit/intersect.rs`), readmet3xt-lab/foxhound (a71fc8e) and trustno1-coder/VIctory-NVIDIA (8e53c2c5): shadow rays of `CS_RaytraceShadows*` answered as blocked, not lit, while no ray-tracing structure is built (rewritten as `DILIH_SHADOW_RAYS_BLOCKED`) | GPL-3.0 | `crates/dilih-shader/src/emit/shadow_rays.rs`, `crates/dilih-shader/src/emit/intersect.rs` |
 | Darner (tyr0nsur/Darner, its ff585c0 by ALeCs1080): the memory of pool blocks a reclaim lets go released after the pool's lock is let go (rewritten) | GPL-3.0 | `crates/dilih-gpu/src/pool.rs` |
 | Tracy profiler (wolfpld/tracy, through the `tracy-client` crate by nagisa): built in only with `--features tracy` | BSD-3-Clause (`tracy-client`: MIT or Apache-2.0) | `crates/dilih-gpu/src/prof/tracy.rs` |
+| Darner (tyr0nsur/Darner, its PR #198, `DARNER_REFRESH_WITHIN`, after upstream PR #4877 by Kenzim): a list's refresh inside what earlier refreshes of the same copy covered since the last title write pushes no step (rewritten as `DILIH_REFRESH_WITHIN`) | GPL-3.0 | `crates/dilih-gpu/src/host/refreshwithin.rs`, `crates/dilih-gpu/src/host.rs` |
+| HotScarlett (HotDaduska), after trustno1 19720fe: the submitting thread's submission batch kept, emptied, for the next submission (its `Batch::reused`/`give_back`, `VICTORY_BATCH_KEEP`; rewritten as `DILIH_BATCH_KEEP`) | GPL-3.0 | `crates/dilih-gpu/src/host/batchkeep.rs`, `crates/dilih-gpu/src/host.rs` |
 
 Earlier versions of these files carried the notices in place; this file collects them. The full
 history of each change, with its source, is in the git log.

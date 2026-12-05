@@ -3035,6 +3035,8 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// (`DILIH_REFRESH_WITHIN`, [`refreshwithin`]) Per host copy, what its refreshes since then cover.
+    refreshed_spans: ByCopy<Vec<(usize, usize)>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3104,6 +3106,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refreshed_spans.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -4759,6 +4762,8 @@ mod ramtrim; // (`DILIH_ALLOCATOR_RENEW_S`, `DILIH_BUDGET_PACK`) RAM trims after
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
+mod refreshwithin; // (`DILIH_REFRESH_WITHIN`) a refresh inside earlier ones of its copy pushes no step
+mod batchkeep; // (`DILIH_BATCH_KEEP`) the submitting thread's batch kept, emptied, for the next submission
 mod heldscratch; // (`DILIH_SCRATCH_HELD_KEEP`) chunks past the spare cap that slots still hold kept for reuse
 mod burypace; // (`DILIH_BURY_PACE`) retired objects dropped off the frame's threads, a slice at a time
 mod sweepslice; // (`DILIH_SWEEP_SLICES`) the once-a-second sweep a step a frame
@@ -7081,7 +7086,7 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -7283,6 +7288,9 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        batch.give_back();
+        batchkeep::say();
+        refreshwithin::say();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -8933,7 +8941,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        let new = deferred.refreshed.insert(key);
+        let new = deferred.refreshed.insert(key) && !refreshwithin::covered(&mut deferred.refreshed_spans, key.0, address, len);
         if new {
             deferred
                 .copies
@@ -9906,7 +9914,7 @@ struct Batch {
     index: ByCopy<usize>,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be, and the title memory each reads (from, to).
-    textures: std::collections::HashMap<usize, (usize, usize)>,
+    textures: ByCopy<(usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
