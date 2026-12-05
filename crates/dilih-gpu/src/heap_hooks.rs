@@ -879,9 +879,23 @@ pub(crate) fn traced(
     }
 }
 
+/// A copy of a fault's `CONTEXT` at the 16-byte alignment `RtlVirtualUnwind`
+/// writes it with: a by-value copy can land 8 bytes off and fault (AO276 died
+/// of that, a fault in the walk walking again until the stack ran out).
+#[repr(C, align(16))]
+struct Aligned(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
+thread_local! {
+    /// Set while this thread walks a fault's stack: a fault inside the walk
+    /// takes no walk of its own.
+    static WALKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The return addresses of the stack of the fault in `context`, from the
 /// faulting instruction on, by the images' unwind data (the word at the stack
-/// pointer where a function has none), at most `most`.
+/// pointer where a function has none), at most `most`. Stops where the stack
+/// pointer leaves this thread's stack or stops climbing; nothing when called
+/// from a fault inside a walk.
 fn stack(
     context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
     most: usize,
@@ -890,13 +904,21 @@ fn stack(
         RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
     };
     let mut out = Vec::new();
-    if context.is_null() {
+    if context.is_null() || WALKING.with(|w| w.replace(true)) {
         return out;
     }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: writes this thread's stack bounds; the fault is this thread's.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
     // SAFETY: the context the system passed for the faulting thread.
-    let mut copy = unsafe { *context };
-    while out.len() < most && copy.Rip != 0 {
+    let mut aligned = Aligned(unsafe { *context });
+    let copy = &mut aligned.0;
+    while out.len() < most && copy.Rip >= 0x10000 {
         out.push(copy.Rip as usize);
+        let rsp = copy.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
         let mut base = 0u64;
         // SAFETY: a lookup in the loaded images' tables.
         let entry = unsafe { RtlLookupFunctionEntry(copy.Rip, &mut base, std::ptr::null_mut()) };
@@ -914,20 +936,25 @@ fn stack(
             continue;
         }
         let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-        // SAFETY: the function's own unwind data, over a copy of its context.
+        // SAFETY: the function's own unwind data, over an aligned copy of its
+        // context whose stack pointer lies in this thread's stack.
         unsafe {
             RtlVirtualUnwind(
                 UNW_FLAG_NHANDLER,
                 base,
                 copy.Rip,
                 entry,
-                &mut copy,
+                copy,
                 &mut data,
                 &mut frame,
                 std::ptr::null_mut(),
             )
         };
+        if (copy.Rsp as usize) <= rsp {
+            break;
+        }
     }
+    WALKING.with(|w| w.set(false));
     out
 }
 
@@ -1114,40 +1141,7 @@ pub(crate) fn place(address: usize) -> String {
 pub(crate) fn caller(
     context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
 ) -> usize {
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
-    };
-    if context.is_null() {
-        return 0;
-    }
-    // SAFETY: the context the system passed for the faulting thread.
-    let mut copy = unsafe { *context };
-    let mut base = 0u64;
-    // SAFETY: a lookup in the loaded images' tables.
-    let entry = unsafe { RtlLookupFunctionEntry(copy.Rip, &mut base, std::ptr::null_mut()) };
-    if entry.is_null() {
-        let mut back = 0usize;
-        // SAFETY: eight bytes into a local; a stack that is not there fails the copy.
-        let read = crate::host::read_into(copy.Rsp as *const u8, unsafe {
-            std::slice::from_raw_parts_mut((&raw mut back).cast::<u8>(), 8)
-        });
-        return if read { back } else { 0 };
-    }
-    let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-    // SAFETY: the function's own unwind data, over a copy of its context.
-    unsafe {
-        RtlVirtualUnwind(
-            UNW_FLAG_NHANDLER,
-            base,
-            copy.Rip,
-            entry,
-            &mut copy,
-            &mut data,
-            &mut frame,
-            std::ptr::null_mut(),
-        )
-    };
-    copy.Rip as usize
+    stack(context, 2).get(1).copied().unwrap_or(0)
 }
 
 /// Since the last line: slots taken as records, as no records, as given
