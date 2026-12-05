@@ -1029,6 +1029,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     if pool {
         dilih_gpu::aliaspool::made(n, sections.len());
     }
+    // (`DILIH_POOL_SHARE`) The alias pool's sections, for the pages under its targets.
+    if !on_wine()
+        && dilih_gpu::poolshare::wanted()
+        && dilih_gpu::aliaspool::is_pool(n)
+        && POOL_SECTIONS.set(sections.iter().map(|s| Arc::as_ptr(s) as usize).collect()).is_ok()
+    {
+        dilih_gpu::poolshare::pages_from(pool_pages);
+    }
     tracing::debug!(
         n,
         sections = sections.len(),
@@ -1059,6 +1067,43 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// (`DILIH_POOL_SHARE`) The sections of the first allocation of the alias pool's count.
+static POOL_SECTIONS: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// (`DILIH_POOL_SHARE`, `dilih_gpu::poolshare`) Each 64 KiB page of `[from, to)` a view shows
+/// now that is a page of the alias pool, in address order, named by its section and its place
+/// there (one name per physical page, whatever address shows it). `false` while a mapping call
+/// holds the views: the asker holds locks of `dilih_gpu`'s and does not wait.
+///
+/// Ported from larp (a VIctory fork), crates/larp-hle/src/modules/xmem.rs:840-866,
+/// GPL-3.0-or-later (only the pool's sections listed here).
+fn pool_pages(from: usize, to: usize, out: &mut Vec<[usize; 2]>) -> bool {
+    let Some(pool) = POOL_SECTIONS.get() else { return true };
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let first = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|(base, (len, _))| **base + len > from)
+        .map_or(from, |(&base, _)| base);
+    for (&base, (len, slice)) in physical.views.range(first..to) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        if !pool.contains(&section) {
+            continue;
+        }
+        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
+        while at < (base + len).min(to) {
+            out.push([section, slice.index + (at - base) / PAGE]);
+            at += PAGE;
+        }
+    }
+    true
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of

@@ -997,7 +997,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // What the groups ask is read here: their arrays are the title's, gone when this is translated.
     let [sync, access, info] = crate::barscope::Groups::read(count, groups).words();
-    front(this).put(BARRIER_GROUPS, &[u64::from(count), sync, access, info]);
+    let words = [u64::from(count), sync, access, info];
+    // (`DILIH_POOL_SHARE=1`) And the alias pool's members they take into use, after those.
+    let taken = crate::poolshare::takes(count, groups);
+    if taken.is_empty() {
+        front(this).put(BARRIER_GROUPS, &words);
+    } else {
+        front(this).put(BARRIER_GROUPS, &[&words[..], &taken].concat());
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1177,7 +1184,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups_as(list, n as u32, crate::barscope::Groups::of_words(w.get(1..).unwrap_or(&[]))),
+            BARRIER_GROUPS => super::barrier_groups_as(
+                list,
+                n as u32,
+                crate::barscope::Groups::of_words(w.get(1..).unwrap_or(&[])),
+                w.get(4..).unwrap_or(&[]),
+            ),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

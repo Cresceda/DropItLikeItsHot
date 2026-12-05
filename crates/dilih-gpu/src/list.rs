@@ -2509,12 +2509,17 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    barrier_groups_as(this, count, crate::barscope::Groups::read(count, groups));
+    #[cfg(windows)]
+    let taken = crate::poolshare::takes(count, groups);
+    #[cfg(not(windows))]
+    let taken = Vec::new();
+    barrier_groups_as(this, count, crate::barscope::Groups::read(count, groups), &taken);
 }
 
 /// [`barrier_groups`] with what the groups ask, read where the title made the call
-/// (`DILIH_BARRIER_STATS`, `DILIH_BARRIER_SCOPE`; unread otherwise).
-pub(super) fn barrier_groups_as(this: This, count: u32, groups: crate::barscope::Groups) {
+/// (`DILIH_BARRIER_STATS`, `DILIH_BARRIER_SCOPE`; unread otherwise), and the members of the
+/// alias pool they take into use (`DILIH_POOL_SHARE=1`, `crate::poolshare::takes`).
+pub(super) fn barrier_groups_as(this: This, count: u32, groups: crate::barscope::Groups, taken: &[u64]) {
     #[cfg(feature = "diagnostics")]
     let _timed = TitleOp::begin(this, crate::host::passtimes::Kind::TitleBarrier, "barrier_groups");
     // Diagnostics: counted, and left out under `DILIH_BARRIER_TEST=groups`.
@@ -2530,6 +2535,9 @@ pub(super) fn barrier_groups_as(this: This, count: u32, groups: crate::barscope:
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        if !taken.is_empty() {
+            crate::poolshare::take_into_use(list, taken);
+        }
         let mut wait = None;
         with_state(this, |host, state| {
             state.synced();
@@ -2554,7 +2562,7 @@ pub(super) fn barrier_groups_as(this: This, count: u32, groups: crate::barscope:
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count, groups);
+    let _ = (this, count, groups, taken);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
