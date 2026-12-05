@@ -220,6 +220,19 @@ and bottom level the dispatch is bound to were built.
 A container that reads them but whose `.views` does not declare `positions` is refused at its program's first
 use: it binds `u254`, which the host does not declare.
 
+#### Position fetch (shader model 6.10 preview, dev only)
+
+`LARP_RT_POSITION_FETCH=1` reads the hit triangle from the bottom level itself
+(`RayQuery::CommittedTriangleObjectPositions`) in place of the copies (`crates/larp-gpu/src/posfetch.rs`).
+`cargo xtask posfetch610 <LARP_SHADERS_DIR>/replace <LARP_SHADERS_610_DIR>/replace` writes the 6.10
+variants of the replacements whose `.views` declare `positions` (each site's `rq<n>_tri` reads become the
+query's positions; the `.views` stay as they are), and a build with `LARP_SHADERS_610_DIR` set compiles them at
+`*_6_10` with the preview dxc (`DXC_610`) into `target/shader-replace-610`. With the switch on and the card
+able (shader model 6.10, tier 1.1, Developer Mode, the Agility SDK 1.722.0-preview runtime from
+`LARP_SM610_SDK`), the layer uses those variants, builds bottom levels with `ALLOW_DATA_ACCESS`, and writes
+no copies when every replacement that reads them has a variant. Otherwise the line at the start says why and
+the run is as without the switch.
+
 ## A program that does not translate
 
 `<hash>.<stage>.interface` beside the source (copied by the build) is used only when the program does not

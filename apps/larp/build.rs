@@ -16,6 +16,12 @@
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
+//! With `LARP_SHADERS_610_DIR` set, the sources under its `replace\` (the 6.10 variants that
+//! read hit triangles' positions from the structure, `cargo xtask posfetch610`) are compiled
+//! the same way at `*_6_10` into `target/shader-replace-610/`, by the preview dxc that `DXC_610`
+//! names (default `%LOCALAPPDATA%\dilih\sm610-preview\dxc\build\native\bin\x64\dxc.exe`).
+//! The layer uses them only under `LARP_RT_POSITION_FETCH=1` (`larp_gpu` `posfetch`).
+//!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
@@ -32,20 +38,41 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
     }
-    replacements();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    // The replacement shaders are translations of the title's own programs, so they are
+    // not in the repository (docs/asset-policy.md): LARP_SHADERS_DIR names the local copy.
+    println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
+    let shaders = std::env::var_os("LARP_SHADERS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| repo.join("shaders"));
+    println!("cargo:rerun-if-env-changed=DXC");
+    replacements(&shaders, &repo.join("target").join("shader-replace"), "6_6", dxc);
+    println!("cargo:rerun-if-env-changed=LARP_SHADERS_610_DIR");
+    println!("cargo:rerun-if-env-changed=DXC_610");
+    if let Some(variants) = std::env::var_os("LARP_SHADERS_610_DIR").filter(|d| !d.is_empty()) {
+        replacements(Path::new(&variants), &repo.join("target").join("shader-replace-610"), "6_10", dxc_610);
+    }
 }
 
-/// A replacement's stage names and dxc's target profiles.
-const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+/// The preview dxc for shader model 6.10: `DXC_610`, else where DropItLikeItsHot's
+/// `scripts/get-sm610-preview.ps1` unpacks it.
+fn dxc_610() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC_610").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+    local.join(r"dilih\sm610-preview\dxc\build\native\bin\x64\dxc.exe")
+}
 
-/// The target profile of a file named `<16 hex>.<stage>` (without its
-/// extension); `None` for any other name.
-fn profile(name: &str) -> Option<&'static str> {
+/// A replacement's stage names and dxc's target profiles' stages.
+const STAGES: [(&str, &str); 4] = [("compute", "cs"), ("pixel", "ps"), ("vertex", "vs"), ("mesh", "ms")];
+
+/// The target profile at shader model `model` (`6_6`) of a file named
+/// `<16 hex>.<stage>` (without its extension); `None` for any other name.
+fn profile(name: &str, model: &str) -> Option<String> {
     let (hash, stage) = name.split_once('.')?;
     if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
-    STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| *p)
+    STAGES.iter().find(|(s, _)| *s == stage).map(|(_, p)| format!("{p}_{model}"))
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -103,17 +130,11 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    // The replacement shaders are translations of the title's own programs, so they are
-    // not in the repository (docs/asset-policy.md): LARP_SHADERS_DIR names the local copy.
-    println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
-    let shaders = std::env::var_os("LARP_SHADERS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| repo.join("shaders"));
+/// The sources under `shaders/replace` compiled at shader model `model` by `dxc` into `out`.
+fn replacements(shaders: &Path, out: &Path, model: &str, dxc: fn() -> PathBuf) {
     let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-env-changed=DXC");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
@@ -122,9 +143,9 @@ fn replacements() {
     if !files.iter().any(|f| f.extension().is_some_and(|e| e == "hlsl")) {
         println!("cargo:warning=no replacement shaders in {}: set LARP_SHADERS_DIR to the local copy", sources.display());
     }
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
-    newest_include(&shaders, &mut include);
+    newest_include(shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
     let mut failed: Vec<String> = Vec::new();
     for path in &files {
@@ -136,7 +157,7 @@ fn replacements() {
         if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
-        let Some(profile) = profile(name) else {
+        let Some(profile) = profile(name, model) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
@@ -154,7 +175,7 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, &profile) {
             failed.push(e);
         }
     }

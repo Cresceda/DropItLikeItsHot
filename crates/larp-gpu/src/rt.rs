@@ -2424,6 +2424,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    if !job.top {
+        crate::posfetch::note_prebuild(&ready.device, &inputs, &job.info);
+    }
 }
 
 thread_local! {
@@ -2582,7 +2585,10 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        // (bottom levels: ALLOW_DATA_ACCESS under position fetch, at the prebuild and the build alike)
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            (flags | if top { 0 } else { crate::posfetch::blas_flag() }) as i32,
+        ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -3158,6 +3164,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     .and_then(|s| s.range.clone())
                     .filter(|r| r.len >= len);
                 let range = if triangles == 0 {
+                    None
+                } else if crate::posfetch::skip_copies() {
+                    // (the replacements read the triangle from the structure itself)
+                    crate::posfetch::skipped(len, triangles);
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);

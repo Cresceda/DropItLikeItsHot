@@ -12,6 +12,9 @@
 //! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
 //! `larp.exe`. vkd3d-proton reads neither export.
+//!
+//! `LARP_RT_POSITION_FETCH=1` loads the 1.722.0-preview runtime from `D3D12-sm610\` in
+//! place of this one, before the device (`larp_gpu` `posfetch`).
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
 /// 1.620.2).

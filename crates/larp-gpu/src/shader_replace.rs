@@ -180,17 +180,57 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// The usable file for program `hash` of `stage`.
+/// The 6.10 variants of the replacements (`crate::posfetch`, `LARP_RT_POSITION_FETCH=1`): the
+/// usable files of [`variants_folder`], read at [`open`] with the switch. Used in place of the
+/// folder's own while position fetch is on.
+static VARIANTS: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+
+/// The usable file for program `hash` of `stage`: its 6.10 variant while position fetch is
+/// on and there is one, else the folder's.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let key = (hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0);
+    let variant = crate::posfetch::on().then(|| VARIANTS.get().and_then(|v| v.get(&key))).flatten();
+    variant.or_else(|| files().get(&key))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// which names the folders looked for. With `LARP_RT_POSITION_FETCH=1`, also
+/// the 6.10 variants' folder ([`variants`]).
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)?;
+    if crate::posfetch::asked() {
+        VARIANTS.get_or_init(variants);
+    }
+    Ok(())
+}
+
+/// The 6.10 variants' folder: the folder's name with `-610` (the build's
+/// `target\shader-replace-610`, from `LARP_SHADERS_610_DIR`).
+fn variants_folder(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    dir.with_file_name(format!("{name}-610"))
+}
+
+/// The 6.10 variants, and whether every replacement that reads the copies of positions has
+/// one (`crate::posfetch::set_covered`: only then are the copies left out).
+fn variants() -> HashMap<(String, &'static str), File> {
+    let found = folder().map(|d| variants_folder(&d)).and_then(|d| read(&d));
+    let variants = found.unwrap_or_else(|why| {
+        tracing::warn!("shader replacements: no 6.10 variants for position fetch ({why}); build with LARP_SHADERS_610_DIR");
+        HashMap::new()
+    });
+    let mut missing: Vec<&str> =
+        files().iter().filter(|(k, f)| reads_positions(f) && !variants.contains_key(*k)).map(|(k, _)| k.0.as_str()).collect();
+    missing.sort_unstable();
+    crate::posfetch::set_covered(missing.is_empty());
+    tracing::info!(
+        variants = variants.len(),
+        missing = ?missing,
+        "shader replacements: 6.10 variants for position fetch (LARP_RT_POSITION_FETCH=1); with any that reads the copies of \
+         positions missing, the copies are kept"
+    );
+    variants
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -830,4 +870,16 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_variants_folder_is_beside_the_folder() {
+        let at = |d: &str| variants_folder(Path::new(d));
+        assert_eq!(at(r"C:\larp\target\shader-replace"), Path::new(r"C:\larp\target\shader-replace-610"));
+        assert_eq!(at(r"C:\larp\target\shader-replace\"), Path::new(r"C:\larp\target\shader-replace-610"));
+    }
 }

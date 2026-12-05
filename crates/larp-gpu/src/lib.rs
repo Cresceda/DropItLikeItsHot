@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod pix;
+mod posfetch;
 mod made;
 mod heaps;
 mod sparse;
