@@ -111,6 +111,15 @@ pub(super) trait Work: Send {
     fn stands_at(_ask: &Self::Ask) -> usize {
         STAND_OTHER
     }
+    /// Whether `queue` is the title's compute queue (`DILIH_CARD_IDLE`).
+    fn compute(_queue: usize) -> bool {
+        false
+    }
+    /// Whether submissions are counted by whether the other queue had one
+    /// free to go too (`DILIH_CARD_IDLE`; it asks [`Work::met`] again).
+    fn counts_overlap() -> bool {
+        false
+    }
 }
 
 /// What our thread stood at while the line had nothing free to go, for its
@@ -186,6 +195,13 @@ pub(super) struct Lane<W: Work> {
     /// microseconds our thread stood so since [`Lane::take_behind_lists`].
     behind_lists: AtomicBool,
     behind_lists_us: AtomicU64,
+    /// (`DILIH_CARD_IDLE`) Whether the oldest entry stood at is the compute
+    /// queue's; microseconds stood at a fence wait by the graphics queue and
+    /// by the compute queue; submissions that went alone, and while the other
+    /// queue had one free to go too ([`Work::counts_overlap`]).
+    compute_waits: AtomicBool,
+    queue_wait_us: [AtomicU64; 2],
+    went: [AtomicU64; 2],
 }
 
 impl<W: Work> Lane<W> {
@@ -207,6 +223,9 @@ impl<W: Work> Lane<W> {
             stand_us: [const { AtomicU64::new(0) }; STANDS],
             behind_lists: AtomicBool::new(false),
             behind_lists_us: AtomicU64::new(0),
+            compute_waits: AtomicBool::new(false),
+            queue_wait_us: [const { AtomicU64::new(0) }; 2],
+            went: [const { AtomicU64::new(0) }; 2],
         }
     }
 
@@ -228,6 +247,13 @@ impl<W: Work> Lane<W> {
         self.behind_lists_us.swap(0, Relaxed)
     }
 
+    /// Since the last call: microseconds stood at a fence wait of the
+    /// graphics queue and of the compute queue; submissions that went alone
+    /// and with the other queue's free to go too.
+    pub(super) fn take_queue_waits(&self) -> [u64; 4] {
+        [&self.queue_wait_us[0], &self.queue_wait_us[1], &self.went[0], &self.went[1]].map(|a| a.swap(0, Relaxed))
+    }
+
     /// Notes what a look found the line standing at.
     fn stands(&self, kind: usize, behind_lists: bool) {
         self.stood.store(kind, Relaxed);
@@ -239,6 +265,9 @@ impl<W: Work> Lane<W> {
         self.stand_us[kind.min(STANDS - 1)].fetch_add(us, Relaxed);
         if kind != STAND_EMPTY && self.behind_lists.load(Relaxed) {
             self.behind_lists_us.fetch_add(us, Relaxed);
+        }
+        if kind == STAND_FENCE || kind == STAND_FENCE_SENT {
+            self.queue_wait_us[usize::from(self.compute_waits.load(Relaxed))].fetch_add(us, Relaxed);
         }
         lead::stood(kind == STAND_EMPTY, us);
     }
@@ -337,7 +366,9 @@ impl<W: Work> Lane<W> {
                 while state.asked == state.served {
                     let began = Instant::now();
                     if state.items.is_empty() {
+                        empty(true);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        empty(false);
                         self.stand(STAND_EMPTY, began);
                     } else {
                         // It stands at something the CPU may write without
@@ -383,14 +414,14 @@ impl<W: Work> Lane<W> {
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
         // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         {
             let state = self.lock();
             for e in state.items.iter().take_while(|e| e.number < limit) {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows(), e.what.runs()));
                     folded |= e.what.folded();
                 }
             }
@@ -399,11 +430,19 @@ impl<W: Work> Lane<W> {
             self.stands(STAND_EMPTY, false);
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
+        let ready = heads.iter().find(|(number, _, ask, shows, _)| match ask {
             Some(ask) => W::met(ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first || !super::forces(),
         });
+        if let Some(head) = ready
+            && head.4
+            && W::counts_overlap()
+        {
+            let compute = W::compute(head.1);
+            let both = heads.iter().any(|h| h.4 && W::compute(h.1) != compute && h.2.as_ref().is_none_or(W::met));
+            self.went[usize::from(both)].fetch_add(1, Relaxed);
+        }
         let (number, forced) = match ready {
             Some(head) => (head.0, false),
             None => {
@@ -412,6 +451,7 @@ impl<W: Work> Lane<W> {
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
                 let oldest = heads[0].2.as_ref().map_or(STAND_OTHER, W::stands_at);
+                self.compute_waits.store(W::compute(heads[0].1), Relaxed);
                 // (For the meter: a wait with lists of another queue still
                 // being translated behind it.)
                 let behind_lists = heads[1..].iter().any(|h| h.2.as_ref().is_some_and(|ask| W::stands_at(ask) == STAND_LISTS));
@@ -647,6 +687,14 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    fn compute(queue: usize) -> bool {
+        queue != 0 && queue == COMPUTE_QUEUE.load(Relaxed)
+    }
+
+    fn counts_overlap() -> bool {
+        card_idle_on()
+    }
+
     fn stands_at(ask: &Ask) -> usize {
         match ask {
             Ask::Lists(_) => STAND_LISTS,
@@ -815,6 +863,52 @@ impl Work for Job {
 }
 
 static LANE: Lane<Job> = Lane::new();
+
+/// `DILIH_CARD_IDLE=1` (off; a measurement): the card clock's line
+/// (`crate::host`) splits the card's idle time by what our line stood at, and
+/// a line says how the title's graphics and compute queues waited on each
+/// other ([`queues_line`]).
+pub(crate) fn card_idle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DILIH_CARD_IDLE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// (`DILIH_CARD_IDLE`) The title's compute queue (list type 2), as seen at its
+/// submissions; 0 before.
+static COMPUTE_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Our thread's time with nothing in the line (the title had not submitted
+/// its next work): microseconds so far, and since when now
+/// (`crate::host::now_us` plus one; 0: not now).
+static EMPTY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The line becomes empty (`on`) or gets something again.
+fn empty(on: bool) {
+    let now = crate::host::now_us() + 1;
+    let since = EMPTY[1].swap(if on { now } else { 0 }, Relaxed);
+    if since != 0 {
+        EMPTY[0].fetch_add(now.saturating_sub(since), Relaxed);
+    }
+}
+
+/// [`EMPTY`] as of now: microseconds the line has had nothing in it so far.
+pub(crate) fn empty_us() -> u64 {
+    let since = EMPTY[1].load(Relaxed);
+    let now = if since != 0 { (crate::host::now_us() + 1).saturating_sub(since) } else { 0 };
+    EMPTY[0].load(Relaxed) + now
+}
+
+/// (`DILIH_CARD_IDLE`) How the title's two queues waited on each other, per frame.
+pub(crate) fn queues_line(frames: f64) -> String {
+    let [graphics, compute, alone, both] = LANE.take_queue_waits().map(|n| n as f64 / frames.max(1.0));
+    format!(
+        "our line stood at a fence wait of the title's compute queue {:.1} ms and of its graphics queue {:.1} ms (the other \
+         queue's signal, or the title's CPU); submissions that went while the other queue had one free to go too {both:.1}, \
+         alone {alone:.1} (both queues run on our one card queue: never at once on the card)",
+        compute / 1000.0,
+        graphics / 1000.0
+    )
+}
 
 /// Submissions and presents in the line that have not been given to the host
 /// yet.
@@ -1096,6 +1190,9 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    if card_idle_on() && super::queue(this).kind == 2 {
+        COMPUTE_QUEUE.store(queue, Relaxed);
+    }
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);
         if recordings.is_empty() {
@@ -1379,6 +1476,12 @@ mod tests {
                 }
             }
         }
+        fn compute(queue: usize) -> bool {
+            queue == 2
+        }
+        fn counts_overlap() -> bool {
+            true
+        }
         fn stands_at(ask: &(usize, u64)) -> usize {
             // (In a test: a wait for 1000 or more is a submission whose
             // lists are still being translated.)
@@ -1501,6 +1604,28 @@ mod tests {
         look(&lane);
         assert!(rushed().is_empty());
         crate::live::set_for_test("DILIH_THIN_RUSH", None);
+    }
+
+    /// (`DILIH_CARD_IDLE`) A fence wait stood at counts for the queue of the
+    /// oldest entry; a submission that goes, as alone or with the other
+    /// queue's free to go too.
+    #[test]
+    fn queue_waits_and_overlap_are_counted_by_queue() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        lane.push(2, [T::Wait(f, 1), T::Run("compute", log.clone())]);
+        look(&lane);
+        lane.stand(STAND_FENCE, Instant::now() - Duration::from_millis(2));
+        let [graphics, compute, alone, both] = lane.take_queue_waits();
+        assert!(compute >= 2000);
+        assert_eq!([graphics, alone, both], [0, 0, 0]);
+        // Both free: the compute queue's goes with the graphics queue's free too, then that one alone.
+        lane.push(1, [T::Run("draw", log.clone())]);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["compute", "draw"]);
+        assert_eq!(lane.take_queue_waits(), [0, 0, 1, 1]);
     }
 
     #[test]
