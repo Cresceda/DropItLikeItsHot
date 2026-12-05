@@ -756,6 +756,8 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   their places are those of every process (the warm-up's too). The pipeline library and the warm-up's
   fingerprint get keys of their own with it (one compile of the library's pipelines the first time). From
   OP-lite's `VICTORY_SAMPLERS_KEEP` / VIctory-NVIDIA's `VICTORY_SAMPLER_ORDER`.
+- `DILIH_LEVELS_ON_DEMAND=1` works again: a texture asked for reserved is no longer cut from a texture block
+  first (which left every such texture made whole). From OP-lite (after ScarlettPort 1deb0be).
 
 ### Warm-up, preload tools, LOD fades and start checks (ported from Darner)
 
