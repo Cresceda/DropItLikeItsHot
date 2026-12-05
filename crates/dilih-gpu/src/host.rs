@@ -4835,6 +4835,8 @@ pub(crate) mod constdedup; // (`DILIH_CONST_DEDUP`) table constant views of one 
 mod cross; // (`DILIH_CROSS_COPY`, after OP-lite/mandy) refreshes crossing a flight's writes mended on the card
 pub(crate) mod tables_early; // (`DILIH_TABLES_EARLY`, after OP-lite/mandy) table slots of flights the card has run given back at once
 mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
+mod stepgather; // (`DILIH_STEP_GATHER`) the reads of the steps on the card by one dispatch a host copy
+mod placedfills; // (`DILIH_PLACED_FILLS`) fills behind a copy at its place shown its bytes on the card
 mod digest;
 pub(crate) mod inair;
 mod overlap;

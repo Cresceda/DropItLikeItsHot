@@ -1179,6 +1179,28 @@ game run. Each names what turns it off.
   ms on the helper, ms the submitting thread waited for it. foxhound measured steps on the card 5.2 -> 3.3 ms and
   the submitting thread 4.5 ms shorter at the median, 10.5 ms at the 99th percentile (8 cores). After foxhound's
   `VICTORY_CARD_STEPS_ASIDE` (PR #404 by leixner, e922ac0).
+- `DILIH_STEP_GATHER=1` (off, to be tried; read once; with `DILIH_CARD_STEPS`): a level of the steps done on the
+  card reads its places into the buffer between by one dispatch for each host copy read (a thread copies a piece
+  of at most 256 bytes, listed in upload memory of the list) instead of one `CopyBufferRegion` each: the fills read
+  a few hundred bytes each, nearly all out of the 174 MB heap's host copy, thousands of tiny copies the card runs
+  one after another. Same bytes; a level with a read that is not whole dwords at a dword's place, or more pieces
+  than 256 KiB of entries hold, is copied command by command as before. Works with `DILIH_CARD_STEPS_ASIDE`. Line
+  with the steps-on-the-card line: `reads of the steps on the card gathered per frame (DILIH_STEP_GATHER=1)`:
+  dispatches, pieces, levels copied command by command. Expect less card time in front of each submission while the
+  camera turns; not measured (OP-lite had it off). `crates/dilih-gpu/src/host/stepgather.rs`; from OP-lite's
+  `VICTORY_STEP_GATHER` (after ProjectLeonida/mandy's `LEONIDA_STEP_GATHER`).
+- `DILIH_PLACED_FILLS=1` (off, to be tried; read once; with `DILIH_CARD_STEPS`): a fill of a constant buffer
+  through a slot of its own, behind a copy at its place in a list (`DILIH_COPIES_IN_PLACE`) and reading only bytes
+  that copy writes, has its slot pointed at those bytes in the copy's destination host copy on the card, instead of
+  holding the submission until the flights that may write the copy's source or destination have landed (or the plan
+  refusing for it). Taking such fills keeps the plan to the order, as `DILIH_PLACED_ORDER=1` does, and cuts a
+  submission behind the copy's list where needed. Left to the old wait: fills into buffers, reads past the copy,
+  bytes something behind the copy reads on the CPU, copies taking a source on the CPU flights may write, places not
+  on 256 bytes. Covers what `DILIH_FILL_FROM_PLACED` does not (a copy out of a host copy shaders write). Line:
+  `fills behind a copy at its place shown that copy's bytes on the card, per frame (DILIH_PLACED_FILLS=1)`; the
+  steps-on-the-card line's `submissions refused and waited` should fall. OP-lite, RTX 3060: refusals 0.8-1.0 ->
+  0.00 a frame, waiting for flights 72 -> 0.1 ms. `crates/dilih-gpu/src/host/placedfills.rs`; from OP-lite's
+  `VICTORY_PLACED_FILLS`.
 - `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs): the split of preparing and sending
   (`-SubmitSplit`, `=1`) with four rules after Darner's mode 2, each for a way `=1` can show a wrong frame: the slots
   steps on the card fill are written by the preparing thread, never left to the sender (with `DILIH_OFF_LINE=1`); a
