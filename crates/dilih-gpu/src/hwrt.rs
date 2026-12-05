@@ -50,6 +50,8 @@ mod keep;
 mod real;
 mod spare;
 mod txspan;
+// (`DILIH_HW_RT_SOFT_READS`, from Darner) RT inputs read as the GPU side reads them.
+pub(crate) mod softread;
 mod vamap;
 
 use vamap::VaMap;
@@ -451,13 +453,11 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs, span: &mut txspan::Span) -> 
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let recorded_tx = (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| {
-                crate::hwrt_tx::RecordedTx {
-                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
-                    words: unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() },
-                    frame: crate::frame::current(),
-                }
-            });
+            let recorded_tx = softread::transform_or(transform3x4, || {
+                // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
+                (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() })
+            })
+            .map(|words| crate::hwrt_tx::RecordedTx { words, frame: crate::frame::current() });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -2417,6 +2417,7 @@ pub(crate) fn report_line(frames: f64) {
     );
     ibmemo::line();
     txspan::line();
+    softread::line();
     let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
     let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
     let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
@@ -4466,10 +4467,17 @@ impl HwRtManager {
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
-                } else if late_on && title_readable(transform3x4, 48) {
+                } else if late_on && (softread::on() && softread::transform(transform3x4).is_some() || title_readable(transform3x4, 48)) {
                     // Its bytes as they are at submission ([`late`]).
                     staged |= 4;
                     late::stage_copy(stage, &mut work.late, transform3x4, 48)
+                } else if let Some(words) = softread::on().then(|| softread::transform(transform3x4)).flatten() {
+                    let tx_off = align_stage(stage);
+                    for w in words {
+                        stage.extend_from_slice(&w.to_le_bytes());
+                    }
+                    staged |= 4;
+                    tx_off
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
                     // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
