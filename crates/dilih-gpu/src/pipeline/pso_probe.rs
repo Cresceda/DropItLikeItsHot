@@ -2,8 +2,9 @@
 //! pipeline is let go: compute pipelines of ours, made, let go and made again, with the
 //! process's commit and working set read between. Ignored by default; run it with
 //! `cargo test -p dilih-gpu --release --lib pso_probe -- --ignored --nocapture --test-threads=1`.
-//! It needs no title files. `DILIH_PSO_PROBE_N` pipelines (default 2000), each a different
-//! program (a constant of its own) of some thousand instructions.
+//! It needs no title files. `DILIH_PSO_PROBE_N` pipelines (default 300), each a different
+//! program (a constant of its own) of some hundred instructions. (At 2000 with a loop of 256
+//! the compiles alone took over 15 minutes.)
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -31,7 +32,7 @@ RWByteAddressBuffer o : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {{
     float4 a = float4(id.x, id.y, {k}.0, 1.0);
-    [unroll] for (int i = 0; i < 256; i++) {{
+    [unroll] for (int i = 0; i < 48; i++) {{
         a = a.yzwx * float4(1.0001, 0.9999, 1.0 + {k}e-7, 0.5) + sin(a.wxyz * {k}.0 + i);
     }}
     o.Store(id.x * 4, asuint(a.x + a.y + a.z + a.w));
@@ -59,7 +60,7 @@ fn pso_probe() {
         return;
     };
     let device = &host.device;
-    let n: u32 = std::env::var("DILIH_PSO_PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+    let n: u32 = std::env::var("DILIH_PSO_PROBE_N").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let codes: Vec<Vec<u8>> = (0..n).map(compile).collect();
     // SAFETY: the root signature is inside each program; all are alike.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &codes[0]) }.expect("root signature");
