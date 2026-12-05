@@ -32,6 +32,20 @@ cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
 
+## Launcher
+
+`scripts\build-launcher.ps1` builds `target\launcher\larp-launcher.exe` (the
+.NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
+in the folder above a `bin` folder holding it. It asks for the game's exe once,
+and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
+with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
+its quality, sharpening, frame generation, texture detail, the cache, data
+and Streamline folders and the mouse and keyboard bindings. A setting left at
+"As set in the game" is not set, so the F10 menu's choice applies. It
+moves the game's window onto the chosen display and makes it borderless
+there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
+logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
