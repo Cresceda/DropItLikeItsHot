@@ -95,6 +95,37 @@ pub fn this_pc() -> &'static Topology {
     PC.get_or_init(Topology::detect)
 }
 
+/// Whether a processor of `pc` from `vendor` (CPUID leaf 0's twelve bytes) is
+/// an Intel hybrid: fast and slow cores (the efficiency classes of
+/// `GetLogicalProcessorInformationEx`) on a `GenuineIntel` part. Others (AMD,
+/// one class of core) get `false`: the hybrid switches do nothing there.
+pub fn intel_hybrid_of(pc: &Topology, vendor: &[u8; 12]) -> bool {
+    pc.slow_cores > 0 && vendor == b"GenuineIntel"
+}
+
+/// [`intel_hybrid_of`] for this PC.
+pub fn intel_hybrid() -> bool {
+    intel_hybrid_of(this_pc(), &vendor())
+}
+
+/// CPUID leaf 0's vendor string ("GenuineIntel", "AuthenticAMD").
+#[cfg(target_arch = "x86_64")]
+fn vendor() -> [u8; 12] {
+    // SAFETY: CPUID leaf 0 exists on every x86-64 processor.
+    #[allow(unused_unsafe)]
+    let r = unsafe { std::arch::x86_64::__cpuid(0) };
+    let mut v = [0u8; 12];
+    v[..4].copy_from_slice(&r.ebx.to_le_bytes());
+    v[4..8].copy_from_slice(&r.edx.to_le_bytes());
+    v[8..].copy_from_slice(&r.ecx.to_le_bytes());
+    v
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn vendor() -> [u8; 12] {
+    [0; 12]
+}
+
 /// What kind of work a pool does: it decides the rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -435,6 +466,20 @@ mod tests {
         // A cut record ends the walk.
         assert!(parse_cores(&buf[..40]).is_empty());
         assert_eq!(Topology::from_cores(&[]), None);
+    }
+
+    #[test]
+    fn only_intel_hybrids_count_as_hybrid() {
+        let (intel, amd) = (b"GenuineIntel", b"AuthenticAMD");
+        assert!(intel_hybrid_of(&Topology::of(6, 8, true), intel));
+        assert!(intel_hybrid_of(&Topology::of(8, 16, false), intel));
+        // One class of core: not hybrid, whoever made it.
+        assert!(!intel_hybrid_of(&Topology::of(8, 0, true), intel));
+        assert!(!intel_hybrid_of(&Topology::of(8, 0, true), amd));
+        // Two classes, but not Intel (Zen 5 + Zen 5c): left alone.
+        assert!(!intel_hybrid_of(&Topology::of(4, 8, true), amd));
+        println!("vendor {}, intel hybrid: {}", String::from_utf8_lossy(&vendor()), intel_hybrid());
+        assert_ne!(vendor(), [0; 12]);
     }
 
     #[test]
