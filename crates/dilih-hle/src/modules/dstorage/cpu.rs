@@ -15,7 +15,8 @@
 //! - `DILIH_DSTORAGE_LATE_DECODERS=N`: while the title's frame has run past
 //!   `DILIH_DSTORAGE_LATE_MS` (34 unless set), at most N requests inflate or
 //!   unpack at once; the others wait, each at most
-//!   `DILIH_DSTORAGE_LATE_HOLD_MS` (50 unless set), then go on anyway.
+//!   `DILIH_DSTORAGE_LATE_HOLD_MS` (50 unless set), then go on anyway. All
+//!   three live.
 //! - `DILIH_DSTORAGE_CACHE_MB=N`: the last N MB of decompressed results
 //!   are kept by file, offset and sizes; a request for the same source is
 //!   copied from there, neither read nor decompressed again.
@@ -74,33 +75,35 @@ struct Late {
     hold: Duration,
 }
 
-/// Live (`dilih_gpu::live`), the number of decoders (the times as the run
-/// started): a request reads it once, as it asks for its place ([`permit`]),
+/// Live (`dilih_gpu::live`), the number of decoders and both times (the
+/// times live since the camera-turn work: the usual frame with DLSS Quality
+/// and ray reconstruction is 35-46 ms, past the 34 ms the limit was made
+/// for): a request reads them once, as it asks for its place ([`permit`]),
 /// and gives its place back by what it took, so the count of those
 /// decompressing stays right across a change; at worst a request waits by
-/// the old number.
+/// the old numbers.
 fn late() -> Option<Late> {
     static DECODERS: dilih_gpu::live::Switch =
         dilih_gpu::live::Switch::new("DILIH_DSTORAGE_LATE_DECODERS", dilih_gpu::live::number);
-    static TIMES: OnceLock<(u64, Duration)> = OnceLock::new();
+    static LATE_MS: dilih_gpu::live::Switch =
+        dilih_gpu::live::Switch::new("DILIH_DSTORAGE_LATE_MS", |v| v.and_then(|v| v.trim().parse().ok()).unwrap_or(34));
+    static HOLD_MS: dilih_gpu::live::Switch =
+        dilih_gpu::live::Switch::new("DILIH_DSTORAGE_LATE_HOLD_MS", |v| v.and_then(|v| v.trim().parse().ok()).unwrap_or(50));
+    static TOLD: OnceLock<()> = OnceLock::new();
     let decoders = DECODERS.get() as usize;
     if decoders == 0 {
         return None;
     }
-    let &(late_ms, hold) = TIMES.get_or_init(|| {
-        let times = (
-            number("DILIH_DSTORAGE_LATE_MS").unwrap_or(34),
-            Duration::from_millis(number("DILIH_DSTORAGE_LATE_HOLD_MS").unwrap_or(50)),
-        );
+    let (late_ms, hold_ms) = (LATE_MS.get(), HOLD_MS.get());
+    TOLD.get_or_init(|| {
         tracing::info!(
             decoders,
-            late_ms = times.0,
-            hold_ms = times.1.as_millis() as u64,
+            late_ms,
+            hold_ms,
             "dstorage: while a frame runs late, few requests decompress at once (DILIH_DSTORAGE_LATE_DECODERS)"
         );
-        times
     });
-    Some(Late { decoders, late_ms, hold })
+    Some(Late { decoders, late_ms, hold: Duration::from_millis(hold_ms) })
 }
 
 /// `DILIH_DSTORAGE_CACHE_MB` in bytes; 0: no cache.
