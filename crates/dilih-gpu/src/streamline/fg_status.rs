@@ -230,10 +230,11 @@ pub(crate) fn line(p: &Period, secs: f64, s: &Said) -> String {
     let presented = (p.shown + p.off) as f64 / secs;
     let mut text = format!(
         "frame generation: base fps {base:.1}, presented fps {presented:.1}, generated per present {:.2} (asked {}, at most {}), \
-         status {}",
+         fed by {}, status {}",
         generated_per_present(p),
         s.asked,
         s.most,
+        s.fed_by,
         status_text(s.status)
     );
     if let Some(why) = diagnosis(p, s) {
