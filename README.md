@@ -148,6 +148,8 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_DSTORAGE_PRIORITY` | per storage request, as it decompresses (its thread's priority restored by what it set) |
 | `DILIH_DSTORAGE_LATE_DECODERS`, `DILIH_DSTORAGE_LATE_MS`, `DILIH_DSTORAGE_LATE_HOLD_MS` | per request, as it asks for its place (all three live since the camera-turn work; the usual frame with DLSS Quality and ray reconstruction is 35-46 ms, past the 34 ms default) |
 | `DILIH_TEXTURE_PASS_FRAME_MS=N` | (off unless set) per texture pass on a list's thread, as its span is set: all of a frame's passes together within N ms (a bake's pass never cut; what is left waits for the next frame, as past `DILIH_TEXTURE_STAGE_MS`, which is per pass). From Darner's `DARNER_TEXSPK_PASS_MS` (8 there). AO232 turning: the pass on the lists' threads 5.2 -> 11-17 ms a frame. Line every 5 s (`dilih_gpu::draw::passcap`): passes cut short of all, and the passes' ms a frame |
+| `DILIH_LONG_OVER_MS=N` | (off unless set; a measurement) per frame log reading (`DILIH_FRAME_LOG=1`): a frame over N ms is a `long frame` line with its causes whatever the usual frame (the usual rule, half as long again and at least 40 ms more, lists only frames over 77-86 ms at a 35-46 ms usual frame), up to 64 a reading. `=50` for the turns' frames over 50 ms |
+| `DILIH_DSTORAGE_SAME=1` | (off unless set) per compressed storage request: a repeat of a piece (same file object, offset, sizes, options) into the same destination (an address or one run of pages) whose bytes still hash (BLAKE3) to what its last read left completes at once, not read nor decompressed; what a write tells (guards, the write noted) is still told. 77-96 % of the turns' requests are such repeats (AO232/AO236/AO237). From foxhound's `VICTORY_DSTORAGE_SAME`. Line every 10 s (`dilih_hle::modules::dstorage::same`) |
 | `DILIH_TITLE_PRIORITY_MAX=n` | (-1 to 2; off unless set) per title `SetThreadPriority`, and with the live file every half second for the title threads that asked above normal (each kept by thread id): they are given `min(asked, n)`, time critical kept. From Darner's `DARNER_TITLE_PRIORITY_MAX` (ten title job threads ask for highest and spin while they wait, above our submitting thread and translators). Lines (`dilih_hle::modules::titleprio`): each value the title asks for, once; `title threads above normal (...)` every 10 s; `title threads given the new priority cap` on a change |
 | `DILIH_PREP_SPLIT` | per piece of the submitting thread's turn (a piece begun before a change counts its wall time only) |
 | `DILIH_ASK_AHEAD` | per submission, as its asking is made (one begun before a change is still taken up or let go) |
@@ -178,6 +180,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_LIBRARY_TRIM_PIECES` (`1`; off by default; `crates/dilih-gpu/src/pipeline/library.rs`) | at the library's trim (once after each burst of loads; pieces' pages read again come back from the file cache) |
 | `DILIH_NOT_ZEROED` (`1`, `2`; 0 unless given; `crates/dilih-gpu/src/notzeroed.rs`; after Darner's `DARNER_NOT_ZEROED`) | per texture, texture block or page heap made |
 | `DILIH_ASYNC_PRELUDES` (`1`) | per submission, as its lists' steps begin (a submission's preludes are all recorded one way; the worker's are joined before its lists are put together) |
+| `DILIH_CARD_STEPS_ASIDE` (`1`; off by default; `crates/dilih-gpu/src/host/stepsaside.rs`, after foxhound e922ac0) | per submission, as its list of steps done on the card is recorded (the submission keeps the answer and waits for its own recording before it is sent, so a change between submissions is harmless) |
 | `DILIH_SUBMIT_SPLIT` (`0`, `1`, `2`) | per submission, as it is sent (one sent by the preparing thread first waits for every one published; mode 2's rules are read once for the submission) |
 | `DILIH_THIN_RUSH` (`1`) | each time the submit line stands at a wait (it only reorders the translating threads' line; every recording is translated either way) |
 | `DILIH_RELAY_COPY` (`1`; the launcher's default) | per fetch of the thread that lands flights (a fetch is whole on one queue, and what it ran behind is worked out for that queue) |
@@ -186,6 +189,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_COMMIT_AHEAD` | ten times a second, on the `dilih-mapsplit` thread (off: the cushion is let go at its next look) |
 | `DILIH_MAP_DEFER` | per mapping call of the title's (turned off, the unmappings still pending are applied before the next call that does not look for them) |
 | `DILIH_MAP_DISCARD_YIELD` | per pass of the pool discard (twice a second) |
+| `DILIH_MAP_ONCE` (`1`; off by default; `crates/dilih-hle/src/modules/xmem/maponce.rs`, `crates/dilih-gpu/src/descriptor/host/remap_gather.rs`) | once per page-mapping copy of many ranges (`CopyPageMappingsBatchX`), as it begins (a call is done wholly one way; both leave the same mappings, views and notes, and the gathered notes are in the texture pass's list before the call lets go of the change of mapping) |
 | `DILIH_MEMO_STAMP`, `DILIH_TABLE_GROUPS`, `DILIH_ALIAS_STAMP` (live since 2026-12-03) | per entry, table or slot gone through (every kept answer is checked at its use against the list's epoch and the stamp, whichever mode kept it) |
 | `DILIH_BIND_SAME` (`1`, `verify`; live since 2026-12-03) | once per bind (while off, a bind forgets the last one, so nothing is compared with a bind from before) |
 | `DILIH_COPY_KINDS` (counts only) | once per refresh of a copy and per merge of shaders' writes; each row's time is split in asking the write watch, walking the copy's pages, taking the bytes and the rest |
@@ -227,6 +231,7 @@ frame half under the old value and half under the new is no harm):
 | `DILIH_PRESSURE_RELATIVE` (`1`; off by default; `residency.rs`; foxhound 804431e) | at the once-a-second memory sample and per pass. Host memory pressure by the PC's own sizes: entered at max(3 GB, 8 % of the commit limit) of commit left or 6 % of RAM free, left at 1.5 times / 10 % (fixed: 3/4 GB in, 5/6 GB out, which our 32 GB PC is under most of a run), and under it the pass halves instead of 64 MiB |
 | `DILIH_SMALL_PAST_CAP` (`1`; off by default; `residency.rs`, `draw.rs`; from Leila V2 `LEILA_SMALL_UPLOAD_KB` / `LEILA_SMALL_UPLOAD_ROOM_MB`) | once per texture pass. When host-RAM pressure cut the pass (64 MiB a frame, or half with `DILIH_PRESSURE_RELATIVE`), textures of at most 512 KiB still go once that is spent, up to 192 MiB more (never past the uncut budget); larger ones stay due for the next pass. Not under the critical 16 MiB clause or the staging guard, not for slots handed back by `DILIH_HEAP_TEXTURES_ASIDE`. Counted in the `texture budget switches` line (small textures past the cut, larger ones left) |
 | `DILIH_FLIP_REQUEUE` (`1`; off by default; `crates/dilih-gpu/src/descriptor/host/flip_requeue.rs`; from Leila V2 `LEILA_FLIP_REQUEUE`) | per late flip (`DILIH_SHOW_AFTER`) that finds its texture's memory unmapped. On, the slot goes back in the texture queue, due now, instead of staying on the neutral texture until the title writes it again. Counted in the `slots shown after their texture's upload` line (`queued again`) |
+| `DILIH_DUE_INDEX` (`1`, `verify`; off by default; `crates/dilih-gpu/src/descriptor/host/due_index.rs`; from Darner `DARNER_DUE_INDEX`) | once per texture pass, under the texture queue's lock. On, the queue's entries are also kept by (due frame, slot), so a pass taking the slots due walks only those due instead of all 25,000-33,000 (Darner, RTX 3060: the lock held taking the slots due 75 -> 41 ms median per 5 s, longest frame 640 -> 269 ms); the census's other counts are kept as entries change. The index is built from the queue under its lock by the first pass that finds the switch on (a few ms, once) and dropped by the first that finds it off; while it exists every change of an entry keeps it under the same lock, so both ways give the same slots and the served order (made from the write numbers) is the same. With it on the order is made after the lock is let go, as with `DILIH_QUEUE_MARKS=1`. `verify`: the index answers and the full walk is made and compared too. Line every 5 s once it was on in the run (`due index (DILIH_DUE_INDEX=...) per texture pass`): entries and due slots per pass, ms a pass by the index and by the full walk, and verify passes whose answers differed (must be 0) |
 | `DILIH_LET_GO_ASIDE` (`1`; off by default; `crates/dilih-gpu/src/queue/behind.rs`; from Leila V2 `let_go`) | per submission unfolded in the submit line (`DILIH_ASYNC_SUBMIT`). On, its recordings are freed on a thread of their own, `dilih-let-go`, instead of under the line's lock (the line's `unfolding` ms) |
 | `DILIH_WIDE_SPIN`, `DILIH_WIDE_SPIN_HELPERS`, `DILIH_WIDE_INLINE_US`, `DILIH_WIDE_MEASURE` | per call of the refresh helpers (`shadow::wide`), as it begins; a helper reads `DILIH_WIDE_SPIN` after each job (every job is still done once and waited for) |
 | `DILIH_PLAY_WAIT_MS` (`<ms>`; unset: off), `DILIH_WAIT_ONCE` (`1`; off by default; `pipeline::playwait`) | per wait for a host pipeline being made, as it begins (each wait takes the budget it read; a pipeline marked as having outlasted a wait is skipped only while `DILIH_WAIT_ONCE` is on) |
@@ -951,6 +956,16 @@ game run. Each names what turns it off.
   on (`dilih_gpu::commitahead`): commit left, requests, refused, growth that did not stay, MB grown, cushion.
 - `DILIH_MAP_DEFER=1` is now a live switch (`DILIH_LIVE_FILE`), for an A/B of unmappings applied on the `dilih-map`
   thread against in the call.
+- `DILIH_MAP_ONCE=1` (off unless set; a live switch; after readmet3xt-lab/foxhound 9d16e4d, itself after
+  VIctory-NVIDIA 59605c93): a page-mapping copy of many ranges done one page after the other (`DILIH_MAP_THREADS=1`,
+  soft copies, `DILIH_MAP_RUNS`) took the page table and the change of mapping (which waits for every read of title
+  memory in place) once a range, and every note for the texture pass took that list's lock, which DirectStorage's
+  workers take for every request. With `1` the call takes the page table and the change once and its notes go into
+  the list at its end under one take, before the change is let go; side by side (the default threads) each group of
+  64 pages gathers its notes the same way. Aimed at the frame log's "remapping: N calls X ms" (10-37 ms in long frames
+  while the camera turns); its "calls" count falls with it. Cost: readers in place wait for the whole call. Line every
+  10 s (`dilih_hle::modules::xmem::maponce`): `page-mapping copies the once-per-call way ...` with the calls and
+  ranges done once, the lock takes saved, the groups gathered, and the texture-pass notes' ranges against takes.
 - `DILIH_MAP_DISCARD_YIELD` (off unless set, to be measured; a live switch): the pool discard (`DILIH_POOL_DISCARD`)
   holds the runtime's views lock, which every mapping call of the title's takes, for up to 1,024 pages (64 MB) of
   resets at a time. `=1`: 16 pages a hold, and before each hold it waits up to 4 ms until no mapping call of the
@@ -1061,6 +1076,18 @@ game run. Each names what turns it off.
   Not with `DILIH_REFRESH_OVERLAP=1`. After Darner's `DARNER_ASYNC_PRELUDES` (c655878).
 - `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs, which is no longer
   `DILIH_RELAY_COPY`: with it off the relay's fetches go to the drawing queue behind what the sender has put there): the split of preparing and sending
+- `DILIH_CARD_STEPS_ASIDE=1` (off, to be tried; live; with `DILIH_CARD_STEPS`): the copies and barriers of the
+  list of steps done on the card (2,000-3,000 commands a submission in a camera turn) are recorded by a thread of
+  ours (`dilih-card-steps`) while the submitting thread goes on with the lists' steps, the fills, the last
+  refreshes, the snapshots and the take of copies in the card's memory. The submitting thread plans the steps and
+  hands the helper its own references to the command list and the buffers; it does not touch that command list
+  until it has waited for the helper, then closes the list itself, before the lists are put together. A panic on
+  the helper stops the run with its reason, never a wait without end. Line with the steps-on-the-card line:
+  `steps on the card recorded aside per frame (DILIH_CARD_STEPS_ASIDE=..)`: lists, copies recorded on the helper,
+  ms on the helper, ms the submitting thread waited for it. foxhound measured steps on the card 5.2 -> 3.3 ms and
+  the submitting thread 4.5 ms shorter at the median, 10.5 ms at the 99th percentile (8 cores). After foxhound's
+  `VICTORY_CARD_STEPS_ASIDE` (PR #404 by leixner, e922ac0).
+- `DILIH_SUBMIT_SPLIT=2` (off, to be tried; live; needs what `=1` needs): the split of preparing and sending
   (`-SubmitSplit`, `=1`) with four rules after Darner's mode 2, each for a way `=1` can show a wrong frame: the slots
   steps on the card fill are written by the preparing thread, never left to the sender (with `DILIH_OFF_LINE=1`); a
   submission with bytes to send and no send memory of its own is recorded and sent by the preparing thread; one
