@@ -13,6 +13,8 @@ Third-party code shipped by larp:
 - D3D12 Memory Allocator (AMD, MIT): `crates/larp-gpu/d3d12ma/` (`LICENSE.txt`, `NOTICES.txt`).
 - NVIDIA Image Scaling (NVIDIA, MIT): `crates/larp-gpu/src/nis/NIS_Scaler.h`.
 - `xtask/` (asset-policy check, git hook) is ours, from DropItLikeItsHot.
+- `package/configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin/configure.ps1`, `bin/launch.ps1` are CNF's, verbatim
+  from larp's release package (the tester package, `scripts/package-testers.ps1`, ships them as larp's does).
 - `launcher/` and `scripts/build-launcher.ps1` (the larp launcher) are ours, from DropItLikeItsHot's DILIH launcher
   (`launcher/Launcher.cs`, `scripts/build-launcher.ps1`): its theme, controls, options rows and `launcher.ini` taken
   over, its settings remade for larp's `LARP_*` variables.
