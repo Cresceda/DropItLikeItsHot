@@ -18,6 +18,12 @@ $exe = Join-Path $out 'DILIH-Launcher.exe'
 & $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\*.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
+# The launcher's own check, without a window: its presets, its lists' defaults and the home page's words against the
+# product's rules (a 1440p picture, DLSS Quality with Ray Reconstruction, frame generation off, textures left alone).
+$report = Join-Path $out 'launcher-selftest.txt'
+$check = Start-Process -FilePath $exe -ArgumentList '--selftest', "`"$report`"" -Wait -PassThru
+if ($check.ExitCode -ne 0) { Get-Content $report -ErrorAction SilentlyContinue; throw 'the launcher failed its self-test' }
+'launcher self-test: ok'
 if ($Package) {
     # The layer, built here so that no path of this PC is left in the program (the compiler writes source paths
     # into it for its error messages): into a target folder of its own, so the usual one keeps its build.

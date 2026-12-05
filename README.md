@@ -305,14 +305,31 @@ cargo build --release -p dilih
 powershell -ExecutionPolicy Bypass -File .\scripts\build-launcher.ps1   # -> target\release\DILIH-Launcher.exe
 ```
 
-It starts the title with this repository's launcher settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
-choices (resolution and console profile, 1440p on the Series X profile by default, DLSS, frame generation, texture detail, water, dark areas, frame rate,
-profile), prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
-in `%LOCALAPPDATA%\dilih`. See `launcher\README.txt`. The picture options above have a window of their own
-there (the "Picture and mouse" button of the settings): Window (fullscreen borderless by default, so the
-picture is shown at the monitor's size pixel for pixel; "With a caption" stays a choice), Sharpening, Texture
-filtering, Texture detail, Shade (RTX Off) and Reflections (RTX On), all off until chosen, then Mouse sensitivity (1 to 10, 5 the default:
-`DILIH_MOUSE_LOOK`, see above) and Invert mouse Y (`DILIH_MOUSE_INVERT_Y=1`).
+It starts the title with this repository's start settings (`scripts\dilih.ps1 -PrintEnv`) plus its own
+choices, prepares the shaders and pipelines behind a loading screen before every start, and keeps its settings
+in `%LOCALAPPDATA%\dilih\launcher.ini`. See `launcher\README.txt`.
+
+- **First start, three steps:** the game folder; what this PC can do (card and memory, ray-tracing hardware,
+  NVIDIA's DLSS files, which are one download from NVIDIA and can be skipped, RAM, monitor); a starting point.
+- **Starting points** (presets): *Recommended* (ray tracing on, the Series X version), *Lighter* (the same on the
+  Series S version, for cards under 12 GB), *Ray tracing off* (cards without ray-tracing hardware or under
+  10 GB). Every one: a 1440p picture in a borderless window, DLSS Quality with Ray Reconstruction on an RTX card,
+  frame generation off, nothing about the textures. The one for this PC is picked already.
+- **Home page:** "This start uses", in the words of the game's own stats (picture and window, console version,
+  ray tracing, DLSS, textures, frame generation), as it will run and not as it was picked (DLSS without NVIDIA's
+  files says "off"); then what is wrong on this PC, each line with "Problem:" in front and in orange (ray tracing
+  on a small card, RAM or page file short, frame generation without what it needs), then "Note:" lines; Play.
+  Orange is only ever a problem: Play and the marks of a change are blue.
+- **Advanced:** every setting, in cards (Picture, Smoothness, Mouse and profile, Folders, For testing), each
+  list marked "default" or "changed" against this PC's default, with the help card beside them. The picture
+  options above are here (Window: borderless by default; Sharpening, Texture filtering, Texture sharpness, Shade
+  and Reflections, off until chosen), frame generation is under Smoothness, and "Extra switches" (one
+  `NAME=value` a line; they override the lists) under For testing. "Console version" holds the picture's size:
+  Series X or Series S at 1440p, Series S at its own 1080p, and, never set by a preset or a default, the
+  game's own output size on Series X.
+
+`scripts\build-launcher.ps1` runs the launcher's self-test after compiling it (`DILIH-Launcher.exe --selftest
+<file>`, no window): the presets, the lists' defaults and the home page's words against those rules.
 
 A tester package (#70; see `TESTERS.md`), in one command from the checked-out commit:
 
@@ -322,8 +339,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-testers.ps1   # -> ta
 
 It builds `dilih.exe` (release, `--locked`, without this PC's paths) and the launcher, and zips them with
 `scripts\dilih.ps1`, `README.txt`, `README.md`, `CREDITS.md`, `LICENSE`, `TESTERS.md`, a `BUILD.txt` (branch,
-commit) and a `package.ini` the launcher applies once (Ray tracing RTX On = native ray tracing, Log full, no
-`DILIH_LOW_VRAM` left in Further switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
+commit) and a `package.ini` the launcher applies once (ray tracing on = native ray tracing, Log full, no
+`DILIH_LOW_VRAM` left in Extra switches, so the low-VRAM profile is `auto`). No game files and no NVIDIA
 DLLs: it refuses to zip anything else. `-Exe <path>` packages an already built `dilih.exe`; `-RayTracing
 off` another default; `-AllowDirty` uncommitted changes. Not while the game or another build runs.
 

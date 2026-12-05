@@ -165,7 +165,9 @@ namespace Dilih
     // launcher.ini: key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih");
+        // (DILIH_LAUNCHER_DIR: another folder, for a check that must not touch the player's settings.)
+        public static readonly string Dir = Environment.GetEnvironmentVariable("DILIH_LAUNCHER_DIR")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dilih");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         // The keys this launcher set since it last read or wrote the file, and the file's time then. When another
@@ -650,28 +652,30 @@ namespace Dilih
         {
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
-                new Opt("resolution", "Resolution", false, "1440",
-                    new string[] { "1080", "1440", "1440s", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (default, tested)", "1440p: Series S profile (1080p output for now)", "Title's own output: Series X profile (not recommended)" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. " +
-                    "1440p on the Series S profile: the Series S profile's lighter settings. Its native 2560x1440 output stops the title about 2 s after the start for now (a fix is under way), so until then it starts at the profile's own 1080p output. " +
-                    "The title's own output: the Series X profile's stock output size, for whoever wants it; more work for the card, not recommended."),
-                new Opt("dlss", "DLSS", false, "balanced",
+                new Opt("resolution", "Console version", false, "1440",
+                    new string[] { "1440", "1440s", "1080", "4k" },
+                    new string[] { "Xbox Series X, 1440p (full detail; default)", "Xbox Series S, 1440p (lighter)", "Xbox Series S, 1080p (lightest)", "Xbox Series X, the game's own output size (not recommended)" },
+                    "Which console the game is told it runs on, and the size of its picture. Series X: full detail, the tested choice, for cards of 12 GB and more. " +
+                    "Series S: the game's lighter settings and a smaller scene inside, less work for the card and its memory, with the same 2560x1440 picture, DLSS and ray tracing; for cards under 12 GB. " +
+                    "Series S, 1080p: the Series S version at its own 1080p picture, the lightest of all. " +
+                    "The game's own output size on Series X: much more work for the card for a picture a 1440p screen cannot show; here for whoever wants it, never set by the presets."),
+                new Opt("dlss", "DLSS", false, "quality",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
-                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
+                    new string[] { "Off (the game's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
-                new Opt("framegen", "Frame Generation", false, "0",
+                new Opt("framegen", "Frame generation", false, "0",
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
                         : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on (choosing it with DLSS off sets DLSS to Balanced), hardware-accelerated GPU scheduling in Windows, and the game's window in front: DLSS Frame Generation shows no generated frame while another window has the focus. It works in a window as well as full screen. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation. With Log Full the log says every 5 s \"frame generation: base fps, presented fps, generated per present, status\", and why when no generated frame was shown. " +
+                    "Frames made between the game's real ones: motion looks smoother, but the game does not run or answer faster, and the stats in the game always say the real frames first. " +
+                    "DLSS Frame Generation: made by the card (best from 30 real fps up). Needs DLSS on (choosing it with DLSS off sets DLSS to Quality), hardware-accelerated GPU scheduling in Windows, and the game's window in front: DLSS Frame Generation shows no generated frame while another window has the focus. It works in a window as well as full screen. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation. With Log Full the log says every 5 s \"frame generation: base fps, presented fps, generated per present, status\", and why when no generated frame was shown. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside dilih.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
                     "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
                 new Opt("raytracing", "Ray tracing", false, RtDefault(card),
                     new string[] { "on", "off" },
-                    new string[] { "RTX On (Native DXR)", "RTX Off" },
+                    new string[] { "On (DXR)", "Off" },
                     "The title's ray-traced lighting (global light from probes, reflections, sun, irradiance and laser shadows). " +
                     "RTX On: on a card with DirectX Raytracing 1.1, native ray tracing, DILIH's main ray tracing: the card's ray-tracing hardware traces the title's rays against structures built from the title's real geometry. " +
                     "On a card without DirectX Raytracing 1.1, RTX On is the title's own ray casting (slow). " +
@@ -679,12 +683,12 @@ namespace Dilih
                     "A 6 GB card has no room for ray tracing at all: leave RTX Off there (the layer's log says so too). " +
                     "The layer's low-VRAM profile (cards under 12 GB: smaller texture pools and ray-tracing structures, memory given back past the card's budget) is on either way; DILIH_LOW_VRAM=0 in Further switches turns it off. " +
                     "Known issue: RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does, choose RTX Off here."),
-                new Opt("rr", "Ray reconstruction", false, "off",
+                new Opt("rr", "Ray Reconstruction", false, "on",
                     new string[] { "off", "on" },
                     new string[] { "Off", "On: Ray reconstruction (DLSS, RTX)" },
                     "NVIDIA DLSS Ray Reconstruction in place of DLSS Super Resolution: the card's network upscales the scene with the title's surface colours, normals and roughness as guides, which can sharpen ray-traced reflections and light. " +
                     "Only with DLSS on and Ray tracing on (RTX On), on an NVIDIA RTX card, with sl.dlss_d.dll and nvngx_dlssd.dll in the Streamline folder (both are in the Streamline SDK's bin\\x64). " +
-                    "Experimental, not yet checked in the game: if anything it needs is missing, the layer says so in its log and DLSS Super Resolution upscales as before."),
+                    "On by default, as every measured run uses it. If anything it needs is missing, the log says so and DLSS Super Resolution upscales instead."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -693,13 +697,13 @@ namespace Dilih
                     new string[] { "light", "nopatches" },
                     new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
                     "The water's see-through light is made tile by tile by two of the game's programs. Their translation for 32-lane cards (NVIDIA) is fixed in this build, so the light should show without dark patches. Leaving them out anyway saves about 15 ms of the card's work a frame in water scenes; the water then looks darker and bluer (no teal glow)."),
-                new Opt("ambient", "Dark areas", false, "0.8",
+                new Opt("ambient", "Light without RT", false, "0.8",
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
-                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
+                    new string[] { "30 fps (the game's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
                     "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
@@ -709,7 +713,7 @@ namespace Dilih
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives the game's process. Changes at once. Higher can steady frame times when other programs are busy."),
-                new Opt("build", "Layer build", false, "release",
+                new Opt("build", "Build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
                     "Diagnostics: for finding faults. Needs dilih-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\dilih\\captures (several GB each)."),
@@ -728,24 +732,24 @@ namespace Dilih
             return new Opt[] {
                 new Opt("screen", "Window", false, "borderless",
                     new string[] { "window", "borderless" },
-                    new string[] { "With a caption", "Fullscreen borderless (no caption, whole screen; default)" },
+                    new string[] { "Windowed (with a caption)", "Borderless, whole screen (default)" },
                     "The game's window. With a caption, a picture as big as the monitor (2560x1440 on a 2560x1440 screen) does not fit: Windows makes the window smaller and the picture is stretched into it, softer and slightly out of shape (2458x1353 on the development PC). " +
                     "Fullscreen borderless, the default, covers the whole main monitor without caption or borders: a picture of the monitor's size is shown pixel for pixel, the sharpest it can be, and Windows can show each frame as it is (independent flip) instead of scaling and composing every one, which costs the card time. Alt+Tab works as with any window; without a caption there is no close button: Alt+F4 or the taskbar close the game."),
                 new Opt("sharpen", "Sharpening", false, "off",
                     new string[] { "off", "0.3", "0.5", "0.8" },
-                    new string[] { "Off (as the title)", "Light", "Medium", "Strong" },
+                    new string[] { "Off (as the game)", "Light", "Medium", "Strong" },
                     "Sharpens the finished picture, which the title's own anti-aliasing leaves soft: a contrast-adaptive sharpen (after AMD's FidelityFX CAS) run on the card, about 0.1 to 0.2 ms a frame at 1440p. " +
                     "On the Series X profile it runs in front of the title's interface, so the map and the text keep their own edges; on the Series S profile, where the interface is put over the scene. " +
                     "Too strong shows as grain in the sky and bright outlines on fine detail. Off: the picture as the title makes it."),
                 new Opt("aniso", "Texture filtering", false, "title",
                     new string[] { "title", "8", "16", "16t" },
-                    new string[] { "The title's own (4x to 8x)", "8x", "16x", "16x, tiling textures too" },
+                    new string[] { "The game's own (4x to 8x)", "8x", "16x", "16x, tiling textures too" },
                     "How many samples a texture gets where its surface is seen at a slant (roads, floors, walls along the view). The title asks for 4 to 8 on the textures it filters that way; 16 keeps them sharp farther along the surface. " +
                     "\"Tiling textures too\" also filters that way the repeating textures the title only blends between two levels of (detail and tint maps): a wider effect, less tested. The title's lookups of data (shadows, colour tables, screen buffers) are never touched. " +
                     "Cost on the card: a few percent in scenes full of slanted surfaces. The pipelines whose samplers change are compiled again once, at the next start."),
-                new Opt("lodbias", "Texture detail", false, "0",
+                new Opt("lodbias", "Texture sharpness", false, "0",
                     new string[] { "0", "-0.5", "-1" },
-                    new string[] { "The title's own", "Finer (-0.5)", "Finest (-1.0, can shimmer)" },
+                    new string[] { "The game's own", "Finer (-0.5)", "Finest (-1.0, can shimmer)" },
                     "Moves the same textures to a finer level than the title picks: sharper surfaces at this resolution. Finer is the usual choice with the title's own anti-aliasing or DLSS; " +
                     "Finest can shimmer on fine patterns (grates, distant roofs) while moving. A little more work for the card."),
                 new Opt("shade", "Shade", false, "off",
@@ -771,6 +775,51 @@ namespace Dilih
                     new string[] { "Off", "On (mouse up looks down)" },
                     "The mouse moved up turns the camera down (DILIH_MOUSE_INVERT_Y=1). In the game, F1 > CONTROLS changes it at once."),
             };
+        }
+
+        // The options of `keys`, in that order, from both lists (a card of the Advanced page).
+        public static Opt[] Pick(Card card, params string[] keys)
+        {
+            List<Opt> all = new List<Opt>(Options(card));
+            all.AddRange(PictureOptions());
+            List<Opt> got = new List<Opt>();
+            foreach (string key in keys)
+            {
+                Opt o = all.Find(delegate(Opt x) { return x.Key == key; });
+                if (o != null) got.Add(o);
+            }
+            return got.ToArray();
+        }
+
+        // What the next start uses, in the words the game's own stats (F3) and STATUS page use: the home page's
+        // marks, so a tester can read them back. As it will run, not as it was picked: DLSS without NVIDIA's files
+        // is "off", and so on.
+        public static string[] Summary(Store s, Card card)
+        {
+            string res = s.Get("resolution", "1440");
+            string picture = res == "1080" ? "1080p" : res == "4k" ? "The game's own output size" : "1440p";
+            string rt = RayTracing(s, card);
+            string dlss = s.Get("dlss", "quality");
+            bool dlssOn = dlss != "off" && dlss.Length > 0 && DlssUsable(s, card);
+            string fg = s.Get("framegen", "0");
+            bool fgDlss = fg == "1" || fg == "3" || fg == "4";
+            return new string[] {
+                picture + (s.Get("screen", "borderless") == "borderless" ? ", borderless" : ", in a window"),
+                SeriesS(s) ? "Series S version" : "Series X version",
+                rt == "native" ? "Ray tracing on (DXR)" : rt == "emulated" ? "Ray tracing on (raycast, slow)" : "Ray tracing off",
+                !dlssOn ? "DLSS off (the game's own upscaling)"
+                    : "DLSS " + char.ToUpperInvariant(dlss[0]) + dlss.Substring(1) + (s.Get("rr", "on") == "on" && RrUsable(s, card) ? " + Ray Reconstruction" : ""),
+                TexturesFull(s, card) ? "Textures full" : s.Get("textures", "auto") == "ondemand" ? "Textures on demand" : "Textures one level down (card under 12 GB)",
+                fg == "fsr" ? "Frame generation: FSR 3" : fg == "lossless" ? "Frame generation: Lossless Scaling"
+                    : fgDlss && dlssOn ? "Frame generation: DLSS " + (fg == "1" ? "2" : fg) + "x" : "Frame generation off",
+            };
+        }
+
+        // Every texture level on the card (the script's -MipDrop 0): chosen, or Auto with 12 GB of card memory or more.
+        public static bool TexturesFull(Store s, Card card)
+        {
+            string choice = s.Get("textures", "auto");
+            return choice == "sharp" || (choice == "auto" && card.Gb >= 12);
         }
 
         // The base switches: the repository launcher's own (scripts\dilih.ps1 -PrintEnv), so this window
@@ -844,7 +893,7 @@ namespace Dilih
             "DILIH_AMBIENT", "DILIH_AMBIENT_AIR", "DILIH_AMBIENT_SPECULAR", "DILIH_DISPLAY", "DILIH_LAUNCHER_KEYS", "DILIH_CONTROLS_FILE",
             "DILIH_PLACED_ORDER", "DILIH_FRAMEGEN_FRAMES", "DILIH_FRAMEGEN_SLEEP", "DILIH_FRAMEGEN_TEARING", "DILIH_FRAMEGEN_MARKERS", "DILIH_FRAMEGEN_HUDLESS", "DILIH_DATA_DIR", "DILIH_GAMERTAG", "DILIH_TEARING", "DILIH_FSR_FRAMEGEN", "DILIH_LEAVE_OUT", "DILIH_HELPER_PRIORITY", "DILIH_FG_RECT", "DILIH_FG_BARS_CLEAR",
             "DILIH_LOW_VRAM", "DILIH_MESH_FALLBACK", "DILIH_MESH_FALLBACK_MB", "DILIH_PRETEND_GPU",
-            // (the in-game menu's other switches: the frame-rate overlay, the title's motion blur and detail
+            // (the in-game menu's other switches: the stats on the screen, the title's motion blur and detail
             // distance, and the older sharpening name)
             "DILIH_OVERLAY", "DILIH_CAS", "DILIH_MOTION_BLUR", "DILIH_LOD_SCALE",
             // (the mouse's camera: read by the input module)
@@ -954,15 +1003,14 @@ namespace Dilih
         public static bool RrUsable(Store s, Card card)
         {
             string rt = RayTracing(s, card);
-            return DlssUsable(s, card) && s.Get("dlss", "balanced") != "off" && rt == "native" && RrFiles(s);
+            return DlssUsable(s, card) && s.Get("dlss", "quality") != "off" && rt == "native" && RrFiles(s);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
         {
             string res = s.Get("resolution", "1440");
             // Full texture detail with 12 GB of card memory or more (the script's -MipDrop 0), else its default.
-            string textureChoice = s.Get("textures", "auto");
-            string mip = textureChoice == "sharp" || (textureChoice == "auto" && card.Gb >= 12) ? "0" : "1";
+            string mip = TexturesFull(s, card) ? "0" : "1";
             // (#127) Ray tracing (no lighting stand-in with any of it): native ray tracing, the script's
             // -RayTracing, with the switches the test runs use (set here too, for a start without the script);
             // the title's own ray casting, -Raycast.
@@ -974,12 +1022,12 @@ namespace Dilih
                 env["DILIH_HEAP_HOOKS"] = "1";
                 env["DILIH_BARRIER_MERGE"] = "1";
             }
-            // Native 1440p output, the default (the start script's base set has it on Series X): the title's own output
-            // ("4k") leaves it out. shortcut: Series S ("1440s") stays at its own output, as native 1440p there stops the
-            // title ~2 s in; set it for "1440s" again when the fix (feature/series-s-1440p) lands.
-            if (res == "1440") env["DILIH_NATIVE_1440P"] = "1";
+            // Native 1440p output, the default, on both console versions (the start script's base set has it on Series X;
+            // on Series S the layer puts the output size into the title's settings): the Series S version's own 1080p
+            // ("1080") and the title's own output on Series X ("4k") leave it out.
+            if (res == "1440" || res == "1440s") env["DILIH_NATIVE_1440P"] = "1";
             else env.Remove("DILIH_NATIVE_1440P");
-            string dlss = s.Get("dlss", "balanced");
+            string dlss = s.Get("dlss", "quality");
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["DILIH_DLSS"] = "1";
@@ -993,7 +1041,7 @@ namespace Dilih
                     if (fg != "1" && card.Rtx50) env["DILIH_FRAMEGEN_FRAMES"] = fg;
                 }
                 // DLSS Ray Reconstruction (the layer falls back to Super Resolution if it cannot run).
-                if (s.Get("rr", "off") == "on" && RrUsable(s, card)) env["DILIH_DLSS_RR"] = "1";
+                if (s.Get("rr", "on") == "on" && RrUsable(s, card)) env["DILIH_DLSS_RR"] = "1";
             }
             string textures = s.Get("textures", "auto");
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
@@ -1085,7 +1133,7 @@ namespace Dilih
                 env["DILIH_LOG"] = level;
             }
             if (Diag(s)) env["DILIH_RECORD"] = CaptureDir;
-            // The in-game menu's FPS overlay (F1 > PERFORMANCE), saved by the game into launcher.ini.
+            // The in-game stats' compact view (F1 > SMOOTHNESS, or F3), saved by the game into launcher.ini.
             if (s.Get("overlay", "off") == "on") env["DILIH_OVERLAY"] = "1";
             // Mouse look, always on: a sensitivity step (an unknown value: the default), and inverted y.
             string sens = s.Get("mouse_sens", "0.075");
@@ -1209,40 +1257,21 @@ namespace Dilih
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
                 threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
-            // The console profile and the output: by the card's memory, then by the monitor (v0.8.2 tiers; measured on a
-            // 12 GB card only, the others follow from memory use: the Series X profile takes about 11.6 GB at 1440p).
-            string res = store.Get("resolution", "1440");
-            if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
-            else if (card.Gb < 10)
-            {
-                res = "1080";
-                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
-            }
-            else
-            {
-                // (1440p on every monitor: the title's own output is never recommended.)
-                res = "1440";
-                if (height > 0 && height != 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
-            }
-            picks.Add(new KeyValuePair<string, string>("resolution", res));
-            // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
-            bool usable = Settings.DlssUsable(store, card);
+            // The console version, ray tracing, DLSS and frame generation: this PC's preset (Presets.For). The picture is
+            // 1440p, DLSS is Quality with Ray Reconstruction and frame generation is off in every one of them; the
+            // game's own output size is never recommended.
+            string preset = Presets.For(card);
+            picks.AddRange(Presets.Keys(preset, card));
+            bool rtFits = preset != "rtoff";
             int series = RtxSeries(card);
-            bool generate = false;
-            if (usable)
-            {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced; 20 GB and more: Quality.
-                string mode = card.Gb > 0 && card.Gb < 10 ? "performance" : card.Gb >= 19.5 ? "quality" : "balanced";
-                picks.Add(new KeyValuePair<string, string>("dlss", mode));
-                // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
-                // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
-                // the picture without it was missing.
-                if (series >= 40)
-                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
-                picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
-            }
-            else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
-                notes.Add("DLSS is not set up: choose the Streamline folder above, then press this button again.");
+            if (card.Gb <= 0) notes.Add("No graphics card was found: these are the settings for a card of 12 GB or more.");
+            else if (preset == "lighter") notes.Add(string.Format("{0:0} GB of card memory: the Series S version (the same 1440p picture, ray tracing and DLSS; lighter on the card's memory).", card.Gb));
+            if (height > 0 && height != 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
+            if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
+                notes.Add("DLSS is not set up yet (NVIDIA's files: Advanced, Folders). Until then the game's own upscaling is used.");
+            // Frame generation: left off. It adds frames between the real ones; it is not how the game gets faster.
+            if (series >= 40)
+                notes.Add("Frame generation is left off: it makes motion look smoother, it does not make the game run faster. It can be turned on by hand.");
             // 60: the title's limit lifted. On the tested PC (2026-11-30, 300 s from the bench save) gameplay went from
             // 30.0 to 38.8 fps median (never under 33.5 there), busy scenes from 30.0 to 31.7, the picture the same.
             // The two stops with 60 (issue #9) were PCs short of memory for programs: 60 only with 30 GB of RAM or
@@ -1257,14 +1286,10 @@ namespace Dilih
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
-            // Ray tracing (RTX On: native ray tracing): the set tested with legacy DXR needs about 11.6 GB of card memory at 1440p and costs ~25-28%
-            // of the frame rate on an RTX 5080; under 10 GB (the Series S profile) or without an RTX card it is off.
-            bool rtFits = card.Gb >= 10 && (series >= 20 || card.Amd);
-            picks.Add(new KeyValuePair<string, string>("raytracing", rtFits ? "on" : "off"));
-            if (!rtFits) notes.Add(card.Gb > 0 && card.Gb < 10
+            if (!rtFits) notes.Add(Settings.SmallCard(card)
                 ? string.Format("Ray tracing off: {0:0} GB of card memory is not enough for it (it can still be turned on by hand).", card.Gb)
-                : "Ray tracing off: no RTX card found (it can still be turned on by hand).");
-            else notes.Add("RTX On can drop to a few fps in some areas on some PCs (being fixed): if it does, choose RTX Off.");
+                : "Ray tracing off: this card has no ray-tracing hardware (it can still be turned on by hand: the game's own ray casting, slow).");
+            else notes.Add("Ray tracing can drop to a few fps in some areas on some PCs (being fixed): if it does, turn it off.");
             // (RAM and page file only warn: the rule above stays the card's.)
             foreach (string said in MemoryCheck.Notices(rtFits)) notes.Add(said);
             if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
@@ -1273,10 +1298,18 @@ namespace Dilih
             if (Settings.TinyCard(card)) notes.Add(string.Format("{0:0} GB of card memory is less than the game was tested with (8 GB): the profile's minimal tier keeps it inside the card (fewer textures on the card, the largest a level softer, the rest read from the PC's memory, which is slower). Ray tracing has no room on this card: leave RTX Off.", card.Gb));
             // No mesh shaders: the layer's mesh fallback draws the world.
             if (Dxr.NoMeshShaders()) notes.Add("This card has no mesh shaders (GTX 10 series, GTX 16 series on old drivers, RX 5000, Vega): the game's world is drawn through the layer's mesh fallback (compute passes in their place). Slower than on a card with mesh shaders, and not yet tested on such a card: reports are welcome. MESH_FALLBACK=0 in Further switches turns it off (no world then).");
-            if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
             return picks;
+        }
+
+        // This PC's default of every setting the recommendations cover (the Advanced page's "default" and "changed").
+        public static Dictionary<string, string> Defaults(Store store, Card card)
+        {
+            string found;
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            foreach (KeyValuePair<string, string> pick in For(store, card, out found, new List<string>())) d[pick.Key] = pick.Value;
+            return d;
         }
 
         // What the recommendations depend on: card (name, memory), monitor, RAM, processor threads. When it
@@ -1379,7 +1412,7 @@ namespace Dilih
                 if (now != pick.Value) changes++;
                 store.Set(pick.Key, pick.Value);
                 auto[pick.Key] = pick.Value;
-                if (pick.Key == "resolution" || pick.Key == "dlss" || pick.Key == "raytracing") parts.Add(o.Label + ": " + o.Names[to]);
+                if (pick.Key == "resolution" || pick.Key == "raytracing") parts.Add(o.Label + ": " + o.Names[to]);
             }
             SaveAutoValues(store, auto);
             store.Save();
@@ -1430,6 +1463,78 @@ namespace Dilih
             SaveAutoValues(store, auto);
             store.Save();
             return true;
+        }
+    }
+
+    // The starting points a player picks from (the first start's last step, and "Change settings"): each only
+    // sets lists the launcher has anyway. The product's rules hold in all of them: a 1440p picture, DLSS Quality
+    // with Ray Reconstruction, frame generation off, and nothing about the textures (SelfTest checks this).
+    static class Presets
+    {
+        public static readonly string[] Names = { "recommended", "lighter", "rtoff" };
+
+        public static string Title(string name)
+        {
+            return name == "recommended" ? "Recommended" : name == "lighter" ? "Lighter" : name == "rtoff" ? "Ray tracing off" : "Your own settings";
+        }
+
+        public static string Text(string name)
+        {
+            return name == "recommended" ? "Ray tracing on, DLSS Quality with Ray Reconstruction, the Series X version: full detail."
+                : name == "lighter" ? "The same picture features on the Series S version: less work for the card and its memory."
+                : "The lightest lighting, for a card without ray-tracing hardware or with little memory.";
+        }
+
+        public static string Whom(string name)
+        {
+            return name == "recommended" ? "For cards of 12 GB and more" : name == "lighter" ? "For cards of 10 to 12 GB" : "For small and older cards";
+        }
+
+        // The lists a preset sets, and to what.
+        public static List<KeyValuePair<string, string>> Keys(string name, Card card)
+        {
+            bool seriesS = name == "lighter" || (name == "rtoff" && card.Gb > 0 && card.Gb < 12);
+            List<KeyValuePair<string, string>> keys = new List<KeyValuePair<string, string>>();
+            keys.Add(new KeyValuePair<string, string>("resolution", seriesS ? "1440s" : "1440"));
+            keys.Add(new KeyValuePair<string, string>("raytracing", name == "rtoff" ? "off" : "on"));
+            keys.Add(new KeyValuePair<string, string>("dlss", "quality"));
+            keys.Add(new KeyValuePair<string, string>("rr", "on"));
+            keys.Add(new KeyValuePair<string, string>("framegen", "0"));
+            return keys;
+        }
+
+        // This PC's preset: ray tracing off without the hardware for it or under 10 GB of card memory (there it
+        // ran out of the card's memory: 2-3 fps), the Series S version under 12 GB (Series X with ray tracing takes
+        // about 11.6 GB at 1440p), else the full one.
+        public static string For(Card card) { return For(card, !Settings.NoRtHardware(card)); }
+
+        public static string For(Card card, bool rtHardware)
+        {
+            if (!rtHardware || Settings.SmallCard(card)) return "rtoff";
+            return card.Gb > 0 && card.Gb < 12 ? "lighter" : "recommended";
+        }
+
+        // The preset the settings are now ("custom": none of them).
+        public static string Current(Store store, Card card)
+        {
+            foreach (string name in Names)
+            {
+                bool all = true;
+                foreach (KeyValuePair<string, string> k in Keys(name, card))
+                {
+                    string otherwise = k.Key == "resolution" ? "1440" : k.Key == "raytracing" ? Settings.RtDefault(card) : k.Key == "dlss" ? "quality" : k.Key == "rr" ? "on" : "0";
+                    if (store.Get(k.Key, otherwise) != k.Value) all = false;
+                }
+                if (all) return name;
+            }
+            return "custom";
+        }
+
+        // The player's pick: theirs from now on (the launcher's own recommendations no longer replace these lists).
+        public static void Apply(Store store, Card card, string name)
+        {
+            foreach (KeyValuePair<string, string> k in Keys(name, card)) store.Set(k.Key, k.Value);
+            store.Save();
         }
     }
 
@@ -1521,8 +1626,14 @@ namespace Dilih
         public static readonly Color Text = Color.FromArgb(236, 238, 242);
         public static readonly Color Dim = Color.FromArgb(162, 168, 182);
         public static readonly Color Faint = Color.FromArgb(112, 118, 134);
-        public static readonly Color Accent = Color.FromArgb(244, 138, 46);
-        public static readonly Color OnAccent = Color.FromArgb(28, 17, 6);     // text on the accent
+        // Buttons, the field in hand, a changed setting: blue, the in-game menu's heading colour.
+        public static readonly Color Accent = Color.FromArgb(108, 196, 255);
+        public static readonly Color OnAccent = Color.FromArgb(6, 22, 38);     // text on the accent
+        // Something is wrong, and only that (the rule of the game's own stats and menu): never a button, a mark
+        // or a plain status.
+        public static readonly Color Problem = Color.FromArgb(255, 140, 80);
+        // The mark's own colours: a picture, not a status.
+        static readonly Color Brand = Color.FromArgb(244, 138, 46), OnBrand = Color.FromArgb(28, 17, 6);
 
         static readonly string Semibold = Face("Segoe UI Semibold", "Segoe UI");
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
@@ -1604,17 +1715,17 @@ namespace Dilih
             return new PointF(r.X + (float)(r.Width * u), r.Y + (float)(r.Height * v));
         }
 
-        // The mark: a flame on a tile of the accent colour.
+        // The mark: a flame on a tile of its own orange.
         public static void Logo(Graphics g, Rectangle r)
         {
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Rectangle tile = new Rectangle(r.X, r.Y, r.Width - 1, r.Height - 1);
             using (GraphicsPath p = Round(tile, Math.Max(2, r.Width * 10 / 40)))
-            using (LinearGradientBrush b = new LinearGradientBrush(r, Mix(Accent, Color.White, 0.22), Mix(Accent, Color.FromArgb(214, 72, 24), 0.55), 55f))
+            using (LinearGradientBrush b = new LinearGradientBrush(r, Mix(Brand, Color.White, 0.22), Mix(Brand, Color.FromArgb(214, 72, 24), 0.55), 55f))
                 g.FillPath(b, p);
             using (GraphicsPath flame = new GraphicsPath())
-            using (SolidBrush ink = new SolidBrush(OnAccent))
+            using (SolidBrush ink = new SolidBrush(OnBrand))
             {
                 flame.AddBezier(At(r, 0.54, 0.15), At(r, 0.60, 0.33), At(r, 0.78, 0.43), At(r, 0.76, 0.62));
                 flame.AddBezier(At(r, 0.76, 0.62), At(r, 0.74, 0.78), At(r, 0.63, 0.86), At(r, 0.50, 0.86));
@@ -1626,7 +1737,7 @@ namespace Dilih
                 g.FillPath(ink, flame);
             }
             using (GraphicsPath core = new GraphicsPath())
-            using (SolidBrush glow = new SolidBrush(Mix(Accent, Color.White, 0.12)))
+            using (SolidBrush glow = new SolidBrush(Mix(Brand, Color.White, 0.12)))
             {
                 core.AddBezier(At(r, 0.51, 0.55), At(r, 0.56, 0.62), At(r, 0.62, 0.66), At(r, 0.61, 0.72));
                 core.AddBezier(At(r, 0.61, 0.72), At(r, 0.60, 0.78), At(r, 0.55, 0.80), At(r, 0.50, 0.80));
@@ -2064,22 +2175,27 @@ namespace Dilih
         readonly Opt[] options;
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
+        // Beside each list (not in the game's menu): "default" while it holds this PC's default, else "changed".
+        readonly Dictionary<string, Label> marks = new Dictionary<string, Label>();
         bool filling;
         // The card with the text of the setting in hand: placed by the window, beside the rows.
-        public readonly HelpPane Help = new HelpPane();
-        public const int LabelWidth = 124, RowPitch = 32;
+        public readonly HelpPane Help;
+        public const int LabelWidth = 124, RowPitch = 32, MarkWidth = 58;
         public event Action<Opt> Changed;
 
         public OptionsPanel(Store store, Card card, bool menu, int width) : this(store, card, menu, width, Settings.Options(card)) { }
 
-        // The rows of another list of options (the picture options' window).
-        public OptionsPanel(Store store, Card card, bool menu, int width, Opt[] list)
+        public OptionsPanel(Store store, Card card, bool menu, int width, Opt[] list) : this(store, card, menu, width, list, null) { }
+
+        // The rows of a list of options; `help`: a help card shared with other panels (the Advanced page's cards).
+        public OptionsPanel(Store store, Card card, bool menu, int width, Opt[] list, HelpPane help)
         {
             this.store = store; this.card = card;
             options = list;
+            Help = help ?? new HelpPane();
             BackColor = Theme.Surface;
             Width = width;
-            int y = 0, tagWidth = menu ? 96 : 0;
+            int y = 0, tagWidth = menu ? 96 : MarkWidth;
             foreach (Opt o in options)
             {
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
@@ -2100,10 +2216,18 @@ namespace Dilih
                     tag.SetBounds(width - tagWidth + 10, y + 4, tagWidth - 10, 20);
                     Controls.Add(tag);
                 }
+                else
+                {
+                    Label mark = Theme.Label("", Theme.Small, Theme.Faint);
+                    mark.AutoSize = false; mark.TextAlign = ContentAlignment.MiddleRight;
+                    mark.SetBounds(width - tagWidth + 4, y + 4, tagWidth - 4, 20);
+                    Controls.Add(mark);
+                    marks[o.Key] = mark;
+                }
                 y += RowPitch;
             }
             Height = y - (RowPitch - 28);
-            Help.Set("Settings", "Select a setting to read what it does.");
+            if (help == null) Help.Set("Settings", "Select a setting to read what it does.");
             Fill();
             foreach (Opt o in options) atStart[o.Key] = store.Get(o.Key, o.Otherwise);
         }
@@ -2118,23 +2242,34 @@ namespace Dilih
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
-            if (boxes.ContainsKey("dlss"))
+            // Lists that cannot apply are greyed (each where its card has it).
+            string rt = Settings.RayTracing(store, card);
+            Able("dlss", Settings.DlssUsable(store, card));
+            Able("rr", Settings.RrUsable(store, card));
+            Able("build", Settings.DiagThere());
+            // (The picture options: the shade and the light are the lighting stand-in's, the smoothing native ray tracing's.)
+            Able("shade", rt == "off");
+            Able("ambient", rt == "off");
+            Able("reflect", rt == "native");
+            if (marks.Count > 0)
             {
-                bool dlss = Settings.DlssUsable(store, card);
-                boxes["dlss"].Enabled = dlss;
-                boxes["rr"].Enabled = Settings.RrUsable(store, card);
-                // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
-                boxes["framegen"].Enabled = true;
-                boxes["build"].Enabled = Settings.DiagThere();
-            }
-            // (The picture options: the shade is the lighting stand-in's, the smoothing native ray tracing's.)
-            if (boxes.ContainsKey("shade"))
-            {
-                string rt = Settings.RayTracing(store, card);
-                boxes["shade"].Enabled = rt == "off";
-                boxes["reflect"].Enabled = rt == "native";
+                Dictionary<string, string> usual = Recommended.Defaults(store, card);
+                foreach (Opt o in options)
+                {
+                    string d;
+                    if (!usual.TryGetValue(o.Key, out d)) d = o.Otherwise;
+                    bool same = store.Get(o.Key, o.Otherwise) == d;
+                    marks[o.Key].Text = same ? "default" : "changed";
+                    marks[o.Key].ForeColor = same ? Theme.Faint : Theme.Accent;
+                }
             }
             filling = false;
+        }
+
+        void Able(string key, bool able)
+        {
+            ComboBox c;
+            if (boxes.TryGetValue(key, out c)) c.Enabled = able;
         }
 
         // The options changed since this panel was made that need a restart.
@@ -2151,11 +2286,11 @@ namespace Dilih
             string more = "";
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
-                    : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+                    : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set up NVIDIA's DLSS files first: Advanced, Folders.)";
             if (o.Key == "rr" && !Settings.RrUsable(store, card))
-                more = !Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off" ? " (Needs DLSS on.)"
+                more = !Settings.DlssUsable(store, card) || store.Get("dlss", "quality") == "off" ? " (Needs DLSS on.)"
                     : Settings.RayTracing(store, card) != "native" ? " (Needs Ray tracing on: RTX On, on a card with DirectX Raytracing 1.1.)"
-                    : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the Streamline folder.)";
+                    : " (sl.dlss_d.dll and nvngx_dlssd.dll are not in the folder of NVIDIA's DLSS files.)";
             Help.Set(o.Label, o.Hint + more);
         }
 
@@ -2167,10 +2302,10 @@ namespace Dilih
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "quality");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
             // DLSS Frame Generation runs only with DLSS on (Settings.Environment_ sets it inside DLSS): choosing it turns DLSS on.
-            if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off") store.Set("dlss", "balanced");
+            if (o.Key == "framegen" && (fgNow == "1" || fgNow == "3" || fgNow == "4") && dlssNow == "off") store.Set("dlss", "quality");
             store.Save();
             Fill();
             ShowHint(o);
@@ -2178,36 +2313,322 @@ namespace Dilih
         }
     }
 
-    // The picture options, in a window of their own: taste settings past the console's picture, all off until
-    // chosen (Settings.PictureOptions), and the mouse's sensitivity and inverted y. Each takes effect at the next
-    // start of the game (the mouse's also at once from the F1 menu).
-    class PictureForm : ScaledForm
+    // What the next start uses, as a row of rounded marks that wraps; the ones that say "off" are fainter.
+    class Chips : Control
     {
-        public PictureForm(Store store, Card card)
+        string[] items = new string[0];
+
+        public Chips()
         {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            Font = Theme.Body; TabStop = false;
+        }
+
+        public void Set(string[] list) { items = list; Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Theme.Behind(Parent));
+            int x = 0, y = 0, h = Theme.S(26), gapX = Theme.S(8), gapY = Theme.S(6), padX = Theme.S(12);
+            TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+            foreach (string item in items)
+            {
+                int wide = TextRenderer.MeasureText(e.Graphics, item, Font, new Size(int.MaxValue, h), TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + 2 * padX;
+                if (x > 0 && x + wide > Width) { x = 0; y += h + gapY; }
+                Rectangle r = new Rectangle(x, y, wide - 1, h - 1);
+                Theme.FillRound(e.Graphics, r, h / 2, Theme.Panel, Theme.Border);
+                bool off = item.EndsWith(" off", StringComparison.Ordinal) || item.IndexOf(" off ", StringComparison.Ordinal) >= 0;
+                TextRenderer.DrawText(e.Graphics, item, Font, r, off ? Theme.Faint : Theme.Text, flags);
+                x += wide + gapX;
+            }
+        }
+    }
+
+    // A starting point to pick (Presets): its name, what it sets and whom it is for; the one picked has the
+    // accent's edge.
+    class ChoiceCard : Control
+    {
+        public string Title = "", Body = "", Foot = "";
+        bool picked;
+        public bool Picked { get { return picked; } set { picked = value; Invalidate(); } }
+
+        public ChoiceCard()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true; Cursor = Cursors.Hand;
+        }
+
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { Focus(); base.OnMouseDown(e); }
+        protected override bool IsInputKey(Keys key) { return key == Keys.Space || base.IsInputKey(key); }
+        protected override void OnKeyDown(KeyEventArgs e) { if (e.KeyCode == Keys.Space) OnClick(EventArgs.Empty); base.OnKeyDown(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Behind(Parent));
+            Rectangle box = new Rectangle(0, 0, Width - 1, Height - 1);
+            Theme.FillRound(g, box, Theme.S(8), Theme.Surface, picked ? Theme.Accent : Focused ? Theme.BorderHot : Theme.Border);
+            if (picked) Theme.FillRound(g, Rectangle.Inflate(box, -1, -1), Theme.S(7), Color.Empty, Theme.Accent);
+            int p = Theme.S(14), foot = Theme.S(18), head = Theme.S(28);
+            TextRenderer.DrawText(g, Title, Theme.Strong, new Rectangle(p, p, Width - 2 * p, head), Theme.Text, TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Body, Theme.Small, new Rectangle(p, p + head, Width - 2 * p, Height - 2 * p - head - foot), Theme.Dim, TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(g, Foot, Theme.Small, new Rectangle(p, Height - p - foot, Width - 2 * p, foot), picked ? Theme.Accent : Theme.Faint, TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.Bottom);
+        }
+    }
+
+    // The first start's three steps (the game folder, what this PC can do, a starting point) and, as the home
+    // page's "Change settings", the third alone.
+    class SetupForm : ScaledForm
+    {
+        readonly MainForm main;
+        readonly Store store;
+        readonly Card card;
+        readonly bool presetsOnly;
+        readonly Panel[] pages = new Panel[3];
+        readonly Label step, title, lead, found, dlssValue;
+        readonly TextBox gameBox;
+        readonly Button dlssSetUp, back, next;
+        readonly ChoiceCard[] cards = new ChoiceCard[Presets.Names.Length];
+        int at;
+        string picked;
+
+        public SetupForm(MainForm main, Store store, Card card, bool presetsOnly)
+        {
+            this.main = main; this.store = store; this.card = card; this.presetsOnly = presetsOnly;
             Text = "DILIH";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false; MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterParent;
+            StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            const int m = 24, pad = 18, leftW = 500, gap = 12, helpW = 300, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "Picture and mouse", "Past the console's picture, where the PC can afford it; the mouse's camera.");
-            Section rows = new Section("Picture and mouse options");
-            OptionsPanel panel = new OptionsPanel(store, card, false, leftW - 2 * pad, Settings.PictureOptions());
-            panel.Location = new Point(pad, 38);
-            rows.Controls.Add(panel);
-            rows.SetBounds(m, top, leftW, Math.Max(38 + panel.Height + 18, 300));
-            panel.Help.Place(m + leftW + gap, top, helpW, rows.Height);
-            Label note = Theme.Label("Each takes effect at the next start of the game.", Theme.Small, Theme.Dim);
-            note.Location = new Point(m + 1, rows.Bottom + 24);
-            Button close = Theme.Button("Close", true);
-            close.SetBounds(m + full - 120, rows.Bottom + 14, 120, 36);
-            close.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { rows, panel.Help, note, close });
-            ClientSize = new Size(full + 2 * m, rows.Bottom + 14 + 36 + 18);
-            AcceptButton = close;
-            CancelButton = close;
+            const int m = 24, wide = 660, top = 96, pageH = 236, pad = 18;
+            step = Theme.Label("", Theme.Caption, Theme.Faint);
+            step.Location = new Point(m + 1, 18);
+            title = Theme.Label("", Theme.Head, Theme.Text);
+            title.Location = new Point(m - 2, 32);
+            lead = Theme.Label("", Theme.Small, Theme.Dim);
+            lead.Location = new Point(m + 1, 68);
+            for (int i = 0; i < pages.Length; i++)
+            {
+                pages[i] = new Panel();
+                pages[i].BackColor = Theme.Back;
+                pages[i].SetBounds(m, top, wide, pageH);
+                pages[i].Visible = false;
+            }
+            // 1: the game folder.
+            Section game = new Section("Your copy of the game");
+            game.SetBounds(0, 0, wide, 112);
+            gameBox = MainForm.PathRow(game, "Game folder", pad, 38, wide - 2 * pad, delegate { this.main.PickGame(this); Show_(); });
+            found = Theme.Label("", Theme.Small, Theme.Dim);
+            found.Location = new Point(pad + OptionsPanel.LabelWidth, 76);
+            game.Controls.Add(found);
+            pages[0].Controls.Add(game);
+            // 2: what this PC can do.
+            int width, height, hz;
+            Recommended.Monitor(out width, out height, out hz);
+            double ram = MemoryCheck.RamGb();
+            Section pc = new Section("This PC");
+            pc.SetBounds(0, 0, wide, 176);
+            Fact(pc, 0, "Graphics card", card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found");
+            Fact(pc, 1, "Ray tracing", Settings.NoRtHardware(card) ? "No ray-tracing hardware here: it stays off" : "Yes (DirectX Raytracing 1.1)");
+            dlssValue = Fact(pc, 2, "DLSS", "");
+            dlssSetUp = Theme.Button("Set up...", false);
+            dlssSetUp.SetBounds(wide - pad - 92, 38 + 2 * 26 - 4, 92, 26);
+            dlssSetUp.Click += delegate { this.main.PickStreamline(this); Show_(); };
+            pc.Controls.Add(dlssSetUp);
+            Fact(pc, 3, "Memory", ram > 0 ? string.Format("{0:0} GB of RAM", Math.Ceiling(ram)) : "not found");
+            Fact(pc, 4, "Monitor", width > 0 ? string.Format("{0} x {1}{2}", width, height, hz > 1 ? ", " + hz + " Hz" : "") : "not found");
+            Label dlssNote = Theme.Label("DLSS: NVIDIA does not let us ship its files. Download streamline-sdk-v2.14.16.zip from github.com/NVIDIA-RTX/Streamline/releases, unpack it, " +
+                "then press \"Set up\" and choose the unpacked folder. You can skip this: the game then uses its own upscaling, and Advanced has the same button later.", Theme.Small, Theme.Dim);
+            dlssNote.AutoSize = false;
+            dlssNote.SetBounds(1, 184, wide - 2, 50);
+            dlssNote.Visible = card.Rtx || card.Gb == 0;
+            pages[1].Controls.AddRange(new Control[] { pc, dlssNote });
+            // 3: a starting point.
+            picked = presetsOnly ? Presets.Current(store, card) : Presets.For(card);
+            int cardW = (wide - 2 * 10) / 3;
+            for (int i = 0; i < cards.Length; i++)
+            {
+                string name = Presets.Names[i];
+                ChoiceCard c = new ChoiceCard();
+                c.Title = Presets.Title(name); c.Body = Presets.Text(name);
+                c.Foot = name == Presets.For(card) ? "Chosen for this PC" : Presets.Whom(name);
+                c.SetBounds(i * (cardW + 10), 0, cardW, 150);
+                c.Click += delegate { picked = name; Show_(); };
+                cards[i] = c;
+                pages[2].Controls.Add(c);
+            }
+            Label rules = Theme.Label("All three: a 1440p picture in a borderless window, DLSS Quality with Ray Reconstruction on an NVIDIA RTX card, frame generation off, " +
+                "and the textures as they are. Everything else, and every single setting, is under Advanced.", Theme.Small, Theme.Dim);
+            rules.AutoSize = false;
+            rules.SetBounds(1, 164, wide - 2, 50);
+            pages[2].Controls.Add(rules);
+            int by = top + pageH + 14;
+            back = Theme.Button("Back", ButtonKind.Ghost);
+            back.SetBounds(m, by + 2, 84, 32);
+            back.Click += delegate { if (at == 0 || this.presetsOnly) Close(); else { at--; Show_(); } };
+            next = Theme.Button("Next", true);
+            next.SetBounds(m + wide - 140, by, 140, 36);
+            next.Click += delegate
+            {
+                if (at < 2) { at++; Show_(); return; }
+                if (picked != "custom" && picked != Presets.Current(this.store, this.card)) Presets.Apply(this.store, this.card, picked);
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.AddRange(new Control[] { step, title, lead, pages[0], pages[1], pages[2], back, next });
+            ClientSize = new Size(wide + 2 * m, by + 36 + 18);
+            AcceptButton = next;
+            at = presetsOnly ? 2 : 0;
+            Show_();
+        }
+
+        // A name and its value on the "This PC" card; the value's label.
+        static Label Fact(Control host, int row, string name, string value)
+        {
+            Label n = Theme.Label(name, Theme.Body, Theme.Dim);
+            n.Location = new Point(18, 38 + row * 26);
+            Label v = Theme.Label(value, Theme.Body, Theme.Text);
+            v.Location = new Point(18 + OptionsPanel.LabelWidth, 38 + row * 26);
+            host.Controls.AddRange(new Control[] { n, v });
+            return v;
+        }
+
+        // (For pictures of the steps: SelfTest.Shots.)
+        public void Go(int to) { at = to; Show_(); }
+
+        // The step in hand, from the settings as they are now.
+        void Show_()
+        {
+            for (int i = 0; i < pages.Length; i++) pages[i].Visible = i == at;
+            string exe = store.Get("game_exe", "");
+            bool have = exe.Length > 0 && File.Exists(exe);
+            step.Text = presetsOnly ? "SETTINGS" : string.Format("STEP {0} OF 3", at + 1);
+            title.Text = at == 0 ? "Where is your copy of the game?" : at == 1 ? "What this PC can do" : "Choose a starting point";
+            lead.Text = at == 0 ? "DILIH includes no game files. Choose the folder of your own copy (the folder with its .exe)."
+                : at == 1 ? "Checked just now. Nothing is changed on the PC."
+                : "You can change it any time. The frame rate differs from PC to PC: F3 in the game says what limits it on yours.";
+            gameBox.Text = have ? Path.GetDirectoryName(exe) : "(not chosen yet)";
+            found.Text = have ? "Found: " + Path.GetFileName(exe) : "";
+            bool rtx = card.Rtx || card.Gb == 0;
+            bool ready = Settings.StreamlineDir(store).Length > 0;
+            dlssValue.Text = !rtx ? "Not on this card: the game's own upscaling is used"
+                : !ready ? "Needs one download from NVIDIA"
+                : Settings.RrFiles(store) ? "Ready, with Ray Reconstruction" : "Ready (no Ray Reconstruction files in that folder)";
+            dlssSetUp.Visible = rtx;
+            dlssSetUp.Text = ready ? "Change..." : "Set up...";
+            for (int i = 0; i < cards.Length; i++) cards[i].Picked = Presets.Names[i] == picked;
+            back.Text = presetsOnly ? "Cancel" : at == 0 ? "Close" : "Back";
+            next.Text = presetsOnly ? "Use this" : at == 2 ? "Finish" : "Next";
+            next.Enabled = at == 0 ? have : at < 2 || picked != "custom";
+        }
+    }
+
+    // Checks without a window, for the build script and for reviews. --selftest <file>: the presets, the lists'
+    // defaults and the home page's words against the product's rules; what fails is written to the file and the
+    // exit code is 1. --shots <folder>: pictures of the windows (PNG), from an empty settings folder
+    // (DILIH_LAUNCHER_DIR), shown off the screen.
+    static class SelfTest
+    {
+        // No first-start steps, no background checks: the windows are only made to be drawn.
+        public static bool Quiet;
+
+        public static int Run(string file)
+        {
+            List<string> bad = new List<string>();
+            Card big = Of("NVIDIA GeForce RTX 5080", 16), mid = Of("NVIDIA GeForce RTX 3080", 10), small = Of("NVIDIA GeForce RTX 3070", 8),
+                amd = Of("AMD Radeon RX 7900 XT", 20), gtx = Of("NVIDIA GeForce GTX 1080 Ti", 11), none = Of("", 0);
+            Check(bad, Presets.For(big, true) == "recommended", "16 GB with ray-tracing hardware: Recommended");
+            Check(bad, Presets.For(amd, true) == "recommended", "an AMD card of 20 GB with ray-tracing hardware: Recommended (native DXR on capable cards)");
+            Check(bad, Presets.For(mid, true) == "lighter", "10 GB: Lighter (Series S)");
+            Check(bad, Presets.For(small, true) == "rtoff", "8 GB: ray tracing off");
+            Check(bad, Presets.For(gtx, false) == "rtoff", "no ray-tracing hardware: ray tracing off");
+            Check(bad, Presets.For(none, true) == "recommended", "no card found: the full preset");
+            foreach (Card card in new Card[] { big, mid, small, amd, gtx, none })
+                foreach (string name in Presets.Names)
+                {
+                    Dictionary<string, string> k = new Dictionary<string, string>();
+                    foreach (KeyValuePair<string, string> p in Presets.Keys(name, card)) k[p.Key] = p.Value;
+                    string what = name + " on " + (card.Name.Length > 0 ? card.Name : "no card") + ": ";
+                    Check(bad, k["resolution"] == "1440" || k["resolution"] == "1440s", what + "a 1440p picture");
+                    Check(bad, k["dlss"] == "quality" && k["rr"] == "on", what + "DLSS Quality with Ray Reconstruction");
+                    Check(bad, k["framegen"] == "0", what + "frame generation off");
+                    Check(bad, k["raytracing"] == (name == "rtoff" ? "off" : "on"), what + "ray tracing");
+                    Check(bad, !k.ContainsKey("textures"), what + "the textures are left alone");
+                    // A store holding a preset is that preset, and its marks say 1440p and no frame generation.
+                    Store s = new Store();
+                    foreach (KeyValuePair<string, string> p in k) s.Set(p.Key, p.Value);
+                    Check(bad, Presets.Current(s, card) == name, what + "read back as itself");
+                    string[] marks = Settings.Summary(s, card);
+                    Check(bad, marks[0] == "1440p, borderless", what + "says 1440p, borderless (" + marks[0] + ")");
+                    Check(bad, marks[5] == "Frame generation off", what + "says frame generation off");
+                    Check(bad, marks[4] == (card.Gb >= 12 ? "Textures full" : "Textures one level down (card under 12 GB)"), what + "says what the textures are (" + marks[4] + ")");
+                }
+            // The lists' own defaults.
+            List<Opt> all = new List<Opt>(Settings.Options(big));
+            all.AddRange(Settings.PictureOptions());
+            Dictionary<string, Opt> o = new Dictionary<string, Opt>();
+            foreach (Opt x in all) o[x.Key] = x;
+            Check(bad, o["resolution"].Otherwise == "1440", "the default picture is 1440p on Series X");
+            Check(bad, o["resolution"].Values[o["resolution"].Values.Length - 1] == "4k", "the game's own output size is the last choice");
+            foreach (string n in o["resolution"].Names) Check(bad, n.IndexOf("4K", StringComparison.OrdinalIgnoreCase) < 0 && n.IndexOf("2160", StringComparison.Ordinal) < 0, "no list names 4K: " + n);
+            Check(bad, o["dlss"].Otherwise == "quality" && o["rr"].Otherwise == "on", "DLSS Quality with Ray Reconstruction by default");
+            Check(bad, o["framegen"].Otherwise == "0", "frame generation off by default");
+            Check(bad, o["screen"].Otherwise == "borderless", "borderless by default");
+            Check(bad, o["textures"].Otherwise == "auto", "the textures' default is not a lower one");
+            foreach (string v in o["mouse_sens"].Values) Check(bad, v != "0" && v != "off", "no mouse step turns mouse look off");
+            foreach (Opt x in all) Check(bad, Array.IndexOf(x.Values, x.Otherwise) >= 0 && x.Values.Length == x.Names.Length, x.Key + ": its default is one of its choices");
+            // An untouched install on a big card: nothing the rules forbid.
+            string[] fresh = Settings.Summary(new Store(), big);
+            Check(bad, fresh[0] == "1440p, borderless" && fresh[4] == "Textures full" && fresh[5] == "Frame generation off", "a new install on 16 GB: " + string.Join("; ", fresh));
+            try { File.WriteAllLines(file, bad.ToArray()); }
+            catch (Exception) { }
+            return bad.Count == 0 ? 0 : 1;
+        }
+
+        static Card Of(string name, double gb)
+        {
+            Card c = new Card();
+            c.Name = name; c.Gb = gb;
+            return c;
+        }
+
+        static void Check(List<string> bad, bool ok, string what) { if (!ok) bad.Add("FAILED: " + what); }
+
+        public static void Shots(string folder)
+        {
+            Quiet = true;
+            Directory.CreateDirectory(folder);
+            using (MainForm f = new MainForm(new string[0]))
+            {
+                Draw(f, Path.Combine(folder, "1-home.png"));
+                f.ShowPage(true);
+                Draw(f, Path.Combine(folder, "2-advanced.png"));
+                for (int i = 0; i < 3; i++)
+                    using (SetupForm steps = new SetupForm(f, f.Store_, f.Card_, false))
+                    {
+                        steps.Go(i);
+                        Draw(steps, Path.Combine(folder, "3-first-start-" + (i + 1) + ".png"));
+                    }
+            }
+        }
+
+        // Shown far off the screen (a window has to be shown to lay itself out), drawn into a picture, closed.
+        static void Draw(Form f, string file)
+        {
+            f.StartPosition = FormStartPosition.Manual;
+            f.Location = new Point(-30000, -30000);
+            f.ShowInTaskbar = false;
+            f.Show();
+            Application.DoEvents();
+            using (Bitmap b = new Bitmap(f.Width, f.Height))
+            {
+                f.DrawToBitmap(b, new Rectangle(Point.Empty, f.Size));
+                b.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            f.Hide();
         }
     }
 
@@ -2550,7 +2971,7 @@ namespace Dilih
             int y = top + rows.Height + 12;
             waiting = Theme.Label("", Theme.Small, Theme.Accent);
             waiting.Location = new Point(m + 1, y);
-            Label other = Theme.Label("Game folder, Streamline folder and further switches: in the launcher window, after quitting.", Theme.Small, Theme.Dim);
+            Label other = Theme.Label("Folders and extra switches: on the launcher's Advanced page, after quitting.", Theme.Small, Theme.Dim);
             other.Location = new Point(m + 1, y + 20);
             int by = y + 50;
             Button back = Theme.Button("Back to the game", true);
@@ -2599,10 +3020,20 @@ namespace Dilih
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
         readonly TextBox gameBox, streamlineBox, cacheBox, saveBox, extraBox;
         readonly Label status;
-        readonly Label notice;          // RTX On's known issue, and RAM, page file or system drive short (ShowNotice)
-        readonly Button rtOff;
+        // The home page (ShowNotice): the preset's name, what the next start uses, this PC and the game folder,
+        // then what is wrong ("Problem:", in the problem colour) and what is worth knowing ("Note:").
+        readonly Label presetName, machine, problems, notes;
+        readonly Chips chips = new Chips();
+        readonly Button rtOff, play, back;
         readonly ToolTip noticeTip = new ToolTip();
-        readonly OptionsPanel panel;
+        // The two pages, of one size: only one is shown.
+        readonly Panel home = new Panel(), advanced = new Panel();
+        // The Advanced page's cards of lists, and the help card they share.
+        readonly List<OptionsPanel> panels = new List<OptionsPanel>();
+        readonly HelpPane help = new HelpPane();
+        const int Pad = 18, GroupW = 536;
+        public Store Store_ { get { return store; } }
+        public Card Card_ { get { return card; } }
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
         LoadingForm loading;
@@ -2643,99 +3074,133 @@ namespace Dilih
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
-            // The layout, in pixels of a 96-DPI screen: a head, two cards of rows on the left (folders, settings)
-            // with the help card beside them, and a foot with the status line and Play.
-            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "DILIH", "Runs your own copy of the title. No game files are included.");
-            // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
-            Button recommend = Theme.Button("Recommended settings", false);
-            recommend.SetBounds(m + full - 180, 24, 180, 32);
+            // The layout, in pixels of a 96-DPI screen: a head, then one of two pages of the same size. Home: what
+            // the next start uses, what is wrong or worth knowing, and Play. Advanced: every setting, in cards that
+            // scroll, with the help card beside them.
+            const int m = 24, w = GroupW - 2 * Pad, bar = 18, gap = 10, helpW = 284, full = GroupW + bar + gap + helpW, top = 76, pageH = 560;
+            Theme.Header(this, m, 20, "DILIH", "Runs your own copy of the game. No game files are included.");
             Button logs = Theme.Button("Logs", ButtonKind.Ghost);
-            logs.SetBounds(recommend.Left - 6 - 56, 24, 56, 32);
+            logs.SetBounds(m + full - 56, 24, 56, 32);
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             Button shortcut = Theme.Button("Desktop shortcut", ButtonKind.Ghost);
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
-            Section folders = new Section("Folders");
-            gameBox = PathRow(folders, "Game folder", pad, 38, w, PickGame);
-            streamlineBox = PathRow(folders, "Streamline folder", pad, 38 + 34, w, PickStreamline);
-            cacheBox = PathRow(folders, "Cache folder", pad, 38 + 68, w, PickCache);
-            saveBox = PathRow(folders, "Game save folder", pad, 38 + 102, w, PickSave);
-            folders.SetBounds(m, top, leftW, 38 + 102 + 28 + 18);
             // (A tester package's package.ini beside the launcher: its settings, once per package.)
             PackageDefaults.Apply(store, here, Settings.TinyCard(card));
-            // (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is RTX On.)
+            // (Legacy DXR is no longer a choice: a "legacy" saved by an earlier launcher or package is ray tracing on.)
             if (store.Get("raytracing", "") == "legacy") store.Set("raytracing", "on");
-            // (The title's own output is no longer recommended: one auto-apply set itself goes back to the 1440p default.)
+            // (The title's own output is never recommended: one auto-apply set itself goes back to the 1440p default.)
             if (store.Get("resolution", "") == "4k" && Recommended.Unchosen(store, "resolution")) Recommended.SetAuto(store, "resolution", "1440");
             // (An install the first auto-apply launcher set up: which of its values were auto-apply's.)
             if (store.Has("hw_signature") && !store.Has("auto_values") && store.Get("hw_signature", "") == Recommended.Signature(card))
                 Recommended.AdoptMatching(store, card);
-            // (The launcher's own first values: auto-apply may change them.)
-            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) Recommended.SetAuto(store, "resolution", "1080");
+            // (The launcher's own first value on a card under 12 GB, a 1440p picture too: auto-apply may change it.)
+            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 12) Recommended.SetAuto(store, "resolution", "1440s");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
-            Section rows = new Section("Settings");
-            panel = new OptionsPanel(store, card, false, w);
-            panel.Location = new Point(pad, 38);
-            int y = 38 + panel.Height + (OptionsPanel.RowPitch - 28);
-            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
-            extraLabel.Location = new Point(pad, y + 5);
+
+            // The Advanced page.
+            advanced.BackColor = Theme.Back;
+            advanced.SetBounds(m, top, full, pageH);
+            advanced.Visible = false;
+            Panel scroll = new Panel();
+            scroll.BackColor = Theme.Back;
+            scroll.AutoScroll = true;
+            scroll.SetBounds(0, 0, GroupW + bar, pageH - 50);
+            scroll.HandleCreated += delegate { Theme.DarkScroll(scroll); };
+            help.Set("Advanced", "Every setting, in groups. Select one to read what it does. \"changed\" beside a list: it no longer holds this PC's default.");
+            int y = Group(scroll, 0, "Picture", 0, "resolution", "raytracing", "dlss", "rr", "sharpen", "aniso", "lodbias", "reflect", "shade", "screen").Bottom + 12;
+            y = Group(scroll, y, "Smoothness", 0, "fps", "framegen").Bottom + 12;
+            y = Group(scroll, y, "Mouse and profile", 0, "mouse_sens", "mouse_invert", "profile").Bottom + 12;
+            Section folders = new Section("Folders");
+            gameBox = PathRow(folders, "Game", Pad, 38, w, delegate { PickGame(); });
+            streamlineBox = PathRow(folders, "NVIDIA DLSS files", Pad, 38 + 34, w, delegate { PickStreamline(); });
+            cacheBox = PathRow(folders, "Shader cache", Pad, 38 + 68, w, PickCache);
+            saveBox = PathRow(folders, "Game saves", Pad, 38 + 102, w, PickSave);
+            folders.SetBounds(0, y, GroupW, 38 + 102 + 28 + 18);
+            scroll.Controls.Add(folders);
+            y = folders.Bottom + 12;
+            const int extraH = 50;
+            Section testing = Group(scroll, y, "For testing (only if we ask)", extraH + 6, "ambient", "water", "textures", "log", "priority", "build");
+            int ey = testing.Height - 18 - extraH;
+            Label extraLabel = Theme.Label("Extra switches", Theme.Body, Theme.Text);
+            extraLabel.Location = new Point(Pad, ey + 5);
             FieldBox extraField = new FieldBox(true);
             extraBox = extraField.Box;
             extraBox.ScrollBars = ScrollBars.Vertical;
             extraBox.Font = Theme.Mono;
-            extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
+            extraField.SetBounds(Pad + OptionsPanel.LabelWidth, ey, w - OptionsPanel.LabelWidth, extraH);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example AMBIENT=0.6 (DILIH_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
+            extraBox.Enter += delegate { help.Set("Extra switches", "One NAME=value a line, for example AMBIENT=0.6 (DILIH_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."); };
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            // The picture options (the window, sharpening, texture filtering and detail, shade, reflections) in a
-            // window of their own: the rows above fill a 1080p screen as they are.
-            Button picture = Theme.Button("Picture and mouse", false);
-            picture.SetBounds(leftW - pad - 150, 5, 150, 28);
-            picture.Click += delegate { using (PictureForm f = new PictureForm(store, card)) f.ShowDialog(this); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField, picture });
-            rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
-            panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
-            // Under the settings: what may hurt with them on this PC (never blocks Play), and RTX Off in one click.
-            const int noticeH = 60, offW = 96;
-            notice = new Label();
-            notice.Font = Theme.Small; notice.ForeColor = Theme.Dim; notice.UseMnemonic = false;
-            notice.TextAlign = ContentAlignment.MiddleLeft; notice.AutoEllipsis = true;
-            notice.SetBounds(m + 1, rows.Bottom + 10, full - offW - 12, noticeH);
-            rtOff = Theme.Button("RTX Off", false);
-            rtOff.SetBounds(m + full - offW, rows.Bottom + 10 + (noticeH - 30) / 2, offW, 30);
+            testing.Controls.AddRange(new Control[] { extraLabel, extraField });
+            help.Place(GroupW + bar + gap, 0, helpW, pageH - 50);
+            // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
+            Button recommend = Theme.Button("This PC's defaults...", false);
+            recommend.SetBounds(0, pageH - 36, 170, 32);
+            recommend.Enter += delegate { help.Set("This PC's defaults", "Checks this PC (graphics card and its memory, monitor, RAM, processor threads) and proposes its defaults for the lists: a 1440p picture, ray tracing where the card has the hardware and the memory for it, DLSS Quality with Ray Reconstruction, frame generation off. Nothing changes before you agree. Rules from a few test PCs, not measurements on yours."); };
+            recommend.Click += delegate
+            {
+                if (Recommended.Ask(this, store, card, false)) { FillAll(); ShowNotice(); status.Text = "This PC's defaults are set."; }
+            };
+            back = Theme.Button("Back", true);
+            back.SetBounds(full - 140, pageH - 38, 140, 36);
+            back.Click += delegate { ShowPage(false); };
+            advanced.Controls.AddRange(new Control[] { scroll, help, recommend, back });
+
+            // The home page.
+            home.BackColor = Theme.Back;
+            home.SetBounds(m, top, full, pageH);
+            Section uses = new Section("This start uses");
+            uses.SetBounds(0, 0, full, 152);
+            presetName = Theme.Label("", Theme.Strong, Theme.Text);
+            presetName.Location = new Point(Pad, 36);
+            chips.SetBounds(Pad, 66, full - 2 * Pad, 58);
+            machine = Theme.Label("", Theme.Small, Theme.Faint);
+            machine.Location = new Point(Pad, 126);
+            uses.Controls.AddRange(new Control[] { presetName, chips, machine });
+            const int offW = 170;
+            problems = NoticeLabel(Theme.Problem);
+            problems.SetBounds(1, 164, full - offW - 14, 104);
+            notes = NoticeLabel(Theme.Dim);
+            notes.SetBounds(1, 276, full - offW - 14, 220);
+            // Ray tracing off in one click, beside what may be wrong with it.
+            rtOff = Theme.Button("Turn ray tracing off", false);
+            rtOff.SetBounds(full - offW, 166, offW, 30);
             rtOff.Click += delegate
             {
                 store.Set("raytracing", "off");
                 store.Save();
-                panel.Fill();
+                FillAll();
                 ShowNotice();
-                status.Text = "Ray tracing: RTX Off (from the next start of the game). RTX On can be chosen again in the list.";
+                status.Text = "Ray tracing is off from the next start of the game. Change settings turns it on again.";
             };
-            rtOff.Enter += delegate { panel.Help.Set("RTX Off", "Turns ray tracing off: the lighting stand-in, the lightest. For when RTX On drops to a few fps or memory is short. Ray tracing in the list above turns it on again."); };
-            panel.Changed += delegate(Opt o) { ShowNotice(); };
-            y = rows.Bottom + 10 + noticeH + 8;
-            Button play = Theme.Button("Play", true);
+            Button change = Theme.Button("Change settings", false);
+            change.SetBounds(0, pageH - 40, 140, 34);
+            change.Click += delegate
+            {
+                using (SetupForm f = new SetupForm(this, store, card, true))
+                    if (f.ShowDialog(this) == DialogResult.OK) { FillAll(); ShowNotice(); status.Text = ""; }
+            };
+            Button more = Theme.Button("Advanced", ButtonKind.Ghost);
+            more.SetBounds(change.Right + 6, pageH - 40, 92, 34);
+            more.Click += delegate { ShowPage(true); };
+            play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;
-            play.SetBounds(m + full - 180, y, 180, 44);
+            play.SetBounds(full - 180, pageH - 46, 180, 44);
             play.Click += delegate { Play(); };
             Button quit = Theme.Button("Close", ButtonKind.Ghost);
-            quit.SetBounds(play.Left - 8 - 72, y + 6, 72, 32);
+            quit.SetBounds(play.Left - 8 - 72, pageH - 40, 72, 32);
             quit.Click += delegate { Close(); };
             status = new Label();
-            status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
+            status.Font = Theme.Small; status.ForeColor = Theme.Dim; status.UseMnemonic = false;
             status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
-            status.SetBounds(m + 1, y, quit.Left - 12 - m, 44);
+            status.SetBounds(more.Right + 12, pageH - 46, quit.Left - 12 - more.Right - 12, 44);
             // (A long status is cut with dots; the mouse over it shows all of it.)
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
-            recommend.Enter += delegate { panel.Help.Set("Recommended settings", "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."); };
-            recommend.Click += delegate
-            {
-                if (Recommended.Ask(this, store, card, false)) { panel.Fill(); ShowNotice(); status.Text = "The recommended settings are set."; }
-            };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, notice, rtOff, status, play, quit, shortcut, logs, recommend });
-            ClientSize = new Size(full + 2 * m, y + 44 + 18);
+            home.Controls.AddRange(new Control[] { uses, problems, notes, rtOff, change, more, status, quit, play });
+            Controls.AddRange(new Control[] { home, advanced, shortcut, logs });
+            ClientSize = new Size(full + 2 * m, top + pageH + 18);
             AcceptButton = play;
             ActiveControl = play;
             watch.Interval = 40;
@@ -2748,8 +3213,9 @@ namespace Dilih
                 if (game != null && !quitting) { e.Cancel = true; Hide(); }
             };
             ShowPaths();
-            panel.Fill();
+            FillAll();
             ShowNotice();
+            if (SelfTest.Quiet) return;
             // Desktop RAM under its speed, the game's archives and the update check (Checks.cs), in the background.
             string gameExe = store.Get("game_exe", "");
             bool updateCheck = store.Get("update_check", "1") != "0" && Environment.GetEnvironmentVariable("DILIH_UPDATE_CHECK") != "0"
@@ -2758,40 +3224,101 @@ namespace Dilih
             Shown += delegate { ShowNotice(); };
         }
 
-        // The notice under the settings for the settings now: RTX On's known issue (with RTX Off beside it), and
-        // RAM, page file or system drive short (MemoryCheck.Notices), in the accent colour when there is any.
+        // A card of the Advanced page: the lists of `keys`, with the shared help card. `more`: room under them.
+        Section Group(Control host, int y, string title, int more, params string[] keys)
+        {
+            Section s = new Section(title);
+            OptionsPanel p = new OptionsPanel(store, card, false, GroupW - 2 * Pad, Settings.Pick(card, keys), help);
+            p.Location = new Point(Pad, 38);
+            p.Changed += delegate(Opt o) { FillAll(); ShowNotice(); };
+            panels.Add(p);
+            s.Controls.Add(p);
+            s.SetBounds(0, y, GroupW, 38 + p.Height + 18 + more);
+            host.Controls.Add(s);
+            return s;
+        }
+
+        // Every card's lists from the settings (a list of one card can grey a list of another).
+        void FillAll()
+        {
+            foreach (OptionsPanel p in panels) p.Fill();
+        }
+
+        // Home, or Advanced.
+        public void ShowPage(bool all)
+        {
+            if (!all)
+            {
+                store.Set("extra", extraBox.Text.Replace("\r", ""));
+                ShowNotice();
+            }
+            advanced.Visible = all;
+            home.Visible = !all;
+            AcceptButton = all ? back : play;
+        }
+
+        static Label NoticeLabel(Color ink)
+        {
+            Label l = new Label();
+            l.Font = Theme.Small; l.ForeColor = ink; l.BackColor = Color.Transparent; l.UseMnemonic = false;
+            l.AutoEllipsis = true;
+            return l;
+        }
+
+        // The home page for the settings now: the preset's name and what the next start uses (Settings.Summary),
+        // then what is wrong on this PC with them, each line with "Problem:" in front and in the problem colour
+        // (ray tracing with its one-click fix beside it), then what is worth knowing, "Note:". Nothing here
+        // blocks Play.
         void ShowNotice()
         {
+            string preset = Presets.Current(store, card);
+            presetName.Text = Presets.Title(preset) + (preset == "custom" || preset == Presets.For(card) ? "" : "   (this PC's default: " + Presets.Title(Presets.For(card)) + ")");
+            chips.Set(Settings.Summary(store, card));
+            string exe = store.Get("game_exe", "");
+            machine.Text = (card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "Graphics card not found")
+                + "     " + (exe.Length > 0 ? Path.GetDirectoryName(exe) : "No game folder yet");
             bool rt = store.Get("raytracing", Settings.RtDefault(card)) != "off";
-            List<string> lines = MemoryCheck.Notices(rt);
-            // (#48) RTX On on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
+            List<string> wrong = MemoryCheck.Notices(rt), known = new List<string>();
+            // (#48) Ray tracing on a card under 10 GB: the card's memory runs out, the driver pages it, a few fps.
             // On a 6 GB card there is no room for it at all.
             if (rt && Settings.TinyCard(card))
-                lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: this card has no room for ray tracing (a few fps once its memory runs out). Choose RTX Off.", card.Gb));
+                wrong.Insert(0, string.Format("Ray tracing with {0:0} GB of card memory: this card has no room for it (a few fps once its memory runs out). Turn it off.", card.Gb));
             else if (rt && Settings.SmallCard(card))
-                lines.Insert(0, string.Format("RTX On with {0:0} GB of card memory: once the card's memory runs out, ray tracing falls to 2-3 fps. RTX Off is the default for cards under 10 GB.", card.Gb));
+                wrong.Insert(0, string.Format("Ray tracing with {0:0} GB of card memory: once the card's memory runs out it falls to 2-3 fps. Off is the default for cards under 10 GB.", card.Gb));
             // DLSS Frame Generation chosen: what it needs that this PC or these settings lack.
             string fg = store.Get("framegen", "0");
             if (fg == "1" || fg == "3" || fg == "4")
             {
                 if (Recommended.GpuScheduling() == 0)
-                    lines.Add("Frame Generation needs Windows' hardware-accelerated GPU scheduling, which is off: Settings, System, Display, Graphics, Change default graphics settings, turn it on and restart Windows.");
-                if (store.Get("dlss", "balanced") == "off" || !Settings.DlssUsable(store, card))
-                    lines.Add("Frame Generation needs DLSS on and the Streamline folder set; without them it stays off.");
+                    wrong.Add("Frame generation needs Windows' hardware-accelerated GPU scheduling, which is off: Settings, System, Display, Graphics, Change default graphics settings, turn it on and restart Windows.");
+                if (store.Get("dlss", "quality") == "off" || !Settings.DlssUsable(store, card))
+                    wrong.Add("Frame generation needs DLSS on and NVIDIA's DLSS files set up; without them it stays off.");
             }
+            if (rt) known.Add("Ray tracing can drop to a few fps in some areas on some PCs (being fixed). If it does, turn it off.");
+            if (card.Rtx && Settings.StreamlineDir(store).Length == 0)
+                known.Add("DLSS is not set up, so the game's own upscaling is used: Advanced, Folders, NVIDIA DLSS files (one download from NVIDIA).");
             // A card without mesh shaders: the layer's mesh fallback draws the world.
             if (Dxr.NoMeshShaders())
-                lines.Add("This card has no mesh shaders: the world is drawn through the mesh fallback (slower; not yet tested on such a card).");
-            lines.AddRange(StartChecks.Lines());
-            bool warn = lines.Count > 0;
-            if (rt) lines.Insert(0, "RTX On can drop to a few fps in some areas on some PCs (being fixed). If it does: RTX Off.");
-            notice.Text = string.Join("\n", lines.ToArray());
-            notice.ForeColor = warn ? Theme.Accent : Theme.Dim;
+                known.Add("This card has no mesh shaders: the world is drawn another way (the mesh fallback: slower, not yet tested on such a card).");
+            known.AddRange(StartChecks.Lines());
+            problems.Text = Said("Problem: ", wrong);
+            notes.Text = Said("Note: ", known);
+            // (No problem: the notes move up into its place.)
+            problems.Visible = wrong.Count > 0;
+            notes.Top = wrong.Count > 0 ? problems.Bottom + Theme.S(8) : problems.Top;
             rtOff.Visible = rt;
-            noticeTip.SetToolTip(notice, notice.Text);
+            noticeTip.SetToolTip(problems, problems.Text);
+            noticeTip.SetToolTip(notes, notes.Text);
         }
 
-        TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
+        static string Said(string before, List<string> lines)
+        {
+            StringBuilder text = new StringBuilder();
+            foreach (string line in lines) text.Append(before).Append(line).Append("\n\n");
+            return text.ToString().TrimEnd();
+        }
+
+        public static TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
             l.Location = new Point(x, y + 5);
@@ -2810,7 +3337,7 @@ namespace Dilih
             string exe = store.Get("game_exe", "");
             gameBox.Text = exe.Length > 0 ? Path.GetDirectoryName(exe) : "(not set)";
             string sl = Settings.StreamlineDir(store);
-            streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
+            streamlineBox.Text = sl.Length > 0 ? sl : "(not set up: no DLSS)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
             string save = Settings.SaveDir(store);
@@ -2845,6 +3372,7 @@ namespace Dilih
 
         void FirstStart()
         {
+            if (SelfTest.Quiet) return;
             if (!File.Exists(DILIH))
             {
                 status.Text = "dilih.exe is not beside this launcher. Keep the files of the release together.";
@@ -2853,8 +3381,11 @@ namespace Dilih
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe))
             {
-                MessageBox.Show(this, "Welcome.\n\nChoose the folder that holds your own copy of the title (the folder with its .exe). It is asked once.", "DILIH", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                PickGame();
+                // The game folder, what this PC can do, a starting point. (Closed early: Play asks for the folder.)
+                using (SetupForm f = new SetupForm(this, store, card, false)) f.ShowDialog(this);
+                ShowPaths();
+                FillAll();
+                ShowNotice();
             }
             if (store.Get("shortcut_made", "0") != "1" && File.Exists(store.Get("game_exe", "")))
             {
@@ -2879,7 +3410,7 @@ namespace Dilih
                 string yours = kept == 0 ? "" : string.Format(" {0} of your settings kept (Recommended settings shows the suggestions).", kept);
                 if (summary != null)
                 {
-                    panel.Fill();
+                    FillAll();
                     ShowNotice();
                     status.Text = (known.Length > 0 ? "New hardware: settings set for " : "Settings set for ") + summary + "." + yours;
                 }
@@ -2888,7 +3419,7 @@ namespace Dilih
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
         }
 
-        void PickGame()
+        public void PickGame(IWin32Window over = null)
         {
             while (true)
             {
@@ -2898,17 +3429,18 @@ namespace Dilih
                     d.ShowNewFolderButton = false;
                     string now = store.Get("game_exe", "");
                     if (now.Length > 0) d.SelectedPath = Path.GetDirectoryName(now);
-                    if (d.ShowDialog(this) != DialogResult.OK) return;
+                    if (d.ShowDialog(over ?? this) != DialogResult.OK) return;
                     string exe = Settings.FindExecutable(d.SelectedPath);
                     if (exe != null)
                     {
                         store.Set("game_exe", exe);
                         store.Save();
                         ShowPaths();
+                        ShowNotice();
                         status.Text = "";
                         return;
                     }
-                    if (MessageBox.Show(this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "DILIH", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
+                    if (MessageBox.Show(over ?? this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "DILIH", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
                 }
             }
         }
@@ -2941,7 +3473,6 @@ namespace Dilih
                 string found = InterposerFolder(guess, 3);
                 if (found != null) { store.Set("streamline_dir", found); return; }
             }
-            if (!store.Has("dlss")) Recommended.SetAuto(store, "dlss", "off");
         }
 
         // The folder of the translated shaders and pipelines (several GB): another drive when C: is full.
@@ -2960,29 +3491,30 @@ namespace Dilih
             }
         }
 
-        void PickStreamline()
+        public void PickStreamline(IWin32Window over = null)
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
                 d.Description = "The folder of NVIDIA's Streamline SDK (the one you downloaded from NVIDIA and unpacked; its bin\\x64 holds sl.interposer.dll).";
                 d.ShowNewFolderButton = false;
-                if (d.ShowDialog(this) != DialogResult.OK) return;
+                if (d.ShowDialog(over ?? this) != DialogResult.OK) return;
                 string found = InterposerFolder(d.SelectedPath, 3);
                 if (found == null)
                 {
-                    MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "DILIH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(over ?? this, "No sl.interposer.dll in that folder or below it.", "DILIH", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 store.Set("streamline_dir", found);
                 if (store.Get("dlss", "off") == "off")
                 {
                     // ("Off" only for want of the folder: the launcher's own value becomes this PC's recommendation.)
-                    if (Recommended.Unchosen(store, "dlss")) Recommended.SetAuto(store, "dlss", Recommended.Pick(store, card, "dlss", "balanced"));
-                    else store.Set("dlss", "balanced");
+                    if (Recommended.Unchosen(store, "dlss")) Recommended.SetAuto(store, "dlss", Recommended.Pick(store, card, "dlss", "quality"));
+                    else store.Set("dlss", "quality");
                 }
                 store.Save();
                 ShowPaths();
-                panel.Fill();
+                FillAll();
+                ShowNotice();
             }
         }
 
@@ -3133,7 +3665,7 @@ namespace Dilih
                 }
                 Stage("Starting the title", known == 0
                     ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 in the game (or View and Menu held a second on a pad): DILIH's settings menu."
-                    : "The window appears in about half a minute. F1 in the game (or View and Menu held a second on a pad): DILIH's settings menu, FPS overlay and report bundle.", -1, 0);
+                    : "The window appears in about half a minute. F1 in the game (or View and Menu held a second on a pad): what is on, DILIH's settings and a report bundle. F3: the stats on the screen.", -1, 0);
                 Ui(delegate { Start(exe, console, env); });
             }
             catch (Exception e)
@@ -3258,7 +3790,8 @@ namespace Dilih
             // What the game's F1 menu saved while it ran: shown here, and used by the next start.
             store.Reload();
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            panel.Fill();
+            FillAll();
+            ShowNotice();
             Show();
             Activate();
         }
@@ -3467,6 +4000,8 @@ namespace Dilih
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length == 2 && args[0] == "--selftest") { Environment.Exit(SelfTest.Run(args[1])); return; }
+            if (args.Length == 2 && args[0] == "--shots") { SelfTest.Shots(args[1]); return; }
             bool first;
             using (Mutex one = new Mutex(true, "DilihLauncher-7c1e", out first))
             {
