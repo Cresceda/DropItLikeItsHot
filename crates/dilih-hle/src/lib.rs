@@ -22,6 +22,8 @@ pub mod chunkmeter;
 #[cfg(windows)]
 pub mod lockhook; // (coder H) F23 engine buffer lock hooks (DILIH_LOCK_METER)
 #[cfg(windows)]
+mod wcheap; // DILIH_WC_HEAP_ON_DEMAND=1: the write-combined heap's allocator entries hooked (from larp)
+#[cfg(windows)]
 pub mod titlesettings; // DILIH_TITLE_SETTING / DILIH_TITLE_SETTINGS_DUMP: the title's own graphics settings
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]

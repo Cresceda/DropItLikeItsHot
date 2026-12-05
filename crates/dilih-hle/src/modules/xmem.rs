@@ -214,6 +214,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !base.is_null() {
         soft::title_asks(base as usize, size);
     }
+    // (`DILIH_WC_HEAP_ON_DEMAND`) The write-combined heap is only reserved: its allocator's
+    // entries commit what it hands out (`dilih_gpu::wcdemand`).
+    let wc_on_demand = base.is_null() && dilih_gpu::wcdemand::on_demand(kind, flags, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -265,11 +268,12 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`DILIH_COMMIT_ON_TOUCH`) A big allocation asked committed is only
     // reserved: its blocks are committed when first touched (`dilih_gpu::lazy`).
     let lazy = dilih_gpu::lazy::on()
+        && !wc_on_demand
         && constrained
         && !placeholder
         && kind & MEM_COMMIT != 0
         && size >= dilih_gpu::lazy::min_bytes();
-    if lazy {
+    if lazy || wc_on_demand {
         kind &= !MEM_COMMIT;
     }
     if constrained {
@@ -329,6 +333,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if lazy && !at.is_null() {
         dilih_gpu::lazy::reserve(at as usize, size, protect);
+    }
+    if wc_on_demand && !at.is_null() {
+        dilih_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() && !placeholder {
         dilih_gpu::title_memory_allocated(at as usize, size);
@@ -570,6 +577,8 @@ struct Section {
     resident: Box<[std::sync::atomic::AtomicU64]>,
     /// (`DILIH_POOL_DISCARD`) A bit per page: discarded and not written since.
     discarded: Box<[std::sync::atomic::AtomicU64]>,
+    /// (`DILIH_ALIAS_POOL_RESERVE`) A section of the title's alias pool (`dilih_gpu::aliaspool`).
+    pool: bool,
 }
 
 impl Section {
@@ -617,6 +626,9 @@ impl Section {
                     POOL_COMMITTED.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            if self.pool {
+                dilih_gpu::aliaspool::written(run);
+            }
             page += run;
         }
         pool_discard::written(self, index, n);
@@ -650,6 +662,20 @@ impl Section {
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
+        // (`DILIH_ALIAS_POOL_RESERVE`) `=1`: the pool's views stay reserved; `=count`: committed, then guarded.
+        let pool = if self.pool { dilih_gpu::aliaspool::mode() } else { dilih_gpu::aliaspool::Mode::Off };
+        if pool == dilih_gpu::aliaspool::Mode::Reserve {
+            return true;
+        }
+        let done = self.commit_shown_now(index, base, len);
+        if done && pool == dilih_gpu::aliaspool::Mode::Count {
+            dilih_gpu::aliaspool::guard(base, len);
+        }
+        done
+    }
+
+    /// [`Section::commit_shown`]'s commit.
+    fn commit_shown_now(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
@@ -954,6 +980,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // host often cannot commit (error 1450).
     let per = section_pages().min(n);
     let mut sections: Vec<Arc<Section>> = Vec::with_capacity(n.div_ceil(per));
+    // (`DILIH_ALIAS_POOL_RESERVE`) The first allocation of the alias pool's count.
+    static POOL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // (Not under Wine: its sections are committed whole.)
+    let pool = !on_wine()
+        && dilih_gpu::aliaspool::mode() != dilih_gpu::aliaspool::Mode::Off
+        && dilih_gpu::aliaspool::is_pool(n)
+        && !POOL_SEEN.swap(true, Ordering::Relaxed);
     for first in (0..n).step_by(per) {
         let here = per.min(n - first);
         let bytes = here * PAGE;
@@ -990,7 +1023,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             resident: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             discarded: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            pool,
         }));
+    }
+    if pool {
+        dilih_gpu::aliaspool::made(n, sections.len());
     }
     tracing::debug!(
         n,
@@ -1073,6 +1110,9 @@ impl View {
             return None;
         }
         let view = View { at, len };
+        if slice.section.pool {
+            dilih_gpu::aliaspool::written(n);
+        }
         if !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;

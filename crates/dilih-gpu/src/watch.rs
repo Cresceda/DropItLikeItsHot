@@ -4804,6 +4804,9 @@ pub fn writing(at: usize, len: usize) {
     askahead::ours(at, len);
     // (`DILIH_COMMIT_ON_TOUCH`) Ours go through the kernel too.
     crate::lazy::commit(at, len);
+    // (`DILIH_WC_HEAP_ON_DEMAND`, `DILIH_ALIAS_POOL_RESERVE`) As above.
+    crate::wcdemand::commit_range(at, len);
+    crate::aliaspool::commit_range(at, len);
     crate::pagekinds::ours(crate::pagekinds::Ours::OurCopy, at, len);
     crate::pagekinds::known(crate::pagekinds::Known::Ours, at, len);
     crate::lockmeter::note(crate::lockmeter::Source::OurCopy, at, len);
@@ -4836,6 +4839,9 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // (`DILIH_COMMIT_ON_TOUCH`) A kernel write into memory not committed yet fails.
     crate::lazy::commit(at, len);
+    // (`DILIH_WC_HEAP_ON_DEMAND`, `DILIH_ALIAS_POOL_RESERVE`) So does one into a block given back, or a pool page.
+    crate::wcdemand::commit_range(at, len);
+    crate::aliaspool::commit_range(at, len);
     // (V2, `DILIH_SOFT_VIEWS`) The kernel's write does not fault into our
     // handler: views in the runtime's books alone there are made real first.
     soft_make_real(at, len, SOFT_BY_TITLE_CALL);
@@ -6021,6 +6027,17 @@ pub(crate) fn install() {
         let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
+        // (`DILIH_ALIAS_POOL_RESERVE`, `DILIH_WC_HEAP_ON_DEMAND`) A touch of the alias pool, or of the
+        // write-combined heap outside a live allocation, anyone's (our safe copies' too): its page committed
+        // (or counted), the access made again.
+        if r.NumberParameters >= 2 && r.ExceptionInformation[0] <= 1 {
+            let (at, rip, write) = (r.ExceptionInformation[1], r.ExceptionAddress as usize, r.ExceptionInformation[0] == 1);
+            if crate::aliaspool::fault(r.ExceptionCode as u32, at, rip, write)
+                || (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS && crate::wcdemand::fault(at, rip, write))
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
         // (V2, `DILIH_SOFT_VIEWS`) A touch of a view in the runtime's books
         // alone, any kind and anyone's (our safe copies' too, which would
         // otherwise fail): made real, and the access made again. First, so

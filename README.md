@@ -462,6 +462,34 @@ swap chain (OptiScaler, a Streamline DLL in the game folder).
   not for `DILIH_SLOT_RELEASE_FRAMES` (900) frames are released and the idle copies only they showed let go;
   slots only shaders pick by index are never released. Its line in the log (`dilih_gpu::governor`, every
   10 s): budget, in use, line, parked textures and MB, released slots.
+- Kept card copies (`DILIH_KEEP_CARD_COPIES=<MiB cap>`, e.g. `1024`; off unless set; ported from larp):
+  a host copy of a texture the title fills, of 1 MiB or more, made while the card's use with it stays under
+  4/5 of the budget and within the cap, is kept for its texture's life: the idle sweep, the room rule and the
+  governor's release pass it over, so room is made from the copies not kept (less remaking and re-uploading
+  of the same copies). The title's release, free or unmapping still ends it. Card copies of title buffers
+  already live as long as their buffer. Lines: "kept card copies (DILIH_KEEP_CARD_COPIES): N kept, MB of MB"
+  at 1, 2, 4, ... kept, and once "cap reached". Read at the start.
+- Alias pool reserved (`DILIH_ALIAS_POOL_RESERVE=count|1`, off unless set; ported from larp): the title's
+  alias pool (0x2C60 physical pages, 710 MiB, for render targets and buffers aliased by render step) is never
+  committed. `count` first: the pool is committed as before, its views are mapped guarded, and the first
+  access to each 4 KiB page of a view is counted ("alias pool (DILIH_ALIAS_POOL_RESERVE): an access of its
+  memory" warnings, and a 5 s line "N pages of 4 KiB touched in title views (MB), by the title's code, by
+  kernel writes; 64 KiB pages written through our own views"). `1`: the pool's sections stay reserved and its
+  views uncommitted; any access commits its page with the same warning and line, a kernel write commits its
+  pages first. Saves up to 710 MB of commit and RAM if nothing touches the pool. Render targets, depth and
+  shader-written textures are never read from title memory by the layer; title buffers placed in the pool and
+  textures without those flags would be copied from it, which `count` shows. Read at the start.
+- Write-combined heap on demand (`DILIH_WC_HEAP_ON_DEMAND=1`, off unless set; ported from larp): the title's
+  write-combined heap (2,199 MB committed at start on Series X) is only reserved; the entries of its
+  allocator (`xmem_extheap_alloc_vfn`, `xmem_extheap_free_vfn`, build 1.0.2.1, their bytes checked first)
+  are hooked, an allocation's 64 KiB blocks are committed before the title has its address, and a freed
+  range's blocks no live allocation touches are decommitted one second later. Unlike
+  `DILIH_COMMIT_ON_TOUCH`, nothing in a live allocation waits for a fault, so kernel writes, kernel reads and
+  the driver find memory. A stray access to the heap commits its block (a warning, counted); a kernel write
+  commits its blocks first. Lines: at the start "write-combined heap reserved, committed as the title
+  allocates from it", then every 5 s "write-combined heap (DILIH_WC_HEAP_ON_DEMAND): MB committed now, MB at
+  most; allocations, frees, blocks given back; blocks committed by a fault, for a kernel write; commits
+  refused". Without both hooks placed the heap stays the title's own commit. Read at the start.
 - The low-VRAM / low-RAM profile (`DILIH_LOW_VRAM=auto|0|1|tight|min`, #48), chosen once from the card's budget
   at the start: 10,240 MB or more normal (the layer as before), under that low (10-11 GB cards), under 8,704 MB
   tight (8 GB), under 6,656 MB minimal (6 GB and less); a PC of 16.5 GB or less is low RAM. Low / tight: empty texture blocks kept 16 / 6

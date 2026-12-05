@@ -208,6 +208,9 @@ pub unsafe fn install(base: usize) {
     // (coder G, F25) `DILIH_PAGE_KINDS`: the texture-level allocator.
     // SAFETY: the caller's promise.
     unsafe { crate::modules::pagekinds::install(base) };
+    // (`DILIH_WC_HEAP_ON_DEMAND`) The write-combined heap's allocator entries.
+    // SAFETY: the caller's promise.
+    unsafe { crate::wcheap::install(base) };
     // (F5: `DILIH_STREAM_ISSUE_WAIT_FRAMES` / `_FREE_WAIT_FRAMES` not
     // ported: measured and rejected, the waits stay 2 frames.)
     BASE.store(base as u64, Ordering::Relaxed);

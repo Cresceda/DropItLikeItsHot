@@ -29,6 +29,8 @@ mod hosted_cache;
 /// (`DILIH_SMALL_WHEN_FULL`) Stand-ins of a texture's small levels while the card is full.
 #[cfg(windows)]
 mod small;
+/// (`DILIH_KEEP_CARD_COPIES`) Host copies of title-filled textures kept for their texture's life.
+mod keepcopies;
 #[cfg(windows)]
 pub(crate) use made::changes;
 #[cfg(windows)]
@@ -1277,6 +1279,8 @@ pub(crate) struct HostTexture {
     /// of those that module sees: the same count at two moments says nothing
     /// landed in it between them.
     pub(crate) landed: std::sync::atomic::AtomicU64,
+    /// (`DILIH_KEEP_CARD_COPIES`, [`keepcopies`]) Kept for its texture's life: no sweep lets it go.
+    kept: bool,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
@@ -2104,6 +2108,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             by[1].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        host.kept = keepcopies::keep(host.filled, host.bytes);
         *made = Some((std::sync::Arc::new(host), twin));
         // (`DILIH_PAGE_MIGRATE`) A copy on pages knows its record.
         if let Some((host, _)) = made.as_ref() {
@@ -2867,7 +2872,8 @@ fn let_go_idle_with(only_left: bool) {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                !host.kept
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -3073,11 +3079,13 @@ pub(crate) fn released_retire(ats: &[usize]) -> (Vec<usize>, u64, u64) {
                 continue;
             }
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(
-                    r.host.used.load(Relaxed),
-                    crate::governor::RELEASE_IDLE_MS,
-                    crate::governor::RELEASE_IDLE_FRAMES,
-                ) && std::sync::Arc::strong_count(host) == 1
+                !host.kept
+                    && crate::host::long_ago(
+                        r.host.used.load(Relaxed),
+                        crate::governor::RELEASE_IDLE_MS,
+                        crate::governor::RELEASE_IDLE_FRAMES,
+                    )
+                    && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
             if idle && !crate::texture::host_wrote(at) {
@@ -3920,6 +3928,7 @@ impl HostTexture {
             uploads: Default::default(),
             newest: Default::default(),
             landed: Default::default(),
+            kept: false,
             flags,
         }
     }
@@ -3949,6 +3958,7 @@ impl HostTexture {
             uploads: Default::default(),
             newest: Default::default(),
             landed: Default::default(),
+            kept: false,
             flags,
         }
     }
@@ -3974,6 +3984,9 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if self.kept {
+            keepcopies::gone(self.bytes);
         }
     }
 }
