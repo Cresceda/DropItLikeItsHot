@@ -312,6 +312,12 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     SyncedHeaps(Some(mine), rounds::Why::Anew)
 }
 
+/// No round: for a submission that reads no title heap (`crate::host::present_round`).
+#[cfg(windows)]
+pub(crate) fn no_sync_heaps() -> SyncedHeaps {
+    SyncedHeaps(None, rounds::Why::Anew)
+}
+
 /// (`DILIH_BAKE_SYNC`, `crate::bakesync`) A round of the heaps' records, made
 /// and waited for now: what the title wrote into its heaps up to this call is
 /// mirrored, and its texture slots are queued, when this returns true. False,
@@ -860,6 +866,8 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 pub(crate) fn sync_line(frames: f64) {
     crate::heap_hooks::line(frames);
     rounds::line(frames);
+    crate::host::present_round::line(frames);
+    crate::lockflags::line(frames);
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(

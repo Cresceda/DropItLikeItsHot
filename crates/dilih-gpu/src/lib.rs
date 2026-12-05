@@ -71,6 +71,8 @@ mod smooth; // the smoothness line every 5 s (DILIH_SMOOTH_LINE): lows, bands, w
 mod drops; // big things dropped by a thread of ours (DILIH_DROP_ASIDE=1)
 pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
+// (`DILIH_LOCK_FLAGS`, after a Darner audit) Locks skipped on a clear flag.
+pub(crate) mod lockflags;
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
 pub mod hlehooks; // runtime notes with no GPU function yet (title_memory_unmapped)
 #[cfg(windows)] pub mod shell; // caption text and the game's logo icons

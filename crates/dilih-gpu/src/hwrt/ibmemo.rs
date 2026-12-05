@@ -103,6 +103,11 @@ fn count(what: usize, n: u64) {
     N[what].fetch_add(n, Relaxed);
 }
 
+thread_local! {
+    /// (`DILIH_HW_RT_SOFT_READS`) The bytes a hit's check read, kept for the next.
+    static SOFT_COPY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The `len` bytes of title memory at `ib`.
 ///
 /// # Safety
@@ -128,8 +133,19 @@ fn decode_in(memo: &mut Memo, verify: bool, frame: u64, limit: usize, key: Key, 
     let (ib_va, icount, vertex_count, flip) = key;
     let ib = ib_va & !3;
     if let Some(entry) = memo.entries.get_mut(&key) {
+        // (`DILIH_HW_RT_SOFT_READS`) The bytes read as the GPU side reads them; where that fails,
+        // or off: read in place where `title_readable` found all of it mapped.
+        let soft = super::softread::on()
+            .then(|| {
+                SOFT_COPY.with_borrow_mut(|copy| {
+                    copy.resize(entry.len as usize, 0);
+                    super::softread::read(ib, copy).then(|| digest(copy) == entry.digest)
+                })
+            })
+            .flatten();
         // SAFETY: read only where `title_readable` found all of it mapped.
-        if title_readable(ib, entry.len) && digest(unsafe { source(ib, entry.len) }) == entry.digest {
+        let same = soft.unwrap_or_else(|| title_readable(ib, entry.len) && digest(unsafe { source(ib, entry.len) }) == entry.digest);
+        if same {
             entry.used = frame;
             if verify {
                 let ok = decode_title_meshlet_ib(ib_va, icount, vertex_count, flip, out).is_some();

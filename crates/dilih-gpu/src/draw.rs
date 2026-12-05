@@ -44,6 +44,10 @@ mod sources;
 /// (`DILIH_LIST_REUSE`) A reset that keeps the state's memory.
 mod reuse;
 mod tablecount;
+// (`DILIH_HEAP_PENDING_BITS`) The heap buffer pass's waiting slots told by a bit each.
+pub(crate) mod pending_bits;
+// (`DILIH_TABLE_MEMO_DIRECT`, after Darner) The table memo in a fixed table a thread.
+pub(crate) mod memo_table;
 /// (`DILIH_THIN_DIRECT`) Root constants kept in place.
 mod words;
 pub(crate) use words::{inline_constants, tell as tell_inline_constants};
@@ -1825,6 +1829,8 @@ pub(crate) struct BufferSweep {
     pending: Vec<u32>,
     // (`heap_fair`) The last slot a capped pass took of `pending`: the next starts past it.
     cursor: u32,
+    // (`DILIH_HEAP_PENDING_BITS`) Which slots are in `pending`.
+    in_pending: pending_bits::Bits,
 }
 
 impl Default for BufferSweep {
@@ -1835,6 +1841,7 @@ impl Default for BufferSweep {
             unwatched: Default::default(),
             pending: Vec::new(),
             cursor: 0,
+            in_pending: Default::default(),
         }
     }
 }
@@ -2218,13 +2225,13 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let changed = host.buffer_changes();
     let first = written_first();
     let changed = if spread {
-        let BufferSweep { pending, cursor, .. } = &mut *kept;
+        let BufferSweep { pending, cursor, in_pending, .. } = &mut *kept;
         if first {
             // Oldest first: what earlier passes did not get to, then this
             // pass's writes that are not among them.
-            let mut known: std::collections::HashSet<u32> = pending.iter().copied().collect();
-            pending.extend(changed.into_iter().filter(|slot| known.insert(*slot)));
+            pending_bits::extend(in_pending, pending, changed);
         } else {
+            in_pending.forget();
             pending.extend(changed);
             pending.sort_unstable();
             pending.dedup();
@@ -2240,12 +2247,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             *cursor = taken.last().copied().unwrap_or(0);
             taken
         } else {
-            pending.drain(..take).collect()
+            let taken: Vec<u32> = pending.drain(..take).collect();
+            in_pending.taken(&taken);
+            taken
         }
     } else {
         changed
     };
-    let BufferSweep { passes, ranges, unwatched, pending, .. } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, pending, in_pending, .. } = &mut *kept;
     let all = !spread && (*passes == 0 || *passes % parts == 0);
     let slots = if all {
         ranges.clear();
@@ -2259,6 +2268,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let mut slots = changed;
         if limit > 0 && slots.len() > limit {
             let later = slots.split_off(limit);
+            in_pending.put_back(&later);
             let rest = std::mem::take(pending);
             pending.extend(later);
             pending.extend(rest);
@@ -6713,7 +6723,7 @@ impl State {
         let key = EntryKey(handle, bytes, kind, STORES.get(), tested.0);
         let epoch = list.epoch();
         memo_count(0);
-        let (hit, depth_hit) = match self.entry_memo.get_mut(&key) {
+        let look = |known: Option<&mut Remembered>| match known {
             None => {
                 memo_count(9);
                 (false, false)
@@ -6731,6 +6741,7 @@ impl State {
                 }
             }
         };
+        let (hit, depth_hit) = if memo_table::on() { memo_table::with(&key, look) } else { look(self.entry_memo.get_mut(&key)) };
         if hit {
             memo_count(1);
             self.memo_hits += 1;
@@ -6775,19 +6786,29 @@ impl State {
                 memo_count(4);
             }
         }
-        if self.entry_memo.len() >= 1 << 16 {
+        let direct = memo_table::on();
+        if !direct && self.entry_memo.len() >= 1 << 16 {
             self.entry_memo.clear();
         }
         // (Read before what it is a stamp of is looked up.)
         let stamp = if quick::memo_stamp() == Mode::Off { Stamp::default() } else { Stamp::now() };
         match view.and_then(memo_copy) {
             Some(seen) => {
-                self.entry_memo.insert(key, Remembered { epoch: list.epoch(), depth, seen, stamp });
+                let remembered = Remembered { epoch: list.epoch(), depth, seen, stamp };
+                if direct {
+                    memo_table::insert(key, remembered);
+                } else {
+                    self.entry_memo.insert(key, remembered);
+                }
                 Some(key.1)
             }
             None => {
                 memo_count(12);
-                self.entry_memo.remove(&key);
+                if direct {
+                    memo_table::remove(&key);
+                } else {
+                    self.entry_memo.remove(&key);
+                }
                 None
             }
         }
