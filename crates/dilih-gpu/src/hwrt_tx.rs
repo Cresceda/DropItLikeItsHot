@@ -50,11 +50,13 @@ static GIVEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::At
 pub(crate) fn count_given(words: &[u32; 12], addr: u64) {
     use std::sync::atomic::Ordering;
     GIVEN[0].fetch_add(1, Ordering::Relaxed);
-    if addr == 0 || !crate::hwrt::title_readable_pub(addr, 48) {
+    // (`DILIH_HW_RT_SOFT_READS`) Read as the GPU side reads it, else checked and read as before.
+    let Some(now) = crate::hwrt::softread::transform_or(addr, || {
+        // SAFETY: `title_readable_pub(addr, 48)` verified.
+        (addr != 0 && crate::hwrt::title_readable_pub(addr, 48)).then(|| unsafe { (addr as *const [u32; 12]).read_unaligned() })
+    }) else {
         return;
-    }
-    // SAFETY: `title_readable_pub(addr, 48)` verified.
-    let now = unsafe { (addr as *const [u32; 12]).read_unaligned() };
+    };
     if now != *words {
         GIVEN[1].fetch_add(1, Ordering::Relaxed);
         if !sane(&now) {

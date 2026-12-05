@@ -1,5 +1,5 @@
 //! Traced reflections smoothed before the title's own passes take them
-//! (`DILIH_RT_REFLECT_FILTER`, with native ray tracing; off unless set).
+//! (`DILIH_RT_REFLECT_FILTER`, with native ray tracing; off unless set; live).
 //!
 //! The title traces its reflections at half the picture's size, one ray a texel: a ray its
 //! screen-space march resolves takes the light seen on screen, the others go to the
@@ -71,17 +71,28 @@ pub(crate) fn parse(text: &str) -> Option<Set> {
     Some(Set { strength, spark })
 }
 
+/// Live: the set as one word, `strength` in the low half and `spark` in the high (0: off).
+static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_RT_REFLECT_FILTER", set_word);
+
+fn set_word(text: Option<&str>) -> u64 {
+    text.and_then(parse).map_or(0, |s| u64::from(s.spark.to_bits()) << 32 | u64::from(s.strength.to_bits()))
+}
+
+fn word_set(word: u64) -> Option<Set> {
+    (word != 0).then(|| Set { strength: f32::from_bits(word as u32), spark: f32::from_bits((word >> 32) as u32) })
+}
+
 fn set() -> Option<Set> {
-    static SET: OnceLock<Option<Set>> = OnceLock::new();
-    *SET.get_or_init(|| {
-        let set = parse(&std::env::var("DILIH_RT_REFLECT_FILTER").unwrap_or_default())?;
+    let set = word_set(SWITCH.get())?;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
         tracing::info!(
             strength = set.strength,
             spark = set.spark,
-            "DILIH_RT_REFLECT_FILTER: with native ray tracing the traced reflections are smoothed right after the miss program"
+            "DILIH_RT_REFLECT_FILTER: with native ray tracing the traced reflections are smoothed right after the miss program (live)"
         );
-        Some(set)
-    })
+    });
+    Some(set)
 }
 
 /// Whether the passes run: the switch is set and native ray tracing is on (without it the
@@ -391,6 +402,12 @@ mod tests {
         // No bound when it is given as 0; the usual one when it does not read.
         assert_eq!(parse("1,0"), Some(Set { strength: 1.0, spark: 0.0 }));
         assert_eq!(parse("1,x"), Some(Set { strength: 1.0, spark: 2.0 }));
+        // The live switch's word holds the same.
+        for text in ["0.5", "0.5,3", "1,0", "0.01,1"] {
+            assert_eq!(word_set(set_word(Some(text))), parse(text), "{text}");
+        }
+        assert_eq!(word_set(set_word(Some("0"))), None);
+        assert_eq!(word_set(set_word(None)), None);
     }
 
     const ALL: Set = Set { strength: 1.0, spark: 2.0 };

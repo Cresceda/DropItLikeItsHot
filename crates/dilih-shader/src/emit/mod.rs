@@ -87,6 +87,8 @@
 //!   It binds nothing.
 
 pub mod barrier_loops;
+mod barrier_uav;
+mod minmax_nz;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]

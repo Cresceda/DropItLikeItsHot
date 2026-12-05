@@ -236,6 +236,25 @@ fn parse_band(text: &str) -> Option<Band> {
     Some(Band { least, most })
 }
 
+/// `DILIH_AMBIENT_RT_BAND=<least>,<most>` (live; unset: `DILIH_AMBIENT_RT`'s): the band's bounds
+/// while the title runs, read as `DILIH_AMBIENT_RT` is. A higher `least` lifts what the traced light
+/// darkens (blobs of shade), a lower `most` cuts what it brightens (sparks of light that leaked).
+/// Only with the band on (`DILIH_AMBIENT_RT` set at the start).
+static BAND_LIVE: crate::live::Switch = crate::live::Switch::new("DILIH_AMBIENT_RT_BAND", band_word);
+
+/// The band as one word for the live switch: `least` in the low half, `most` in the high; 0 unset.
+fn band_word(text: Option<&str>) -> u64 {
+    text.and_then(parse_band).map_or(0, |b| u64::from(b.most.to_bits()) << 32 | u64::from(b.least.to_bits()))
+}
+
+fn word_band(word: u64) -> Option<Band> {
+    (word != 0).then(|| Band { least: f32::from_bits(word as u32), most: f32::from_bits((word >> 32) as u32) })
+}
+
+fn live_band() -> Option<Band> {
+    word_band(BAND_LIVE.get())
+}
+
 /// The estimate's share the band is a multiple of, from `DILIH_AMBIENT` as written: its share;
 /// 0.8 when it is unset or empty; none when it is turned off or a constant.
 const BAND_SHARE: f32 = 0.8;
@@ -282,6 +301,11 @@ fn rt_band() -> Option<(Band, f32)> {
         Some((band, share))
     })
 }
+
+/// `DILIH_AMBIENT_RT_RAISE` (live, on unless `0`): with `DILIH_AMBIENT_RT` set at the start,
+/// `=0` leaves the resolve's light as the title left it, so one walk compares band and no band
+/// (the band's shader is made at the start; this only skips its raise).
+static BAND_RAISE: crate::live::Switch = crate::live::Switch::new("DILIH_AMBIENT_RT_RAISE", crate::live::unless_zero);
 
 /// The band, when it runs: native RT on and `DILIH_AMBIENT_RT` taken.
 fn banding() -> Option<(Band, f32)> {
@@ -377,8 +401,8 @@ fn shade() -> [f32; 2] {
 const HUE: &str = "    float3 hue_was = was / max(dot(was, LUMA), 1e-6);\n    float3 hue_now = found / max(dot(found, LUMA), 1e-6);\n    was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);\n";
 
 fn source() -> String {
-    if let Some((band, _)) = banding() {
-        return band_source(band);
+    if banding().is_some() {
+        return band_source();
     }
     if lifting() {
         // The dark lift: the title's light kept whole (no bound by the estimate, no hue test), raised
@@ -394,10 +418,17 @@ fn source() -> String {
     format!("#define FLOOR {:?}\n#define HOLD {:?}\n{text}", floor(), hold())
 }
 
+/// `DILIH_AMBIENT_CHROMA_SCRUB=1` (live, off unless `1`; ported from Darner's raise pass, which
+/// always does it): where the estimate raises the title's diffuse light (`DILIH_AMBIENT`, or with
+/// native RT `DILIH_AMBIENT_RT` / `DILIH_RT_DARK_LIFT`), the light the title left is first cleared
+/// of acid green, cyan and magenta (probes that hold no light). The band has no hue test of its
+/// own, so without this such light passes it.
+static SCRUB: crate::live::Switch = crate::live::Switch::new("DILIH_AMBIENT_CHROMA_SCRUB", crate::live::one);
+
 /// The band's text: the traced light is real light, so no hue test; above, it is bounded by `most`
-/// times the estimate (the cbuffer's `most`, brightness only), below raised to `LEAST` times it.
-fn band_source(band: Band) -> String {
-    format!("#define FLOOR {:?}\n#define HOLD {:?}\n#define LEAST {:?}\n{}", floor(), hold(), band.least, SOURCE.replace(HUE, ""))
+/// times the estimate (the cbuffer's `most`, brightness only), below raised to `least_now` times it.
+fn band_source() -> String {
+    format!("#define FLOOR {:?}\n#define HOLD {:?}\n{}", floor(), hold(), SOURCE.replace(HUE, ""))
 }
 
 /// `DILIH_AMBIENT_HOLD=<share>` (0 to 0.9; unset or 0: off): the share of a
@@ -431,7 +462,7 @@ fn floor() -> f32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -441,6 +472,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    uint scrub; float least_now;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -457,10 +489,6 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define HOLD 0.0
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
-// DILIH_AMBIENT_RT: the least the light is, as a multiple of the estimate.
-#ifndef LEAST
-#define LEAST 1.0
-#endif
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
@@ -741,6 +769,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = max(found, float3(1.0, 0.98, 0.94) * FLOOR * open);
     float3 was = unpack(light[p]);
+    // (`DILIH_AMBIENT_CHROMA_SCRUB`, after Darner's raise pass) The acid green, cyan and
+    // magenta of probes that hold no light are left out.
+    if (scrub != 0) {
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -749,8 +785,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 hue_was = was / max(dot(was, LUMA), 1e-6);
     float3 hue_now = found / max(dot(found, LUMA), 1e-6);
     was *= saturate((1.6 - length(hue_was - hue_now)) / 0.6);
-    // Never under `LEAST` times the estimate (1 but for the band's floor).
-    float3 now = max(was, found * LEAST);
+    // Never under `least_now` times the estimate (1 but for the band's floor:
+    // `DILIH_AMBIENT_RT`, or `DILIH_AMBIENT_RT_BAND` live).
+    float3 now = max(was, found * least_now);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -972,6 +1009,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         // The band: the keep and the resolve's raise only; reflections and the air stay the title's.
         match (role, rt_spec) {
             (Role::Radiance, _) => (0.0, 0.0),
+            // (`DILIH_AMBIENT_RT_RAISE=0`, live) the title's light as it left it, the keep still running.
+            (Role::Resolve, _) if !BAND_RAISE.on() => return false,
             (Role::Resolve, _) => (share, 0.0f32),
             (Role::Miss, Some(sp)) => (sp.share, sp.sky),
             _ => return false,
@@ -1025,16 +1064,20 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
-    words[9] = band.map_or(4.0f32, |(b, _)| b.most).to_bits();
+    // (`DILIH_AMBIENT_RT_BAND`, live) the band's bounds as set now.
+    let now = band.map(|(b, _)| live_band().unwrap_or(b));
+    words[9] = now.map_or(4.0f32, |b| b.most).to_bits();
+    words[13] = now.map_or(1.0f32, |b| b.least).to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = u32::from(SCRUB.on());
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1042,7 +1085,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 14, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -1194,6 +1237,15 @@ mod tests {
     }
 
     #[test]
+    fn the_live_band_goes_through_one_word() {
+        for text in ["0.7,1.5", "1,1", "0,0", "1.2", "0,2"] {
+            assert_eq!(word_band(band_word(Some(text))), parse_band(text), "{text}");
+        }
+        assert_eq!(word_band(band_word(None)), None);
+        assert_eq!(word_band(band_word(Some("x"))), None);
+    }
+
+    #[test]
     fn band_share_follows_ambient() {
         assert_eq!(band_share(None), Some(0.8));
         assert_eq!(band_share(Some("  ")), Some(0.8));
@@ -1203,18 +1255,18 @@ mod tests {
         assert_eq!(band_share(Some("constant:0.3")), None);
     }
 
-    /// The band's text: no hue test, the bound by `most` kept, the floor at `LEAST`; and it
+    /// The band's text: no hue test, the bound by `most` kept, the floor at `least_now`; and it
     /// compiles.
     #[test]
     fn the_band_text() {
-        let text = band_source(Band { least: 0.7, most: 1.5 });
+        let text = band_source();
         assert!(text.starts_with("#define FLOOR"));
-        assert!(text.contains("#define LEAST 0.7\n"));
         assert!(!text.contains("hue_was"));
         assert!(text.contains("was *= min(1.0, top / max(has, 1e-6));"));
-        assert!(text.contains("float3 now = max(was, found * LEAST);"));
-        // Without the band the floor is the estimate itself.
-        assert!(SOURCE.contains("#define LEAST 1.0"));
+        assert!(text.contains("float3 now = max(was, found * least_now);"));
+        // The scrub (`DILIH_AMBIENT_CHROMA_SCRUB`) is in the band's text, before the bound.
+        let scrub = text.find("if (scrub != 0)").expect("the scrub");
+        assert!(scrub < text.find("float top = max(dot(found, LUMA) * most").unwrap());
         for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("RAISE", s!("raise"))] {
             crate::host::compile(&format!("#define {part}\n{text}"), entry, s!("cs_5_1")).expect(part);
         }

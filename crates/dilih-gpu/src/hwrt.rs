@@ -41,15 +41,20 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, This};
 
+/// BLAS buffers placed in shared heaps (`DILIH_HW_RT_BLAS_HEAPS`, after Darner).
+mod blasheap;
 mod checks;
 mod gather;
 mod given;
 mod ibmemo;
 mod late;
 mod keep;
+mod lean;
 mod real;
 mod spare;
 mod txspan;
+// (`DILIH_HW_RT_SOFT_READS`, from Darner) RT inputs read as the GPU side reads them.
+pub(crate) mod softread;
 mod vamap;
 
 use vamap::VaMap;
@@ -451,13 +456,11 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs, span: &mut txspan::Span) -> 
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let recorded_tx = (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| {
-                crate::hwrt_tx::RecordedTx {
-                    // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
-                    words: unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() },
-                    frame: crate::frame::current(),
-                }
-            });
+            let recorded_tx = softread::transform_or(transform3x4, || {
+                // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
+                (transform3x4 != 0 && span.readable(transform3x4, 48)).then(|| unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() })
+            })
+            .map(|words| crate::hwrt_tx::RecordedTx { words, frame: crate::frame::current() });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -1297,6 +1300,8 @@ struct LiveBlas {
 struct BlasLru {
     keep: u64,
     last: VaMap<u64>,
+    /// (`lean`) The frame each was last named by a top level's instances (not asked).
+    named: VaMap<u64>,
     recipes: VaMap<OwnedBuild>,
     evicted: VaMap<OwnedBuild>,
     /// TLAS builds whose marks have not come back: stamp, frame.
@@ -1313,6 +1318,7 @@ impl BlasLru {
         BlasLru {
             keep,
             last: VaMap::new(),
+            named: VaMap::new(),
             recipes: VaMap::new(),
             evicted: VaMap::new(),
             in_flight: std::collections::BTreeMap::new(),
@@ -1355,6 +1361,7 @@ impl BlasLru {
     /// looking at the range alone in the maps (a `retain` over each before).
     fn forget_range(&mut self, lo: u64, hi: u64) {
         drop(self.last.take_range(lo, hi));
+        drop(self.named.take_range(lo, hi));
         drop(self.recipes.take_range(lo, hi));
         drop(self.evicted.take_range(lo, hi));
         self.rebuilding.retain(|&k| !(lo <= k && k < hi));
@@ -1383,6 +1390,8 @@ impl BlasLru {
             }
             let last = self.last.or_insert(key, frame);
             *last = (*last).max(frame);
+            let named = self.named.or_insert(key, frame);
+            *named = (*named).max(frame);
             if self.evicted.contains_key(&key) && !self.rebuilding.contains(&key) && !self.wanted.contains(&key) {
                 self.wanted.push(key);
             }
@@ -2417,6 +2426,7 @@ pub(crate) fn report_line(frames: f64) {
     );
     ibmemo::line();
     txspan::line();
+    softread::line();
     let t = |i: usize| late::LATE[i].load(Ordering::Relaxed);
     let g = |i: usize| given::GIVEN[i].load(Ordering::Relaxed);
     let given_now = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).given.len();
@@ -2446,6 +2456,7 @@ pub(crate) fn report_line(frames: f64) {
         if fast_trace() { "on" } else { "off" },
         keep::report(),
     );
+    lean::line(frames);
     tracing::info!("{}", checks::report());
     crate::hwrt_tx::log_counts();
     keep::prune(|va| {
@@ -2504,6 +2515,7 @@ pub(crate) fn report_line(frames: f64) {
         (lru.evicted.len(), lru.recipes.len())
     };
     let l = |i: usize| LRU[i].load(Ordering::Relaxed);
+    blasheap::line();
     tracing::info!(
         "native RT BLAS memory: budget {} MB, live {} MB ({live_n} BLAS), pinned {} MB; evicted {} ({} MB), {evicted_now}          evicted now, named again {}, rebuilt after eviction {}; bytes freed past their fence {} MB (of them evicted {} MB);          requests kept {kept}; TLAS marks read {}, lost {}",
         l(4) >> 20,
@@ -3088,17 +3100,28 @@ impl HwRtManager {
         } else {
             need
         };
-        let buffer = create_default_buffer(
-            &self.device,
-            alloc_size,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )
-        .ok()?;
-        crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
-        // (`DILIH_AS_RESIDENCY_HIGH`, on with the low-VRAM profile) Past the
-        // budget the driver moves other memory out before a structure.
-        crate::lowvram::raise(&self.device, &buffer);
+        let committed = || {
+            create_default_buffer(
+                &self.device,
+                alloc_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+            .ok()
+        };
+        // (`DILIH_HW_RT_BLAS_HEAPS`, after Darner) A BLAS placed in a shared heap: booked and
+        // raised with its heap.
+        let (buffer, placed) = if kind == AsKind::Blas {
+            blasheap::make(&self.device, alloc_size, committed)?
+        } else {
+            (committed()?, false)
+        };
+        if !placed {
+            crate::cardledger::retag(&buffer, crate::cardledger::Kind::AccelStructure);
+            // (`DILIH_AS_RESIDENCY_HIGH`, on with the low-VRAM profile) Past the
+            // budget the driver moves other memory out before a structure.
+            crate::lowvram::raise(&self.device, &buffer);
+        }
         name(&buffer, || format!("hwrt {kind:?} for console {console_va:#x}"));
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -3755,6 +3778,7 @@ impl HwRtManager {
     fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
+        let new = self.skip_updates(new, frame);
         let (moved, from_backlog) = {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             let BlasQueue { budget, waiting, given: given_keys } = &mut *q;
@@ -3918,6 +3942,24 @@ impl HwRtManager {
         self.release_given(list, from_backlog);
     }
 
+    /// (`DILIH_HW_RT_UPDATE_ONCE`, `DILIH_HW_RT_UPDATE_HALF`, [`lean`]) `new` without the update
+    /// requests left out: each keeps the structure shown for it. Only updates in place: a
+    /// destination other than the source may last have held another structure, and giving it
+    /// the source's (a copy) makes the next build there take a new buffer.
+    fn skip_updates(&self, new: Vec<OwnedBuild>, frame: u64) -> Vec<OwnedBuild> {
+        let shown = self.shown.read().unwrap_or_else(|e| e.into_inner());
+        new.into_iter()
+            .filter(|b| {
+                if b.is_tlas || b.dest_va == 0 || b.flags & UPDATE_FLAG == 0 {
+                    return true;
+                }
+                let in_place = b.source_va == 0 || b.source_va == b.dest_va;
+                let may = in_place && !b.is_rehydrate && b.postbuild.is_empty() && shown.contains_key(&b.dest_va);
+                !lean::skip_update(b.dest_va, frame, may, in_place)
+            })
+            .collect()
+    }
+
     /// When `list` is submitted, behind the showing of what it built: `keys`, given from the
     /// backlog in it ([`given`]), are no longer masked for that.
     fn release_given(&self, list: &HostList, keys: Vec<u64>) {
@@ -4003,10 +4045,17 @@ impl HwRtManager {
             flags.0 &= !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0;
             count_title_flags(usize::from(was_update_req), b.flags);
             keep::count_geometries(b, was_update_req);
-            if was_update_req && keep::dynamic_fast_build() {
-                flags.0 = keep::dynamic_build_flags(flags.0, blas_refit_enabled());
+            let dynamic = if was_update_req { keep::dynamic_fast_build() } else { 0 };
+            if dynamic != 0 {
+                flags.0 = keep::dynamic_build_flags(flags.0, blas_refit_enabled(), dynamic);
             } else if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, blas_refit_enabled());
+            }
+            // (`DILIH_HW_RT_NO_COMPACT`, live) Never compacted here: built without the flag.
+            flags.0 = lean::build_flags(flags.0);
+            if was_update_req {
+                let named = self.lru.lock().unwrap_or_else(|e| e.into_inner()).named.get(&b.dest_va).copied();
+                lean::note_update(named, crate::frame::current());
             }
             let mut keeping = (was_update_req && keep::safe_refit()).then(|| keep::Keeping::begin(self, b));
 
@@ -4466,10 +4515,17 @@ impl HwRtManager {
                 let tx = sh.gpu(transform3x4);
                 if tx.is_multiple_of(16) {
                     tx
-                } else if late_on && title_readable(transform3x4, 48) {
+                } else if late_on && (softread::on() && softread::transform(transform3x4).is_some() || title_readable(transform3x4, 48)) {
                     // Its bytes as they are at submission ([`late`]).
                     staged |= 4;
                     late::stage_copy(stage, &mut work.late, transform3x4, 48)
+                } else if let Some(words) = softread::on().then(|| softread::transform(transform3x4)).flatten() {
+                    let tx_off = align_stage(stage);
+                    for w in words {
+                        stage.extend_from_slice(&w.to_le_bytes());
+                    }
+                    staged |= 4;
+                    tx_off
                 } else if title_readable(transform3x4, 48) {
                     let tx_off = align_stage(stage);
                     // SAFETY: `title_readable(transform3x4, 48)` verified (`txspan`).
@@ -4544,6 +4600,7 @@ impl HwRtManager {
             if fast_trace() {
                 flags.0 = fast_trace_flags(flags.0, false);
             }
+            flags.0 = lean::build_flags(flags.0);
             let allow_update =
                 (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0;
 
@@ -4751,7 +4808,9 @@ impl HwRtManager {
             {
                 let (remap_matched, remap_missed, first_missed_blas) = {
                     let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((ref rb, ptr)) = pool.stats_rb {
+                    if let Some((ref rb, ptr)) = pool.stats_rb
+                        && lean::tlas_counts_copy(tlas_n)
+                    {
                         // Zero-stall read of the previously completed snapshot,
                         // then queue a fresh GPU copy of `pool.stats` for the next log.
                         // SAFETY: persistently mapped 256-byte readback buffer.

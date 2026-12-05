@@ -11,6 +11,10 @@ use crate::resource::PAGEABLE_IIDS;
 mod behind;
 #[cfg(windows)]
 mod lead;
+pub(crate) mod presentsplit;
+// (`DILIH_CARD_IDLE`) For the card clock's line (`crate::host`).
+#[cfg(windows)]
+pub(crate) use behind::{card_idle_on, empty_us, queues_line};
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -858,6 +862,9 @@ pub(crate) enum Written {
     SystemTimestamp,
     /// The bytes title memory holds at this address then.
     From(u64),
+    /// (`DILIH_QUERIES=1`) An occlusion result, or the slot that keeps it ([`crate::query`]).
+    #[cfg(windows)]
+    Occlusion(crate::query::Write),
 }
 
 impl Written {
@@ -877,6 +884,11 @@ impl Written {
                 return;
             }
             Written::Value(v) => v,
+            #[cfg(windows)]
+            Written::Occlusion(write) => match crate::query::written(write, at) {
+                Some(v) => v,
+                None => return,
+            },
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();

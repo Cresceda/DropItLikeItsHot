@@ -38,6 +38,8 @@ pub(crate) mod abi;
 pub mod plan;
 pub mod rr;
 pub(crate) mod rr_decode;
+// DILIH_EXPOSURE_BIAS, DILIH_HIGHLIGHT_ROLLOFF: the upscaled colour before the title's tone mapping
+pub(crate) mod highlights;
 
 pub use plan::Mode;
 
@@ -291,6 +293,11 @@ static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 
+/// Frame generation's Reflex (Streamline's) is on: NvAPI's (`crate::reflex`) is not used.
+pub(crate) fn reflex_by_streamline() -> bool {
+    FG_READY.load(Acquire)
+}
+
 /// Whether our presents go through a swap chain of Streamline's (frame
 /// generation's, or the present hook's).
 pub(crate) fn swap_chain_is_proxy() -> bool {
@@ -466,6 +473,7 @@ fn mark_title(slot: usize, marker: u32, frame: u32) -> bool {
 /// The title's frame begins: its simulation does, for its next present
 /// (`presented`: the presents so far).
 pub(crate) fn title_frame_begins(presented: u64) {
+    crate::reflex::title_frame_begins(presented);
     let frame = presented.wrapping_add(1) as u32;
     // Reflex's sleep first, once a frame ([`reflex_sleep_on`]).
     if title_markers() && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) && !marked(M_SIMULATION_START, frame) {
@@ -477,6 +485,7 @@ pub(crate) fn title_frame_begins(presented: u64) {
 /// The title submits lists: at the first since its last present its
 /// simulation ends and the frame's render submission begins.
 pub(crate) fn title_submits(presented: u64) {
+    crate::reflex::title_submits(presented);
     let frame = presented.wrapping_add(1) as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         return;
@@ -490,6 +499,7 @@ pub(crate) fn title_submits(presented: u64) {
 
 /// The title presents frame `frame`: its render submission ends.
 pub(crate) fn title_presents(frame: u64) {
+    crate::reflex::title_presents(frame);
     let frame = frame as u32;
     if marked(M_RENDER_SUBMIT_START, frame) {
         mark_title(M_RENDER_SUBMIT_END, abi::RENDER_SUBMIT_END, frame);
@@ -905,8 +915,9 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             if let Some(reflex) = functions.reflex_set_options {
                 let options = abi::ReflexOptions {
                     base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
+                    // (`DILIH_REFLEX=2`: with boost; `DILIH_REFLEX_LIMIT_US`: the driver's limit.)
+                    mode: if crate::reflex::level() == 2 { abi::REFLEX_LOW_LATENCY_WITH_BOOST } else { abi::REFLEX_LOW_LATENCY },
+                    frame_limit_us: crate::reflex::limit_us(),
                     use_markers_to_optimize: false,
                     virtual_key: 0,
                     id_thread: 0,
@@ -1283,7 +1294,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
     // (The guide decode pass changes the list's heaps and pipeline: once it
     // recorded, the title's state is set again whatever happens next.)
     let mut decoded = false;
-    let guides = if rr::ready() {
+    let guides = if rr::wanted() {
         match guide_textures(host, &camera, &plan.asked.rr.map, &mut decoded) {
             Ok(guides) => Some(guides),
             Err(why) => {
@@ -1299,6 +1310,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
         Ok(recorded) => recorded,
         Err(why) => return fail(&why) || decoded,
     };
+    if let Some((output, _)) = &textures[OUTPUT] {
+        highlights::record(&host.list, output, camera.output, id);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     // (The motion check) Recorded; with `DILIH_MOTION_PROBE=1` the motion vectors DLSS read, read
     // back on a grid.
@@ -1326,6 +1340,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64, seen: Option<ti
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
             auto_exposure = textures[EXPOSURE].is_none(),
+            pre_exposure = up.pre_exposure,
             reactive = textures[REACTIVE].is_some(),
             display_motion_vectors = camera.display_motion_vectors(),
             jitter = ?recorded.jitter,
@@ -1520,6 +1535,10 @@ fn record(
     if let Some(seen) = seen {
         seen.fill(&mut constants);
     }
+    if plan.rr && rr::inputs_changed(guides.is_some(), seen.is_some()) {
+        constants.reset = abi::TRUE;
+        tracing::info!(id, ray_reconstruction = guides.is_some(), title_camera = seen.is_some(), "DLSS: its inputs changed (a live switch); the history is reset");
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1589,6 +1608,7 @@ fn record(
     };
     if reconstructed {
         rr::RECONSTRUCTED.fetch_add(1, Relaxed);
+        rr::WITH_CAMERA.fetch_add(u64::from(seen.is_some()), Relaxed);
         rr::LAST_FRAME.store(crate::frame::current() + 1, Relaxed);
     } else {
         if plan.rr {
@@ -2491,9 +2511,11 @@ pub(crate) fn line(frames: f64) {
     if plan.rr {
         let (reconstructed, fell_back) = (rr::RECONSTRUCTED.swap(0, Relaxed), rr::FELL_BACK.swap(0, Relaxed));
         tracing::info!(
-            "DLSS Ray Reconstruction per frame: {:.2} upscalings by it, {:.2} by Super Resolution in its place{}",
+            "DLSS Ray Reconstruction per frame: {:.2} upscalings by it ({:.2} with the title's camera, DILIH_DLSS_CAMERA;              the rest identity view matrices), {:.2} by Super Resolution in its place, {:.2} by Super Resolution asked              (DILIH_RR_AS_SR); guides: albedo, specular albedo, normals and roughness, no specular hit distance{}",
             reconstructed as f64 / frames,
+            rr::WITH_CAMERA.swap(0, Relaxed) as f64 / frames,
             fell_back as f64 / frames,
+            rr::BY_SWITCH.swap(0, Relaxed) as f64 / frames,
             if rr::ready() { "" } else { " (not running: see above)" }
         );
     }

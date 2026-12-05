@@ -87,8 +87,13 @@ pub(super) fn loop_limit_here() -> u32 {
 /// (`CS_GenerateShadowMasks_HairOnly`). Folded, a host lane holds two console lanes'
 /// registers and does both halves' work at every step; the tiled shadows took 1.3 ms less
 /// of a replayed frame unfolded on an RTX 2080 Ti (0.3 ms in game), the hair masks 0.5 ms,
-/// picture unchanged.
-const UNFOLDED_BY_DEFAULT: &str = "CS_ShadowRenderTiled,CS_GenerateShadowMasks_HairOnly";
+/// picture unchanged. And the particle light atlas (`ptfx_CS_lightAtlas_*`): with the paired
+/// form first off (`DILIH_WAVE_PAIRS_FIRST`, the default) a program only an approximate form
+/// takes is folded (`DILIH_EXACT_NOT_APPROX`), and the atlas is one; folded it holds 2 x 129
+/// registers a host lane and walks the 64-lane union of lights with both halves' work at each
+/// step (Darner, `UNFOLDED_BY_DEFAULT`: 13 to 124 ms a frame indoors on an RTX 5070; credit
+/// Darner). Paired it is exact too; where the paired form does not take it, the fold still does.
+const UNFOLDED_BY_DEFAULT: &str = "CS_ShadowRenderTiled,CS_GenerateShadowMasks_HairOnly,lightAtlas";
 
 /// `DILIH_UNFOLD=<name or hash>,...`: console wave64 compute programs that, on a host of
 /// 32-lane waves, take the paired form (each console wave run by one host wave, exact)
@@ -293,7 +298,7 @@ mod tests {
         let list = parse_unfold(None);
         assert_eq!(
             list,
-            ["CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly"]
+            ["CS_ShadowRenderTiled", "CS_GenerateShadowMasks_HairOnly", "lightAtlas"]
         );
         let tiled = b"\x00\x01shadows:CS_ShadowRenderTiled_Soft_1a2b3c4d_Wrapped\x00";
         let hair = b"\x02hair:CS_GenerateShadowMasks_HairOnly_9f8e7d6c_Wrapped";
@@ -304,6 +309,7 @@ mod tests {
         );
         assert!(named_in(&list, tiled, ""));
         assert!(named_in(&list, hair, ""));
+        assert!(named_in(&list, b"ptfx:ptfx_CS_lightAtlas_NonLocalLights_Sprite_7939318e_Wrapped", ""));
         assert!(!named_in(&list, other, ""));
         assert!(!named_in(&list, b"no name here", "0123456789abcdef"));
         let by_hash = parse_unfold(Some("0123ABCD + "));

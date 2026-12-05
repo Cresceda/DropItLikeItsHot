@@ -31,7 +31,7 @@ pub(super) fn own() -> bool {
 const SHORT: usize = 256;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
-fn short(at: usize, len: usize) -> bool {
+pub(super) fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 

@@ -23,6 +23,7 @@ mod capture;
 mod compose;
 #[cfg(windows)]
 mod nis; // DILIH_SHARPEN=nis|cas: the composed picture's sharpening
+mod notzeroed; // DILIH_NOT_ZEROED: card memory the title overwrites made without zeros (after Darner)
 #[cfg(windows)]
 mod reflect; // DILIH_RT_REFLECT_FILTER: traced reflections smoothed after the title's miss program
 #[cfg(windows)]
@@ -72,6 +73,8 @@ mod smooth; // the smoothness line every 5 s (DILIH_SMOOTH_LINE): lows, bands, w
 mod drops; // big things dropped by a thread of ours (DILIH_DROP_ASIDE=1)
 pub mod hangwatch; // DILIH_HANG_WATCH_S
 pub mod lockmeter; // (coder H) F23 engine buffer lock meter (DILIH_LOCK_METER)
+// (`DILIH_LOCK_FLAGS`, after a Darner audit) Locks skipped on a clear flag.
+pub(crate) mod lockflags;
 pub mod knownwrites; // (coder J) own dirty ledger for buffer copies (DILIH_KNOWN_WRITES=verify|1)
 pub mod hlehooks; // runtime notes with no GPU function yet (title_memory_unmapped)
 #[cfg(windows)] pub mod shell; // caption text and the game's logo icons
@@ -241,6 +244,8 @@ mod rtmiss; // DILIH_RT_OFF_*: one group of ray-traced effects made to miss ever
 #[cfg(windows)]
 mod rrdenoise; // DILIH_RR_SKIP_DENOISE: the title's denoisers left out under DLSS Ray Reconstruction (live)
 #[cfg(windows)]
+mod waterlight; // DILIH_WATER_LIGHT_OFF: the water's tiled light left out (live; Darner WATER_LIGHT)
+#[cfg(windows)]
 mod tiles;
 #[cfg(windows)]
 pub mod tiled;
@@ -257,6 +262,9 @@ pub mod signature;
 // NVIDIA DLSS Super Resolution / Frame Generation and FSR 3 frame generation
 #[cfg(windows)]
 pub mod streamline;
+// DILIH_REFLEX: NVIDIA Reflex without frame generation (NvAPI)
+#[cfg(windows)]
+mod reflex;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -375,6 +383,9 @@ pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
     Remapping, title_memory_remapping, title_memory_remapping_in, remap_notes_take, title_memory_splitting, title_memory_unmapping, title_memory_written,
 };
+// (`DILIH_MAP_ONCE`) A page-mapping copy's notes for the texture pass recorded at its end.
+#[cfg(windows)]
+pub use descriptor::host::remap_gather::{gathered as title_memory_notes_gathered, take_counts as title_memory_notes_gathered_counts};
 // (V2, `DILIH_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.
 #[cfg(windows)]
 pub use watch::{

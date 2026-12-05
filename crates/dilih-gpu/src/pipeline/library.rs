@@ -393,6 +393,12 @@ impl Blob {
 /// pipeline was last loaded from the library (`crate::host::now_ms`), and
 /// whether the view's pages were let go since ([`trim`]).
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// The pieces' mapped views (address, bytes), for [`trim`] with `DILIH_LIBRARY_TRIM_PIECES=1`.
+static PIECE_VIEWS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// (`DILIH_LIBRARY_TRIM_PIECES=1`, live; off unless given) [`trim`] lets the pieces' pages go
+/// too, not only the main file's. AO239 held 2,330 pieces, 3,223 MB of files in all, mapped
+/// (no commit), whose pages read at their loads stayed in the working set.
+static TRIM_PIECES: crate::live::Switch = crate::live::Switch::new("DILIH_LIBRARY_TRIM_PIECES", crate::live::one);
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
 static TRIMMED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the view let go so far, for the memory line.
@@ -580,7 +586,9 @@ pub(crate) fn removal_note() -> String {
 pub(crate) fn trim() {
     static ON: OnceLock<bool> = OnceLock::new();
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0
+    // (`DILIH_LIBRARY_TRIM_PIECES=1`) The pieces' views too.
+    let pieces: Vec<(usize, usize)> = if TRIM_PIECES.on() { lock(&PIECE_VIEWS).clone() } else { Vec::new() };
+    if (at == 0 && pieces.is_empty())
         || TRIMMED.load(Ordering::Relaxed)
         || !*ON.get_or_init(|| std::env::var_os("DILIH_LIBRARY_TRIM").is_none_or(|v| v != "0"))
     {
@@ -597,8 +605,19 @@ pub(crate) fn trim() {
         // dropped. Unlocking pages that are not locked fails, as expected,
         // and takes them out of the working set: the documented way to let
         // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        if at != 0 {
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+            TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        }
+        let piece_bytes: usize = pieces.iter().map(|p| p.1).sum();
+        for &(at, len) in &pieces {
+            // SAFETY: as above: a piece's view lives as long as the library.
+            unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+        }
+        TRIMMED_BYTES.fetch_add(piece_bytes as u64, Ordering::Relaxed);
+        if !pieces.is_empty() {
+            crate::host::trail(|| format!("pipeline library: {} pieces' mapped pages let go ({piece_bytes} bytes)", pieces.len()));
+        }
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
     };
@@ -889,6 +908,9 @@ fn open_piece(device: &ID3D12Device1, path: &std::path::Path) -> Option<Part> {
     };
     let library = make_library(device, blob.bytes()).ok()?;
     BLOB.fetch_add(blob.bytes().len() as u64, Ordering::Relaxed);
+    if let Blob::Mapped(file) = &blob {
+        lock(&PIECE_VIEWS).push((file.at.Value as usize, file.len));
+    }
     let file = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     Some(Part::new(library, blob, file))
 }

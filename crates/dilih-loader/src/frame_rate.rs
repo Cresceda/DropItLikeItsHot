@@ -49,12 +49,30 @@ pub fn asked_interval_ms() -> Option<f64> {
     if uncapped(std::env::var("DILIH_UNCAP").ok().as_deref()) {
         return Some(0.0);
     }
+    // `DILIH_FRAME_RATE`, ahead of the interval (the launcher sets that).
+    if let Ok(rate) = std::env::var("DILIH_FRAME_RATE") {
+        match rate_interval_ms(&rate) {
+            Some(ms) => return Some(ms),
+            None => eprintln!("DILIH: DILIH_FRAME_RATE={rate}: expected 30, 40 or 60"),
+        }
+    }
     let spec = std::env::var("DILIH_FRAME_INTERVAL_MS").ok()?;
     let ms = parse_interval_ms(&spec);
     if ms.is_none() {
         eprintln!("DILIH: DILIH_FRAME_INTERVAL_MS={spec}: expected milliseconds from 0 (no wait) to 1000");
     }
     ms
+}
+
+/// `DILIH_FRAME_RATE=30|40|60`: that rate's interval, as `DILIH_FRAME_INTERVAL_MS` would give it
+/// (our clock, the title's rate and its game clock's shortest step all follow).
+pub fn rate_interval_ms(rate: &str) -> Option<f64> {
+    match rate.trim() {
+        "30" => Some(33.333),
+        "40" => Some(25.0),
+        "60" => Some(16.667),
+        _ => None,
+    }
 }
 
 /// `DILIH_UNCAP`'s value: `1` lifts the cap (an interval of 0: the title's rate 0, its "no limit").
@@ -245,6 +263,15 @@ mod tests {
         // Uncapped is an interval of 0: the title's rate 0, its own "no limit" (a 1 ms frame time).
         assert_eq!(title_rate(0.0, None), Some(0));
         assert_eq!(title_frame_us(0), 1000);
+    }
+
+    #[test]
+    fn frame_rates_give_the_title_that_rate() {
+        for (rate, title) in [("30", 30), ("40", 40), (" 60 ", 60)] {
+            assert_eq!(rate_interval_ms(rate).and_then(|ms| title_rate(ms, None)), Some(title));
+        }
+        assert_eq!(rate_interval_ms("45"), None);
+        assert_eq!(rate_interval_ms(""), None);
     }
 
     #[test]

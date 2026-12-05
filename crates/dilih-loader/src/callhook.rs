@@ -4,7 +4,8 @@
 //! generated code on a page within `rel32` reach of the image, the title's
 //! bytes rewritten while no title code runs, after checking them.
 //!
-//! The thunk saves every volatile register, the flags and xmm0-5, calls a
+//! The thunk saves every volatile register, rsi and rdi (a routine may
+//! read the title's own; they are restored as saved), the flags and xmm0-5, calls a
 //! routine of ours with a pointer to the saved general registers
 //! ([`Regs`]), restores everything, runs the bytes it replaced (an entry
 //! hook's prologue; nothing for a call site) and jumps on to the original
@@ -29,6 +30,8 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Regs {
+    pub rdi: u64,
+    pub rsi: u64,
     pub r11: u64,
     pub r10: u64,
     pub r9: u64,
@@ -56,7 +59,8 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
-    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    // pushfq; push rax, rcx, rdx, r8-r11, rsi, rdi: ten pushes keep the stack's alignment.
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, 0x56, 0x57];
     c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
@@ -69,7 +73,7 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
     c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
-    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend([0x5F, 0x5E, 0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
     c.extend((resume as u64).to_le_bytes());
@@ -304,6 +308,34 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    #[test]
+    fn a_routine_sees_the_callers_rsi_and_rsi_is_kept() {
+        let t = target as *const () as usize;
+        // push rsi; sub rsp,0x20; mov esi,0x5eed; call target; add eax,esi;
+        // add rsp,0x20; pop rsi; ret
+        let mut code = vec![0x56, 0x48, 0x83, 0xEC, 0x20, 0xBE, 0xED, 0x5E, 0, 0, 0xE8, 0, 0, 0, 0];
+        code.extend([0x01, 0xF0, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3]);
+        let probe = crate::tls::near(t, 0).unwrap() as usize;
+        code[11..15].copy_from_slice(&rel32(probe + 15, t).unwrap());
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        // SAFETY: our page, not running.
+        unsafe { redirect_call(probe + 10, t, record_rsi) }.unwrap();
+        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
+        assert_eq!(f(1, 2, 3, 4), 1234 + 0x5eed);
+        assert!(RSI.lock().unwrap().contains(&0x5eed));
+    }
+
+    static RSI: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_rsi(regs: *mut Regs) {
+        // SAFETY: the thunk's saved registers.
+        RSI.lock().unwrap().push(unsafe { (*regs).rsi });
     }
 
     #[test]

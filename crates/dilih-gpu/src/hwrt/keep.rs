@@ -30,9 +30,11 @@
 //! or shows come right within that many frames and the boxes a refit swells
 //! are made tight again.
 //!
-//! `DILIH_HW_RT_DYNAMIC_FAST_BUILD=1` (off by default): BLAS updates built
+//! `DILIH_HW_RT_DYNAMIC_FAST_BUILD=1` (off by default, live): BLAS updates built
 //! whole ask `PREFER_FAST_BUILD`, as the title asked them, in place of
-//! [`super::fast_trace`]'s `PREFER_FAST_TRACE` (some 55 a frame, every frame).
+//! [`super::fast_trace`]'s `PREFER_FAST_TRACE` (some 170-360 a frame, AO259;
+//! AO177: ~0.5 ms, maybe blocky reflections); `=2` asks neither (the driver's
+//! balance between them).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,17 +71,12 @@ pub(super) fn safe_refit() -> bool {
     })
 }
 
-/// `DILIH_HW_RT_DYNAMIC_FAST_BUILD=1`: BLAS updates built whole for a fast
-/// build ([`dynamic_build_flags`]).
-pub(super) fn dynamic_fast_build() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("DILIH_HW_RT_DYNAMIC_FAST_BUILD").is_some_and(|v| v == "1");
-        if on && super::requested() {
-            tracing::info!("hardware RT: BLAS updates built whole for a fast build (DILIH_HW_RT_DYNAMIC_FAST_BUILD)");
-        }
-        on
-    })
+/// `DILIH_HW_RT_DYNAMIC_FAST_BUILD` (live): BLAS updates built whole for a fast build
+/// (`1`) or with no preference (`2`, the driver's own balance); `0` off ([`dynamic_build_flags`]).
+/// Live: read at each build; a structure built either way is a valid one.
+pub(super) fn dynamic_fast_build() -> u64 {
+    static MODE: crate::live::Switch = crate::live::Switch::new("DILIH_HW_RT_DYNAMIC_FAST_BUILD", crate::live::number);
+    MODE.get().min(2)
 }
 
 /// The rule of [`RefitRule`] with [`safe_refit`] `safe`: the first update of
@@ -92,13 +89,16 @@ pub(super) fn safe_rule(rule: RefitRule, safe: bool) -> RefitRule {
     RefitRule { most: Some(rule.most.unwrap_or(SAFE_REFIT_MAX)), first_whole: true }
 }
 
-/// The flags of an update request built whole with [`dynamic_fast_build`]
-/// (`flags` without `PERFORM_UPDATE`): `PREFER_FAST_BUILD` in place of
-/// `PREFER_FAST_TRACE`; `ALLOW_UPDATE` only when it may be refitted later
+/// The flags of an update request built whole with [`dynamic_fast_build`] `mode`
+/// (`flags` without `PERFORM_UPDATE`): `PREFER_FAST_BUILD` (`1`) or neither preference (`2`)
+/// in place of `PREFER_FAST_TRACE`; `ALLOW_UPDATE` only when it may be refitted later
 /// (`updates`).
-pub(super) fn dynamic_build_flags(flags: i32, updates: bool) -> i32 {
-    let mut f = flags & !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0;
-    f |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
+pub(super) fn dynamic_build_flags(flags: i32, updates: bool, mode: u64) -> i32 {
+    let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0;
+    let mut f = flags & !D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 & !fast_build;
+    if mode == 1 {
+        f |= fast_build;
+    }
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0;
     if updates {
         f |= allow_update;
@@ -403,7 +403,7 @@ pub(super) fn report() -> String {
         k(3),
         KEPT_MOST >> 20,
         k(4),
-        if dynamic_fast_build() { "on" } else { "off" },
+        dynamic_fast_build(),
     )
 }
 
@@ -474,8 +474,10 @@ mod tests {
     #[test]
     fn dynamic_builds_prefer_a_fast_build_and_keep_updates_only_when_refitted() {
         // ALLOW_UPDATE 1, ALLOW_COMPACTION 2, PREFER_FAST_TRACE 4, PREFER_FAST_BUILD 8.
-        assert_eq!(dynamic_build_flags(0x1 | 0x2 | 0x4, false), 0x2 | 0x8);
-        assert_eq!(dynamic_build_flags(0x2 | 0x8, true), 0x1 | 0x2 | 0x8);
-        assert_eq!(dynamic_build_flags(0x1 | 0x8, false), 0x8);
+        assert_eq!(dynamic_build_flags(0x1 | 0x2 | 0x4, false, 1), 0x2 | 0x8);
+        assert_eq!(dynamic_build_flags(0x2 | 0x8, true, 1), 0x1 | 0x2 | 0x8);
+        assert_eq!(dynamic_build_flags(0x1 | 0x8, false, 1), 0x8);
+        assert_eq!(dynamic_build_flags(0x1 | 0x2 | 0x4, false, 2), 0x2);
+        assert_eq!(dynamic_build_flags(0x2 | 0x8, true, 2), 0x1 | 0x2);
     }
 }

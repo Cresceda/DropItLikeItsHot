@@ -104,6 +104,13 @@ fn print(bytes: &[u8]) -> u64 {
 
 /// The first bytes at `at` (up to `len`), read if mapped.
 fn first_bytes(at: u64, len: u64) -> Vec<u8> {
+    // (`DILIH_HW_RT_SOFT_READS`) Read as the GPU side reads them; where not all there, as before.
+    if super::softread::on() {
+        let mut bytes = vec![0u8; len.min(PRINT_BYTES) as usize];
+        if super::softread::read(at, &mut bytes) {
+            return bytes;
+        }
+    }
     let n = readable_len(at, len.min(PRINT_BYTES));
     if n == 0 {
         return Vec::new();
@@ -209,6 +216,10 @@ thread_local! {
 fn read_into(slot: &mut [u8], read: &LateRead) {
     let (seen, at) = match *read {
         LateRead::Copy { from, len } => {
+            // (`DILIH_HW_RT_SOFT_READS`) Read as the GPU side reads it; where not all there, as before.
+            if super::softread::on() && super::softread::read(from, slot) {
+                return;
+            }
             if title_readable(from, u64::from(len)) {
                 // SAFETY: `title_readable` verified `len` bytes at `from`.
                 slot.copy_from_slice(unsafe { std::slice::from_raw_parts(from as *const u8, len as usize) });

@@ -261,6 +261,15 @@ pub enum T {
     PrepAskNs,
     PrepAskPages,
     PrepAskFound,
+    /// (`crate::queue::presentsplit`) A present's wait for the one before it
+    /// to be sent, and what the submit line's thread stood at meanwhile.
+    PresentWaitUs,
+    PresentStoodEmpty,
+    PresentStoodLists,
+    PresentStoodFenceSent,
+    PresentStoodFence,
+    PresentStoodValue,
+    PresentStoodOther,
     Count,
 }
 
@@ -687,7 +696,8 @@ fn text(f: &Frame, fia_max: f64) -> String {
             t(T::ReadWaitFlights),
             t(T::ReadWaitLists),
             inside_text(&|x| f.t[x as usize], fia_max)
-        ) + &crate::host::prepsplit::text(&|x| f.t[x as usize]),
+        ) + &crate::host::prepsplit::text(&|x| f.t[x as usize])
+            + &crate::queue::presentsplit::text(&|x| f.t[x as usize]),
     )
 }
 
@@ -716,9 +726,22 @@ fn long_over(usual: f64) -> f64 {
     (usual * 1.5).max(usual + 40_000.0)
 }
 
+/// (`DILIH_LONG_OVER_MS=N`, live; off unless set) A frame over N ms is long
+/// (listed with its causes) whatever the usual frame, and up to
+/// [`LONG_MOST_FIXED`] of them a reading: with the usual frame at 35-46 ms
+/// the rule above lists only frames over 77-86 ms, and the camera turns'
+/// frames of 50-80 ms (most of those over 50) got no line. Read once per
+/// reading.
+static LONG_OVER_MS: crate::live::Switch = crate::live::Switch::new("DILIH_LONG_OVER_MS", crate::live::number);
+
 /// The lines of a reading: the frame times, the usual frame, the long ones.
 fn lines(frames: &[Frame], usual: f64, seconds: f64) -> Vec<String> {
-    let over = long_over(usual);
+    lines_over(frames, usual, seconds, LONG_OVER_MS.get())
+}
+
+/// [`lines`] with `DILIH_LONG_OVER_MS` given (`fixed_ms` 0: the usual rule).
+fn lines_over(frames: &[Frame], usual: f64, seconds: f64, fixed_ms: u64) -> Vec<String> {
+    let (over, long_most) = if fixed_ms > 0 { (fixed_ms as f64 * 1e3, LONG_MOST_FIXED) } else { (long_over(usual), LONG_MOST) };
     let (long, plain): (Vec<&Frame>, Vec<&Frame>) = frames.iter().partition(|f| f.us > over);
     let each: Vec<String> = frames.iter().map(|f| format!("{:.0}", f.us / 1e3)).collect();
     let shortest = frames.iter().map(|f| f.us).fold(f64::INFINITY, f64::min);
@@ -739,11 +762,11 @@ fn lines(frames: &[Frame], usual: f64, seconds: f64) -> Vec<String> {
     if !plain.is_empty() {
         out.push(format!("usual frame (the mean of {} not long): {}", plain.len(), text(&mean(&plain), fia_max)));
     }
-    for f in long.iter().take(LONG_MOST) {
+    for f in long.iter().take(long_most) {
         out.push(format!("long frame {} at {:.1} s: {}", f.number, f.at, text(f, f.t[T::FramesInAir as usize])));
     }
-    if long.len() > LONG_MOST {
-        out.push(format!("long frames: {} more in this reading are not listed", long.len() - LONG_MOST));
+    if long.len() > long_most {
+        out.push(format!("long frames: {} more in this reading are not listed", long.len() - long_most));
     }
     out
 }
@@ -752,6 +775,8 @@ fn lines(frames: &[Frame], usual: f64, seconds: f64) -> Vec<String> {
 /// a reading at most.
 const RECENT: usize = 64;
 const LONG_MOST: usize = 8;
+/// With `DILIH_LONG_OVER_MS`: a turn's five seconds hold up to 50 such frames.
+const LONG_MOST_FIXED: usize = 64;
 
 /// (Card kinds job) Once a second: [`inside_text`] per frame over the
 /// frames of that second (card times are of lists of about a second before).
@@ -924,6 +949,19 @@ mod tests {
     fn long_is_half_as_long_again_and_at_least_40_ms_more() {
         assert_eq!(long_over(150_000.0), 225_000.0);
         assert_eq!(long_over(30_000.0), 70_000.0);
+    }
+
+    #[test]
+    fn a_fixed_bar_lists_every_frame_over_it() {
+        // Usual 40 ms: the usual rule lists only the 90 ms frame; a 50 ms bar lists 55 and 90 too.
+        let frames: Vec<Frame> = [40.0, 55.0, 60.0, 90.0, 41.0].iter().enumerate().map(|(i, &ms)| frame(i as u64, ms)).collect();
+        let listed = |fixed| lines_over(&frames, 40_000.0, 5.0, fixed).iter().filter(|l| l.starts_with("long frame ")).count();
+        assert_eq!(listed(0), 1);
+        assert_eq!(listed(50), 3);
+        let many: Vec<Frame> = (0..80).map(|i| frame(i, 60.0)).collect();
+        let out = lines_over(&many, 40_000.0, 5.0, 50);
+        assert_eq!(out.iter().filter(|l| l.starts_with("long frame ")).count(), LONG_MOST_FIXED);
+        assert!(out.last().unwrap().starts_with("long frames: 16 more"), "{out:#?}");
     }
 
     #[test]

@@ -78,6 +78,8 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+/// (`DILIH_RETIRE_SHARDS`) The same, in queues of their own per group of threads.
+static RETIRED_SHARDS: retireshards::Shards<Retired> = retireshards::Shards::new();
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -545,6 +547,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let entry = (started, Retired::Any(Box::new(object), std::any::type_name::<T>()));
+    if retireshards::on() {
+        return RETIRED_SHARDS.push(entry);
+    }
     burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), entry);
 }
 
@@ -558,6 +563,9 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    if retireshards::on() {
+        return RETIRED_SHARDS.push((started, Retired::Resource(object)));
+    }
     burypace::push(&mut RETIRED.lock().unwrap_or_else(|e| e.into_inner()), (started, Retired::Resource(object)));
 }
 
@@ -574,6 +582,9 @@ pub(crate) fn retire_stamp() -> Option<u64> {
 /// (`DILIH_KEEP_LEAN`) Resources [`retire_stamp`] numbered, retired under one
 /// lock (none is dropped before its number's submissions have finished).
 pub(crate) fn retire_resources(batch: &mut Vec<(u64, ID3D12Resource)>) {
+    if retireshards::on() {
+        return RETIRED_SHARDS.push_all(batch.drain(..).map(|(at, object)| (at, Retired::Resource(object))));
+    }
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     for (at, object) in batch.drain(..) {
         burypace::push(&mut retired, (at, Retired::Resource(object)));
@@ -599,18 +610,21 @@ pub(crate) fn bury_lag() -> u64 {
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
+    // (`DILIH_RETIRE_SHARDS`) What is due of the queues per group of threads, whatever the switch says.
+    let mut done = Vec::new();
+    RETIRED_SHARDS.take_due(finished, &mut done);
     // (`DILIH_BURY_PACE`) Dropped by a thread of ours, a slice at a time.
-    if burypace::on() && burypace::bury(&RETIRED, finished) {
+    if burypace::on() && burypace::bury(&RETIRED, finished, &mut done) {
         return;
     }
-    let done: Vec<(u64, Retired)> = {
+    {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+        done.extend(retired.drain(..n));
+    }
+    if done.is_empty() {
+        return;
+    }
     let _held = crate::smooth::Held::new(crate::smooth::Stall::Drops);
     let (count, began) = (done.len(), std::time::Instant::now());
     drop(done);
@@ -742,8 +756,10 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// Every send of lists to the queue is followed by a signal on a fence of
 /// the clock's own ([`Host::card_sent`]). A thread of the clock waits for
 /// the newest signal and notes the moment the card reached it with nothing
-/// newer sent; the next send ends that idle stretch.
-static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// newer sent; the next send ends that idle stretch. Fourth: of the idle
+/// time, how long our line of submissions had nothing in it
+/// (`DILIH_CARD_IDLE`, `crate::queue::empty_us`).
+static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -785,8 +801,8 @@ pub(crate) static CARD_TOTAL_US: [std::sync::atomic::AtomicU64; 2] = [const { st
 struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    /// them, since when and what [`worked`] and `crate::queue::empty_us` said then.
+    state: Mutex<(u64, Option<(std::time::Instant, u64, u64)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -820,7 +836,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((std::time::Instant::now(), worked(), crate::queue::empty_us()));
         }
     }
 }
@@ -828,14 +844,39 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time; the card's busy share it says (%).
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [idle, behind, stood, empty] = [0, 1, 2, 3].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    if crate::queue::card_idle_on() {
+        let [title, held] = idle_split(idle, behind, crate::queue::line_on().then_some(empty));
+        tracing::info!(
+            "card idle per frame (DILIH_CARD_IDLE): {idle:.1} ms, {behind:.1} behind our submitting thread, {title:.1} before the              title had submitted, {held:.1} with what it submitted held in our line (a wait, lists still being translated); {}",
+            crate::queue::queues_line(frames)
+        );
+    }
     busy
+}
+
+/// Of the card's idle ms not behind our submitting thread: before the title
+/// had submitted (our line empty, or all of it without the line), and with
+/// its submissions held in our line.
+fn idle_split(idle: f64, behind: f64, line_empty: Option<f64>) -> [f64; 2] {
+    let rest = (idle - behind).max(0.0);
+    match line_empty {
+        Some(empty) => [empty.min(rest), (rest - empty).max(0.0)],
+        None => [rest, 0.0],
+    }
+}
+
+#[test]
+fn idle_not_behind_us_is_the_titles_or_held_in_the_line() {
+    assert_eq!(idle_split(10.0, 4.0, None), [6.0, 0.0]);
+    assert_eq!(idle_split(10.0, 4.0, Some(2.5)), [2.5, 3.5]);
+    assert_eq!(idle_split(10.0, 4.0, Some(9.0)), [6.0, 0.0]);
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1624,6 +1665,8 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// (`DILIH_QUERIES=1`) Its title occlusion queries ([`crate::query`]).
+    pub(crate) queries: Mutex<crate::query::Recording>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -1637,6 +1680,8 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (`DILIH_LOCK_FLAGS`) A twin of `twins` is marked written (set and cleared under its lock).
+    twin_writing: std::sync::atomic::AtomicBool,
     /// Depth planes used since the last draw or dispatch before the pass
     /// that gives them their twin's contents ([`HostList::twin_use`]): for
     /// the log, and with `DILIH_PLANE_NOW=1` the pass recorded at once
@@ -2896,6 +2941,8 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    /// (`DILIH_SEND_MOST_MB`) The ranges `own` holds when not all of `dirty` (the rest went ahead).
+    own_dirty: Option<Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>>,
     /// (`DILIH_SUBMIT_SPLIT`, published) The copies that had their hashes at the take ([`split2::note_befores`]).
     befores: Option<Vec<usize>>,
 }
@@ -3308,9 +3355,12 @@ fn heap_sync_first() -> bool {
 /// later are left out of the merge (`Shadow::card_merge_relay`): they are
 /// the title's, newer than what the flights wrote. A later flight's bytes
 /// may be in what is fetched, as before.
+///
+/// A live switch, read at each fetch (each fetch is whole on one queue; what it ran behind is
+/// worked out for that queue).
 fn relay_copy() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DILIH_RELAY_COPY").is_some_and(|v| v == "1"))
+    static SWITCH: crate::live::Switch = crate::live::Switch::new("DILIH_RELAY_COPY", crate::live::one);
+    SWITCH.on()
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3329,6 +3379,13 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// fetch sent with the count at N ran behind sends 1..N and ahead of every
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
+
+/// Of the sends [`QUEUE_ORDER`] numbered, those on the drawing queue now (with the split the
+/// sender puts them there after they are numbered, [`split2::on_queue`]).
+fn sends_on_queue() -> u64 {
+    let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    split2::fetch_behind(*order, split2::on_queue().0)
+}
 
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
@@ -3452,8 +3509,10 @@ struct Sent {
 /// Whether a submission's preparing and its sending are done by two threads in a row
 /// (`DILIH_SUBMIT_SPLIT=1`; unset: one thread does both, exactly as before): the line's
 /// thread prepares the next submission while [`sender`] sends this one. Only with the relay's
-/// exact landings, its fetches on a copy queue of their own and the sends taken at preparing
-/// (`relay_exact`, `relay_copy`, `send::own`); without any of those the switch does nothing.
+/// exact landings and the sends taken at preparing (`relay_exact`, `send::own`); without
+/// either the switch does nothing. The relay's fetches go to the copy queue with
+/// `DILIH_RELAY_COPY=1`, else to the drawing queue behind what the sender has put there
+/// ([`split2::on_queue`]).
 ///
 /// One thread did both, 45 of a 47 ms frame there, some 7 ms of it after the submission was
 /// prepared (the list that sends to copies in the card's memory and the compare, the slots that
@@ -3500,13 +3559,11 @@ fn split_ready() -> bool {
     *ON.get_or_init(|| {
         // (Not with the tiled image, `DILIH_TILED`: its list in front waits on a fence value
         // given before the sends this defers; not measured together.)
-        let on = relay_exact()
-            && relay_copy()
-            && send::own()
-            && !crate::tiled::on()
-            && made_host().is_some_and(|h| h.relay_copying().is_some());
+        // (The relay's fetches may go to either queue: on the drawing queue they go behind what
+        // the sender has put there, [`split2::on_queue`]; `DILIH_RELAY_COPY` is not needed.)
+        let on = relay_exact() && send::own() && !crate::tiled::on();
         if !on {
-            tracing::warn!("DILIH_SUBMIT_SPLIT needs the relay's exact landings, its copy queue and sends of our own, and no tiled image: off");
+            tracing::warn!("DILIH_SUBMIT_SPLIT needs the relay's exact landings and sends of our own, and no tiled image: off");
         }
         on
     })
@@ -4447,9 +4504,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// ([`relay`]): a list, a fence and an event of its own (the host's are
 /// behind the submission lock), and the memory the pieces come down to.
 struct RelayFetch {
-    list: Prelude,
-    /// With [`relay_copy`]: the card's copy queue, which `list` is for.
-    queue: Option<ID3D12CommandQueue>,
+    /// For the drawing queue, made when first wanted (with [`relay_copy`] the copy queue's own
+    /// list is used, [`Host::relay_copying`]; the switch is read at each fetch).
+    list: Option<Prelude>,
     fence: ID3D12Fence,
     event: HANDLE,
     /// The last value signalled on `fence`.
@@ -4765,6 +4822,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 pub(crate) mod constdedup; // (`DILIH_CONST_DEDUP`) table constant views of one range share one fill
+mod stepsaside; // (`DILIH_CARD_STEPS_ASIDE`) the list of steps on the card recorded on a helper
 mod digest;
 pub(crate) mod inair;
 mod overlap;
@@ -4782,6 +4840,7 @@ mod recycle;
 mod ramtrim; // (`DILIH_ALLOCATOR_RENEW_S`, `DILIH_BUDGET_PACK`) RAM trims after skornuta's victory-memory-stack
 mod renew; // (`DILIH_LIST_REUSE`) a list's steps reset with their memory kept
 mod sparetrim;
+mod sendmost; // (`DILIH_SEND_MOST_MB`, after Darner) a big submission's sends in pieces
 mod spareidle; // (`DILIH_SPARE_IDLE_S`) spare send buffers and scratch chunks idle for n seconds go
 mod refreshwithin; // (`DILIH_REFRESH_WITHIN`) a refresh inside earlier ones of its copy pushes no step
 mod batchkeep; // (`DILIH_BATCH_KEEP`) the submitting thread's batch kept, emptied, for the next submission
@@ -4813,6 +4872,8 @@ pub(crate) mod bench; // the submit bench (DILIH_SUBMIT_RECORD, `dilih replay-be
 pub(crate) mod prepsplit;
 /// (`DILIH_ASK_AHEAD`) The next submission's asking made beside this one's steps.
 mod askahead;
+mod retireshards; // (`DILIH_RETIRE_SHARDS`, after Darner) retired objects in 16 ordered queues
+pub(crate) mod present_round; // (`DILIH_PRESENT_NO_ROUND`) the present's list without a heaps' round or mirror pass
 pub(crate) mod vidbook; // (#175, #164) video memory by pool, hot pools held first, the budget event
 /// Whether sends to card sides go through send buffers (`DILIH_SEND_OWN`, on by default).
 pub(crate) fn sends_own() -> bool {
@@ -5258,9 +5319,11 @@ impl Host {
                 allocator: ramtrim::allocator(allocator),
                 list,
                 deferred: Mutex::default(),
+                queries: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twin_writing: Default::default(),
                 plane_late: Mutex::default(),
                 prelude,
                 pipelines,
@@ -5325,9 +5388,10 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        if let Some((since, worked_then, empty_then)) = state.1.take() {
             card_clock_us(0, since.elapsed().as_micros() as u64);
             card_clock_us(1, worked().saturating_sub(worked_then));
+            CARD_CLOCK_US[3].fetch_add(crate::queue::empty_us().saturating_sub(empty_then), Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
@@ -5502,18 +5566,18 @@ impl Host {
         crate::wintiles::step(&self.queue, &mut dirty);
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let (own, own_dirty) = if send::own() { sendmost::take(self, &dirty) } else { (None, None) };
         taking.end();
         #[cfg(feature = "diagnostics")]
         lap(2);
-        Some(CardTake { declared, looked, sent_as, dirty, whole, own, befores: None })
+        Some(CardTake { declared, looked, sent_as, dirty, whole, own, own_dirty, befores: None })
     }
 
     /// [`Host::card_before`]'s second half: the list that sends what was taken is recorded
     /// (`order`, if held, is let go once it is), and the compare of the declared ranges.
     fn card_record(&self, take: CardTake, order: Option<std::sync::MutexGuard<'_, u64>>, flown: bool) -> Option<CardPlan> {
         use std::sync::Arc;
-        let CardTake { declared, looked, sent_as, dirty, whole, own, befores } = take;
+        let CardTake { declared, looked, sent_as, dirty, whole, own, own_dirty, befores } = take;
         // Whether a copy's hashes are there for this record ([`split2`], rule 4).
         let had = |shadow: &crate::shadow::Shadow| split2::had(befores.as_deref(), shadow);
         #[cfg(feature = "diagnostics")]
@@ -5551,7 +5615,7 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = crate::addrset::AddressSet::default();
                     if let Some(own) = &own {
-                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), had);
+                        own.record(self, list, own_dirty.as_ref().unwrap_or(&dirty), |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), had);
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((staging, _, _)) = shadow.card_sides() else {
@@ -5634,7 +5698,9 @@ impl Host {
                         }
                     }
                     list.Close()?;
+                    let mut queued = split2::on_queue();
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    queued.0 = queued.0.max(sent_as);
                     Ok(())
                 })()
             };
@@ -5642,6 +5708,10 @@ impl Host {
                 fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
             }
             used.push((false, sync));
+        } else {
+            // (Nothing sent: every send numbered before it is on the queue already.)
+            let mut queued = split2::on_queue();
+            queued.0 = queued.0.max(sent_as);
         }
         #[cfg(feature = "diagnostics")]
         lap(3);
@@ -5853,9 +5923,8 @@ impl Host {
 
     /// With [`relay_copy`]: the card's copy queue and a list for it, for the fetches of
     /// [`Host::relay_card_back`]; `None` if they could not be made (said once), and the fetches
-    /// go to the drawing queue. Made once, by whoever asks first: the thread that lands flights
-    /// at its first fetch, or [`split_send`] before anything is published, which must know the
-    /// fetches will not be on the drawing queue. Only the thread that lands flights uses the list.
+    /// go to the drawing queue. Made once, by the thread that lands flights at its first fetch,
+    /// which alone uses the list.
     fn relay_copying(&self) -> Option<&(Prelude, ID3D12CommandQueue)> {
         self.relay_copying
             .get_or_init(|| {
@@ -5884,17 +5953,12 @@ impl Host {
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
     fn make_relay_fetch(&self) -> Option<RelayFetch> {
-        let (list, queue) = match relay_copy().then(|| self.relay_copying()).flatten() {
-            Some((list, queue)) => (list.clone(), Some(queue.clone())),
-            None => (self.make_prelude()?, None),
-        };
         // SAFETY: plain objects of our own.
         unsafe {
             let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
             let event = CreateEventW(None, false, false, None).ok()?;
             Some(RelayFetch {
-                list,
-                queue,
+                list: None,
                 fence,
                 event,
                 sent: 0,
@@ -5920,6 +5984,8 @@ impl Host {
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
         let gathering = std::time::Instant::now();
+        // (`DILIH_RELAY_COPY`, live) This fetch's queue: the copy queue, else the drawing queue.
+        let copying = relay_copy().then(|| self.relay_copying()).flatten();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -6009,7 +6075,7 @@ impl Host {
         }
         // On the copy queue a later flight may be at a piece while it is
         // fetched: the pieces come down whole, to be hashed.
-        let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
+        let check = (torn::on() && copying.is_some())
             .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
         if let Some(check) = &check {
             total = check.total;
@@ -6029,9 +6095,9 @@ impl Host {
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            let after = match copying.is_some() {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => sends_on_queue(),
             };
             crate::shadow::relay_fetched(after);
             return;
@@ -6052,16 +6118,23 @@ impl Host {
             // Left out, as when there is nothing to fetch: the pieces stay as they are in title
             // memory until a later fetch of them ([`fetchstep`]).
             fetchstep::left_out("relay", total, pieces.len());
-            let after = match f.queue.is_some() {
+            let after = match copying.is_some() {
                 true => behind,
-                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+                false => sends_on_queue(),
             };
             crate::shadow::relay_fetched(after);
             return;
         };
+        let (list, copy_queue) = match copying {
+            Some((list, queue)) => (list.clone(), Some(queue.clone())),
+            None => match f.list.clone().or_else(|| self.make_prelude()) {
+                Some(list) => (f.list.insert(list).clone(), None),
+                None => fail(format_args!("no list to fetch what shaders wrote to the card's memory (DILIH_RELAY=1)")),
+            },
+        };
+        // (One fence for both queues: each fetch is waited for before the next.)
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
-        let copy_queue = f.queue.clone();
+        let ((allocator, list), fence, event, sent) = (list, f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         // The flights the fetch runs behind: those in the line by now have
         // been given to the queue. On the copy queue, those landed here.
@@ -6069,6 +6142,8 @@ impl Host {
             Some(_) => 0,
             None => line().target,
         };
+        // (Of the flights in the line, those on the queue when the fetch went there.)
+        let mut flights_on_queue = u64::MAX;
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
         // event are this thread's.
@@ -6094,9 +6169,14 @@ impl Host {
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
+                // (With the split those taken are put there later, by the
+                // sender: only those there now, [`split2::on_queue`].)
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                let queued = split2::on_queue();
                 self.queue.ExecuteCommandLists(&lists);
-                let after = *order;
+                let after = split2::fetch_behind(*order, queued.0);
+                flights_on_queue = queued.1;
+                drop(queued);
                 drop(order);
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
@@ -6112,6 +6192,7 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, DILIH_RELAY=1)")),
         };
+        let ahead = ahead.min(flights_on_queue);
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         crate::checklean::card_wait(us);
@@ -6664,6 +6745,7 @@ impl Host {
         let cuts = sendcalls::cuts(&h.parts, &h.firsts);
         // SAFETY: closed lists; the fence is ours, and its value was given under the submission
         // lock, in the order of this thread's sends.
+        let mut queued = split2::on_queue();
         let signalled = unsafe {
             let mut from = 0;
             for to in cuts.into_iter().chain([h.lists.len()]) {
@@ -6674,6 +6756,8 @@ impl Host {
             crate::tiled::after_execute(&self.queue);
             self.queue.Signal(&self.fence, h.fence)
         };
+        queued.1 = h.fence;
+        drop(queued);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp);
@@ -6992,7 +7076,9 @@ impl Host {
         let was_working = working(true);
         submitting(1, runs.len());
         // (`DILIH_TWIN_EARLY`) The graphics heap mirror's pass asked for now, beside the preparing.
-        let twin_ticket = crate::heap_twin::early_pass(crate::heap_twin::needed(runs));
+        // (`DILIH_PRESENT_NO_ROUND`) The present's own list reads no title heap: no round, no mirror pass.
+        let present = late && present_round::skip();
+        let twin_ticket = (!present).then(|| crate::heap_twin::early_pass(crate::heap_twin::needed(runs)));
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         turn.locked();
@@ -7010,7 +7096,7 @@ impl Host {
         let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
         // With `DILIH_HEAP_SYNC_FIRST=1`: begin the heaps' records round now,
         // beside planning card steps and waiting for flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let first_heaps = (late && heaps_mark == 0 && !present && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         // (Coder W, `DILIH_FILL_FROM_PLACED`) Fills that read a copy at its place read its source.
         if late && place::fill_from_placed() != 0 {
             let written = line().written.clone();
@@ -7062,7 +7148,9 @@ impl Host {
                 if let Some(first) = first {
                     std::mem::forget(first);
                 }
-                if heaps_mark != 0 && !waited_for_flights {
+                if present {
+                    crate::descriptor::no_sync_heaps()
+                } else if heaps_mark != 0 && !waited_for_flights {
                     crate::descriptor::begin_sync_heaps_after(heaps_mark)
                 } else {
                     crate::descriptor::begin_sync_heaps()
@@ -7210,6 +7298,10 @@ impl Host {
         let overlapping = overlap::mode() == 1;
         // (`DILIH_ASYNC_PRELUDES`, [`preludes`]) Each list's prelude planned here, recorded by a worker.
         let mut preluding = (!overlapping && preludes::on()).then(preludes::Pending::new);
+        // (`DILIH_CARD_STEPS_ASIDE`, [`stepsaside`]) The list of steps on the card (`runs[0]`) while a
+        // helper records it: its place kept, its command list not touched until the join below.
+        let own_aside = own.as_ref().is_some_and(card_steps::Taken::aside);
+        let mut own_at = None;
         batch.submission = this_submission;
         for (run, list) in runs.iter().enumerate() {
             if batch.front_task.is_some() {
@@ -7252,19 +7344,21 @@ impl Host {
             if let Some(timed) = timed {
                 batch.front_prelude(timed.elapsed());
             }
-            lists.push(list.list.cast().ok());
+            own_at = own_at.or((run == 0 && own_aside).then_some(lists.len()));
+            lists.push(if own_at == Some(lists.len()) { None } else { list.list.cast().ok() });
         }
         // The end of the steps: every refresh in front is done from here on, and the
         // preludes owed are made.
         batch.join_front(overlap::END);
         if overlapping {
             let mut preludes = std::mem::take(&mut batch.preludes).into_iter();
-            for list in runs {
+            for (run, list) in runs.iter().enumerate() {
                 firsts.push(lists.len());
                 if let Some(prelude) = preludes.next().flatten() {
                     lists.push(Some(prelude));
                 }
-                lists.push(list.list.cast().ok());
+                own_at = own_at.or((run == 0 && own_aside).then_some(lists.len()));
+                lists.push(if own_at == Some(lists.len()) { None } else { list.list.cast().ok() });
             }
         }
         // (Uploads drained and claimed by no list: counted; their own lists copy them.)
@@ -7367,6 +7461,9 @@ impl Host {
         if let Some(preluding) = preluding {
             preluding.join(&mut lists);
         }
+        if let (Some(at), Some(own)) = (own_at, own.as_ref()) {
+            lists[at] = own.command_list();
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -7436,7 +7533,9 @@ impl Host {
         crate::descriptor::make_waiting();
         // (`DILIH_HEAP_TWIN`) What the CPU wrote in the graphics heap goes
         // into its mirror before the lists run (nothing without the mirror).
-        crate::heap_twin::sync_from(crate::heap_twin::needed(runs), twin_ticket);
+        if let Some(ticket) = twin_ticket {
+            crate::heap_twin::sync_from(crate::heap_twin::needed(runs), ticket);
+        }
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -7462,6 +7561,7 @@ impl Host {
             crate::pool_mirror::map_pending(&self.queue);
             let cuts = sendcalls::cuts(&parts, &firsts);
             // SAFETY: closed lists; the fence is ours.
+            let mut queued = split2::on_queue();
             let signalled = unsafe {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
@@ -7472,6 +7572,8 @@ impl Host {
                 crate::tiled::after_execute(&self.queue);
                 self.queue.Signal(&self.fence, *submitted)
             };
+            queued.1 = *submitted;
+            drop(queued);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -8021,6 +8123,7 @@ impl HostList {
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
+        self.close_queries();
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -8172,9 +8275,11 @@ impl HostList {
         } else {
             *self.deferred() = Deferred::default();
         }
+        self.reset_queries();
         crate::heap_twin::list_reset(&self.twin_seq);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twin_writing.store(false, Ordering::Release);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8389,7 +8494,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twin_writing.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -8547,12 +8655,16 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if crate::lockflags::skip(&self.twin_writing, crate::lockflags::TWINS) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        self.twin_writing.store(false, Ordering::Release);
     }
 
     /// (`DILIH_THIN_UPLOAD_ORDER`) At submission, before the list's steps:
@@ -11713,6 +11825,7 @@ impl Presenter {
         let tear = self.tearing && tearing_now();
         let flags = if tear { DXGI_PRESENT_ALLOW_TEARING.0 } else { 0 };
         let issued = std::time::Instant::now();
+        crate::reflex::mark(crate::reflex::PRESENT_START, frame);
         let chain = &self.swap_chain;
         // `DILIH_PRESENT_SKIP`: 0 as before, 1 never, N every Nth without waiting.
         // SAFETY: our own live swap chain, under the presenter's lock.
@@ -11731,6 +11844,7 @@ impl Presenter {
         }
         crate::streamline::present_returned(called);
         crate::streamline::present_ends(presenting);
+        crate::reflex::mark(crate::reflex::PRESENT_END, frame);
         if code.is_some() {
             let mut stats = DXGI_FRAME_STATISTICS::default();
             // SAFETY: a plain query of our own live swap chain, under the presenter's lock.
@@ -11981,6 +12095,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
+        crate::reflex::line(frames);
         let card_busy = card_clock_line(frames, ms);
         crate::live::second(began, frames, cpu, copy_ms, draws);
         // (The stats panel's figures, F3: `crate::menu::panel`.)
@@ -11994,6 +12109,7 @@ impl Meter {
         passtimes::line(frames);
         psoprof::line(frames);
         crate::cullwatch::line(frames);
+        crate::query::line(frames);
         crate::heatmap::line(frames, cpu);
         crate::stalecheck::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -12011,6 +12127,7 @@ impl Meter {
         crate::resource::e5_line(frames);
         crate::pipeline::library::samplers_line();
         crate::descriptor::host::queue_marks_line(frames);
+        crate::descriptor::host::due_index::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::queue_lock_line(frames);
         crate::draw::list_alias_line(frames);
@@ -12085,6 +12202,7 @@ impl Meter {
             crate::rebar::kinds::line(frames);
             crate::heap_marks::line(frames);
             crate::texture::blind::line(frames);
+            crate::texture::share::line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             // (Pieces of 64 KiB, in MB.)
             let compared_mb = compared * 0.065_536;
@@ -12729,7 +12847,7 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = present_round::sending(|| self.execute_own(copy));
                     p.ahead[i].1 = flown;
                     inair::present_sent(flown);
                     flown

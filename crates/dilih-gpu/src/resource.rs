@@ -1919,7 +1919,22 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
+    // (`DILIH_ALIAS_SHARE=1`) A placed R9G9B9E5 texture takes the host copy of
+    // the texture it lies over: looked up with this texture's lock let go (that
+    // one's lock is taken alone, never under another's).
+    let shared = if made.is_none() && make && crate::texture::share::candidate(r.host.placed.load(Relaxed), pc_format(r.desc.format)) {
+        drop(made);
+        let shared = shared_source(this);
+        made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        shared
+    } else {
+        None
+    };
+    if let Some(shared) = shared.filter(|_| made.is_none()) {
+        crate::texture::share::shared(this);
+        *made = Some(shared);
+        crate::descriptor::texture_made(this as usize);
+    } else if made.is_none() {
         if !make || refused(r) {
             return None;
         }
@@ -2106,6 +2121,29 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
     }
     made.clone()
+}
+
+/// (`DILIH_ALIAS_SHARE=1`) For placed texture `this`: the host side of the
+/// texture it lies over ([`alias_of`]), made now, if the pair may share it
+/// (`crate::texture::share::pair_shares`) and it was made castable, whole and
+/// without a twin.
+#[cfg(windows)]
+fn shared_source(this: This) -> Option<Made> {
+    let d = &resource(this).desc;
+    let made = hosted(alias_of(this)?, true)?;
+    // SAFETY: a live resource.
+    let written = unsafe { made.0.texture.GetDesc() }.Format.0 as u32;
+    let fits = crate::texture::share::pair_shares(
+        pc_format(d.format),
+        d.flags,
+        written,
+        u32::from(d.mip_levels),
+        u32::from(d.depth_or_array_size),
+        d.dimension,
+        d.sample_count,
+    );
+    (fits && made.1.is_none() && made.0.base == 0 && made.0.tiled.is_none() && crate::texture::share::is_castable(&made.0.texture))
+        .then_some(made)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -4073,13 +4111,33 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if let Some(t) = crate::texture::share::committed(
+        &host.device,
+        &heap,
+        crate::host::not_resident(),
+        // SAFETY: the description has the host layout (checked size, same fields).
+        unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() },
+        crate::host::legal_for(d.flags, crate::host::texture_state(state)),
+        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+    ) {
+        // (`DILIH_ALIAS_SHARE=1`) Castable to R9G9B9E5 for the views placed over it.
+        texture = Some(t);
+        Ok(())
     } else {
+        // (`DILIH_NOT_ZEROED`, after Darner) Never without zeros with unordered access.
+        let level = if fills(desc) {
+            1
+        } else if desc.flags & UNORDERED == 0 {
+            2
+        } else {
+            0
+        };
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::host::not_resident(),
+                crate::notzeroed::fresh(level),
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(
                     crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,

@@ -277,7 +277,7 @@ fn start_text(parts: Parts, wc: WcBar, supported: bool, budget: Option<u64>, bui
 
 /// The Windows build number, from the kernel (`GetVersionEx` lies to
 /// programs without a manifest).
-fn windows_build() -> Option<u32> {
+pub(crate) fn windows_build() -> Option<u32> {
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
