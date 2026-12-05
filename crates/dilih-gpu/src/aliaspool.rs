@@ -10,8 +10,12 @@
 //! the card's copies; nothing should read or write them in title memory.
 //! - `=count`: the pool is committed as before, and every view of it is
 //!   mapped with `PAGE_GUARD`: the first access to each 4 KiB page of a view,
-//!   by anyone, is counted and said ([`fault`]), then runs on. Nothing else
-//!   changes. Run this first.
+//!   by anyone, is counted and said ([`fault`]), then runs on. Where the
+//!   watch guards a block of it, its own protection takes the guard's place
+//!   (`crate::watch::ours_to_guard`; refused, such blocks were never guarded
+//!   and their copies were sent whole at every submission: run AO297), so
+//!   what is counted is the touches before the watch's first guard of a block:
+//!   our copies' first reads among them. Run this first.
 //! - `=1`: the pool's sections are reserved and its views never committed
 //!   (`Section::commit_shown`); an access there all the same commits its 4 KiB
 //!   page, with a warning that counts them ([`fault`]), and a kernel write
@@ -42,6 +46,11 @@ fn mode_of(v: Option<&str>) -> Mode {
 
 /// [`mode`], once asked (a fault handler reads it without asking).
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+/// Whether `=count` guards the pool's views now (read without asking: the watch asks it at every guard).
+pub fn counting() -> bool {
+    MODE.get() == Some(&Mode::Count)
+}
 
 /// `DILIH_ALIAS_POOL_RESERVE`: `count`, `1`, or off.
 pub fn mode() -> Mode {
