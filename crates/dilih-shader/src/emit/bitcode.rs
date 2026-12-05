@@ -514,6 +514,20 @@ impl Module {
         };
         self.push(block, ty, Op::Load(ptr))
     }
+    /// Takes the call `v` out of `block` where no call of the same function follows it there
+    /// (`exchange_alt`'s closing meeting); whether it did.
+    pub fn drop_last_call(&mut self, block: usize, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Call(f, _) = &self.insts[i as usize].op else { return false };
+        let f = *f;
+        let body = &self.blocks[block].body;
+        let Some(at) = body.iter().position(|&j| j == i) else { return false };
+        if body[at + 1..].iter().any(|&j| matches!(&self.insts[j as usize].op, Op::Call(g, _) if *g == f)) {
+            return false;
+        }
+        self.blocks[block].body.remove(at);
+        true
+    }
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));

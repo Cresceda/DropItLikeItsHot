@@ -115,6 +115,8 @@ pub(super) mod half_permute;
 pub(super) mod lds_seed;
 #[path = "exchange2.rs"]
 pub(super) mod exchange2;
+#[path = "exchange_alt.rs"]
+pub(super) mod exchange_alt;
 #[path = "bfe_native.rs"]
 mod bfe_native;
 
@@ -643,6 +645,8 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// ([`exchange_alt`]) The last exchange's block, closing meeting and set.
+    alt: Option<(usize, V, u32)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2054,6 +2058,7 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            alt: None,
             halves,
             partial_active: None,
             wide_ids: None,
@@ -4910,6 +4915,9 @@ impl<'a> Lower<'a> {
             let lo = self.s.m.select(at, upper, z, mine);
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
+        }
+        if exchange_alt::on() {
+            return self.exchange_alternating(at, slot, &[mine])[0];
         }
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);

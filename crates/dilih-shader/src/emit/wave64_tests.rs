@@ -906,12 +906,15 @@ fn a_wave_sum_of_doubles_is_the_consoles() {
     let bytes = crate::dxbc::build(&[]);
     let c = super::Container::parse(&bytes).expect("container");
     // (`DILIH_EXCHANGE_PAIRS`) The sum's two dwords to the other half a round each, and both
-    // in one round: the same sum.
-    for pairs in [false, true] {
+    // in one round: the same sum. (`DILIH_EXCHANGE_ALTERNATE`) With each exchange in the set
+    // the last did not use, without the meeting after one that another follows: the same.
+    for (pairs, alt) in [(false, false), (true, false), (false, true), (true, true)] {
         let was = lower::TEST_HOST_WAVE.replace(Some(32));
         let switch = lower::exchange2::TEST_ON.replace(Some(pairs));
+        let alt_was = lower::exchange_alt::TEST_ON.replace(Some(alt));
         lower::exchange2::TEST_ROUNDS.set(0);
         let shader = super::emit(&c, &native, &p, &st, &io, &res);
+        lower::exchange_alt::TEST_ON.set(alt_was);
         lower::exchange2::TEST_ON.set(switch);
         lower::TEST_HOST_WAVE.set(was);
         let rounds = lower::exchange2::TEST_ROUNDS.get();
@@ -924,7 +927,7 @@ fn a_wave_sum_of_doubles_is_the_consoles() {
         for s0 in [64u32, 40, 33, 1, 0] {
             let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
             let want = (s0 * s0.saturating_sub(1) / 2) as f32;
-            assert_eq!(f32::from_bits(got), want, "the lanes below {s0} (pairs {pairs})");
+            assert_eq!(f32::from_bits(got), want, "the lanes below {s0} (pairs {pairs}, alternate {alt})");
         }
         eprintln!("ran on the hardware device: the sums of doubles over the console's 64 lanes");
         eprintln!("(DILIH_EXCHANGE_PAIRS {pairs}: {rounds} rounds of two values while the forms were tried)");
@@ -1861,10 +1864,12 @@ fn a_first_lane_read_where_lanes_have_left_sends_both_values_in_one_round() {
     body.extend(stores([5, 4, 1, 0]));
     let native = native(&body);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let form = |pairs: bool| {
+    let form = |pairs: bool, alt: bool| {
         let was = lower::exchange2::TEST_ON.replace(Some(pairs));
+        let alt_was = lower::exchange_alt::TEST_ON.replace(Some(alt));
         lower::exchange2::TEST_ROUNDS.set(0);
         let shader = lowered(&native, &p, &HashSet::new());
+        lower::exchange_alt::TEST_ON.set(alt_was);
         lower::exchange2::TEST_ON.set(was);
         let shader = shader.expect("two host waves that exchange");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1873,16 +1878,19 @@ fn a_first_lane_read_where_lanes_have_left_sends_both_values_in_one_round() {
         }
         (shader, lower::exchange2::TEST_ROUNDS.get())
     };
-    let ((apart, none), (together, one)) = (form(false), form(true));
+    let ((apart, none), (together, one)) = (form(false, false), form(true, false));
     assert_eq!((none, one), (0, 1), "rounds that took two values");
     assert_ne!(apart.dxil, together.dxil, "the switch changes the translation");
+    // (`DILIH_EXCHANGE_ALTERNATE`) The two rounds in the two sets, three meetings: the same.
+    let (alternating, _) = form(false, true);
+    assert_ne!(apart.dxil, alternating.dxil, "DILIH_EXCHANGE_ALTERNATE changes the translation");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let value = |lane: u32| lane << 3 | 5;
     for first in [0u32, 5, 31, 32, 40, 63, 64] {
         let want: Vec<u32> = (0..64u32)
             .flat_map(|t| [if t >= first { value(first) } else { 0 }, value(t), t.min(32), t])
             .collect();
-        for (shader, name) in [(&apart, "a round each"), (&together, "one round")] {
+        for (shader, name) in [(&apart, "a round each"), (&together, "one round"), (&alternating, "alternating sets")] {
             let Some(got) = run_paired(shader, [first, 0, 0, 0], 256) else {
                 return;
             };

@@ -54,7 +54,8 @@ pub(super) fn dwords() -> u32 {
 
 /// [`dwords`] as a shift: a wave's first exchange dword is the wave's number times them.
 pub(super) fn shift() -> u32 {
-    if on() { 2 } else { 1 }
+    // (`DILIH_EXCHANGE_ALTERNATE`: two sets of them)
+    (if on() { 2 } else { 1 }) + u32::from(super::exchange_alt::on())
 }
 
 impl Lower<'_> {
@@ -74,6 +75,10 @@ impl Lower<'_> {
         };
         #[cfg(test)]
         TEST_ROUNDS.set(TEST_ROUNDS.get() + 1);
+        if super::exchange_alt::on() {
+            let r = self.exchange_alternating(at, slot, &[a, b]);
+            return (r[0], r[1]);
+        }
         // the wave's two pairs: a's, then b's; in each this half's dword, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
