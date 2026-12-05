@@ -98,6 +98,69 @@ fn tell(p: &HostPipeline, group: u8) {
     }
 }
 
+/// `DILIH_RT_BIND_LOG=1` (live, off unless `1`): which console structure each lifted program is
+/// given, logged when a frame's set of (program, structure) differs from the frame before. For the
+/// interior pulse (AO254: the room's light steps up for 1-2.6 s every ~2 s, then drops hard): a
+/// probe or reflection program that takes another of the title's top levels for those frames
+/// shows. Frames are the title's present count as each bind is translated: lists of two frames
+/// translated together can show as one, so a lone +/- pair is noise; a pair at each flip is not.
+static BIND_LOG: Switch = Switch::new("DILIH_RT_BIND_LOG", one);
+
+type Bind = (String, u64);
+
+/// What changed from one frame's binds to the next: the pairs gone, then those new. Both sorted.
+fn bind_diff(last: &[Bind], now: &[Bind]) -> (Vec<Bind>, Vec<Bind>) {
+    let gone = last.iter().filter(|b| now.binary_search(b).is_err()).cloned().collect();
+    let new = now.iter().filter(|b| last.binary_search(b).is_err()).cloned().collect();
+    (gone, new)
+}
+
+struct Watch {
+    frame: u64,
+    now: Vec<Bind>,
+    last: Vec<Bind>,
+    second: u64,
+    told: u32,
+}
+
+/// (`DILIH_RT_BIND_LOG`) Notes that `p` was given the console structure at `console_va`.
+pub(crate) fn note_bind(p: &HostPipeline, console_va: u64) {
+    use std::sync::Mutex;
+    static WATCH: Mutex<Watch> = Mutex::new(Watch { frame: 0, now: Vec::new(), last: Vec::new(), second: 0, told: 0 });
+    if !BIND_LOG.on() {
+        return;
+    }
+    let name = p.stages.iter().find_map(|s| s.shader.program_name()).unwrap_or_else(|| "?".to_owned());
+    let frame = crate::frame::current();
+    let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if frame != w.frame {
+        let mut now = std::mem::take(&mut w.now);
+        now.sort();
+        now.dedup();
+        let (gone, new) = bind_diff(&w.last, &now);
+        // At most 40 lines a second (30 frames taken for a second).
+        if w.frame / 30 != w.second {
+            w.second = w.frame / 30;
+            w.told = 0;
+        }
+        if !w.last.is_empty() && !(gone.is_empty() && new.is_empty()) && w.told < 40 {
+            w.told += 1;
+            let show = |v: &[Bind]| v.iter().map(|(n, va)| format!("{n}@{va:#x}")).collect::<Vec<_>>().join(", ");
+            tracing::info!(
+                frame = w.frame,
+                "rt binds (DILIH_RT_BIND_LOG): changed from the frame before: gone [{}], new [{}]",
+                show(&gone),
+                show(&new)
+            );
+        }
+        w.last = now;
+        w.frame = frame;
+    }
+    if !w.now.iter().any(|(n, va)| *va == console_va && *n == name) {
+        w.now.push((name, console_va));
+    }
+}
+
 /// For the frame lines: the binds made to miss since the last one.
 pub(crate) fn line(frames: f64) {
     let n = MISSED.swap(0, Relaxed);
@@ -124,5 +187,14 @@ mod tests {
         assert_eq!(group("CS_RaytraceVBuffer_ShaderBinning_WithFar_00000000"), REFLECT);
         assert_eq!(group("CS_TransmissionVolumetrics_Tiled_ff333313"), VOLUME);
         assert_eq!(group("CS_CollisionRaytraced_00000000"), 0);
+    }
+
+    #[test]
+    fn a_program_given_another_structure_shows_as_gone_and_new() {
+        let b = |n: &str, va| (n.to_owned(), va);
+        let last = vec![b("CS_RaytraceVBuffer", 0x10), b("CS_ScreenProbes_TraceRays", 0x20)];
+        let now = vec![b("CS_RaytraceVBuffer", 0x30), b("CS_ScreenProbes_TraceRays", 0x20)];
+        assert_eq!(bind_diff(&last, &now), (vec![b("CS_RaytraceVBuffer", 0x10)], vec![b("CS_RaytraceVBuffer", 0x30)]));
+        assert_eq!(bind_diff(&now, &now), (vec![], vec![]));
     }
 }
