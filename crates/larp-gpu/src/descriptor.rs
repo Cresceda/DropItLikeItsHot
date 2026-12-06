@@ -537,9 +537,47 @@ const MIP: u32 = 3;
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// Bits of a placed view's address in its record: placed memory is title
-/// memory, which lies below 1 TiB. The 22 bits above them number its shape.
+/// memory, most of it below 1 TiB. The 21 bits above them number its shape,
+/// and the top one ([`HIGH`]) says the address lies at or above 1 TiB: then
+/// its low 32 bits are the address's and the 8 above them the number of its
+/// 4 GiB region ([`HIGH_REGIONS`]). The title's heaps made through the device
+/// lie there (`crate::resource` `Memory::new`, our allocator's): their
+/// views were table entries, one for each address and shape for the run
+/// (N12-memfix2-long: the table grew to 1 GB and on, 100 MB a minute).
 const PLACED_ADDRESS_BITS: u32 = 40;
-const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+const SHAPES: usize = 1 << (61 - PLACED_ADDRESS_BITS);
+const HIGH: u64 = 1 << 61;
+/// The 4 GiB regions at or above 1 TiB that placed views have named, each
+/// its `address >> 32` plus one (0: free), numbered by place. Only added.
+static HIGH_REGIONS: [std::sync::atomic::AtomicU32; 256] = [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+
+/// The number of the 4 GiB region of `address` (at or above 1 TiB) in
+/// [`HIGH_REGIONS`], numbered now if it has none; `None` when they are full.
+fn high_region(address: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    // `LARP_PLACED_HIGH=0`: such views are table entries again, as before.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_HIGH").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let region = u32::try_from(address >> 32).ok()?.checked_add(1)?;
+    for (n, place) in HIGH_REGIONS.iter().enumerate() {
+        match place.load(Acquire) {
+            r if r == region => return Some(n as u64),
+            0 => match place.compare_exchange(0, region, AcqRel, Acquire) {
+                Ok(_) => return Some(n as u64),
+                Err(r) if r == region => return Some(n as u64),
+                Err(_) => continue,
+            },
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Views of placed memory that are table entries all the same, since the
+/// start: their 4 GiB region found no number, their shape none.
+static PLACED_IN_TABLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -715,9 +753,25 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape`; `None` for an address at or above 1 TiB whose
+/// region finds no number.
+fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
+    let bits = if address >> PLACED_ADDRESS_BITS == 0 {
+        address
+    } else {
+        HIGH | high_region(address)? << 32 | address & 0xffff_ffff
+    };
+    Some(kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | bits))
+}
+
+/// The address of placed memory in a record's payload ([`placed_words`]).
+fn placed_bits_address(payload: u64) -> u64 {
+    let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if payload & HIGH == 0 {
+        return bits;
+    }
+    let region = HIGH_REGIONS[(bits >> 32) as usize].load(std::sync::atomic::Ordering::Acquire);
+    u64::from(region.saturating_sub(1)) << 32 | bits & 0xffff_ffff
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle
@@ -725,8 +779,8 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let bits = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-    let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { bits };
-    let &(unordered, resource, rest) = shape_at((payload >> PLACED_ADDRESS_BITS) as usize)?;
+    let address = if generation >> KIND_SHIFT == MIP { crate::mips::from_record(bits) } else { placed_bits_address(payload) };
+    let &(unordered, resource, rest) = shape_at(((payload & !HIGH) >> PLACED_ADDRESS_BITS) as usize)?;
     let mut desc = [0u32; 16];
     desc[..10].copy_from_slice(&rest[..10]);
     (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -807,17 +861,37 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 return mip_words(shape, address);
             }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            match shape_number(shape).map(|shape| placed_words(shape, address)) {
+                Some(Some(words)) => {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return words;
+                }
+                missed => {
+                    PLACED_IN_TABLE[usize::from(missed.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// For the minute line (`crate::memline`), every build: the table's
+/// entries and their room, views of placed memory that became entries all
+/// the same since the start (region full, shape none), shapes numbered,
+/// 4 GiB regions at or above 1 TiB numbered.
+pub(crate) fn table_figures() -> [u64; 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        views.list.len() as u64,
+        views.list.capacity() as u64,
+        PLACED_IN_TABLE[0].load(Relaxed),
+        PLACED_IN_TABLE[1].load(Relaxed),
+        views.shapes as u64,
+        HIGH_REGIONS.iter().filter(|r| r.load(Relaxed) != 0).count() as u64,
+    ]
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1346,7 +1420,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
-    (generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
+    (generation >> KIND_SHIFT == PLACED).then(|| placed_bits_address(payload(i, generation)))
 }
 
 /// A view's record as [`write_words`] wrote it into its 32-byte slot: the
@@ -1720,3 +1794,45 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod placed_tests {
+    use super::*;
+
+    fn placed(address: u64, size: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[3] = size;
+        let mut desc = [0u32; 16];
+        desc[0] = 42;
+        desc[5] = size / 4;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, resource, desc)
+    }
+
+    #[test]
+    fn views_of_memory_at_or_above_1_tib_are_named_whole_not_table_entries() {
+        let entries = || VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.len();
+        let before = entries();
+        for address in [0x1234_5678u64, 0x0165_1039_9800, 0x0165_1039_9840, 0x7ff0_0000_1000, 0x0000_7fff_ffff_f000] {
+            let view = placed(address, 4096);
+            let [i, generation] = words_for(view.clone());
+            assert_eq!(generation >> KIND_SHIFT, PLACED, "{address:#x}");
+            assert_eq!(view_at(i, generation), Some(view), "{address:#x}");
+            assert_eq!(placed_address(i, generation), Some(address));
+        }
+        // Other tests may add entries meanwhile; these added none of their own.
+        assert!(entries() >= before);
+        assert!(table_figures()[5] >= 3);
+    }
+
+    #[test]
+    fn a_mip_record_keeps_its_shape_and_handle() {
+        let shape = shape_of(false, &[1; 14], &[3; 16]).0;
+        let n = shape_number(shape).unwrap();
+        let handle = crate::mips::HANDLE | 5;
+        let [i, generation] = mip_words(n, handle);
+        assert_eq!(generation >> KIND_SHIFT, MIP);
+        assert!((payload(i, generation) & HIGH) == 0);
+    }
+}
