@@ -98,6 +98,10 @@ namespace Larp
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."),
+                new Opt("precompile", "Precompile shaders", false, "auto",
+                    new string[] { "auto", "off" },
+                    new string[] { "Before play, when needed (default)", "Skip" },
+                    "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
                 new Opt("log", "Log", false, "info",
                     new string[] { "info", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -210,6 +214,9 @@ namespace Larp
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
             Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
             heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
+            Button precompile = Theme.Button("Precompile shaders", ButtonKind.Ghost);
+            precompile.SetBounds(heap.Left - 2 - 140, 24, 140, 32);
+            precompile.Click += delegate { Precompile(false, null); };
             Section folders = new Section("Folders");
             gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
@@ -251,7 +258,7 @@ namespace Larp
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             heap.Click += delegate { ShaderHeap(); };
             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, logs });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, precompile, logs });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -428,9 +435,78 @@ namespace Larp
             catch (System.ComponentModel.Win32Exception) { return -1; }
         }
 
+        // ---- precompiling ----
+
+        Process precompiling;
+
+        // `larp precompile` with the game's switches, in a console window of its own (its progress bar); then
+        // `then` (null: nothing). With `ifNeeded` it returns at once when nothing changed since the last one.
+        void Precompile(bool ifNeeded, Action then)
+        {
+            if (game != null || precompiling != null) return;
+            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            store.Save();
+            string larp = Settings.LarpExe();
+            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
+            string exe = store.Get("game_exe", "");
+            Dictionary<string, string> env = Settings.Environment_(store, larp);
+            StringBuilder args = new StringBuilder("precompile");
+            if (ifNeeded) args.Append(" --if-needed");
+            // The game's own shaders: read here and translated, nothing of them leaves this PC.
+            if (File.Exists(exe))
+                foreach (string name in new string[] { "shaders.rpf", Path.GetFileName(exe), "XboxBvhBuilder.dll", "amd_fidelityfx_upscaler_xbox.dll" })
+                {
+                    string f = Path.Combine(Path.GetDirectoryName(exe), name);
+                    if (File.Exists(f)) args.Append(" \"").Append(f).Append("\"");
+                }
+            try
+            {
+                Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
+                ProcessStartInfo i = new ProcessStartInfo(larp, args.ToString());
+                i.UseShellExecute = false; i.CreateNoWindow = false;
+                i.WorkingDirectory = Settings.Root(larp);
+                List<string> inherited = new List<string>();
+                foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
+                    if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
+                foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
+                foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
+                Process p2 = new Process();
+                p2.StartInfo = i;
+                p2.EnableRaisingEvents = true;
+                p2.Exited += delegate
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        int code = p2.ExitCode;
+                        p2.Dispose();
+                        precompiling = null;
+                        play.Enabled = true;
+                        status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
+                        if (then != null) then();
+                    });
+                };
+                p2.Start();
+                precompiling = p2;
+                play.Enabled = false;
+                status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
+            }
+            catch (Exception e)
+            {
+                status.Text = "larp precompile could not be started: " + e.Message;
+                if (then != null) then();
+            }
+        }
+
         // ---- starting ----
 
         void Play()
+        {
+            if (game != null || precompiling != null) return;
+            if (store.Get("precompile", "auto") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+            else Launch();
+        }
+
+        void Launch()
         {
             if (game != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));

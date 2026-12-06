@@ -119,7 +119,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    pub(super) fn make(&self) {
         if self.made.get().is_some() {
             return;
         }
@@ -200,7 +200,7 @@ impl Pending {
     }
 
     /// Whether it is a compute pipeline.
-    fn computes(&self) -> bool {
+    pub(super) fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 

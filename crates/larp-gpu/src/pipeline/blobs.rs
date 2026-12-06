@@ -769,6 +769,21 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// The folder this host's entries are in (`None` before the host device,
+/// or without one: kept in memory only).
+pub(crate) fn folder() -> Option<PathBuf> {
+    store()?.entries.clone()
+}
+
+/// Waits until the writer's queue is written, however long (`larp
+/// precompile`), and says the counts.
+pub(crate) fn flush() {
+    while COUNTS.queue.load(Relaxed) > 0 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say("the end of a precompile");
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
