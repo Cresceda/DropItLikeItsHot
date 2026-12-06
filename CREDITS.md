@@ -220,3 +220,13 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
   (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
   party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.
+- cnf-extras public package (7 Dec), GPL-3.0-or-later; authors as stated in the package (additions to CNF's larp,
+  source drop 67a25de, which is larp-base e2095cb27 here). Ported, each behind the package's own switch and off by
+  default: `LARP_HEAP_AHEAD` (`crates/larp-gpu/src/heaps.rs`), `LARP_COPY_SLABS` and `LARP_ONE_MAKER`
+  (`copyslab.rs`, its hooks in `shadow.rs`), `LARP_BUFFER_AHEAD` (`bufahead.rs`, its hooks in `descriptor/host.rs`),
+  `LARP_CARD_WAIT` (`host/cardwait.rs`), the end-of-run summary lines (`stall.rs` `on_exit`),
+  `LARP_VIEW_FINISH_GUARD` (`apps/larp/src/heap_events/view_guard.rs`), `LARP_FEED_ON_STALL`
+  (`crates/larp-hle/src/stallfeed.rs`) and `LARP_RECSET_GUARD` (`recguard.rs`, itself from DILIH's, with the
+  package's `hookguard.rs` around it). Here the card slabs are placed as our GPU-owned copies are (the
+  enhanced-barrier API, a458e2ef9), and the package's report-only hooks (host stall, view hold, bus account, place
+  line, RAM manager) are left out.

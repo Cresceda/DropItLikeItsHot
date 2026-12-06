@@ -223,6 +223,20 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Last of the hooks in the title's code, so that its byte checks see
+    // what every other hook left: the record-set guard
+    // (`LARP_RECSET_GUARD=report|1`, cnf-extras; unset: nothing is changed).
+    // Only for the build the hook tables know; every byte relied on is
+    // compared first and nothing is placed on a difference.
+    // SAFETY: the image is mapped at its base, its size in bytes, and no
+    // title code runs yet.
+    unsafe {
+        larp_hle::recguard::install(
+            image.base(),
+            image.info().size_of_image as usize,
+            larp_game::hooks::hooks(&hash).is_some(),
+        )
+    };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
