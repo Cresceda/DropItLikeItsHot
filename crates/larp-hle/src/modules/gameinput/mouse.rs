@@ -299,6 +299,15 @@ pub(super) fn handle_window_message(
         return false;
     }
     register_raw_mouse(hwnd);
+    // A key or a mouse button hands control back to the keyboard and mouse (a pad takes it again
+    // with its next press).
+    if matches!(
+        message,
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN | wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+    ) && super::HOST_PAD_USED.swap(false, Ordering::Relaxed)
+    {
+        tracing::debug!("input: the keyboard and mouse are in use again");
+    }
     let pad_used = super::HOST_PAD_USED.load(Ordering::Relaxed);
     // With a pad in the user's hands the mouse presses nothing: the cursor is theirs again.
     if pad_used && CAPTURED.load(Ordering::Relaxed) {
