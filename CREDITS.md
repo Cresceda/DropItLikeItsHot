@@ -104,3 +104,17 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
   destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
   AI-assisted; contributed under the repository's GPL-3.0.
+
+DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.rs`):
+- The NGX path (the feature made and evaluated through NGX's core, `DLSSG.MultiFrameCount`/`MultiFrameIndex` for
+  3x and 4x, shown and paced by larp) is CNF's, from larp's first import (f29cc5efb); larp's newer archive replaced
+  it with Streamline, gamingwithhomie/larp kept it. It is the default again; NGX's frame generation capability
+  is read with DLSS's (`fg_capability`).
+- Streamline as an explicit opt-in (`LARP_FG_BACKEND=streamline` or `sl`; nothing of it loaded otherwise) follows
+  gamingwithhomie/larp e79b2405e by r32601366 ("Streamline frame generation and Reflex backend, explicit opt-in");
+  the Streamline integration itself stays CNF's (`streamline.rs`).
+- The pacer's fixes are already here: "Skip superseded intermediate frames when the pacer wakes late" by yyc160
+  (gamingwithhomie/larp ffa799bf7; here b86ea3bb8) and "pace shown frames from when the first generated one is
+  made" by Oliwier Kulczycki (ba5dd55c0; here 8b9ecc3ed, `LARP_FG_PACE_MADE`).
+- More swap chain buffers for 3x and 4x (`swap_chain_buffers`) after DropItLikeItsHot's victory-line commit
+  04a98cb3b by dheerajc8073 (#1233, 8 buffers for up to 6x); here one more than the pictures shown per frame.

@@ -12457,8 +12457,6 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
-
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12680,7 +12678,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(crate::dlssfg::swap_chain_buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12869,7 +12867,8 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                // Two, or more where DLSS generates 3x or 4x (`crate::dlssfg`).
+                BufferCount: crate::dlssfg::swap_chain_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -12898,6 +12897,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                buffers = desc.BufferCount,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");

@@ -24,8 +24,8 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Status | Tested (RTX 5080) | Untested here; community reports | Untested anywhere we know of |
 | Upscaler default | DLSS, else FSR | FSR (FSR 4 on RDNA 4, else 3.1) | FSR 3.1 |
 | DLSS / DLSS-RR asked | Used | Gives FSR | Gives FSR |
-| Frame generation | DLSS-FG (RTX 40/50, Streamline) or FSR | FSR (DLSS asked gives FSR) | FSR |
-| Streamline | Loaded when its folder is there | Not loaded | Not loaded |
+| Frame generation | DLSS-FG through NGX (RTX 40 2x, RTX 50 up to 4x) or FSR | FSR (DLSS asked gives FSR) | FSR |
+| Streamline | Loaded only with `LARP_FG_BACKEND=streamline` and its folder | Not loaded | Not loaded |
 | Reflex | Driver's NVAPI, or through Streamline | Off (no AMD Anti-Lag in larp) | Off |
 | Driver profile (`larp nvprofile`) | Shader heap setting | Nothing to do | Nothing to do |
 | Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console | 32-lane forms |

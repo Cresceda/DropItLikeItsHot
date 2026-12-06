@@ -287,11 +287,14 @@ pub fn answers() -> bool {
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    (render_side(width, scale), render_side(height, scale))
+}
+
+/// One side of [`render_size`]: `scale` of `output`, to the nearest line
+/// of the grid not past it (DLAA, 1.0, at 1080 lines: 1072).
+fn render_side(output: i32, scale: f64) -> i32 {
+    let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+    lines.min(output / GRID).max(1) * GRID
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -322,9 +325,13 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model,
+/// larp's preset for every mode but DLAA.
 const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: NVIDIA's transformer preset for
+/// DLAA (M is made for the smaller render sizes); unless `LARP_DLSS_PRESET`
+/// names one.
+const PRESET_K: u32 = 11;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -495,11 +502,17 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    /// The preset for DLAA (100%): `LARP_DLSS_PRESET`'s, else K.
+    dlaa_preset: u32,
     negate_jitter: bool,
     /// Ray reconstruction is there (the capability parameters say so), and
     /// its preset (`LARP_DLSS_RR_PRESET`).
     rr: bool,
     rr_preset: u32,
+    /// DLSS frame generation by NGX (`nvngx_dlssg.dll`): the most frames
+    /// it generates to one of the title's (`DLSSG.MultiFrameCountMax`), or
+    /// why it is not there ([`crate::dlssfg`]).
+    pub(crate) fg: Result<u32, String>,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -508,6 +521,11 @@ unsafe impl Send for Ngx {}
 unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
+
+/// NGX, once [`prepare`] made it ready.
+pub(crate) fn ngx() -> Option<&'static Ngx> {
+    NGX.get()
+}
 
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -748,6 +766,14 @@ pub fn prepare() -> Result<String, String> {
     let rr_available = map.get_i32(c"SuperSamplingDenoising.Available");
     let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
     let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
+    // `nvsdk_ngx_defs_dlssg.h`: frame generation (`nvngx_dlssg.dll`).
+    let fg = fg_capability(
+        map.get_i32(c"FrameGeneration.Available"),
+        map.get_i32(c"FrameGeneration.NeedsUpdatedDriver"),
+        map.get_i32(c"FrameGeneration.FeatureInitResult"),
+        (map.get_u32(c"FrameGeneration.MinDriverVersionMajor"), map.get_u32(c"FrameGeneration.MinDriverVersionMinor")),
+        map.get_u32(c"DLSSG.MultiFrameCountMax"),
+    );
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -761,6 +787,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
+    let dlaa_preset = if std::env::var_os("LARP_DLSS_PRESET").is_some() { preset } else { PRESET_K };
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
@@ -790,9 +817,11 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        dlaa_preset,
         negate_jitter,
         rr: rr_why.is_none(),
         rr_preset,
+        fg,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}; {}",
@@ -805,6 +834,27 @@ pub fn prepare() -> Result<String, String> {
             Some(why) => why.clone(),
         }
     ))
+}
+
+/// What NGX's capability parameters say of its frame generation: the most
+/// frames it generates to one of the title's (1 where it does not say:
+/// a model before multi frame generation), or why it is not there.
+fn fg_capability(
+    available: Option<i32>,
+    old_driver: Option<i32>,
+    init_result: Option<i32>,
+    driver: (Option<u32>, Option<u32>),
+    most: Option<u32>,
+) -> Result<u32, String> {
+    if old_driver.is_some_and(|v| v != 0) {
+        return Err(format!("DLSS frame generation needs a newer driver (at least {:?}.{:?})", driver.0, driver.1));
+    }
+    if available != Some(1) {
+        return Err(format!(
+            "DLSS frame generation is not available (FrameGeneration.Available {available:?}, FeatureInitResult              {init_result:?}; an RTX 40 or 50 card, and the model nvngx_dlssg.dll in the model folder LARP_DLSS_PATH)"
+        ));
+    }
+    Ok(most.unwrap_or(1).max(1))
 }
 
 /// The title's mode pick went through the detour: `picked` is what the
@@ -1232,6 +1282,12 @@ fn make_feature(
     for hint in hints {
         map.set_u32(hint, preset);
     }
+    // NGX takes the hint of the mode `PerfQualityValue` names: DLAA's (the
+    // first) has a preset of its own.
+    if !rr {
+        map.set_u32(hints[0], ngx.dlaa_preset);
+    }
+    let preset = if !rr && quality == 5 { ngx.dlaa_preset } else { preset };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1735,6 +1791,33 @@ mod tests {
         ask_upscaler(Some(9));
         assert_eq!(ASKED_UPSCALER.load(Relaxed), DEFAULT);
         assert_eq!(name(DLSS_RR), "DLSS Ray Reconstruction");
+    }
+
+    #[test]
+    fn dlaa_renders_at_the_output_size_on_the_grid() {
+        // 100%: the output itself where it is on the grid of 16, else the
+        // grid line below it; NGX is told DLAA for both.
+        for (output, render) in [(2560, 2560), (1440, 1440), (1920, 1920), (1080, 1072), (2160, 2160)] {
+            assert_eq!(render_side(output, 1.0), render);
+            assert_eq!(perf_quality(render as f32 / output as f32), 5, "{output}");
+        }
+        // The other modes keep theirs.
+        assert_eq!(perf_quality(render_side(1440, 2.0 / 3.0) as f32 / 1440.0), 2);
+        assert_eq!(perf_quality(render_side(1440, 0.5) as f32 / 1440.0), 0);
+        assert_eq!(perf_quality(render_side(1440, 1.0 / 3.0) as f32 / 1440.0), 3);
+    }
+
+    #[test]
+    fn frame_generation_capability_from_ngx() {
+        let ok = |most| fg_capability(Some(1), Some(0), Some(1), (None, None), most);
+        // RTX 50: 3 (4x) or more; RTX 40: 1 (2x); an old model says nothing: 1.
+        assert_eq!(ok(Some(3)), Ok(3));
+        assert_eq!(ok(Some(1)), Ok(1));
+        assert_eq!(ok(None), Ok(1));
+        assert_eq!(ok(Some(0)), Ok(1));
+        // RTX 30 and older, or no model: not there, with why.
+        assert!(fg_capability(Some(0), Some(0), Some(0), (None, None), None).unwrap_err().contains("not available"));
+        assert!(fg_capability(Some(1), Some(1), None, (Some(570), Some(0)), Some(3)).unwrap_err().contains("newer driver"));
     }
 
     #[test]

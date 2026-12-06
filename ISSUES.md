@@ -84,6 +84,8 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Notes
 
-- Frame generation 3x / 4x is an RTX 50 feature; other RTX cards get 2x.
+- Frame generation 3x / 4x is an RTX 50 feature; other RTX cards get 2x (the log says so once).
+- DLSS frame generation is larp's own through NGX (no Streamline folder needed); NVIDIA Streamline only with
+  `LARP_FG_BACKEND=streamline`.
 - Ray tracing position fetch is a developer option (needs a preview runtime and Windows Developer Mode);
   it is not in the release package.
