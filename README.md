@@ -83,6 +83,36 @@ output as it was, so a group may freeze or smear its effect):
 
 The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
 
+## Audio at low frame rates
+
+The XMA decoder keeps the title's audio rings full when every core is busy
+(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
+On by default; each switch's `0` turns it off:
+`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
+"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
+ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
+(50: a stream whose input ran dry waits this long for a refill before it
+restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
+out plays on when the title refills it). The log's "audio switches" line
+says what is in effect.
+
+## Textures and culling (DILIH ports)
+
+Two of DropItLikeItsHot's picture fixes, for black textures and objects
+flickering in and out. On by default; each switch's `0` turns it off:
+`LARP_FILLED_LEVELS` (a placed texture whose read found pages of its finer
+levels not there, which read as zeros and show black, is shown from the
+first level whose bytes were all there; its slots are made again when that
+level changes, and its memory is looked at every 8 frames and read again
+once more levels are there) and `LARP_CULL_FIRST` (the title's culling chain
+on the card, its depth pyramid, count resets and culls, known by program
+name, always waits for its pipelines, also where the title's watchdog is not
+fed, and `LARP_SKIP_PIPELINES` never skips it: a cull dropped leaves the
+indirect draws with another frame's counts). The log says each switch's
+state; "a read found levels without bytes" lines (at powers of two) count
+what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
+quad sample mask variants (the title's method 0x470), with no switch.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

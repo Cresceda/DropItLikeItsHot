@@ -111,6 +111,8 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -196,3 +198,9 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
+/// switches, on by default).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}

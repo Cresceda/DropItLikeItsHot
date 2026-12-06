@@ -21,8 +21,8 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: AssemblyTitle("larp launcher")]
-[assembly: AssemblyProduct("larp")]
+[assembly: AssemblyTitle("larp-dilih launcher")]
+[assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
@@ -265,14 +265,14 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp";
+            Text = "larp-dilih";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih", "Runs your own copy of the game. No game files are included.");
             Button logs = Theme.Button("Logs", ButtonKind.Ghost);
             logs.SetBounds(m + full - 56, 24, 56, 32);
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
@@ -436,7 +436,7 @@ namespace Larp
                     found = InterposerFolder(d.SelectedPath, 3);
                     if (found == null)
                     {
-                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "larp", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                         return;
                     }
                 }
@@ -567,7 +567,7 @@ namespace Larp
                 window = IntPtr.Zero;
                 placed = 0;
                 play.Enabled = false;
-                status.Text = "larp is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
+                status.Text = "larp-dilih is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
                 watch.Start();
             }
             catch (Exception e)
@@ -668,7 +668,7 @@ namespace Larp
             {
                 if (!first)
                 {
-                    MessageBox.Show("The larp launcher is running already.", "larp", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show("The larp-dilih launcher is running already.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
                 Application.Run(new MainForm());
