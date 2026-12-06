@@ -102,6 +102,19 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// This translator's key ([`build`]) as hex: what a precompile filled the
+/// cache for, to be the same as the run's.
+pub(crate) fn key_hex() -> String {
+    build().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Translates `container` into the cache if it is not there (`larp
+/// precompile` over the game's files); whether it translates.
+pub fn translate_into_cache(container: &[u8]) -> bool {
+    crate::descriptor::host::probe_view_limit();
+    host_shader(container).is_ok()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {

@@ -11,6 +11,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
@@ -135,6 +136,24 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Make the game's pipelines before play, outside the game: translate
+    /// the shaders in the given files (the game's shaders.rpf, its exe and
+    /// DLLs) and create every pipeline earlier runs listed, on every
+    /// processor, into the caches the game loads (`LARP_CACHE_DIR`). Run it
+    /// with the game's `LARP_*` switches; resumable.
+    Precompile {
+        /// Files or folders to translate the shaders of (none: only the listed pipelines).
+        paths: Vec<PathBuf>,
+        /// Only the pipelines runs drew with, and the compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return at once when nothing changed since the last precompile.
+        #[arg(long)]
+        if_needed: bool,
+        /// Threads (default: every logical processor).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -199,6 +218,7 @@ fn main() -> Result<()> {
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
     }
 }
 
