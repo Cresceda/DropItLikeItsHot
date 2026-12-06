@@ -16,11 +16,15 @@
 //! globals, as Darner reads them). The weapon wheel gives the mouse back to
 //! the right stick (`gameinput::mnk`).
 //!
+//! Without `bindings.ini`, `controls.ini`'s keyboard and mouse (`gameinput::mouse`) hand their
+//! captured counts to [`feed`]: the look takes them while the title runs it (in the last 100 ms)
+//! out of its menus and the weapon wheel, the right stick the rest; their menus stay the stick's.
+//!
 //! On the title's menus and map the cursor shows and points (Darner's map
 //! and fwui hooks, below; the input side is `gameinput::menumouse`): the
 //! menu item under it is selected, and the map's cursor follows it, a drag
-//! pans the map and the wheel zooms about it. Not ported: the vehicle
-//! camera's auto-centre.
+//! pans the map and the wheel zooms about it. The vehicle camera's
+//! auto-centre: `crate::vehicle`.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -50,7 +54,7 @@ const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2;
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
-const DEFAULT_SENS: f32 = 0.0015;
+pub const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
 const STALE_US: u64 = 100_000;
@@ -92,7 +96,9 @@ pub fn installed() -> bool {
 /// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
 /// before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
+    let Some(aim) = crate::modules::gameinput::aim_settings().or_else(crate::modules::gameinput::direct_aim) else {
+        return;
+    };
     if !aim.native {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
         return;
@@ -137,6 +143,8 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
             if menus {
                 unsafe { install_menus(base) };
             }
+            // SAFETY: as this function.
+            unsafe { crate::vehicle::install(base) };
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
@@ -166,21 +174,15 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if dx == 0 && dy == 0 {
         return;
     }
+    crate::vehicle::note_mouse_motion();
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
         // SAFETY: `block` is the live `LookInputBlock` the look just filled;
         // the engine clock lies in the image's data.
         unsafe {
-            let zoom = |at: usize| {
-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-            };
-            let (sx, sy) = (zoom(0x30), zoom(0x34));
-            // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let zoom = |at: usize| (block as *const u8).add(at).cast::<f32>().read_unaligned();
+            let (dh, dp) = look_delta(dx, dy, sens, (zoom(0x30), zoom(0x34)), INVERT_Y.load(Ordering::Relaxed));
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -195,11 +197,45 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+/// The heading and pitch (radians) `dx`, `dy` mouse counts turn the look: `sens` radians a count,
+/// times the camera's own zoom scale (aiming and scopes slow it; out of range: 1). No dead zone,
+/// no curve. RAGE axes: mouse right turns clockwise (heading down), mouse up (dy < 0) raises the
+/// pitch, unless `invert_y`.
+fn look_delta(dx: i32, dy: i32, sens: f32, zoom: (f32, f32), invert_y: bool) -> (f32, f32) {
+    let scale = |z: f32| if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 };
+    let dh = -(dx as f32) * sens * scale(zoom.0);
+    let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * scale(zoom.1);
+    (dh, dp)
+}
+
+/// The title ran the look `last` (µs; 0 never) recently enough at `now` for counts to go to it.
+fn look_live(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < STALE_US
+}
+
+/// Counts from `gameinput::mouse`'s capture (`controls.ini`): the look's (`true`) while the
+/// title runs it, out of its menus, F10 and the weapon wheel; otherwise (`false`) the caller's stick
+/// has them. Marks the look captured, so [`take_delta`] hands them out.
+pub fn feed(dx: i32, dy: i32) -> bool {
+    if !installed()
+        || crate::modules::gameinput::f10_open()
+        || !look_live(LAST_LOOK_US.load(Ordering::Relaxed), now_us())
+        || menu_or_paused().is_some()
+        || radial_wheel_active()
+    {
+        return false;
+    }
+    CAPTURED.store(true, Ordering::Relaxed);
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    true
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
+    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || !look_live(last, now) {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
         return (0, 0);
@@ -1219,5 +1255,35 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_turn_the_look_linearly() {
+        let s = DEFAULT_SENS;
+        // Right turns clockwise (heading down), up raises the pitch; twice the counts, twice the turn.
+        assert_eq!(look_delta(100, -50, s, (1.0, 1.0), false), (-100.0 * s, 50.0 * s));
+        assert_eq!(look_delta(200, -100, s, (1.0, 1.0), false), (-200.0 * s, 100.0 * s));
+        // One count turns as much at any speed: no dead zone, no curve.
+        assert_eq!(look_delta(1, 0, s, (1.0, 1.0), false).0, -s);
+        // Sensitivity scales, invert_y flips the pitch only.
+        assert_eq!(look_delta(100, -50, 2.0 * s, (1.0, 1.0), false), (-200.0 * s, 100.0 * s));
+        assert_eq!(look_delta(100, -50, s, (1.0, 1.0), true), (-100.0 * s, -50.0 * s));
+        // The camera's zoom (a scope) slows it; a zoom out of range counts as 1.
+        assert_eq!(look_delta(100, 100, s, (0.5, 0.25), false), (-50.0 * s, -25.0 * s));
+        assert_eq!(look_delta(100, 100, s, (f32::NAN, 9.0), false), (-100.0 * s, -100.0 * s));
+    }
+
+    #[test]
+    fn counts_go_to_the_look_only_while_it_runs() {
+        assert!(!look_live(0, 50_000));
+        assert!(look_live(1_000, 50_000));
+        assert!(!look_live(1_000, 1_000 + STALE_US));
+        // Without the hook (no title here) the counts stay the stick's.
+        assert!(!feed(10, 10));
     }
 }

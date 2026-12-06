@@ -452,6 +452,26 @@ namespace Larp
                 "The button pictures in the game's prompts, set at the start.")
                 { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
                   Notes = new string[] { "PlayStation with a DualSense or DS4, else Xbox.", null, null, "The keys and mouse buttons controls.ini binds." } });
+            list.Add(new Opt(Group.Advanced, "mouse_mode", "Mouse look", "direct",
+                new string[] { "direct", "stick" },
+                new string[] { "1:1 camera", "Right stick" },
+                "Keyboard and mouse: the mouse turns the camera 1:1 like a PC game (no dead zone, no acceleration; menus, the map and the weapon wheel keep the stick, as does holding Alt), or it moves the right stick everywhere as before 1.2. controls.ini's mouse_mode wins.")
+                { Env = "LARP_MOUSE_MODE", Sets = new string[] { null, "stick" } });
+            list.Add(new Opt(Group.Advanced, "mouse_sens", "Mouse sensitivity", "1",
+                new string[] { "0.25", "0.5", "0.75", "1", "1.25", "1.5", "2", "3" },
+                new string[] { "0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "3.0" },
+                "How far the camera turns for a mouse movement: 1.0 is 0.086 degrees a mouse count. controls.ini's sensitivity wins.")
+                { Env = "LARP_MOUSE_SENS", Sets = new string[] { "0.25", "0.5", "0.75", null, "1.25", "1.5", "2", "3" }, Kind = Kind.Slider });
+            list.Add(new Opt(Group.Advanced, "mouse_invert", "Invert mouse Y", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "On: moving the mouse up looks down. controls.ini's invert_y wins.")
+                { Env = "LARP_MOUSE_INVERT_Y", Sets = new string[] { null, "1" } });
+            list.Add(new Opt(Group.Advanced, "vehicle_auto_center", "Vehicle camera", "auto",
+                new string[] { "auto", "off", "on" },
+                new string[] { "Centre after 1.5 s", "Stay where turned", "The game's" },
+                "In a vehicle with the 1:1 mouse: the camera stays where the mouse turned it and centres behind the vehicle once the mouse is still 1.5 s, stays there, or centres as the game does with a pad. controls.ini's vehicle_auto_center wins.")
+                { Env = "LARP_VEHICLE_AUTO_CENTER", Sets = new string[] { null, "off", "on" } });
             list.Add(new Opt(Group.Advanced, "cvv", "NVIDIA CVV", "off",
                 new string[] { "off", "on" },
                 new string[] { "Off", "On" },
