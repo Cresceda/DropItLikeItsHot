@@ -54,6 +54,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The title's first-person view (`larp_hle::firstperson`): 0 off,
+    /// 1 on.
+    FirstPerson,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -77,6 +80,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::FirstPerson => Some("off"),
         }
     }
 
@@ -94,7 +98,8 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
-            | Target::TextureDetail => false,
+            | Target::TextureDetail
+            | Target::FirstPerson => false,
         }
     }
 }
@@ -402,6 +407,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FIRST_PERSON"),
     },
     Setting {
         key: "scaling_mode",
