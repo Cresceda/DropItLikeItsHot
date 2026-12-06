@@ -1295,8 +1295,9 @@ fn next() -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: three quarters of the logical
-/// processors, 2 to 24. A worker is busy for the whole of a compile (the
-/// driver's compiler runs on the calling thread), and the whole set is
+/// processors the process may run on ([`crate::cpus`]), 2 to
+/// 24. A worker is busy for the whole of a compile (the driver's compiler
+/// runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
@@ -1307,7 +1308,10 @@ fn next() -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    // `LARP_PRELOAD_THREADS` (a count or low/medium/high/max of the process's processors)
+    // wins; else the pool's size from `cpus` (`LARP_THREADS_AUTO`).
+    let logical = crate::cpus::usable();
+    let auto = || crate::cpus::threads(crate::cpus::Pool::Pipelines);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1316,8 +1320,8 @@ fn worker_count() -> usize {
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
         Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
-        None => (logical * 3 / 4).clamp(2, 24),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or_else(auto),
+        None => auto(),
     };
     tracing::info!(workers, "host pipeline workers: started");
     workers

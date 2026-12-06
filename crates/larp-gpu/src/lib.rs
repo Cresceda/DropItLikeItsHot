@@ -59,6 +59,7 @@ pub mod fsr;
 mod fsrfg;
 pub mod capture;
 pub mod console;
+pub mod cpus;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;

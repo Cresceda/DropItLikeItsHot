@@ -38,6 +38,149 @@ namespace Larp
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
     }
 
+    // What the PC has, for the low-RAM / small-card warning and the Low-end preset.
+    static class Machine
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        class MemoryStatus { public uint Length = 64, Load; public ulong Total, Avail, PageTotal, PageAvail, VirtualTotal, VirtualAvail, Extended; }
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatus m);
+
+        // Installed RAM as Windows counts it, in GB (0: not told).
+        public static double RamGB()
+        {
+            MemoryStatus m = new MemoryStatus();
+            return GlobalMemoryStatusEx(m) ? m.Total / 1073741824.0 : 0;
+        }
+
+        // The card with the most memory of its own: its name and GB, from its driver's registry key (null: none found).
+        public static string Card(out double gb)
+        {
+            gb = 0;
+            string name = null;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    foreach (string sub in cls == null ? new string[0] : cls.GetSubKeyNames())
+                    {
+                        Microsoft.Win32.RegistryKey k;
+                        try { k = cls.OpenSubKey(sub); } catch (System.Security.SecurityException) { continue; }
+                        if (k == null) continue;
+                        using (k)
+                        {
+                            object q = k.GetValue("HardwareInformation.qwMemorySize"), d = k.GetValue("HardwareInformation.MemorySize");
+                            double bytes = q is long ? (long)q : d is int ? (uint)(int)d : d is byte[] && ((byte[])d).Length >= 4 ? BitConverter.ToUInt32((byte[])d, 0) : 0;
+                            if (bytes / 1073741824.0 > gb) { gb = bytes / 1073741824.0; name = (k.GetValue("DriverDesc") ?? "").ToString(); }
+                        }
+                    }
+            }
+            catch (Exception) { }
+            return name;
+        }
+
+        // A plain warning when the PC has less than larp needs to run well ("" when it has enough). Measured on the
+        // pans at Jason's house (feat/larp-lowend, 2026-12-05, 1440p DLSS Quality): larp's working set 15-17 GB (22 GB
+        // committed), 9.2-9.5 GB of the card's own memory in use.
+        public static string Warning()
+        {
+            double ram = RamGB(), vram;
+            string card = Card(out vram);
+            List<string> low = new List<string>();
+            if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
+            if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
+            if (low.Count == 0) return "";
+            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Press Low-end for lighter settings, and close other programs (browsers too) while you play.";
+        }
+    }
+
+    // Settings for this PC, set by themselves (DILIH's launcher, 3ad4fec76 and d8464af6e; its recommended-settings
+    // rules, eca53c52e and 4caeda24b, for larp's lists): at the first start and whenever the card, the monitor, the
+    // RAM or the processor changed. Only settings nobody chose are set: never set, or still the value set here
+    // (kept in "auto_values"); what the player picked in the lists stays, also on new hardware. Never 4K.
+    static class Recommended
+    {
+        // (list key, value) for this PC, and what it is: card, memory, threads, monitor.
+        public static List<KeyValuePair<string, string>> For(out string pc)
+        {
+            double vram, ram = Machine.RamGB();
+            string card = Machine.Card(out vram);
+            int threads = Environment.ProcessorCount;
+            pc = (card != null ? string.Format("{0} ({1:0} GB)", card, vram) : "no card found") + string.Format(", {0:0} GB RAM, {1} threads", Math.Ceiling(ram), threads);
+            return For(card, vram, ram, threads, Screen.PrimaryScreen.Bounds.Height);
+        }
+
+        // The rules, for a card (null: none found) with `vram` GB, `ram` GB, `threads` and a monitor `height` lines tall.
+        public static List<KeyValuePair<string, string>> For(string card, double vram, double ram, int threads, int height)
+        {
+            bool small = card != null && vram > 0 && vram < 10;
+            List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
+            Action<string, string> pick = delegate(string k, string v) { picks.Add(new KeyValuePair<string, string>(k, v)); };
+            // Under 10 GB of card memory: the Series S profile and 1080p, the lightest on memory (DILIH's rule);
+            // a monitor under 1440 lines gets 1080p too. Otherwise larp's default, 1440p.
+            if (small) pick("console", "series-s");
+            pick("resolution", small || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
+            if (card != null)
+            {
+                pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
+                // Under 10 GB: Performance; 10 to 19 GB: Balanced; 20 GB and more: Quality.
+                pick("upscaler_mode", small ? "0.5" : vram >= 19.5 ? "0.6666667" : "0.58");
+            }
+            if (small) pick("textures", "1");
+            // Frame generation only for a game that already renders a steady 30 (eca53c52e): off.
+            pick("framegen", "off");
+            // 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and 12 threads); else a steady 30.
+            pick("fps", ram >= 30 && threads >= 12 ? "60" : "30");
+            return picks;
+        }
+
+        // What the settings depend on: when it changes (a new card, more RAM), they are set again.
+        public static string Signature()
+        {
+            double vram;
+            string card = Machine.Card(out vram);
+            return string.Format("{0}|{1:0.#}|{2}|{3:0}|{4}", card, vram, Screen.PrimaryScreen.Bounds.Height, Math.Ceiling(Machine.RamGB()), Environment.ProcessorCount);
+        }
+
+        static Dictionary<string, string> AutoValues(Store store)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            foreach (string part in store.Get("auto_values", "").Split(','))
+            {
+                int c = part.IndexOf(':');
+                if (c > 0) d[part.Substring(0, c)] = part.Substring(c + 1);
+            }
+            return d;
+        }
+
+        // On a new PC (or the first start): sets the recommendations nobody chose; the status line's text, or null
+        // when nothing changed.
+        public static string ApplyIfNew(Store store)
+        {
+            string signature = Signature();
+            if (store.Get("hw_signature", "") == signature) return null;
+            store.Set("hw_signature", signature);
+            string pc;
+            List<KeyValuePair<string, string>> picks = For(out pc);
+            Dictionary<string, string> auto = AutoValues(store);
+            int set = 0, kept = 0;
+            foreach (KeyValuePair<string, string> p in picks)
+            {
+                string was;
+                bool free = !store.Has(p.Key) || (auto.TryGetValue(p.Key, out was) && was == store.Get(p.Key, ""));
+                if (!free) { if (store.Get(p.Key, "") != p.Value) kept++; continue; }
+                if (store.Get(p.Key, "") != p.Value) set++;
+                store.Set(p.Key, p.Value);
+                auto[p.Key] = p.Value;
+            }
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, string> p in auto) parts.Add(p.Key + ":" + p.Value);
+            parts.Sort(StringComparer.Ordinal);
+            store.Set("auto_values", string.Join(",", parts.ToArray()));
+            store.Save();
+            if (set == 0) return null;
+            return "Settings for this PC set (" + pc + ")" + (kept > 0 ? string.Format("; {0} of your own kept", kept) : "") + ".";
+        }
+    }
+
     static class Settings
     {
         // "From the F10 menu": the variable is not set, so the choice saved by the game's own menu (F10, kept in
@@ -107,6 +250,22 @@ namespace Larp
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (LARP_LOG). The last 8 logs are kept."),
             };
+        }
+
+        // The Low-end preset: DLSS (RTX cards) or FSR at Performance, textures a level down, 30 fps, no frame
+        // generation. Returns what it set, for the status line.
+        public static string LowEnd(Store s)
+        {
+            double vram;
+            string card = Machine.Card(out vram) ?? "";
+            string upscaler = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr";
+            s.Set("upscaler", upscaler);
+            s.Set("upscaler_mode", "0.5");
+            s.Set("textures", "1");
+            s.Set("fps", "30");
+            s.Set("framegen", "off");
+            s.Save();
+            return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
         }
 
         // larp.exe beside this program, or in a bin folder beside it (null: none).
@@ -215,6 +374,8 @@ namespace Larp
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
             Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
             heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
+            Button lowEnd = Theme.Button("Low-end", ButtonKind.Ghost);
+            lowEnd.SetBounds(heap.Left - 2 - 80, 24, 80, 32);
             Section folders = new Section("Folders");
             gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
@@ -255,8 +416,10 @@ namespace Larp
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             heap.Click += delegate { ShaderHeap(); };
+            lowEnd.Click += delegate { status.Text = Settings.LowEnd(store); panel.Fill(); };
+            lowEnd.Enter += delegate { panel.Help.Set("Low-end", "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."); };
             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, logs });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, lowEnd, logs });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -274,6 +437,10 @@ namespace Larp
             {
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
+                string set = Recommended.ApplyIfNew(store);
+                if (set != null) panel.Fill();
+                string warning = Machine.Warning();
+                if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
             };
         }
 
