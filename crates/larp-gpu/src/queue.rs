@@ -259,8 +259,10 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        for chunk in split(&lists[..first], split_most()) {
+            let (taken, order) = crate::list::detach(chunk);
+            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -306,6 +308,31 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+}
+
+/// `LARP_SUBMIT_SPLIT=N` (off: 0): a title submission's lists that run at
+/// once go to the card N title lists at a time, each part a submission of
+/// its own, so the card starts on the first part while the next is
+/// prepared.
+fn split_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("LARP_SUBMIT_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if most > 0 {
+            tracing::info!(most, "queues: title submissions sent in parts of at most this many lists (LARP_SUBMIT_SPLIT)");
+        }
+        most
+    })
+}
+
+/// `lists` in parts of at most `most` (0: whole). Whole if a list is in it
+/// twice: `crate::list::detach` takes a list's host side once per call.
+fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
+    let twice = || lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l));
+    if most == 0 || lists.len() <= most || twice() {
+        return lists.chunks(lists.len().max(1));
+    }
+    lists.chunks(most)
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -1169,3 +1196,24 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod split_tests {
+    use super::split;
+
+    fn sizes(lists: &[u32], most: usize) -> Vec<usize> {
+        split(lists, most).map(<[u32]>::len).collect()
+    }
+
+    #[test]
+    fn parts_of_at_most_most() {
+        assert_eq!(sizes(&[1, 2, 3, 4, 5], 2), [2, 2, 1]);
+        assert_eq!(sizes(&[1, 2, 3, 4, 5], 0), [5]);
+        assert_eq!(sizes(&[1, 2, 3], 8), [3]);
+    }
+
+    #[test]
+    fn a_list_in_it_twice_keeps_it_whole() {
+        assert_eq!(sizes(&[1, 2, 3, 1], 2), [4]);
+    }
+}

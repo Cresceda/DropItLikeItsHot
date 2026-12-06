@@ -13,10 +13,11 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
@@ -70,6 +71,27 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    // Parts of `TextureSend` and `SmallSend` (with `LARP_SUBMIT_TIMES`).
+    /// `mips_send`.
+    TexMips,
+    /// `texture_drain`.
+    TexDrain,
+    /// The due handles' mirrors.
+    TexDue,
+    /// The lingered slots.
+    TexLinger,
+    /// `small_and_heap_send`: taking the pieces, owned sends and heap copies.
+    SmallTake,
+    /// `small_and_heap_send`: `sparse::send` and the copies behind tiles.
+    SmallTiles,
+    /// `small_and_heap_send`: `copy_send_refs`.
+    SmallCopies,
+    /// `small_and_heap_send`: the heap's copies made apart (`LARP_COPY_SCATTER`).
+    SmallPaint,
+    /// `small_and_heap_send`: `scatter_send` (`LARP_COPY_SCATTER`).
+    SmallScatter,
+    /// `small_and_heap_send`: retiring, the readback objects' list.
+    SmallRest,
 }
 
 /// A wait or host call inside a place ([`within`]).
@@ -87,7 +109,124 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// With [`timed`]: the place or stage this thread is in and since when.
+    static CLOCK: std::cell::Cell<(Option<Place>, Option<std::time::Instant>)> = const { std::cell::Cell::new((None, None)) };
 }
+
+/// How many [`Place`]s there are.
+const PLACES: usize = Place::SmallRest as usize + 1;
+
+/// Since the last [`times_line`]: microseconds in each place or stage,
+/// threads added up, the time in a place inside another going to the inner.
+static US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+/// `LARP_SUBMIT_TIMES=1`: the submit path's time by place and stage, a line
+/// with each frame line ([`times_line`]); without the profiler.
+pub(crate) fn timed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// The time since this thread's last mark goes to the place it was in; it
+/// is in `next` from now.
+fn mark(next: Option<Place>) {
+    let now = std::time::Instant::now();
+    let (was, since) = CLOCK.get();
+    if let (Some(place), Some(since)) = (was, since) {
+        US[place as usize].fetch_add((now - since).as_micros() as u64, Relaxed);
+    }
+    CLOCK.set((next, Some(now)));
+}
+
+/// Since the last [`times_line`], title submissions sent ahead by their
+/// host lists (up to 4, 16, 64, more): how many, and their microseconds in
+/// `execute_late`; then the longest one's microseconds and its lists.
+static SIZES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// With [`timed`]: a title submission of `lists` host lists took `us` in
+/// `execute_late`.
+pub(crate) fn sized(lists: usize, us: u64) {
+    let bucket = match lists {
+        0..=4 => 0,
+        5..=16 => 1,
+        17..=64 => 2,
+        _ => 3,
+    };
+    SIZES[2 * bucket].fetch_add(1, Relaxed);
+    SIZES[2 * bucket + 1].fetch_add(us, Relaxed);
+    if SIZES[8].fetch_max(us, Relaxed) < us {
+        SIZES[9].store(lists as u64, Relaxed);
+    }
+}
+
+/// The line of [`US`] over `frames` frames (with [`timed`]): ms a frame by
+/// place, the heaviest first.
+pub(crate) fn times_line(frames: f64) {
+    if !timed() {
+        return;
+    }
+    let mut by: Vec<(f64, Place)> = ALL.iter().map(|&p| (US[p as usize].swap(0, Relaxed) as f64 / 1e3 / frames, p)).collect();
+    by.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let text: Vec<String> = by.iter().filter(|b| b.0 >= 0.005).map(|(ms, p)| format!("{p:?} {ms:.2}")).collect();
+    tracing::info!(
+        "submit path by place (LARP_SUBMIT_TIMES), ms a frame over {frames:.0} frames, threads added up (Land is the lander's, FrameWait the title's sleep): {}",
+        text.join(", ")
+    );
+    let z: Vec<f64> = SIZES.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    tracing::info!(
+        "title submissions sent ahead by host lists (LARP_SUBMIT_TIMES), a frame: up to 4 lists {:.1} ({:.2} ms), 5-16 {:.1} ({:.2} ms), 17-64 {:.1} ({:.2} ms), more {:.1} ({:.2} ms); the longest {:.2} ms with {} lists",
+        z[0] / frames,
+        z[1] / 1e3 / frames,
+        z[2] / frames,
+        z[3] / 1e3 / frames,
+        z[4] / frames,
+        z[5] / 1e3 / frames,
+        z[6] / frames,
+        z[7] / 1e3 / frames,
+        z[8] / 1e3,
+        z[9],
+    );
+}
+
+/// Every [`Place`], for [`times_line`].
+const ALL: [Place; PLACES] = [
+    Place::Lock,
+    Place::Plan,
+    Place::Blocked,
+    Place::Sweep,
+    Place::Begin,
+    Place::AskOnce,
+    Place::Steps,
+    Place::Preludes,
+    Place::Flush,
+    Place::Snapshots,
+    Place::PiecesSend,
+    Place::TextureSend,
+    Place::SmallSend,
+    Place::CardBefore,
+    Place::Execute,
+    Place::After,
+    Place::Sync,
+    Place::Queue,
+    Place::Join,
+    Place::Most,
+    Place::Land,
+    Place::Release,
+    Place::Present,
+    Place::Signal,
+    Place::Wait,
+    Place::FrameWait,
+    Place::TexMips,
+    Place::TexDrain,
+    Place::TexDue,
+    Place::TexLinger,
+    Place::SmallTake,
+    Place::SmallTiles,
+    Place::SmallCopies,
+    Place::SmallPaint,
+    Place::SmallScatter,
+    Place::SmallRest,
+];
 
 fn of(place: Place) -> Zone {
     use larp_tracy::location as at;
@@ -121,6 +260,16 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::TexMips => at!("texture_send: mips"),
+        Place::TexDrain => at!("texture_send: drain"),
+        Place::TexDue => at!("texture_send: due mirrors"),
+        Place::TexLinger => at!("texture_send: lingered"),
+        Place::SmallTake => at!("small_and_heap_send: take"),
+        Place::SmallTiles => at!("small_and_heap_send: tiles"),
+        Place::SmallCopies => at!("small_and_heap_send: copies"),
+        Place::SmallPaint => at!("small_and_heap_send: paint"),
+        Place::SmallScatter => at!("small_and_heap_send: scatter"),
+        Place::SmallRest => at!("small_and_heap_send: rest"),
     })
 }
 
@@ -129,30 +278,45 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// With [`timed`]: the place this one interrupted, `Some` either way.
+    was: Option<Option<Place>>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let was = timed().then(|| {
+        let was = CLOCK.get().0;
+        mark(Some(place));
+        was
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, was };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, was }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let was = timed().then(|| {
+        let was = CLOCK.get().0;
+        mark(Some(Place::Lock));
+        was
+    });
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, was };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, was }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if let Some(was) = self.was {
+            mark(was);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +331,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if timed() {
+        mark(Some(place));
+    }
     if !larp_tracy::ON {
         return;
     }
