@@ -57,6 +57,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
+    /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
+    NvapiCvv,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -81,6 +84,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
+            Target::NvapiCvv => Some("off"),
         }
     }
 
@@ -99,7 +103,8 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::FirstPerson => false,
+            | Target::FirstPerson
+            | Target::NvapiCvv => false,
         }
     }
 }
@@ -417,6 +422,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "nvapi_cvv",
+        page: Page::Picture,
+        label: "NVAPI CPU-Visible VRAM (CVV)",
+        about: "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
+        target: Target::NvapiCvv,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("host GPU upload buffers are chosen once at device startup"),
+        env: Some("LARP_CVV"),
     },
     Setting {
         key: "scaling_mode",
