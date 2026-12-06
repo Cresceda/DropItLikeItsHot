@@ -24,6 +24,7 @@
 
 mod file;
 mod menu;
+mod script;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -432,7 +433,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
-    });
+    });    script::start();
 }
 
 /// The output size this run asks for (the environment's); `None` where the

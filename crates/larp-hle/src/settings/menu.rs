@@ -94,7 +94,7 @@ pub fn input(held: u32, anything: bool) -> bool {
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
         // Its choices are off, on.
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
+        change(s, o, Some(usize::from(!crate::firstperson::on())), true);
         if s.menu.open {
             show(s);
         }
@@ -162,7 +162,7 @@ fn act_on(s: &mut State, act: u32) {
             s.menu.edit = Some((e + 1) % n);
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            change(s, o, pick(e), true);
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -201,8 +201,8 @@ fn act_on(s: &mut State, act: u32) {
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-fn change(s: &mut State, o: usize, to: Pick) {
+/// once (unless not `write`, the settings script's), and given to the title at once or at the next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick, write: bool) {
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -211,9 +211,10 @@ fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = match write.then(|| save(&s.path, &s.file.text())) {
+        None => "not written (LARP_SETTINGS_SCRIPT)".to_owned(),
+        Some(Ok(())) => format!("written to {}", s.path.display()),
+        Some(Err(e)) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
