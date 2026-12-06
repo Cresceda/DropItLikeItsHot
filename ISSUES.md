@@ -13,11 +13,10 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
   it grows over a play session. Reports say it is worse above 1080p.
 - **Known:** it is not caused by the ray-traced sun shadow setting (seen at Low, Medium and High).
   The cause is not found yet; the community repository has no fix either.
-- **Workarounds to try, one at a time** (F10 changes take effect at once):
-  1. F10: ray-traced **local** shadows (lamps and other local lights) on Low.
-  2. F10: Texture detail at full.
-  3. Series S mode (launcher Console row, or `series-s.cmd`).
-  Tell us which one helps; that points at the cause.
+- **Fix: Soft shadows on Low** (F10, or `shadow_soft_shadows = low` in `data\7952987A\settings.ini`). A
+  player found it; the tiles come from the soft-shadow pass above Low. From the next version larp sets Low
+  when the setting is left at default (the game's own value is High); a value you pick is kept.
+- Other things players tried: RT local shadows on Low, Texture detail at full, Series S mode.
 - If the blocks only show while shaders are still compiling and clear after a minute, that is the
   shader warm-up, not this bug.
 
