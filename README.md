@@ -69,9 +69,28 @@ Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves o
 title's vignette, the darkening toward the screen's edges: in the twelve builds of its
 final composite pixel program (`PS_Composite` and its variants) the test of the
 vignette's strength is made to skip the tint, the path the title takes with a strength
-of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
-changes. Only those programs are translated anew; with the switch off no translation or
-cache key changes.
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`), and the guard of its radial
+edge colour (the constants from 0x220, also in `PS_LateComposite`) always skips it
+(`crates/larp-shader/src/emit/postfx.rs`, Darner's `DARNER_NO_VIGNETTE`). Nothing else in
+the picture changes. Only those programs are translated anew; with the switch off no
+translation or cache key changes.
+
+## Screen gradient, screen overlay, depth of field
+
+All off by default (the launcher's Screen gradient, Screen overlay and Depth of field rows,
+On = the game's look). Each patches the title's programs before translation, only where a
+program has exactly the shape looked for (`crates/larp-shader/src/emit/postfx.rs`, ported
+from Darner PR #483). Only the programs a switch changes are translated anew, once; with the
+switches off no translation or cache key changes.
+
+| Switch | What it removes |
+| --- | --- |
+| `LARP_NO_SCREEN_GRADIENT=1` | The dark screen edges: the composite multiplies the scene by colour gradients down and across the screen (the timecycle's `postfx_grad_*`, darkest at night); its six multiplies become multiplies by 1, in the composite and in the local-exposure grid's copy (`CS_ComputeLuminanceBilateralGrid`); the six displacement-map builds of the composite, which the ported finder does not match, by hash (`by_hash/no_screen_gradient_dm.rs`) |
+| `LARP_NO_SCREEN_OVERLAY=1` | The full-screen texture the composite blends over the picture (constants from 0x480): the blend is always skipped, as with a weight of 0 |
+| `LARP_NO_DOF=1` | Depth of field: each circle-of-confusion clamp (`v_med3_f32 coc, x, -23 or 0, 23`) becomes `coc = 0`, so everything is in focus |
+
+Darner's two executable patches (no aim/speed vignette, no lens flare) are not ported: they
+come from ZiZc3's VI-Patch, which carries no licence.
 
 ## Sharpening and picture options
 

@@ -59,23 +59,25 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 const S_NOP: u32 = 0xBF80_0000;
 
 /// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
-/// darkening toward the screen's edges); see the file. Off, they apply to no program, so no
+/// darkening toward the screen's edges); see the file, and `super::postfx` for the rest of
+/// what the switch takes out. Off, they apply to no program, so no
 /// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
 const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 
-fn no_vignette() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_NO_VIGNETTE").is_some_and(|v| v == "1"))
-}
+/// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the screen gradient
+/// of the six composites `super::postfx` does not find it in; see the file. Off, as
+/// [`NO_VIGNETTE`].
+const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
 
-/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`]) for a program's GFX10 code as
-/// stored, on this host, in the table's order: a program may have several, each a stretch of
-/// its own.
+/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`] and [`NO_SCREEN_GRADIENT_DM`]) for a
+/// program's GFX10 code as stored, on this host, in the table's order: a program may have
+/// several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    let opt_in: &[Code] = if no_vignette() { NO_VIGNETTE } else { &[] };
+    let asked = super::postfx::asked();
+    let opt_in = [(asked.vignette, NO_VIGNETTE), (asked.gradient, NO_SCREEN_GRADIENT_DM)];
     CODE.iter()
-        .chain(opt_in)
+        .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -475,7 +477,8 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
 /// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
-/// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
+/// consults, the [`super::sites`] entry ([`super::sites::feed`]) and the PostFX words of the
+/// picture switches that are on (`NativeProgram::postfx`), each in a canonical
 /// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
 /// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
 /// (`by_hash/`, `sites/`) are not among the translator's sources ([`crate::sources`]): an
@@ -558,6 +561,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // the PostFX words of the picture switches that are on (`super::postfx`)
+    if let Some(p) = program.as_ref().filter(|p| !p.postfx.is_empty()) {
+        f.u64(8);
+        f.list(&p.postfx, |f, &(at, word)| {
+            f.usize(at);
+            f.u32(word);
+        });
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -634,5 +646,36 @@ mod tests {
             assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
         }
         assert_eq!(NO_VIGNETTE.len(), 12);
+    }
+
+    /// [`NO_SCREEN_GRADIENT_DM`]: six multiplies made multiplies by 1.0 in each of the six
+    /// displacement-map builds of the vignette's programs, apart from the vignette's own
+    /// stretches; on the title's first: `v_mul_legacy_f32 v6, v6, v16` becomes
+    /// `v_mul_legacy_f32 v6, 1.0, v16`.
+    #[test]
+    fn no_screen_gradient_dm_multiplies_by_one() {
+        let decode = |w: u32| {
+            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+            crate::gfx10::decode(&code).expect("decodes").remove(0)
+        };
+        let programs: std::collections::BTreeSet<(usize, u64)> =
+            NO_SCREEN_GRADIENT_DM.iter().map(|c| (c.len, c.fnv)).collect();
+        assert_eq!(programs.len(), 6);
+        for &p in &programs {
+            assert!(NO_VIGNETTE.iter().any(|v| (v.len, v.fnv) == p));
+            assert_eq!(NO_SCREEN_GRADIENT_DM.iter().filter(|c| (c.len, c.fnv) == p).count(), 6);
+        }
+        for r in NO_SCREEN_GRADIENT_DM {
+            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (4, 1, 0));
+            assert!(r.to <= r.len);
+            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
+            let same = |v: &&Code| (v.len, v.fnv) == (r.len, r.fnv);
+            assert!(NO_VIGNETTE.iter().filter(same).all(|v| v.to <= r.from || r.to <= v.from));
+            assert_eq!(decode(r.words[0]).name(), Some("v_mul_legacy_f32"));
+            assert_eq!(r.words[0] & 0x1FF, 0xF2, "src0 the inline constant 1.0");
+        }
+        assert_eq!(decode(0x0E0C_2106).text(false), "v_mul_legacy_f32 v6, v6, v16");
+        let first = &NO_SCREEN_GRADIENT_DM[0];
+        assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
     }
 }

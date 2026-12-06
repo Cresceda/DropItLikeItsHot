@@ -235,6 +235,7 @@ mod gpu {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            postfx: Vec::new(),
         };
         if heap {
             native.layout.push(RootParam {

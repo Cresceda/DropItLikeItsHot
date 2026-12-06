@@ -298,7 +298,19 @@ namespace Larp
                 new Opt("vignette", "Vignette", false, "off",
                     new string[] { "on", "off" },
                     new string[] { "On (the game's)", "Off (default)" },
-                    "The game's darkening toward the screen's edges (LARP_NO_VIGNETTE=1 turns it off). Nothing else in the picture changes."),
+                    "The game's darkening toward the screen's edges and its radial edge colour (LARP_NO_VIGNETTE=1 turns both off). Nothing else in the picture changes."),
+                new Opt("gradient", "Screen gradient", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "On (the game's)", "Off" },
+                    "The game's dark screen edges: the colour gradients down and across the screen that darken the top, bottom and sides, most at night (LARP_NO_SCREEN_GRADIENT=1 turns them off)."),
+                new Opt("overlay", "Screen overlay", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "On (the game's)", "Off" },
+                    "The full-screen texture the game blends over the picture (LARP_NO_SCREEN_OVERLAY=1 leaves it out)."),
+                new Opt("dof", "Depth of field", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "On (the game's)", "Off" },
+                    "The blur of what is nearer or farther than the focus (LARP_NO_DOF=1: everything in focus)."),
                 new Opt("priority", "Process priority", false, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -404,6 +416,9 @@ namespace Larp
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
             if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
+            if (s.Get("gradient", "on") == "off") env["LARP_NO_SCREEN_GRADIENT"] = "1";
+            if (s.Get("overlay", "on") == "off") env["LARP_NO_SCREEN_OVERLAY"] = "1";
+            if (s.Get("dof", "on") == "off") env["LARP_NO_DOF"] = "1";
             if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
