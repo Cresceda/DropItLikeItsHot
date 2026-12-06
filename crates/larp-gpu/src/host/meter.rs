@@ -75,6 +75,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::copyslab::frame(); // `LARP_COPY_SLABS`: per-frame counts, the worker's nudge
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -393,6 +394,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {

@@ -81,7 +81,11 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
-// cnf-extras (GPL-3.0-or-later): thread roles for `LARP_HEAP_AHEAD`'s counts.
+// cnf-extras (GPL-3.0-or-later): `LARP_COPY_SLABS=report|verify|1`,
+// `LARP_ONE_MAKER=report|1` (small host copies from standing heaps; one maker
+// per new copy), `LARP_BUFFER_AHEAD=report|1` (buffer host copies made by a
+// worker at the title's view write), and the thread roles they count by.
+mod copyslab;
 mod hoststall;
 mod fillclose;
 mod formatviews;
