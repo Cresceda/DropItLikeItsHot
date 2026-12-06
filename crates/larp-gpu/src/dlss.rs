@@ -1571,6 +1571,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // Its own zone in the card's times: else it is summed into the title's draw before it.
+        crate::cardzones::own(list, "layer: DLSS (Ray Reconstruction's guides and the evaluation)");
         // The guides, decoded on this list right before the evaluation.
         let guides = match &rr_inputs {
             Some((guides, _)) => match rr_guides(list, guides, render) {
