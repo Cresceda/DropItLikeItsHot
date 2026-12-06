@@ -134,9 +134,15 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         d /= 4u;
         s /= 4u;
         n /= 4u;
-        [loop]
-        for (uint i = t; i < n; i += 64u) {
-            to4[d + i] = from4[s + i];
+        // All of a thread's loads (CHUNK / 1024 of them) before its stores.
+        uint4 v[4];
+        [unroll]
+        for (uint k = 0u; k < 4u; k++) {
+            if (t + 64u * k < n) v[k] = from4[s + t + 64u * k];
+        }
+        [unroll]
+        for (uint j = 0u; j < 4u; j++) {
+            if (t + 64u * j < n) to4[d + t + 64u * j] = v[j];
         }
     } else {
         [loop]
@@ -199,7 +205,12 @@ fn own(device: &ID3D12Device) -> Option<&'static Own> {
         let made = unsafe {
             (|| -> windows::core::Result<Own> {
                 let queue: ID3D12CommandQueue = device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })?;
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        // Ahead of the title's work for the SMs: its lists wait for these.
+                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                        ..Default::default()
+                    })?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
                 Ok(Own { queue, fence, sent: std::sync::atomic::AtomicU64::new(0) })
             })()
@@ -218,7 +229,7 @@ static OWN_LISTS: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandL
 /// one whose submission has finished is used again.
 static TABLES: Mutex<Vec<(u64, ID3D12Resource, usize, u64)>> = Mutex::new(Vec::new());
 const TABLE_BYTES: u64 = 1 << 20;
-/// The most bytes a group copies.
+/// The most bytes a group copies (the shader's uint4 path takes 4 x 1 KB).
 const CHUNK: u64 = 4096;
 
 /// Since the last line: dispatches, pieces, bytes.
@@ -392,6 +403,11 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::paint;
+
+    #[test]
+    fn the_shader_compiles() {
+        super::compile(super::SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compiles");
+    }
 
     /// The bytes copies leave, in order, against those [`paint`]'s pieces leave.
     fn check(spans: &[(u64, u64)]) {

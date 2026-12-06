@@ -86,6 +86,10 @@ pub(crate) enum Place {
     SmallTiles,
     /// `small_and_heap_send`: `copy_send_refs`.
     SmallCopies,
+    /// `small_and_heap_send`: the heap's copies made apart (`LARP_COPY_SCATTER`).
+    SmallPaint,
+    /// `small_and_heap_send`: `scatter_send` (`LARP_COPY_SCATTER`).
+    SmallScatter,
     /// `small_and_heap_send`: retiring, the readback objects' list.
     SmallRest,
 }
@@ -219,6 +223,8 @@ const ALL: [Place; PLACES] = [
     Place::SmallTake,
     Place::SmallTiles,
     Place::SmallCopies,
+    Place::SmallPaint,
+    Place::SmallScatter,
     Place::SmallRest,
 ];
 
@@ -261,6 +267,8 @@ fn of(place: Place) -> Zone {
         Place::SmallTake => at!("small_and_heap_send: take"),
         Place::SmallTiles => at!("small_and_heap_send: tiles"),
         Place::SmallCopies => at!("small_and_heap_send: copies"),
+        Place::SmallPaint => at!("small_and_heap_send: paint"),
+        Place::SmallScatter => at!("small_and_heap_send: scatter"),
         Place::SmallRest => at!("small_and_heap_send: rest"),
     })
 }

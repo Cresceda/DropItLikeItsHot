@@ -1970,6 +1970,8 @@ fn create() -> windows::core::Result<Host> {
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: crate::allocators::copy_type(),
+            // `LARP_COPY_SCATTER=1`: the dispatches ahead of the title's for the SMs.
+            Priority: if crate::host::scatter::compute_copy_queue() { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { 0 },
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -6498,6 +6500,7 @@ impl Host {
             let mut scattered: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
             if let Some((ref queued, ref buffer)) = heap {
                 if self.scatter_usable(buffer) && !copies.iter().any(|c| c.to.as_raw() == buffer.as_raw()) {
+                    crate::submitzones::to(crate::submitzones::Place::SmallPaint);
                     let spans: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.len)).collect();
                     for (i, at, len) in scatter::paint(&spans) {
                         let q = &queued[i];
@@ -6521,8 +6524,10 @@ impl Host {
                     }
                 }
             }
+            crate::submitzones::to(crate::submitzones::Place::SmallCopies);
             self.copy_send_refs(number, &copies);
             if let Some((_, ref buffer)) = heap {
+                crate::submitzones::to(crate::submitzones::Place::SmallScatter);
                 self.scatter_send(number, buffer, &mut scattered);
             }
             drop(scattered);
