@@ -1,0 +1,54 @@
+Larp-dilih - how to play
+============================
+
+You need your own copy of the game (the Xbox Series files, with game_scarlett_master.exe).
+Nothing from the game is in this package.
+
+What you need
+- Windows 10 or 11, 64-bit.
+- A DirectX 12 graphics card with ray tracing and mesh shaders: NVIDIA RTX 20 series or newer,
+  AMD RX 6000 or newer, or Intel Arc. GeForce GTX 10 cards are not supported yet (the world won't draw).
+- 16 GB of RAM at least, 32 GB recommended. The game on an SSD.
+- An up-to-date graphics driver. DLSS needs an NVIDIA RTX card; other cards use FSR.
+- Resizable BAR on in the BIOS is recommended.
+
+First start
+1. Unzip the Larp-dilih zip into its own folder (not inside the game's folder, not in Program Files).
+2. Run larp-launcher.exe.
+   - The first time it asks for the game's exe: pick game_scarlett_master.exe in the game's folder.
+   - If Windows SmartScreen or your antivirus warns: the launcher is new and unsigned, so a few
+     scanners guess. The source is public (GPL); SOURCE-OFFER.txt says how to get it.
+3. Pick your settings (the defaults are fine: 1440p, DLSS or FSR, vignette off) and press Play.
+   On an NVIDIA card the first Play asks once for administrator rights: larp puts a larger shader
+   heap into its NVIDIA driver profile (fewer GPU crashes). Say yes; it is not asked again.
+4. Before the first Play the launcher prepares the game's shaders ("Precompile shaders").
+   This takes a while the first time (several minutes, longer on fewer CPU cores) and shows a
+   progress bar. It only redoes work after an update or a settings change. You can also run it
+   any time with the "Precompile shaders" button.
+5. The game starts. The first load into the world is the slowest; later starts are much faster.
+
+Controls
+- A controller is recommended. Xbox controllers and PlayStation DualShock 4 / DualSense work.
+- Keyboard and mouse work too: click into the game window to capture the mouse. Your own bindings
+  go in controls.ini next to larp-launcher.exe (see README.md in the source for the format).
+  Touching a controller hands control back to it.
+- In the game: F9 = performance panel (frame rate, frame time, memory), F10 = settings menu.
+
+Good to know
+- Ray-traced sun shadows can't be set below High: Low and Medium made blocky tiles on people and lit
+  floors and walls.
+- Picture options in the launcher (all off by default): DLSS sharpener (NIS or CAS), luma sharpen,
+  vibrance, vignette.
+- Your saves and settings are in data\ beside the launcher; shader caches are in cache\.
+
+Updating to a newer version
+Unzip the new version into a new folder, then move data\ and cache\ (and game-dir.txt if there is
+one) from the old folder into it.
+
+If something goes wrong
+- The game closes or the screen freezes: update your graphics driver first, then try again.
+- Very slow first load or stutter in the first minutes: shaders are still being prepared; it gets
+  better after the first session.
+- Blocky or flickering surfaces: tell us where and send a screenshot.
+- To report a problem send: the newest log (%LOCALAPPDATA%\larp-launcher\logs, or logs\play.log),
+  BUILD.txt, your graphics card and driver version, and what you saw.

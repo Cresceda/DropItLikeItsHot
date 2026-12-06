@@ -128,10 +128,13 @@ Copy-Item (Join-Path $Runtime 'D3D12\D3D12Core.dll'), (Join-Path $Runtime 'D3D12
 Copy-Item (Join-Path $Runtime 'dlss\nvngx_dlss*.dll') (Join-Path $bin 'dlss')
 Copy-Item (Join-Path $Runtime 'fsr\amd_fidelityfx_*_dx12.dll') (Join-Path $bin 'fsr')
 foreach ($f in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') { Copy-Item (Join-Path $VcRedist $f) $bin }
+# SDL3 (zlib): DualShock 4 / DualSense pads; without it larp sees XInput pads only.
+if (-not (Test-Path (Join-Path $Runtime 'SDL3.dll'))) { throw "no SDL3.dll in $Runtime (the official SDL3 win32-x64 release)" }
+Copy-Item (Join-Path $Runtime 'SDL3.dll') $bin
 
 # Licences: the runtime's come with package\licenses; ours (compiled into larp.exe) from the checkout.
 $lic = Join-Path $dir 'licenses'
-foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime') {
+foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl') {
     if (-not (Get-ChildItem -File (Join-Path $lic $part) -ErrorAction SilentlyContinue)) { throw "no licence text in package\licenses\$part" }
 }
 New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis') | Out-Null
@@ -215,8 +218,8 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
 
 # Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
 $allowed = @(
-    '^(README\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
-    '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll)$'
+    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
+    '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'
     '^bin\\fsr\\amd_fidelityfx_(loader|upscaler|framegeneration)_dx12\.dll$'
