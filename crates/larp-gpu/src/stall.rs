@@ -244,6 +244,19 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// Every thread's stack and every noted wait now, under `why` (for a bound
+/// that ends the run, `LARP_CARD_WAIT`): the stall report's lines, then the
+/// stacks even if a stall printed them once before.
+pub(crate) fn stall_stacks_now(why: &str) {
+    say(why);
+    let Some(dump) = STACKS.get() else {
+        tracing::warn!("stall: {why}; no stack printer registered");
+        return;
+    };
+    tracing::warn!("stall: {why}; every thread's stack follows");
+    dump();
+}
+
 /// The layer's end-of-run summary lines ([`on_exit`]; cnf-extras).
 static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
 
