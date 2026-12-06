@@ -206,7 +206,9 @@ pub extern "system" fn XApuConnect(
         streams,
         memory = input.memory,
         options = input.options,
-        "audio decoder connected"
+        process = input.process,
+        frames_per_output = input.frames_per_output,
+        "audio decoder connected (process 1 decode Opus, 2 decode and convert Opus, 3 convert PCM)"
     );
     let connection = Box::new(Connection {
         memory,
@@ -345,16 +347,17 @@ pub extern "system" fn XApuEnqueueCommand(
 }
 
 /// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
-/// effects play, with nothing in the log): the first packet decoded, and the first 16 refused
-/// with what they were.
+/// effects play, with nothing in the log): the first packet decoded of each processing kind
+/// (a phone call's voice is the first of kind 2 or 3), and the first 16 refused with what they were.
 fn report(id: &CommandId, process: u32, result: &ApuResult) {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    static DECODED: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static DECODED: AtomicU32 = AtomicU32::new(0);
     static REFUSED: AtomicU32 = AtomicU32::new(0);
     let (kind, stream, error) = (id.kind, id.stream, result.error);
     let (frames, bytes, input) = (result.frames, result.input_length, result.input);
     if error == S_OK {
-        if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
+        let bit = 1u32 << process.min(31);
+        if kind == PROCESS && frames > 0 && DECODED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
             tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
         }
         return;
