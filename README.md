@@ -100,6 +100,9 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   frames. RTX 40 gives 2x, RTX 50 up to 4x; a count the card does not give is held to what it gives, said once in the
   log. `LARP_FG_BACKEND=streamline` uses NVIDIA Streamline instead (its files in `LARP_STREAMLINE_DIR` or a
   `streamline` folder beside larp.exe).
+- **The interface out of generated frames**: where the game draws its HUD into the presented picture, the picture
+  just before that draw is copied and given to DLSS-G (`DLSSG.HUDLess`) and FSR (`hudless`), so the HUD is not
+  interpolated; `LARP_FG_HUDLESS=0` turns the copy off.
 - **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
