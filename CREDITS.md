@@ -51,6 +51,13 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
 - Keeping the XMA rings full (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`, `LARP_XMA_REFILL`:
   `crates/larp-hle/src/modules/audio.rs`) is ours, ported from DropItLikeItsHot's crackle fix (commit a5bf04829,
   defaults from caa712a1b; `dilih-hle` `modules/audio.rs`), fitted to larp's two locks per context.
+- DirectStorage (`crates/larp-hle/src/modules/dstorage/`) is ours where ported from DropItLikeItsHot: the
+  decoded-result store written round under its cap with the index written aside and renamed over, and no growing
+  under 20 GB free (ba9803b76, `DILIH_DSTORAGE_DISK_CACHE_GB`; into larp's `store.rs`, `LARP_DSTORAGE_CACHE_GB`),
+  hits read straight into the destination (`LARP_DSTORAGE_HIT_DIRECT`) and the workers' stage timing
+  (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78), and `same.rs` (`LARP_DSTORAGE_SAME`, 36749795e), which
+  DropItLikeItsHot took from readmet3xt-lab/foxhound's `VICTORY_DSTORAGE_SAME` (its 0433dc9, ad49c2d, d406463;
+  GPL-3.0).
 - From Darner (tyr0nsur/Darner, a VIctory fork, GPL-3.0), commits by cafe:
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
@@ -84,3 +91,7 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   the stall guard (ported from port/larp-homie) for those programs.
 - PR #452 by ZerefDragnee1l, "skip 191ecaed66eea3b1 replacement on NVIDIA 616.x" (commit 3df749625): the NVIDIA driver
   version query (`Host::nvidia_driver_version`) and the skip in `shader_replace::apply`, narrowed to 616.x.
+- PR #27 by yyc160, "Index outstanding DirectStorage destinations for pager reuse" (commit 9a25ae90e, merged as
+  d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
+  destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
+  AI-assisted; contributed under the repository's GPL-3.0.
