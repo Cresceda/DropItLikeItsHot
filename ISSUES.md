@@ -1,4 +1,6 @@
-# Known issues
+# larp-dilih: known issues
+
+Current version: **1.1**.
 
 What players have reported with Larp-dilih, what we know about each, and what to do. Newest first.
 To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, or `logs\play.log`),
@@ -23,7 +25,7 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 - **Seen:** 1.0, RTX 3090 24 GB, driver 621.47, 1440p, every option at default, about 12 minutes in.
 - **Known:** the log ends with `host GPU device removed`; seven compute programs and several mesh programs
   were in flight. That PC did not have larp's NVIDIA profile (larger shader heap) set.
-- **Do:** update to 1.0.1 (the launcher now sets the profile at the first Play, one admin prompt), or run
+- **Do:** update to 1.1 (the launcher now sets the profile at the first Play, one admin prompt), or run
   `configure.cmd` once as administrator. If it happens again, send the log: larp turns on GPU breadcrumbs
   for the next start after a crash, which names the command that failed.
 
@@ -68,7 +70,7 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Fixed
 
-### 1.0.1
+### 1.1
 - **PlayStation controllers not seen.** `SDL3.dll` is now in the package; DualShock 4 and DualSense work.
 - **NVIDIA shader heap not set for launcher users.** The first Play sets it (one admin prompt).
 
