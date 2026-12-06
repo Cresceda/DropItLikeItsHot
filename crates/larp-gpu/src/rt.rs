@@ -220,16 +220,7 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let tier = crate::hostcaps::of(&host.device).rt_tier;
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {

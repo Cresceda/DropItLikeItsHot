@@ -127,7 +127,7 @@ fn upscaler_of(taken: u64) -> u32 {
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready is the default's choice ([`status`] says why), so DLSS asked on
-/// an AMD or Intel card is FSR.
+/// an AMD or Intel card, a GeForce GTX card (no DLSS) or a saved setting is FSR.
 fn asked_upscaler() -> u32 {
     pick(ASKED_UPSCALER.load(Relaxed), ready)
 }
@@ -667,6 +667,9 @@ pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     crate::vendor::nvidia_only()?;
+    if crate::hostcaps::pretend_pascal() {
+        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS".to_owned());
+    }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1732,5 +1735,19 @@ mod tests {
         ask_upscaler(Some(9));
         assert_eq!(ASKED_UPSCALER.load(Relaxed), DEFAULT);
         assert_eq!(name(DLSS_RR), "DLSS Ray Reconstruction");
+    }
+
+    #[test]
+    fn upscaler_picked_by_what_is_ready() {
+        let gtx = |u| u == FSR || u == OWN;
+        let rtx = |_| true;
+        let none = |u| u == OWN;
+        assert_eq!(pick(DEFAULT, rtx), DLSS);
+        assert_eq!(pick(DEFAULT, gtx), FSR);
+        assert_eq!(pick(DEFAULT, none), OWN);
+        assert_eq!(pick(DLSS, gtx), FSR);
+        assert_eq!(pick(DLSS, none), OWN);
+        assert_eq!(pick(FSR, none), OWN);
+        assert_eq!(pick(OWN, rtx), OWN);
     }
 }

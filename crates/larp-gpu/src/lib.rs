@@ -82,6 +82,7 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 mod host;
+mod hostcaps;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]

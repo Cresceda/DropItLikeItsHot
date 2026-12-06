@@ -154,6 +154,16 @@ are named from its `.pdb` (`--exe` for a copy of the build); the title's code
 is listed by image and offset only, and nothing of it is read. The doc of
 `crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
 
+## Older cards (GeForce GTX 10)
+
+At the start the log's `host GPU` line has the card's features and a warning follows for each
+one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
+(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
+tracing is off), barycentrics and a pixel program's stencil reference output (programs that
+need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
+asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
+newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
