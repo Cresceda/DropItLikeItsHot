@@ -431,7 +431,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = larp_gpu::cpus::usable();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
