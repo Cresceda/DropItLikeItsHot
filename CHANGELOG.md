@@ -52,6 +52,9 @@
 - Borderless window at start (`LARP_DISPLAY_MODE=borderless`); Z-ROX controller hold for mod menus
   (`LARP_TRAINER=1`); the pipeline bar says when it is loading cached pipelines rather than compiling.
 - A once-a-minute **memory** line and **audio** line in the log, so long-session problems can be traced.
+- **CPU-side experiments, off by default:** `LARP_COPY_SCATTER=2` sends thousands of small per-frame copies as a
+  few GPU passes (halves that CPU work, about 3 -> 1.5 ms a frame, but frames are not faster yet: the card
+  waits about 1 ms longer); `LARP_SUBMIT_SPLIT`; `LARP_SUBMIT_TIMES=1` for measuring. See README.
 
 ### Changed
 - The tiled cascade-shadow pass runs larp's own translation instead of a hand-written replacement shader

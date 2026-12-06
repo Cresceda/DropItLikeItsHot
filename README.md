@@ -396,6 +396,27 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
+## Memory and the submit path (1.2)
+
+- `LARP_PLACED_PADDING=0`: keep the unused padding words of the title's placed texture views (before 1.2).
+  By default they are cleared, so views that differ only there share one shape; otherwise the 4M shape
+  numbers ran out after 15-30 minutes and every later view became a table entry (memory grew, frames and
+  audio stalled).
+- `LARP_DRIVER_CACHE_TRIM=0`: leave NVIDIA's driver shader cache views in the working set (by default they
+  are taken out at start and at each minute for the whole session). `LARP_DRIVER_CACHE_PRESSURE_MB=<MB>`
+  (default 3072, `0` off): under that much available RAM the views are taken out again at each look.
+- `LARP_LIST_KEEP_KB=<KiB>` (default 64): what each host list's containers keep across a reset (256 before 1.2).
+- `LARP_MEMORY_LINE=0`: no "memory, last minute" line (process memory by kind, the layer's own heap and its
+  blocks of 16 MB and more, the views' table and shapes).
+- `LARP_SUBMIT_TIMES=1`: per-frame lines of where the title's submit thread spends its time (measuring only).
+- `LARP_COPY_SCATTER=1|2` (off): the fed heap's small copies are sent as compute dispatches instead of
+  thousands of `CopyBufferRegion` calls (`1` turns the copy queue into a compute queue, `2` adds its own compute
+  queue); `LARP_COPY_SCATTER_MAX=<bytes>` keeps larger pieces on the copy engine. Measured: about half the
+  copy CPU on the submit thread (3 -> 1.5 ms a frame), but the card waits about 1 ms longer, so frames are
+  not faster yet.
+- `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
+  0.3-0.6 ms less card idle, a few more long frames).
+
 ## Profiling (DILIH port)
 
 `LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
