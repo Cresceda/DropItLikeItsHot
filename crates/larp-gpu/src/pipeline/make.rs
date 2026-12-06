@@ -917,8 +917,9 @@ fn listed() {
 /// pipelines a draw of an earlier run used (`used-pipelines.txt`), the
 /// latter kept rather than released for their blobs, so the world's first
 /// frames load none on the title's threads; the others are made at their
-/// first draw. `all`: every listed one, released (as before; also while no
-/// run has written the used list). `0`: none.
+/// first draw, and listed as used from then on (a first run, with no list,
+/// holds for the compute pipelines only and makes its world's at their
+/// first draws). `all`: every listed one, released (as before). `0`: none.
 ///
 /// With every listed one, a start after a translator switch held the menu
 /// for some 40,000 new compiles (about an hour); runs draw with a few
@@ -940,15 +941,13 @@ fn warm() -> Warm {
 }
 
 /// The keys of the used list under [`Warm::Used`]; `None` (every pipeline
-/// queued, as before) otherwise or while the list is empty.
+/// queued, as before) otherwise.
+///
+/// A first start held for every listed one when no list was written yet:
+/// after a translator change, 39,000 translations at about 20 a second.
 fn used_keys() -> Option<&'static HashSet<String>> {
     static USED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
-    USED.get_or_init(|| {
-        (warm() == Warm::Used)
-            .then(|| super::created::keys(super::created::USED))
-            .filter(|keys| !keys.is_empty())
-    })
-    .as_ref()
+    USED.get_or_init(|| (warm() == Warm::Used).then(|| super::created::keys(super::created::USED))).as_ref()
 }
 
 /// Whether `p` is to be queued under the used list ([`used_keys`]), and
