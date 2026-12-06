@@ -4472,6 +4472,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         // Made with no lock held.
         let copy = {
+            // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+            crate::bufahead::creating();
             match plan {
                 Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
                 Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
@@ -4860,6 +4862,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         );
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
+    // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+    crate::bufahead::creating();
     let mapped = window_mapped_for(len);
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
