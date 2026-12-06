@@ -835,6 +835,11 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A bottom level built here: its [`crate::rtbuilds::shape`], its build flags (without
+    /// `PERFORM_UPDATE`) and the full builds made updates in a row (`LARP_RT_REFIT`); 0 for others.
+    shape: u64,
+    flags: u32,
+    refits: u32,
 }
 
 impl Structure {
@@ -947,6 +952,9 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
+    if !s.top {
+        crate::rtbuilds::bottom_changed();
+    }
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
@@ -957,6 +965,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
+        crate::rtbuilds::bottom_changed();
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
     old
@@ -1982,6 +1991,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Bottom level: its [`crate::rtbuilds::shape`].
+    shape: u64,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2285,6 +2296,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                shape: 0,
+                flags: 0,
+                refits: 0,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2335,6 +2349,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         span: None,
         scratch: None,
         posts: Vec::new(),
+        shape: 0,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2394,6 +2409,8 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         }
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
+    let decoded: Vec<(usize, u64)> = job.decodes.iter().map(|d| (d.0, d.1.0 + d.1.1)).collect();
+    job.shape = crate::rtbuilds::shape(&job.geometries, &decoded);
     Some(job)
 }
 
@@ -2596,16 +2613,18 @@ fn host_inputs(
 
 /// `LARP_RT_FAST_TRACE` (dev, off by default): 0 the title's flags; 1 `PREFER_FAST_TRACE` on
 /// top levels and on bottom levels built without `ALLOW_UPDATE` (never refitted); 2 on every
-/// build. Said once.
+/// build; 3 as 1, and `PREFER_FAST_BUILD` on bottom levels built with `ALLOW_UPDATE` (the ones
+/// the title refits: skinned and moving geometry). Said once.
 fn fast_trace() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode: u8 =
-            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2);
+            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(3);
         let what = [
             "off (the title's build flags)",
             "PREFER_FAST_TRACE on top levels and never-refitted bottom levels",
             "PREFER_FAST_TRACE on every build",
+            "PREFER_FAST_TRACE on top levels and never-refitted bottom levels, PREFER_FAST_BUILD on refitted ones",
         ];
         tracing::info!(mode, "host ray tracing: LARP_RT_FAST_TRACE {}", what[mode as usize]);
         mode
@@ -2618,11 +2637,17 @@ fn fast_trace() -> u8 {
 /// which a structure's whole build and its updates share, so an update keeps its build's flags.
 fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
     let on = match mode {
-        1 => top || flags & 0x1 == 0,
+        1 | 3 => top || flags & 0x1 == 0,
         2 => true,
         _ => false,
     };
-    if on { flags & !0x8 | 0x4 } else { flags }
+    if on {
+        flags & !0x8 | 0x4
+    } else if mode == 3 {
+        flags & !0x4 | 0x8
+    } else {
+        flags
+    }
 }
 
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
@@ -3089,12 +3114,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), (s.shape, s.flags, s.refits)));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
+            }
+            // LARP_RT_REFIT: a full build over a bottom level of the same shape the title placed
+            // at this destination (not a prebuilt one's range) made an update in place.
+            let standing = mapped
+                .as_ref()
+                .filter(|s| !s.0 && s.1 && s.4 == job.dest && s.5.is_none() && job.block.is_some())
+                .map(|s| s.6);
+            let refitted = !update
+                && !job.top
+                && !rehydrate
+                && crate::rtbuilds::refit(crate::rtbuilds::refit_on(), job.shape, flags, standing);
+            if refitted {
+                flags |= 0x20;
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
@@ -3225,6 +3263,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let refits = match (refitted, updating) {
+                (true, _) => standing.map_or(0, |s| s.2) + 1,
+                (false, true) => m.get(&job.dest).map_or(0, |s| s.refits),
+                _ => 0,
+            };
+            let kind = crate::rtbuilds::Kind::of(job.top, rehydrate, updating, job.flags);
+            let prims = if job.top { u64::from(job.count) } else { job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum() };
+            crate::rtbuilds::counted(kind, prims, size, job.flags, job.dest);
             put(
                 m,
                 job.dest,
@@ -3242,6 +3288,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    shape: if job.top { 0 } else { job.shape },
+                    flags: flags & !0x20,
+                    refits,
                 },
             );
             descs.push((
@@ -3253,6 +3302,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
                 k,
                 at,
+                kind,
             ));
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -3312,7 +3362,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
-            for (_, k, _) in &descs {
+            for (_, k, ..) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
             return passes;
@@ -3342,8 +3392,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        // (in card-time runs by kind, each kind its zone: the builds of a call have no barrier
+        // between them, so their order is free)
+        let mut order: Vec<usize> = (0..descs.len()).collect();
+        if crate::cardzones::times() {
+            order.sort_by_key(|&i| descs[i].3);
+        }
+        for i in order {
+            let (desc, _, slot, kind) = &mut descs[i];
+            crate::cardzones::own(l, kind.zone());
+            desc.ScratchAccelerationStructureData = match scratch_at[i] {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
@@ -3358,6 +3416,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
+    let descs: Vec<_> = descs.into_iter().map(|(d, k, at, _)| (d, k, at)).collect();
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
@@ -5006,5 +5065,8 @@ mod tests {
         assert_eq!(fast_trace_flags(2, false, 0x0), 0x4);
         // asked already: unchanged (not counted)
         assert_eq!(fast_trace_flags(1, false, 0x4), 0x4);
+        assert_eq!(fast_trace_flags(3, false, 0x4 | 0x1), 0x8 | 0x1);
+        assert_eq!(fast_trace_flags(3, false, 0x8 | 0x2), 0x4 | 0x2);
+        assert_eq!(fast_trace_flags(3, true, 0x8 | 0x1), 0x4 | 0x1);
     }
 }

@@ -394,6 +394,7 @@ impl Meter {
             );
             crate::cardzones::report();
             crate::posfetch::report(frames);
+            crate::rtbuilds::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
