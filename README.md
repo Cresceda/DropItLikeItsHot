@@ -428,9 +428,10 @@ floor, so a Low value (the title's, or one you choose) is used as it is.
   audio stalled).
 - `LARP_DRIVER_CACHE_TRIM=0`: leave NVIDIA's driver shader cache views in the working set (by default they
   are taken out at start and at each minute for the whole session). `LARP_DRIVER_CACHE_PRESSURE_MB=<MB>`
-  (default 3072, `0` off): under that much available RAM the views are taken out again at each look.
+  (default `0`, off since 1.2.2; 1.2 used 3072): under that much available RAM the views are taken out again
+  at each look.
 - `LARP_LIST_KEEP_KB=<KiB>` (default 64): what each host list's containers keep across a reset (256 before 1.2).
-- `LARP_MEMORY_LINE=0`: no "memory, last minute" line (process memory by kind, the layer's own heap and its
+- `LARP_MEMORY_LINE=1`: the "memory, last minute" line (off by default since 1.2.2; on in 1.2) (process memory by kind, the layer's own heap and its
   blocks of 16 MB and more, the views' table and shapes).
 - `LARP_SUBMIT_TIMES=1`: per-frame lines of where the title's submit thread spends its time (measuring only).
 - `LARP_COPY_SCATTER=1|2` (off): the fed heap's small copies are sent as compute dispatches instead of

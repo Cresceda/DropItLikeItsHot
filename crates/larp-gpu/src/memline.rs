@@ -17,7 +17,8 @@
 //! driver's shader cache and other files, sections). Last, the layer's own
 //! host-device pools, by place (`crate::hostmem`).
 //!
-//! `LARP_MEMORY_LINE=0`: no line.
+//! Off by default (its once-a-minute walk of the address space held the game for
+//! seconds on players' PCs in 1.2); `LARP_MEMORY_LINE=1` turns it on.
 
 /// Console addresses lie below this (as `crate::copystat`'s map).
 const HOST: usize = 1 << 40;
@@ -43,7 +44,7 @@ const NAMES: [&str; 13] = [
 
 /// Whether the line is written.
 pub(crate) fn on() -> bool {
-    std::env::var_os("LARP_MEMORY_LINE").is_none_or(|v| v != "0")
+    std::env::var_os("LARP_MEMORY_LINE").is_some_and(|v| v == "1")
 }
 
 /// Writes the line; `last` holds the figures of the line before (zeros at

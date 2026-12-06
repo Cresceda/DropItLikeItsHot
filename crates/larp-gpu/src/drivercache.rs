@@ -47,7 +47,9 @@ const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
 const LOOKS: u32 = 5;
 /// Available memory under which views are taken out again, in MB.
-const DEFAULT_LOW_MB: u64 = 3072;
+// 0 = off by default: in 1.2 (3072) the re-trim each minute under memory pressure
+// made the driver page its cache back in, hanging the game for seconds.
+const DEFAULT_LOW_MB: u64 = 0;
 const PIECE: usize = 64 << 20;
 
 /// Seconds between looks, 0 for none.

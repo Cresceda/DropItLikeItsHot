@@ -1,6 +1,11 @@
 # larp-dilih changelog
 
 ## 1.2.2 (2026-12-06)
+- **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
+  in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
+  while holding locks; `LARP_MEMORY_LINE=1` turns it back on) and the driver shader cache re-trim under memory
+  pressure (the driver then paged its cache back in; `LARP_DRIVER_CACHE_PRESSURE_MB=3072` restores it). The
+  memory leak fix itself (1.2) is unchanged.
 - **AMD Radeon:** compute programs that RDNA cards refused at 64-lane waves (and larp dropped) now translate,
   retrying without early-outs, then in the 32-lane form tested on NVIDIA; the replacement shaders are compiled
   pinned to 32-lane waves, the width they were tested at (PR #200 by c0ldpiston, with iceboerg00/larp-amd
