@@ -46,6 +46,16 @@ moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## No vignette
+
+Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
+title's vignette, the darkening toward the screen's edges: in the twelve builds of its
+final composite pixel program (`PS_Composite` and its variants) the test of the
+vignette's strength is made to skip the tint, the path the title takes with a strength
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
+changes. Only those programs are translated anew; with the switch off no translation or
+cache key changes.
+
 ## DLSS Ray Reconstruction
 
 Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
