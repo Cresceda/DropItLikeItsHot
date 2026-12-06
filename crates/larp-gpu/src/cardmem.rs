@@ -94,8 +94,11 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
-/// is lower. Call before the title runs.
+/// is lower. Call before the title runs. `LARP_PRETEND_GPU=pascal` holds it
+/// to an 11 GB card's (`crate::hostcaps`).
 pub fn ask(budget: Option<u64>) {
+    let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
+    let budget = budget.into_iter().chain(pascal).min();
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);

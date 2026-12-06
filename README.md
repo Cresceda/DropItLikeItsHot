@@ -46,6 +46,16 @@ moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## Older cards (GeForce GTX 10)
+
+At the start the log has one line of the card's features (`host card: the features the layer
+asks about`) and a warning for each one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
+(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
+tracing is off), barycentrics and a pixel program's stencil reference output (programs that
+need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
+asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
+newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).

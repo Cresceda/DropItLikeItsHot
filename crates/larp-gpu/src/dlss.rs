@@ -120,12 +120,18 @@ fn upscaler_of(taken: u64) -> u32 {
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
-/// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// is ready, else FSR where it is, else the title's own; DLSS asked where it
+/// is not ready (a GTX card, a saved setting) is FSR where that is; any other
+/// asked that is not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    pick(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+fn pick(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
+        DLSS if ready(FSR) => FSR,
         _ => OWN,
     }
 }
@@ -621,6 +627,9 @@ fn preset_name(preset: u32) -> String {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    if crate::hostcaps::pretend_pascal() {
+        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS".to_owned());
+    }
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1452,4 +1461,23 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upscaler_picked_by_what_is_ready() {
+        let gtx = |u| u == FSR || u == OWN;
+        let rtx = |_| true;
+        let none = |u| u == OWN;
+        assert_eq!(pick(DEFAULT, rtx), DLSS);
+        assert_eq!(pick(DEFAULT, gtx), FSR);
+        assert_eq!(pick(DEFAULT, none), OWN);
+        assert_eq!(pick(DLSS, gtx), FSR);
+        assert_eq!(pick(DLSS, none), OWN);
+        assert_eq!(pick(FSR, none), OWN);
+        assert_eq!(pick(OWN, rtx), OWN);
+    }
 }
