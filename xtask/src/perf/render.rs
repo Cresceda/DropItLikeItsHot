@@ -941,7 +941,7 @@ mod tests {
                 "db",
                 [30.0, 31.0, 32.0],
                 20.0,
-                r#", "VICTORY_PSO_PROF": "1""#,
+                r#", "DILIH_PSO_PROF": "1""#,
             ),
             120.0,
         )

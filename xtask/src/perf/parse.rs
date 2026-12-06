@@ -105,26 +105,12 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// `dilih_gpu::host::psoprof` -> `host::psoprof`; the pre-rename
-/// `victory_gpu` spelling maps to the same name.
+/// `dilih_gpu::host::psoprof` -> `host::psoprof`.
 pub fn short_target(t: &str) -> String {
-    let t = t
-        .strip_prefix("victory_")
-        .map(|r| format!("dilih_{r}"))
-        .unwrap_or_else(|| t.to_string());
     match t.strip_prefix("dilih_gpu::") {
         Some(r) => r.to_string(),
         None if t == "dilih_gpu" => "gpu".into(),
-        None => t,
-    }
-}
-
-/// Old builds spell every switch VICTORY_*; renamed ones DILIH_*.
-pub fn norm_switch_names(s: &str) -> Cow<'_, str> {
-    if s.contains("VICTORY_") {
-        Cow::Owned(s.replace("VICTORY_", "DILIH_"))
-    } else {
-        Cow::Borrowed(s)
+        None => t.to_string(),
     }
 }
 
@@ -295,7 +281,6 @@ fn clip(s: &mut String, max: usize) {
 /// `$set.DILIH_X = '1'` or deeper-indented entries, which depend on its
 /// options or the PC and get a trailing `?`.
 pub fn launcher_switches(script: &str) -> Vec<(String, String)> {
-    let script = norm_switch_names(script);
     let mut out: Vec<(String, String)> = Vec::new();
     for line in script.lines() {
         let body = line.trim_start();
@@ -359,7 +344,6 @@ pub fn kv_fields(msg: &str) -> Vec<(String, f64)> {
 /// `DILIH_LOW_VRAM=auto`, `DILIH_ALLOC_AHEAD on`. Some are hints ("=0
 /// leaves it out") rather than the value in force.
 pub fn switch_mentions(msg: &str) -> Vec<(String, String)> {
-    let msg = norm_switch_names(msg);
     let mut out = Vec::new();
     let mut rest: &str = &msg;
     while let Some(i) = rest.find("DILIH_") {
@@ -438,7 +422,6 @@ pub fn parse_caption(line: &str) -> Option<Caption> {
 /// A warning's kind: target plus message with numbers blanked, cut before the
 /// structured `key=value` fields.
 pub fn warning_kind(target: &str, msg: &str) -> String {
-    let msg = norm_switch_names(msg);
     let mut cut = msg.len();
     for (i, _) in msg.match_indices(' ') {
         let w = &msg[i + 1..];
@@ -506,9 +489,7 @@ mod tests {
         let (b, _) = split_kind("per frame over the last 1.0 s (22 frames): clamps 3 (0.10 ms)");
         assert_eq!(a, b);
         assert_eq!(a, "per frame over the last # s (# frames)");
-        assert_eq!(short_target("victory_gpu::host"), "host");
         assert_eq!(short_target("dilih_gpu"), "gpu");
-        assert_eq!(norm_switch_names("(VICTORY_RELAY=1)"), "(DILIH_RELAY=1)");
     }
 
     #[test]
@@ -540,7 +521,7 @@ mod tests {
 
     #[test]
     fn launcher_tables() {
-        let s = "$set = [ordered]@{\n    VICTORY_THIN = '1'   # threads\n    DILIH_CAS = $Cas.ToString()\n}\nif ($x) { $set.DILIH_THIN = '0' }\nif ($y) { $set.DILIH_LOW = $Low }\n        DILIH_MEM_PLAN = '1'\n# DILIH_NOPE = '1'\n";
+        let s = "$set = [ordered]@{\n    DILIH_THIN = '1'   # threads\n    DILIH_CAS = $Cas.ToString()\n}\nif ($x) { $set.DILIH_THIN = '0' }\nif ($y) { $set.DILIH_LOW = $Low }\n        DILIH_MEM_PLAN = '1'\n# DILIH_NOPE = '1'\n";
         let want = [
             ("DILIH_THIN", "1, 0?"),
             ("DILIH_CAS", "$Cas.ToString()"),
@@ -590,7 +571,7 @@ mod tests {
             vec![("tlas_builds".into(), 1.0), ("blas_prep_ms".into(), 1222.0)]
         );
         let sw = switch_mentions(
-            "relay (VICTORY_RELAY=1): x; profile normal (DILIH_LOW_VRAM=auto); (DILIH_ALLOC_AHEAD on, DILIH_UAV_POOL off) DILIH_TWIN_MIRROR)",
+            "relay (DILIH_RELAY=1): x; profile normal (DILIH_LOW_VRAM=auto); (DILIH_ALLOC_AHEAD on, DILIH_UAV_POOL off) DILIH_TWIN_MIRROR)",
         );
         assert_eq!(
             sw,

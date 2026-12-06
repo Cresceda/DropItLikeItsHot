@@ -31,7 +31,7 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console | 32-lane forms |
 | AMD shader switches | Off | On (see below) | Off |
 | View heap | 1,000,000 views (the driver's cap) | 1,000,000 by default (was 2,097,152) | 1,000,000, or the driver's cap |
-| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (VIctory 63d8873c2, `VICTORY_MESH_REST`); not ported (see below) |
+| Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
 
 ### NVIDIA
 
@@ -62,7 +62,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
   | `LARP_LOOP_EXIT` | A loop's iteration limit leaves through the loop's exit instead of a return in the latch. AMD's compiler kept every value live through such loops (256 VGPRs and spills, 144 without). | cool_fox 6becc5fc2 via homie amd-test ca64b8f7f |
   | `LARP_JOIN_EDGES` | Empty edge blocks are left out, so a loop has one exit block. Exact (144 to 72 VGPRs on one program). | cool_fox 1e316adbe via ca64b8f7f |
   | `LARP_MAD64_CARRY_DWORDS` | The `v_mad_u64_u32` carry is compared dword by dword. AMD's compiler got the 64-bit compare wrong in 124 of 324 cases on an RX 7900 XT. Exact everywhere. | DILIH 79c0c93f9 |
-  | `LARP_BVH_FENCES` | A device memory fence before each atomic in the console's BVH builder programs. | VIctory-Belobug-AMD 72e748ea, Darner `builder_fences`, homie amd-test 63a8adf4b |
+  | `LARP_BVH_FENCES` | A device memory fence before each atomic in the console's BVH builder programs. | Belobug's AMD fork 72e748ea, Darner `builder_fences`, homie amd-test 63a8adf4b |
 
 - **FSR switches** (any card, off unless set): `LARP_FSR_VERSION=3` (or `3.1`, `4.0.2`, ...) takes
   that upscaler from AMD's runtime instead of the newest. `LARP_FSR_AUTO_EXPOSURE=0` makes the
@@ -79,9 +79,9 @@ generation, Reflex and the driver profile are used where the driver and the mode
 - Upscaler, frame generation, Reflex, Streamline and the driver profile behave as on AMD: FSR, with
   NVIDIA's features left out.
 - Waves: Arc reports at most 32 lanes, so the 32-lane forms are used, as on NVIDIA.
-- **Known risk: mesh pipelines.** In VIctory an Arc B580 hung (`DXGI_ERROR_DEVICE_HUNG`) whenever a
+- **Known risk: mesh pipelines.** In the upstream layer an Arc B580 hung (`DXGI_ERROR_DEVICE_HUNG`) whenever a
   mesh pipeline stayed bound while copies, clears, dispatches or barriers were recorded after it.
-  VIctory's fix (63d8873c2) binds a vertex-only "rest" pipeline before such work. larp's list
+  The upstream fix (63d8873c2) binds a vertex-only "rest" pipeline before such work. larp's list
   recording is structured differently (no `title_call` seam), so the fix was not ported blind. If an
   Arc tester's run hangs, this is the first suspect.
 - Pixel and vertex programs run at whatever wave size the driver picks (8, 16 or 32 lanes on Intel).

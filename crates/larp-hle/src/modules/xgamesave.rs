@@ -186,7 +186,7 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// VIctory's recovery rule: establish a readable version before pruning
+/// The recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
