@@ -268,12 +268,7 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     CAPS.get_or_init(|| {
         let caps = Caps::query(device);
-        let caps = if pretend_pascal() {
-            caps.into_pascal()
-        } else {
-            caps
-        };
-        caps
+        if pretend_pascal() { caps.into_pascal() } else { caps }
     })
 }
 
