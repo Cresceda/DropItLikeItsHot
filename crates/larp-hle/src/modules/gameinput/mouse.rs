@@ -3,7 +3,9 @@
 //! stand-in for a pad when `bindings.ini` (`mnk`, `LARP_MNK_BINDINGS`) is
 //! not set; with it set, `mnk` has the keyboard and mouse and this is off.
 //!
-//! - Raw Input (`WM_INPUT`) mouse look mapped to the right analog stick
+//! - Raw Input (`WM_INPUT`) mouse look: 1:1 through the title's look camera
+//!   (`crate::mouselook`, `mouse_mode = direct`, the default) where the title runs it, else
+//!   (menus, the map, the weapon wheel, Alt held, `mouse_mode = stick`) the right analog stick
 //! - Keys, mouse buttons and wheel notches press the pad as `controls.ini` binds them
 //!   (`binds.rs`: two keys an action, tap / long / held / toggle); the defaults are
 //!   the owner's keymap: LMB = RT (shoot), RMB = LT (aim), MMB = R3 (look behind),
@@ -70,6 +72,41 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// `controls.ini`'s `key = value` lines, read once with the bindings.
+static INI: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// A setting: `controls.ini`'s `name`, else the variable `var`.
+pub(crate) fn setting(name: &str, var: &str) -> Option<String> {
+    let _ = load_config();
+    INI.get().and_then(|ini| ini.get(name).cloned()).or_else(|| std::env::var(var).ok())
+}
+
+/// `mouse_mode` (`LARP_MOUSE_MODE`): `stick` (or `pad`, `emulated`) makes the mouse the right
+/// stick as before; anything else, unset too, is `direct` (the title's look turned 1:1).
+fn direct_mode(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "stick" | "pad" | "emulated"))
+}
+
+/// The title's look hook's settings (`crate::mouselook`) for the keyboard and mouse of
+/// `controls.ini`: radians per count `sensitivity` times the hook's default, `invert_y`; the
+/// title's menus keep the stick. `None` (the mouse stays the right stick): pads only,
+/// `bindings.ini` in charge (`mnk`), or `mouse_mode = stick`.
+pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
+    if !mnk_enabled() || std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+        return None;
+    }
+    if !direct_mode(setting("mouse_mode", "LARP_MOUSE_MODE").as_deref()) {
+        tracing::info!("mouse aiming: through the right stick (mouse_mode = stick)");
+        return None;
+    }
+    Some(super::mnk::AimSettings {
+        native: true,
+        sensitivity: Some(crate::mouselook::DEFAULT_SENS * f32::from_bits(SENS_BITS.load(Ordering::Relaxed))),
+        invert_y: INVERT_Y.load(Ordering::Relaxed),
+        menus: false,
+    })
+}
+
 fn load_config() -> &'static Binds {
     static CONFIG: OnceLock<Binds> = OnceLock::new();
     CONFIG.get_or_init(|| {
@@ -101,32 +138,31 @@ fn load_config() -> &'static Binds {
                 );
             }
         }
-        let env = |name: &str| {
-            std::env::var(format!("LARP_{name}"))
-                .or_else(|_| std::env::var(format!("DARNER_{name}")))
-        };
+        let env = |name: &str| std::env::var(name).or_else(|_| std::env::var(name.replacen("LARP_", "DARNER_", 1)));
         let truthy = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
 
         // controls.ini over the environment.
         let sens = custom
             .get("sensitivity")
             .cloned()
-            .or_else(|| env("MOUSE_SENS").ok())
+            .or_else(|| env("LARP_MOUSE_SENS").ok())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
         let invert_y = custom.get("invert_y").map_or_else(
-            || env("MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
+            || env("LARP_MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
         let wheel_inv = custom.get("wheel_invert").map_or_else(
-            || env("WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
+            || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-        Binds::from_ini(&custom)
+        let binds = Binds::from_ini(&custom);
+        let _ = INI.set(custom);
+        binds
     })
 }
 
@@ -250,6 +286,7 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
             tracing::debug!("mouse: captured for camera look");
         } else {
             ClipCursor(std::ptr::null());
+            crate::mouselook::set_captured(hwnd, false);
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
@@ -343,8 +380,9 @@ pub(super) fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE {
                     // SAFETY: a mouse's input.
                     let m = unsafe { &raw.data.mouse };
-                    // Relative motion only.
-                    if (m.usFlags & 1) == 0 {
+                    // Relative motion only: the title's look takes it 1:1 where it can
+                    // (Alt held keeps it on the stick, for mini-games that read the stick).
+                    if (m.usFlags & 1) == 0 && (alt_held() || !crate::mouselook::feed(m.lLastX, m.lLastY)) {
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
@@ -354,6 +392,13 @@ pub(super) fn handle_window_message(
         _ => {}
     }
     false
+}
+
+/// Alt is held: the mouse is the right stick meanwhile (after gamingwithhomie/larp 449414335's
+/// `right_stick_mouse`, by greedtv92: lock picking, car jacking, fishing).
+fn alt_held() -> bool {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 }
 }
 
 /// The pad as the keyboard and mouse press it, when `LARP_CONTROLS=mnk` or the
@@ -425,5 +470,15 @@ shoot_key = Mouse5
         assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', 0x08]));
         assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09]));
         assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06]));
+    }
+
+    #[test]
+    fn mouse_mode_is_direct_unless_stick() {
+        assert!(direct_mode(None));
+        assert!(direct_mode(Some("direct")));
+        assert!(direct_mode(Some("")));
+        assert!(!direct_mode(Some("stick")));
+        assert!(!direct_mode(Some(" Stick ")));
+        assert!(!direct_mode(Some("emulated")));
     }
 }

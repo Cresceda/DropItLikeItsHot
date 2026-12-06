@@ -108,6 +108,13 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
   `LARP_PRELOAD_THREADS`): gamingwithhomie, 6ad6d8778.
 - full keyboard and mouse without `bindings.ini` (`LARP_CONTROLS`, the Raw Input mouse look and `controls.ini`,
   `crates/larp-hle/src/modules/gameinput/mouse.rs`): gamingwithhomie, 6ad6d8778.
+- the direct 1:1 mouse camera for `controls.ini`'s keyboard and mouse (`LARP_MOUSE_MODE`): the look hook is larp's
+  own port of Darner's `mousehook.rs` (TrustNo1, GPL-3.0; `crates/larp-hle/src/mouselook.rs`), the same hook as
+  gamingwithhomie's `LARP_MOUSE_CAMERA=direct` (41d8c5f1d by IndianStalker, PR #46); after it, the mouse on the right
+  stick while the title has not run the look in 100 ms, and Alt held for the stick (449414335's `right_stick_mouse`,
+  greedtv92). The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
+  reduced from gamingwithhomie's `vehicle.rs` (cb4b72167 by r32601366, the 1.5 s `auto` mode 449414335 by greedtv92),
+  itself from Darner.
 
 From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror of larp with community PRs):
 - PR #432 by Bruno Magalhães (brunofgmag), "Shaders: the tiled shadow programs translate exactly on 32-lane hosts"

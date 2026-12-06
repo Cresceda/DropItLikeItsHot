@@ -62,9 +62,28 @@ logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
 (`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
 default) lets the keyboard press the pad until a pad presses something, and a
-click in the window captures the mouse (Raw Input look on the right stick).
-Focus loss, Alt+Tab, F10, F2 or a pad's press lets it go (a click captures it
-again). `LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+click in the window captures the mouse. Focus loss, Alt+Tab, F10, F2 or a
+pad's press lets it go (a click captures it again; a key or a mouse button
+after a pad's press gives control back to keyboard and mouse).
+`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+
+The mouse turns the camera 1:1, as in a PC game: its raw counts go straight
+into the title's look (`crates/larp-hle/src/mouselook.rs`, Darner's look hook,
+retail b99f876b only), on foot, aiming (a scope's zoom slows it as the title
+does) and in vehicles. No dead zone, no acceleration, no smoothing. On the
+title's menus, the map, the weapon wheel, while Alt is held (lock picking and
+other mini-games that read the stick) and wherever the title is not running
+its look, the mouse is the right stick as before.
+
+| Setting (`controls.ini`) | Variable | Values |
+|---|---|---|
+| `mouse_mode` | `LARP_MOUSE_MODE` | `direct` (default): 1:1 camera; `stick`: the mouse is the right stick everywhere (before 1.2) |
+| `sensitivity` | `LARP_MOUSE_SENS` | a multiplier, 1.0 default: 0.0015 radians (0.086 degrees) a mouse count directly; the stick's speed with `stick` |
+| `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
+| `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
+
+`controls.ini` wins over the variables (the launcher's Mouse rows are
+variables). With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
 
 The default keys are the owner's keymap (another larp build's F11 key mapper,
 preset 6; its on-foot, general and menu keys):
@@ -72,7 +91,7 @@ preset 6; its on-foot, general and menu keys):
 | Keys | Action | Pad |
 |---|---|---|
 | W A S D | move_up/down/left/right | left stick |
-| mouse | | right stick |
+| mouse | | camera 1:1 (right stick on menus, the map, the weapon wheel, Alt held) |
 | Mouse1 / Mouse2 | shoot / aim | RT / LT |
 | Shift | sprint | A |
 | Space | jump | X |
@@ -118,8 +137,8 @@ the defaults it had (`melee = Mouse4`: Mouse4 no longer opens the weapon wheel);
 a trigger bound to keys only keeps its mouse button. Changed from before: no
 1-4 D-pad keys, no I/J/K/L right stick, `view` and `map` press View, `melee`
 presses B (it was another name for jump), `focus` is T (was CapsLock), the wheel
-is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `wheel_invert`
-(also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT`).
+is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `mouse_mode`,
+`vehicle_auto_center` (above), `wheel_invert` (also `LARP_WHEEL_SCROLL_INVERT`).
 Not expressible: combinations (`Shift+E`), per-context layouts.
 
 ## Ultrawide and other monitor shapes
