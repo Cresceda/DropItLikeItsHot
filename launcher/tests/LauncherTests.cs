@@ -80,7 +80,7 @@ namespace Larp
                 Same(o.Key + ": no name says (default); the list tags it", string.Join("|", o.Names).Contains("default").ToString(), "False");
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
-                if (o.Ini == null && o.Env == null)
+                if (o.Ini == null && o.Inis == null && o.Env == null)
                     Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro" }, o.Key) >= 0).ToString(), "True");
                 if (o.Env != null && !all.Contains("\"" + o.Env + "\""))
                 {
@@ -216,7 +216,7 @@ namespace Larp
                 Same("ray tracing ultra", chosen("ultra"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = ultra|rt_directional_shadows = ultra| -> ultra");
                 Same("ray tracing high", chosen("high"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = high|rt_directional_shadows = high| -> high");
                 Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = medium|rt_directional_shadows = medium| -> medium");
-                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = default| -> low");
+                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = medium| -> low");
                 Same("ray tracing auto, over low", chosen("auto"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = default|rt_local_shadows = default|rt_directional_shadows = default| -> auto");
                 // A mix from the F10 menu is Custom, and Play leaves it alone.
                 File.WriteAllText(rt, "[untested]\r\nrt_local_shadows = high\r\nbvh_quality = low\r\n");
@@ -224,9 +224,8 @@ namespace Larp
                 Settings.Pull(mix, rays, rt);
                 Settings.Push(mix, rays, rt);
                 Same("ray tracing custom", mix.Get("raytracing", "") + " " + File.ReadAllText(rt).Replace("\r\n", "|"), "custom [untested]|rt_local_shadows = high|bvh_quality = low|");
-                // Only Low lets the sun's shadows below Medium.
-                Same("env, ray tracing low", Env(Stored("raytracing", "low"), opts), "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_RT_SUN_FLOOR=0 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-                foreach (string other in new string[] { "auto", "ultra", "high", "medium", "custom" })
+                // No preset lets the sun's shadows below Medium (their Low gives blocky tiles).
+                foreach (string other in new string[] { "auto", "ultra", "high", "medium", "low", "custom" })
                     Same("env, ray tracing " + other, Env(Stored("raytracing", other), opts).Contains("SUN_FLOOR").ToString(), "False");
 
                 // A pick in any window stays: after the window closes (the main window reads settings.ini again),

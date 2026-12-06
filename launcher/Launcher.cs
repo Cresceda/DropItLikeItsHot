@@ -393,12 +393,11 @@ namespace Larp
                         new string[] { "ultra", "ultra", "ultra", "on", "on" },
                         new string[] { "high", "high", "high", "on", "on" },
                         new string[] { "medium", "medium", "medium", "default", "default" },
-                        // The sun's Low is the game's own value, which larp raises to Medium unless told not to.
-                        new string[] { "default", "low", "low", "default", "off" },
+                        // The sun stays Medium: its Low brings back the blocky tiles (owner, 1.2.2 test run).
+                        new string[] { "medium", "low", "low", "default", "off" },
                         null },
-                    Env = "LARP_RT_SUN_FLOOR", Sets = new string[] { null, null, null, null, "0", null },
                     Notes = new string[] { "The game's own for the console chosen; sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest; softer, less detailed sun and lamp shadows.", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },

@@ -418,7 +418,8 @@ counts the builds it changed a frame.
 ## Ray-traced sun shadows floor
 
 Ray-traced sun shadows run at Medium at least (the title's own value is Low). `LARP_RT_SUN_FLOOR=0` lifts the
-floor, so a Low value (the title's, or one you choose) is used as it is.
+floor, so a Low value (the title's, or one you choose) is used as it is. Testing only: in a 1.2.2 run their Low
+brought back the blocky tiles.
 
 ## Memory and the submit path (1.2)
 

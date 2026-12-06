@@ -16,8 +16,13 @@
 - **Building from source:** `scripts\get-runtime.ps1` downloads the D3D12 Agility SDK, SDL3, FSR and (with `-Dlss`)
   DLSS into the build folder, each checked by Microsoft's/AMD's/NVIDIA's signature or a pinned SHA-256
   (PR #198 by c0ldpiston; SDL3 pin and `-NoFsr` / `-Dlss` added).
-- `LARP_RT_SUN_FLOOR=0` lets ray-traced sun shadows go below Medium again (the Medium floor was set when the
-  blocky tiles were blamed on them; they come from soft shadows).
+- `LARP_RT_SUN_FLOOR=0` (testing only) lets ray-traced sun shadows go below Medium; a 1.2.2 test run showed their
+  Low brings back the blocky tiles, so the Medium floor stays.
+- **Launcher: a Ray tracing row** (Auto, Ultra, High, Medium, Low) that sets the game's ray-traced shadow and
+  structure settings together; Low lowers lamp shadows and structures and turns distant-light shadows off, the
+  sun's shadows stay Medium. A mix set in F10 shows as Custom and is left alone.
+- **Launcher: a choice in the Advanced window now stays** (MVFG went back to AMD FSR after closing it; HUD placement
+  and scale too).
 
 ## 1.2.1 (2026-12-06)
 - **Launcher: 3840x2160 in the resolution list.** In 1.2 the launcher had no 4K choice: a 4K value in its
