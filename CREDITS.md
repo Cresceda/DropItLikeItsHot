@@ -79,6 +79,10 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78), and `same.rs` (`LARP_DSTORAGE_SAME`, 36749795e), which
   DropItLikeItsHot took from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (its 0433dc9, ad49c2d, d406463;
   GPL-3.0).
+- BCPack's lanes on AVX2 (`crates/larp-formats/src/bcpack/avx2.rs`, the dispatch and tests in `bcpack.rs`;
+  `LARP_BCPACK_SCALAR=1` turns it off): ported from DropItLikeItsHot e4d8ad75c (`DILIH_BCPACK_AVX2`), which
+  ported readmet3xt-lab/foxhound's `lanes_slice_avx2`, `ModelTable` and `decode_symbol_model` (its 2262afb by
+  Texbirds, "accelerate BCPack CPU decompression"; GPL-3.0). DILIH's `verify` mode is left out.
 - From Darner (tyr0nsur/Darner, GPL-3.0), commits by cafe:
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
