@@ -244,6 +244,15 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// Whether a thread of ours is in one of the layer's own waits now: any slot
+/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`]. For
+/// the title's watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`,
+/// cnf-extras): relaxed loads of at most [`SLOTS`] words, once a second.
+pub fn our_wait_open() -> bool {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
+}
+
 /// Every thread's stack and every noted wait now, under `why` (for a bound
 /// that ends the run, `LARP_CARD_WAIT`): the stall report's lines, then the
 /// stacks even if a stall printed them once before.

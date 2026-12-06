@@ -152,6 +152,7 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
+pub use stall::our_wait_open;
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

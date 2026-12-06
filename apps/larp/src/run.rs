@@ -41,6 +41,10 @@ pub fn run(
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
         larp_hle::modules::d3d12x::feed_watchdog_at(heartbeat);
+        // And from a stall watcher while a wait of ours is open
+        // (`LARP_FEED_ON_STALL=report|1`, cnf-extras; unset: nothing).
+        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
+        larp_hle::stallfeed::start(heartbeat);
     }
     quiet_title_watchdog(image.base(), &prepared.original_hash);
     // The program is mapped from the copy `load` wrote: the file's bytes
