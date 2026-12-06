@@ -3704,9 +3704,15 @@ impl State {
         // the garbage ended runs (the card stopped answering 14-90 frames
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
+        // Only this frame's refreshes matter (`EVERY` is 1): the map starts
+        // over each frame, where it once kept every copy's number for the run.
+        static WHOLE: std::sync::Mutex<Option<(u64, crate::host::FastMap<usize, u64>)>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
+        let (seen_frame, whole) = whole.get_or_insert_with(Default::default);
+        if *seen_frame != frame {
+            *seen_frame = frame;
+            whole.clear();
+        }
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was

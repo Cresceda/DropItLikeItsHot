@@ -101,7 +101,7 @@ pub(crate) fn second() {
 fn run(every: u64) {
     let low_mb = low_mb();
     let line = crate::memline::on();
-    let mut last = [0u64; 12];
+    let mut last: crate::memline::Figures = Default::default();
     let mut done = Vec::new();
     let mut looks = 0u32;
     loop {
