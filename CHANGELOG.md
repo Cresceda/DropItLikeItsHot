@@ -24,6 +24,15 @@
 - **Launcher: a choice in the Advanced window now stays** (MVFG went back to AMD FSR after closing it; HUD placement
   and scale too).
 
+### HDR (`LARP_HDR=1`)
+- With a custom resolution HDR10 never turned on (black start screen, then a washed-out picture): the HDR10
+  scene plane is now the base and the HUD plane is laid over it (gamingwithhomie 0271a2a76 by Mathi5).
+- HUD edges and shadows over HDR were too bright (premultiplied alpha); frame generation (DLSS-G, FSR, MVFG)
+  took the HDR10 picture for SDR (ZerefDragnee1l 2e9e9fd87).
+- The F10/F3 panels showed white at 10,000 nits; now at paper white. HDR is found on a second monitor or a
+  monitor on the CPU's graphics; the swap chain carries HDR10 metadata at the display's peak (from Darner).
+- `LARP_HDR=1 ` (a space after it, as cmd's `set LARP_HDR=1 && ...` leaves) turns HDR on (gamingwithhomie 39f2d1ae7, #982).
+
 ## 1.2.1 (2026-12-06)
 - **Launcher: 3840x2160 in the resolution list.** In 1.2 the launcher had no 4K choice: a 4K value in its
   settings fell back to 2560x1440, and its resolution overrides the F10 menu, so 4K players got 1440p upscaled.
