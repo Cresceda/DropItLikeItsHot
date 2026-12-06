@@ -650,6 +650,20 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .map(|shader| shader.hash.as_str())
 }
 
+/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
+/// its shaders, by stage, hash and the title's name.
+pub(crate) fn refused(this: This) -> Option<String> {
+    if this.is_null() || !make::refused(&pipeline(this).host) {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let named: Vec<String> = shaders
+        .iter()
+        .map(|s| format!("{} {} {}", s.stage, s.hash, make::entry_name(&s.container).unwrap_or("?")))
+        .collect();
+    Some(named.join(", "))
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
@@ -937,6 +951,11 @@ pub fn stacks_at_stall(dump: fn()) {
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
+/// The pipeline cache folder, if there is one.
+pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
+    blobs::dir()
+}
+
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
