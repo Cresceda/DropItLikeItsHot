@@ -46,6 +46,24 @@ moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## Keyboard and mouse without bindings.ini
+
+From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
+(`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
+default) lets the keyboard press the pad until a pad presses something, and a
+click in the window captures the mouse: Raw Input look on the right stick,
+left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
+D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
+`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
+`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
+sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
+crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
+move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
+Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
+`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
+`LARP_WHEEL_SCROLL_INVERT`).
+
 ## No vignette
 
 Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
