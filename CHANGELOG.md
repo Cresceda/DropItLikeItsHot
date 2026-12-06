@@ -14,6 +14,14 @@
   and `LARP_PRELOAD` are read with spaces trimmed.
 - Opt-in, off by default: `LARP_TEXTURE_AT_CACHE=1`, `LARP_COPY_MEMO=1`.
 
+### HDR (`LARP_HDR=1`)
+- With a custom resolution HDR10 never turned on (black start screen, then a washed-out picture): the HDR10
+  scene plane is now the base and the HUD plane is laid over it (gamingwithhomie 0271a2a76 by Mathi5).
+- HUD edges and shadows over HDR were too bright (premultiplied alpha); frame generation (DLSS-G, FSR, MVFG)
+  took the HDR10 picture for SDR (ZerefDragnee1l 2e9e9fd87).
+- The F10/F3 panels showed white at 10,000 nits; now at paper white. HDR is found on a second monitor or a
+  monitor on the CPU's graphics; the swap chain carries HDR10 metadata at the display's peak (from Darner).
+
 ## 1.2 (2026-12-06)
 
 ### Fixed

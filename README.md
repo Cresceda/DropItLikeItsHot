@@ -189,6 +189,12 @@ launcher now has rows for them).
 - `LARP_HDR=1` (launcher: HDR): with Windows' HDR on for the display, the game
   renders HDR and larp presents HDR10 at the display's brightness
   (`LARP_HDR_MAX_NITS`, `LARP_HDR_PAPER_WHITE` 80 to 500 nits for the HUD, 150).
+  With an interface plane of its own (a custom resolution) the game gives the HUD
+  plane first and the HDR10 scene second: the scene is the base and the HUD is
+  laid over it in PQ (before, HDR10 never turned on: black start screen, washed
+  out picture). The display asked is the first one in HDR on any card; the swap
+  chain carries HDR10 metadata at the display's peak; the F10/F3 panels show at
+  paper white; DLSS-G, FSR FG and MVFG treat the HDR10 picture as PQ.
 - `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
