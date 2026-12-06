@@ -319,6 +319,12 @@ one instead of dropped: a 10 ms click at buffer edges). `LARP_XMA_KEEP_DRY=1`
 (off) holds a voice that ran dry in the middle of a frame until it is
 refilled. The log's "audio switches" line says what is in effect; "XMA
 inputs since the start" counts frames read across and dry spells.
+Once a minute the log's "audio, last minute" line says how many XMA voices
+are enabled and how many are stuck (input used up, drained, still enabled),
+how full the rings are, how many reads found a ring empty, and how long the
+decoder's passes take, to show what grows in a long session.
+`LARP_XMA_PAD_END=1` (off) keeps an ended voice that the title leaves
+enabled going in silence, so the title can finish it.
 
 Two audio options, off by default: `LARP_AUDIO_GAIN=<0.25..4>` (1:
 unchanged) scales every voice the layer decodes, peaks above 3/4 of full
