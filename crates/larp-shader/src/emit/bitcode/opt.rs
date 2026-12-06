@@ -686,6 +686,61 @@ impl Module {
         }
     }
 
+    /// An upper bound on the unsigned value of the 32-bit integer `v` (`u32::MAX` where
+    /// none is known), from constants, clamps (`UMin`), masks, bit field extracts, thread
+    /// numbers and the shifts, sums and products of those that cannot wrap: what
+    /// `LARP_CLAMP_RANGE` takes a buffer offset's clamp as already done by
+    /// (`shader::Shader::op`); `depth` instructions deep at most. A join is unknown (its
+    /// operands may come later).
+    pub(crate) fn upper_bound(&self, v: V, depth: u32) -> u64 {
+        const ANY: u64 = 0xFFFF_FFFF;
+        if let Some((_, k)) = self.int_k(v) {
+            return k;
+        }
+        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return ANY };
+        let ub = |x: V| self.upper_bound(x, depth);
+        let fit = |b: u64| b.min(ANY);
+        let k = |x: V| self.int_k(x).map(|k| k.1);
+        let inst = &self.insts[i as usize];
+        if self.int_bits(inst.ty) != Some(32) {
+            return ANY;
+        }
+        match &inst.op {
+            Op::Bin(op, a, b) => match op {
+                Bin::And => ub(*a).min(ub(*b)),
+                // (a | b and a ^ b are at most a + b; a bound past 2^32 - 1 is none)
+                Bin::Add | Bin::Or | Bin::Xor => fit(ub(*a) + ub(*b)),
+                Bin::Mul => fit(ub(*a) * ub(*b)),
+                Bin::Shl => match k(*b) {
+                    Some(s) if s < 32 => fit(ub(*a) << s),
+                    _ => ANY,
+                },
+                Bin::LShr => match k(*b) {
+                    Some(s) if s < 32 => ub(*a) >> s,
+                    _ => ANY,
+                },
+                Bin::UDiv => ub(*a),
+                Bin::URem => match k(*b) {
+                    Some(d) if d > 0 => ub(*a).min(d - 1),
+                    _ => ANY,
+                },
+                _ => ANY,
+            },
+            Op::Select(_, a, b) => ub(*a).max(ub(*b)),
+            Op::Cast(Cast::ZExt, x) => self.int_bits(self.type_of(*x)).map_or(ANY, |bits| ub(*x).min(mask(bits))),
+            Op::Call(_, args) => match args.first().and_then(|a| k(*a)) {
+                // UMin(a, b)
+                Some(40) if args.len() == 3 => ub(args[1]).min(ub(args[2])),
+                // Ubfe(width, offset, value): the width taken mod 32, 0 giving 0
+                Some(52) if args.len() == 4 => k(args[1]).map_or(ANY, |w| (1u64 << (w & 31)) - 1),
+                // ThreadIdInGroup, FlattenedThreadIdInGroup: below a group's 1,024 threads
+                Some(95 | 96) => 1023,
+                _ => ANY,
+            },
+            _ => ANY,
+        }
+    }
+
     /// The constant `x` of the integer type `ty`, kept sign-extended as
     /// [`Module::i32`] and [`Module::bool`] keep theirs.
     fn k(&mut self, ty: Ty, bits: u32, x: u64) -> V {

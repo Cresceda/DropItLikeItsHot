@@ -32,7 +32,7 @@ mod rayquery;
 mod halves;
 /// Translation levers behind `LARP_*` switches, a child module likewise.
 #[path = "levers.rs"]
-mod levers;
+pub(super) mod levers;
 /// Analyses of lanes and waves made before lowering, a child module likewise.
 #[path = "lanes.rs"]
 mod lanes;
@@ -8909,6 +8909,17 @@ impl<'a> Lower<'a> {
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
+        // (`LARP_SHIFT_CLAMP`: `levers::shift_clamped`, which the access does not clamp again)
+        if levers::shift_clamp_on() {
+            let i32t = self.s.t.i32;
+            let last = self.s.m.i32(super::shader::RAW_LAST);
+            let s = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[shift, last]);
+            let room = self.s.m.bin(c, Bin::Sub, last, s);
+            let at = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, room]);
+            let v = self.s.m.bin(c, Bin::Add, at, s);
+            self.s.in_bounds.insert(v);
+            return v;
+        }
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)

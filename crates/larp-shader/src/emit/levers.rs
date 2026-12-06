@@ -12,6 +12,17 @@
 //! - `LARP_BARRIER_UAV`: a group barrier fences UAVs only where a device memory access (a
 //!   write, or a read another thread may overwrite after the barrier) reaches it.
 //!
+//! - `LARP_SHIFT_CLAMP`: a byte offset through a raw view that begins early (`SLOT_SHIFTS`)
+//!   as `min(off, RAW_LAST - s) + s`, `s = min(shift, RAW_LAST)`, in place of the sum, its
+//!   wrap test and the access's clamp: two instructions an access instead of four (the
+//!   bound is one value for every access through the descriptor). The same offset for any
+//!   shift up to `RAW_LAST` (`shift_clamped`, tested); a heap shift past it (constants past 2 GiB
+//!   into the heap view, which the clamp already put out of reach) reads at `RAW_LAST` also
+//!   where the old sum wrapped.
+//! - `LARP_CLAMP_RANGE`: no clamp on a buffer offset or element index whose upper bound
+//!   (`Module::upper_bound`: constants, clamps, masks, bit fields, thread numbers, and sums,
+//!   products and shifts of those that cannot wrap) is within the clamp already. Exact.
+//!
 //! From Darner (cafe's commits; GPL-3.0; CREDITS.md):
 //!
 //! - `LARP_LEGACY_NEUTRAL`: a legacy multiply (`v_mul_legacy_f32` and kin) by a finite
@@ -68,6 +79,23 @@ fn colour_guard_on() -> bool {
 
 fn barrier_uav_on() -> bool {
     once!("LARP_BARRIER_UAV")
+}
+
+pub(super) fn shift_clamp_on() -> bool {
+    once!("LARP_SHIFT_CLAMP")
+}
+
+pub(in crate::emit) fn clamp_range_on() -> bool {
+    once!("LARP_CLAMP_RANGE")
+}
+
+/// What `LARP_SHIFT_CLAMP` makes of the byte offset `off` through a raw view that begins
+/// `shift` bytes early, before the access (`Lower::shifted` emits the same, for the tests).
+#[cfg(test)]
+fn shift_clamped(off: u32, shift: u32) -> u32 {
+    use crate::emit::shader::RAW_LAST;
+    let s = shift.min(RAW_LAST);
+    off.min(RAW_LAST - s) + s
 }
 
 /// `CS_ShadowTileBalanceRTCost` (title build 1.0.2.1), by its hash (`by_hash::hash`): it
@@ -540,7 +568,16 @@ mod tests {
                         translated.fetch_add(1, Ordering::Relaxed);
                         let mut h = std::hash::DefaultHasher::new();
                         std::hash::Hash::hash(&shader.dxil, &mut h);
-                        digests.lock().unwrap().push((c.as_ptr() as usize - data.as_ptr() as usize, std::hash::Hasher::finish(&h)));
+                        let at = c.as_ptr() as usize - data.as_ptr() as usize;
+                        digests.lock().unwrap().push((at, std::hash::Hasher::finish(&h)));
+                        // `LARP_BOOK_OUT=<dir>[,n]`: the DXIL of every n-th container by place
+                        // (`<offset>.dxil`), to count what a switch emits
+                        if let Ok(out) = std::env::var("LARP_BOOK_OUT") {
+                            let (dir, n) = out.split_once(',').unwrap_or((&out, "1"));
+                            if (at / 4).is_multiple_of(n.parse::<usize>().unwrap_or(1).max(1)) {
+                                std::fs::write(format!("{dir}/{at}.dxil"), &shader.dxil).expect("LARP_BOOK_OUT");
+                            }
+                        }
                         match v.validate(&mut shader.dxil) {
                             Ok(()) => valid.fetch_add(1, Ordering::Relaxed),
                             Err(_) => invalid.fetch_add(1, Ordering::Relaxed),
@@ -582,5 +619,80 @@ mod tests {
         assert_eq!(cap_rounds(Some("1")), Some(1024));
         assert_eq!(cap_rounds(Some("65536")), Some(65536));
         assert_eq!(cap_rounds(Some("x")), None);
+    }
+
+    /// `LARP_SHIFT_CLAMP` gives the old offset (the sum, the sum's wrap test, the access's
+    /// clamp) for every shift up to `RAW_LAST`, and stays at or below `RAW_LAST` for all.
+    #[test]
+    fn the_shift_clamp_keeps_every_offset() {
+        use crate::emit::shader::RAW_LAST;
+        let old = |off: u32, shift: u32| {
+            let biased = off.wrapping_add(shift);
+            (if biased < shift { off } else { biased }).min(RAW_LAST)
+        };
+        let edges = [0, 1, 4, 12, 0x80, 0xFFF0, RAW_LAST - 0x80, RAW_LAST - 12, RAW_LAST - 1, RAW_LAST];
+        let mut offsets: Vec<u32> = edges.to_vec();
+        offsets.extend([RAW_LAST + 1, 0x8000_0000, 0xFFFF_FFF0, u32::MAX - 12, u32::MAX - 3, u32::MAX]);
+        let mut x = 0x9e37_79b9u32;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            offsets.push(x);
+        }
+        let shifts = edges.iter().copied().chain([0x0FFF_FFF0, 0x4000_0000]);
+        for shift in shifts {
+            for &off in &offsets {
+                assert_eq!(shift_clamped(off, shift), old(off, shift), "offset {off:#x} shift {shift:#x}");
+            }
+        }
+        for shift in [RAW_LAST + 1, 0x9000_0000, 0xFFFF_FFF0] {
+            for &off in &offsets {
+                assert!(shift_clamped(off, shift) <= RAW_LAST);
+            }
+        }
+    }
+
+    /// `LARP_CLAMP_RANGE`'s bounds: what masks, clamps, bit fields and shifts that cannot
+    /// wrap hold a value to, and none where an operation may wrap.
+    #[test]
+    fn upper_bounds_follow_the_arithmetic() {
+        use crate::emit::shader::Shader;
+        const ANY: u64 = 0xFFFF_FFFF;
+        let mut s = Shader::new(false);
+        let (b, i32t) = (s.entry, s.t.i32);
+        let x = s.m.undef(i32t);
+        let k = |s: &mut Shader, v: u32| s.m.i32(v);
+        let (k5, k2, k255, k304) = (k(&mut s, 5), k(&mut s, 2), k(&mut s, 255), k(&mut s, 304));
+        let low = s.m.bin(b, Bin::LShr, x, k5);
+        let table = s.m.bin(b, Bin::Shl, low, k2);
+        assert_eq!(s.m.upper_bound(table, 12), (ANY >> 5) << 2);
+        let byte = s.m.bin(b, Bin::And, x, k255);
+        let at = s.m.bin(b, Bin::Add, byte, k304);
+        assert_eq!(s.m.upper_bound(at, 12), 255 + 304);
+        let kmax = k(&mut s, 0x7fff_ffc0);
+        let clamp = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[x, kmax]);
+        assert_eq!(s.m.upper_bound(clamp, 12), 0x7fff_ffc0);
+        let (k4, k24) = (k(&mut s, 4), k(&mut s, 24));
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k4, k24, x]);
+        assert_eq!(s.m.upper_bound(field, 12), 15);
+        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let four = s.m.bin(b, Bin::Shl, tid, k2);
+        assert_eq!(s.m.upper_bound(four, 12), 1023 * 4);
+        let c = s.m.cmp(b, pred::IULT, x, k5);
+        let pick = s.m.select(b, c, byte, k5);
+        assert_eq!(s.m.upper_bound(pick, 12), 255);
+        let wide = s.m.cast(b, crate::emit::bitcode::Cast::ZExt, c, i32t);
+        assert_eq!(s.m.upper_bound(wide, 12), 1);
+        // (may wrap: none)
+        assert_eq!(s.m.upper_bound(x, 12), ANY);
+        let shifted = s.m.bin(b, Bin::Shl, x, k2);
+        assert_eq!(s.m.upper_bound(shifted, 12), ANY);
+        let twice = s.m.bin(b, Bin::Add, clamp, kmax);
+        assert_eq!(s.m.upper_bound(twice, 12), 2 * 0x7fff_ffc0);
+        let past = s.m.bin(b, Bin::Add, clamp, x);
+        assert_eq!(s.m.upper_bound(past, 12), ANY);
+        let less = s.m.bin(b, Bin::Sub, byte, k5);
+        assert_eq!(s.m.upper_bound(less, 12), ANY);
     }
 }

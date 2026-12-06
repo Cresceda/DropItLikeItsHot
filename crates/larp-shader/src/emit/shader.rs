@@ -46,6 +46,10 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
 
+/// The largest byte offset a raw buffer access takes ([`Shader::op`]): below 2 GiB, on 64
+/// bytes.
+pub const RAW_LAST: u32 = 0x7fff_ffc0;
+
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
 /// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the
@@ -330,6 +334,9 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Byte offsets the lowering made at or below [`RAW_LAST`] itself (`LARP_SHIFT_CLAMP`,
+    /// `lower::Lower::shifted`): [`Shader::op`] does not clamp them again.
+    pub in_bounds: std::collections::HashSet<V>,
 }
 
 impl Shader {
@@ -416,6 +423,7 @@ impl Shader {
             lds: None,
             main,
             entry,
+            in_bounds: std::collections::HashSet::new(),
         }
     }
 
@@ -487,9 +495,15 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { RAW_LAST };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                // (Not again where the offset is held there already: by the lowering, or by
+                // what it is made of, `LARP_CLAMP_RANGE`.)
+                let held = |s: &Self, v: V| {
+                    most == RAW_LAST && s.in_bounds.contains(&v)
+                        || super::lower::levers::clamp_range_on() && s.m.upper_bound(v, 12) <= u64::from(most)
+                };
+                if args.len() > at && self.m.type_of(args[at]) == i32t && !held(self, args[at]) {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
