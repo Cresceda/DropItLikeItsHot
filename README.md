@@ -31,6 +31,22 @@ cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
 
+`scripts\get-runtime.ps1` downloads the runtime `larp.exe` loads beside itself
+into `target\release`: the Agility SDK's `D3D12\` (the version `agility.rs`
+names; without it the system's runtime has no buffer views by byte offset)
+and `SDL3.dll` (DualShock 4 and DualSense pads), which it finds there, and
+FSR into `fsr\` and DLSS into `dlss\`, which it reads from the folders
+`LARP_FSR_PATH` and `LARP_DLSS_PATH` name. FSR's and DLSS's files are pinned by SHA-256.
+
+The replacement shaders' sources are not in the repository; the build compiles
+them into `target\shader-replace` from the folder `LARP_SHADERS_DIR` names
+(the one holding `replace\`):
+
+```powershell
+$env:LARP_SHADERS_DIR = '<folder holding replace\>'
+cargo build --release -p larp
+```
+
 ## Launcher
 
 `scripts\build-launcher.ps1` builds `target\launcher\larp-launcher.exe` (the
