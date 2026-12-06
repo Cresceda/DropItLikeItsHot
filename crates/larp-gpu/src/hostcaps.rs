@@ -256,8 +256,9 @@ impl Caps {
         for (_, what) in lacks.iter().filter(|(has, _)| !has) {
             tracing::warn!("this card lacks {what}");
         }
-        // No NVIDIA card has it, and no title program seen writes it (no refusal in 605 runs):
-        // informational; a pipeline refused for it is warned at the refusal (`pipeline::host`).
+        // No NVIDIA card has it, and no title program seen writes it (no refusal in our 25 larp
+        // runs nor in 4 players' logs): informational; a pipeline refused for it is warned at the
+        // refusal (`pipeline::host`).
         if !self.stencil_ref {
             tracing::info!("this card lacks a pixel program's stencil reference: programs that write it are not run");
         }
