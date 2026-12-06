@@ -32,6 +32,11 @@ Third-party code shipped by larp:
   `filled.rs`; commit d9bfc1cf9 `DILIH_CULL_FIRST`, `dilih-gpu` `cullwatch.rs` and `pipeline/make.rs`
   `program_name`), fitted to larp's texture registry and pipeline waits.
 
+- Refused pipelines (`crates/larp-gpu/src/hostcaps.rs`; `retry_conservative` and `LARP_REFUSE_PIPELINES` in
+  `pipeline/host.rs`; `indirect::guard`/`bound`; the device-removed data mark in `host.rs`; `translate_conservative`
+  and `set_host_min_wave` in `larp-shader`) are ours, from DropItLikeItsHot (branch `fix/larp-refused-pipelines`),
+  after a player's report on a larp fork; shared with other larp forks as a patch under GPL-3.0-or-later.
+
 Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off unless its switch is `1`):
 - From DropItLikeItsHot (RicerBoy/DropItLikeItsHot, GPL-3.0-or-later), `crates/dilih-shader/src/emit/`:
   - `LARP_MINMAX_NONZERO` (its `minmax_nz.rs`, after Darner de329bf `DARNER_MINMAX_NONZERO`, GPL-3.0);
@@ -46,5 +51,5 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
   - `LARP_MOVREL_WATERFALL` in `src/resource.rs` (de329bf, `DARNER_MOVREL_WATERFALL`);
-  - `LARP_TILE_BALANCE_CAP`, on unless `0` (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
+  - `LARP_TILE_BALANCE_CAP`, off unless `1` since 2026-12-05: it left RT shadow tiles without work here (16x16 shadow staircases, over-bright hair in sun) (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
     `CS_ShadowTileBalanceRTCost`).

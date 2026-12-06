@@ -113,6 +113,38 @@ state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
 
+## Pipelines the host card refuses
+
+A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
+another card's takes: the log's "host pipeline: refused" line. Seen on a
+player's NVIDIA laptop GPU for three 1024-thread compute programs
+(`CS_CalcRasterClassificationListCounts` `eae3498e6553afa8`,
+`CS_CalcRTClassificationListCounts` `67353810417f6c19`,
+`CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
+takes; minutes later the laptop's device hung.
+
+- At the start the log's "host card" line names the card, its driver
+  version (NVIDIA's as its tools show it) and the device features the
+  translations use; a card without one of them gets an error line naming it.
+- A refused compute pipeline is made once more from the program's
+  conservative translation: the same code without its `WaveSize` pin where
+  every wave of the card has that size anyway (NVIDIA: 32). The log says it
+  loudly, with the program's name, whether that one is taken or not.
+- A dispatch of a program still without a pipeline is dropped. From the
+  first such drop on, every indirect draw and dispatch has its records
+  bounded on the card before they are read (a pass of ours per execution),
+  so arguments or counts that program would have written cannot run the card
+  until the display driver resets.
+- `LARP_D3D12_DRED` (device-removed data: breadcrumbs and page faults in the
+  removal report, at some cost): `1` on, `0` off; unset, it is on for the one
+  start after a run whose device was removed without it (the mark is
+  `dred-next-start` in the pipeline cache folder).
+- `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the listed
+  compute programs' pipelines are taken as refused, without asking the
+  driver; `:all` refuses the conservative retry too.
+- `larp translate --conservative` translates as the retry does
+  (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
