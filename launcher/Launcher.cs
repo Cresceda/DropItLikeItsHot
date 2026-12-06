@@ -307,6 +307,10 @@ namespace Larp
                     new string[] { "auto", "off" },
                     new string[] { "Before play, when needed (default)", "Skip" },
                     "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
+                new Opt("mfg_unlocker", "MFG Unlocker", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off (default)", "On" },
+                    "MFG Unlocker (needs winmm.dll from the MFG Unlocker mod beside larp.exe; not part of larp): DLSS frame generation on cards NVIDIA does not offer it on (LARP_MFG_UNLOCKER=1). Off leaves a winmm.dll beside larp.exe unloaded."),
                 new Opt("log", "Log", false, "info",
                     new string[] { "info", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -405,6 +409,7 @@ namespace Larp
             }
             if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
             if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
+            env["LARP_MFG_UNLOCKER"] = s.Get("mfg_unlocker", "off") == "on" ? "1" : "0";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {

@@ -118,3 +118,9 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   made" by Oliwier Kulczycki (ba5dd55c0; here 8b9ecc3ed, `LARP_FG_PACE_MADE`).
 - More swap chain buffers for 3x and 4x (`swap_chain_buffers`) after DropItLikeItsHot's victory-line commit
   04a98cb3b by dheerajc8073 (#1233, 8 buffers for up to 6x); here one more than the pictures shown per frame.
+- The mods loader and MFG Unlocker loading (`apps/larp/src/mods.rs`; `LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`,
+  `LARP_NO_MODS`) are gamingwithhomie's, from gamingwithhomie/larp dfb445b01; the `winmm.dll` proxy handling (`load_all`,
+  `load_winmm`; its delay-load is left out, larp.exe imports nothing of `winmm.dll`) and `LARP_HOST_NAME` (`apps/larp/src/host_name.rs`) are ABDULKADİR ATEŞ's
+  (kadiratesdev), fc2b6b3b0. Here: a `winmm.dll` beside larp.exe counts as MFG Unlocker, `LARP_MFG_UNLOCKER=0` leaves it
+  unloaded, and NGX's frame generation capability is logged with the unlocker's state. The MFG Unlocker DLL itself is
+  a third party's and is not in the repository or the package.

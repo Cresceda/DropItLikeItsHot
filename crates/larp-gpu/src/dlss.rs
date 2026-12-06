@@ -767,13 +767,23 @@ pub fn prepare() -> Result<String, String> {
     let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
     let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
     // `nvsdk_ngx_defs_dlssg.h`: frame generation (`nvngx_dlssg.dll`).
-    let fg = fg_capability(
+    let (fg_available, fg_old_driver, fg_init_result, fg_most) = (
         map.get_i32(c"FrameGeneration.Available"),
         map.get_i32(c"FrameGeneration.NeedsUpdatedDriver"),
         map.get_i32(c"FrameGeneration.FeatureInitResult"),
-        (map.get_u32(c"FrameGeneration.MinDriverVersionMajor"), map.get_u32(c"FrameGeneration.MinDriverVersionMinor")),
         map.get_u32(c"DLSSG.MultiFrameCountMax"),
     );
+    let fg_driver = (map.get_u32(c"FrameGeneration.MinDriverVersionMajor"), map.get_u32(c"FrameGeneration.MinDriverVersionMinor"));
+    // As NGX says it, with MFG Unlocker loaded or not (it is what that changes).
+    tracing::info!(
+        available = ?fg_available,
+        needs_updated_driver = ?fg_old_driver,
+        feature_init_result = ?fg_init_result,
+        multi_frame_count_max = ?fg_most,
+        mfg_unlocker = MFG_UNLOCKER.get().map_or("not loaded", String::as_str),
+        "DLSS: NGX's frame generation capability"
+    );
+    let fg = fg_capability(fg_available, fg_old_driver, fg_init_result, fg_driver, fg_most);
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -834,6 +844,16 @@ pub fn prepare() -> Result<String, String> {
             Some(why) => why.clone(),
         }
     ))
+}
+
+/// MFG Unlocker (or another `winmm.dll` proxy), from the path `apps/larp`
+/// loaded it from before NGX was set up; said with NGX's frame generation
+/// capability, which it may change. Nothing of larp's refuses what NGX
+/// then says it offers.
+static MFG_UNLOCKER: OnceLock<String> = OnceLock::new();
+
+pub fn mfg_unlocker(path: &str) {
+    let _ = MFG_UNLOCKER.set(path.to_owned());
 }
 
 /// What NGX's capability parameters say of its frame generation: the most
