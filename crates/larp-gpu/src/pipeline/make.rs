@@ -323,7 +323,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if waits_for_all() {
+        // (`LARP_CULL_FIRST`) The culling chain waits however long, the title's watchdog fed or not.
+        if waits_for_all() || (p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on()) {
             wait_for(p, frame);
         } else {
             wait(p, frame);
