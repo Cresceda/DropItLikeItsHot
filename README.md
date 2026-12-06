@@ -61,7 +61,7 @@ a folder and its `.zip` outside the repository (default
 
 ```powershell
 $env:LARP_SHADERS_DIR = 'C:/Users/parke/larp-shaders'
-.\scripts\package-testers.ps1 -Branch larp-dilih [-Commit <rev>] [-Contact <who to ask for the source>]
+.\scripts\package-testers.ps1 -Branch larp-dilih [-Commit <rev>]
 ```
 
 - The build is a clean checkout of that commit in `-BuildDir` (default
@@ -78,8 +78,9 @@ $env:LARP_SHADERS_DIR = 'C:/Users/parke/larp-shaders'
   and `fsr\`; `-VcRedist` the Visual C++ runtime (default: the installed
   Visual Studio's newest x64 redistributable). When either changes version,
   fetch the matching licence into `package\licenses` and update `SOURCES.txt`.
-- `-Contact` fills in `SOURCE-OFFER.txt`; without it the file has a
-  placeholder, and the script warns.
+- `SOURCE-OFFER.txt` names no person (the owner's decision): it asks for
+  the source in the channel or server the package came from. `-Contact`
+  replaces that sentence.
 
 Position fetch stays off and its preview runtime (`D3D12-sm610`,
 `shader-replace-610`) is never packaged; neither are game files, saves,

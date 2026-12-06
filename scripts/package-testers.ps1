@@ -23,7 +23,8 @@
 #                   the version agility.rs names), dlss\, fsr\
 #   -VcRedist <folder>
 #                   the Visual C++ runtime (default: the newest x64 Microsoft.VC*.CRT of the installed Visual Studio)
-#   -Contact <text> who to ask for the source, in SOURCE-OFFER.txt (default: a placeholder to fill in)
+#   -Contact <text> how to ask for the source, in SOURCE-OFFER.txt (default: in the channel or server the
+#                   package came from; the owner's decision: no personal contact in the package)
 #   -BuildDir       the checkout and its cargo target (default C:\build\larp-dilih); removed at the end
 #   -KeepBuild      leave it
 #   -Out <folder>   where the package goes (default %USERPROFILE%\larp-packages)
@@ -37,7 +38,7 @@ param(
     [ValidateSet('include', 'exclude')][string]$Shaders = 'include',
     [string]$Runtime = (Join-Path $env:USERPROFILE 'larp-play\bin'),
     [string]$VcRedist = '',
-    [string]$Contact = '[CONTACT: the owner fills this in before handing the package out]',
+    [string]$Contact = 'Request the complete corresponding source of this build in the channel or server where you obtained this package.',
     [string]$BuildDir = 'C:\build\larp-dilih',
     [switch]$KeepBuild,
     [string]$Out = (Join-Path $env:USERPROFILE 'larp-packages')
@@ -185,11 +186,11 @@ $today = Get-Date
     'The source code is not included in this package. For at least three years from'
     "$($today.ToString('yyyy-MM-dd')) (until $($today.AddYears(3).ToString('yyyy-MM-dd'))), anyone who has this package can have the"
     'complete corresponding source code of this build, as section 1 of the licence defines it, at no more than'
-    'the cost of physically supplying it, or for download at no charge. Ask:'
+    'the cost of physically supplying it, or for download at no charge.'
     ''
     "    $Contact"
     ''
-    "and name the commit above ($commitShort)."
+    "Name the commit above ($commitShort)."
     ''
     'This program is free software: you can redistribute it and/or modify it under the terms of the GNU General'
     'Public License as published by the Free Software Foundation, either version 3 of the License, or (at your'
@@ -200,7 +201,6 @@ $today = Get-Date
     'The third-party files in bin\ (Microsoft, NVIDIA, AMD) are not covered by the GPL; their own licences are'
     'in licenses\.'
 ) | Set-Content -Path (Join-Path $dir 'SOURCE-OFFER.txt') -Encoding ASCII
-if ($Contact.StartsWith('[CONTACT')) { Write-Warning 'SOURCE-OFFER.txt has no contact yet (-Contact): fill it in before handing the package out' }
 
 function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionInfo.FileVersion }
 @(
