@@ -77,6 +77,13 @@ pub(crate) struct WindowsIdentity {
     pub(crate) adapter: [u8; 32],
     pub(crate) driver: u64,
     pub(crate) pix: bool,
+    /// The D3D12 runtime's SDK version (`ID3D12DeviceConfiguration`): a
+    /// blob made under one runtime is refused by another with
+    /// D3D12_ERROR_DRIVER_VERSION_MISMATCH (measured: Agility 620 and the
+    /// SM 6.10 preview 722 of `LARP_RT_POSITION_FETCH=1` refuse each
+    /// other's), so runs with and without that switch replaced each
+    /// other's entries in one folder and compiled anew at every switch.
+    pub(crate) sdk: u32,
 }
 
 static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
@@ -106,7 +113,7 @@ impl Store {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
                 let mode = if identity.pix { "pix" } else { "plain" };
-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}-sdk{}", identity.driver, identity.sdk)))
             }
             Scope::NativeWindows(None) => None,
             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
@@ -139,14 +146,25 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
+        let adopt = matches!(scope, Scope::NativeWindows(Some(WindowsIdentity { pix: false, .. })));
         let store = Store::new(dir, scope);
         if let Some(entries) = &store.entries {
-            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+            let adopted = adopt && adopt_legacy(dir, entries);
+            tracing::info!(folder = %entries.display(), adopted_legacy_blobs = adopted, "pipeline blobs: scoped entries");
         } else {
             tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
         }
         store
     }))
+}
+
+/// The first native scope opened takes over the unscoped `blobs` folder
+/// of earlier builds (renamed, nothing copied), so the update costs no
+/// cold start: an entry of another runtime or driver in it is refused by
+/// the host once and replaced, as it was there. Whether it did.
+fn adopt_legacy(root: &Path, entries: &Path) -> bool {
+    let legacy = root.join("blobs");
+    !entries.exists() && legacy.is_dir() && std::fs::rename(&legacy, entries).is_ok()
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -781,7 +799,8 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
-    tracing::debug!(
+    // At info: what a start loaded and compiled is what a test run is judged by.
+    tracing::info!(
         at,
         loaded_with_blob = loaded,
         made_without = made,

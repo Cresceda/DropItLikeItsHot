@@ -10,6 +10,7 @@ const A: WindowsIdentity = WindowsIdentity {
     adapter: [0xA1; 32],
     driver: 10,
     pix: false,
+    sdk: 620,
 };
 const BLOB_A: &[u8] = b"driver blob made by A";
 const BLOB_B: &[u8] = b"driver blob made by B";
@@ -167,6 +168,11 @@ fn driver_change_preserves_both_blob_sets() {
 }
 
 #[test]
+fn runtime_change_preserves_both_blob_sets() {
+    a_b_a(WindowsIdentity { sdk: 722, ..A });
+}
+
+#[test]
 fn pix_change_preserves_both_blob_sets() {
     a_b_a(WindowsIdentity { pix: true, ..A });
 }
@@ -213,6 +219,20 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
             [header(blob).as_slice(), blob].concat()
         );
     }
+}
+
+#[test]
+fn first_native_scope_adopts_legacy_blobs_once() {
+    let scratch = Scratch::new();
+    write(&scratch.0.join("blobs"), PSO, BLOB_A, false);
+    let a = Store::new(&scratch.0, Scope::NativeWindows(Some(A)));
+    let a_dir = a.entries.clone().unwrap();
+    assert!(adopt_legacy(&scratch.0, &a_dir));
+    assert!(a.on_disk(PSO) && !scratch.0.join("blobs").exists());
+    let b = Store::new(&scratch.0, Scope::NativeWindows(Some(WindowsIdentity { sdk: 722, ..A })));
+    assert!(!adopt_legacy(&scratch.0, b.entries.as_deref().unwrap()));
+    assert!(!b.on_disk(PSO));
+    assert!(!adopt_legacy(&scratch.0, &a_dir), "nothing to adopt twice");
 }
 
 #[test]

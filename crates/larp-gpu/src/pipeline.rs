@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
+    pub(crate) cull: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                cull: crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -380,6 +383,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        cull: first.cull,
     }))
 }
 
@@ -638,6 +642,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
+        return None;
+    }
+    // (`LARP_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
+    if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
         return None;
     }
     shaders

@@ -9,6 +9,23 @@
 //!   magnitude past 64512 (the largest 10-bit float) held to it. Changes the picture
 //!   where a program exports a NaN or an overflow.
 //! - `LARP_BARRIER_UAV`: a group barrier fences UAVs only where a UAV write reaches it.
+//!
+//! From Darner (cafe's commits; GPL-3.0; CREDITS.md):
+//!
+//! - `LARP_LEGACY_NEUTRAL`: a legacy multiply (`v_mul_legacy_f32` and kin) by a finite
+//!   constant other than 0 is a plain product; elsewhere one `min(|a|, |b|) == 0` test
+//!   (Darner 6f070e3, `rdna::NEUTRAL`). A zero may be -0 where the console gives +0.
+//! - `LARP_LEGACY_FINITE`: constant buffer, texture and buffer reads, and float sums,
+//!   products and selects of them, are taken as finite there: two such factors give a
+//!   plain product, one such factor is tested alone (Darner de329bf,
+//!   `DARNER_LEGACY_FINITE`; Darner turned it off by default after dark speckles on roads
+//!   at sunset on an RTX 5090). Changes the picture where such a value is not finite.
+//! - `LARP_MOVREL_WATERFALL`: waterfall loops over an M0 register index
+//!   (`v_movrels`/`v_movreld`) proven like a descriptor's and run once for every lane
+//!   (Darner de329bf, `DARNER_MOVREL_WATERFALL`). In `resource.rs`.
+//! - `LARP_TILE_BALANCE_CAP` (on unless `0`): `CS_ShadowTileBalanceRTCost`'s loops stop
+//!   after 1,024 rounds instead of the compute stage's 4,096 (Darner de329bf,
+//!   `DARNER_SHADER_LOOP_LIMIT_OF`'s default).
 
 use std::collections::HashSet;
 
@@ -48,6 +65,54 @@ fn colour_guard_on() -> bool {
 
 fn barrier_uav_on() -> bool {
     once!("LARP_BARRIER_UAV")
+}
+
+/// `CS_ShadowTileBalanceRTCost` (title build 1.0.2.1), by its hash (`by_hash::hash`): it
+/// walks an index range whose loop ran toward the compute stage's 4,096 rounds; at 1,024
+/// (four times what Darner's boat scene needed; 256 drew the same) an RTX 2080 Ti's
+/// replayed frame took 0.88 ms less, picture unchanged (cafe, 2026-12-02).
+const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
+
+/// The loop limit of the program `hash` of its own (`LARP_TILE_BALANCE_CAP`, on unless `0`).
+pub(super) fn own_loop_limit(hash: u64) -> Option<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("LARP_TILE_BALANCE_CAP").is_none_or(|v| v != "0"));
+    (on && hash == TILE_BALANCE).then_some(1024)
+}
+
+/// The zero test a legacy product keeps ([`Lower::legacy_mul_lever`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZeroTest {
+    /// None: the plain product.
+    Plain,
+    /// The first factor alone (the second is finite), or the second alone.
+    A,
+    B,
+    /// `min(|a|, |b|) == 0`.
+    Min,
+    /// The lowering's own two tests.
+    Both,
+}
+
+/// What [`ZeroTest`] a legacy product of `a` and `b` takes: `neutral`, `finite`: the
+/// switches; `fa`, `fb`: the factors are taken as finite; `ka`, `kb`: their constants.
+/// The product differs from the plain one only where one factor is 0 and the other an
+/// infinity or NaN (and in the sign of a zero), so two finite factors or a finite constant
+/// other than 0 need no test, and one finite factor is the one to test.
+fn zero_test(neutral: bool, finite: bool, (fa, ka): (bool, Option<f32>), (fb, kb): (bool, Option<f32>)) -> ZeroTest {
+    let nonzero = |k: Option<f32>| k.is_some_and(|k| k != 0.0 && k.is_finite());
+    let (fa, fb) = (finite && fa, finite && fb);
+    if fa && fb || neutral && (nonzero(ka) || nonzero(kb)) {
+        ZeroTest::Plain
+    } else if fa {
+        ZeroTest::A
+    } else if fb {
+        ZeroTest::B
+    } else if neutral {
+        ZeroTest::Min
+    } else {
+        ZeroTest::Both
+    }
 }
 
 /// The largest magnitude a guarded colour export keeps: the largest 10-bit float (the
@@ -112,6 +177,37 @@ impl Lower<'_> {
         let r = self.s.m.select(c, over, big, bits);
         let r = self.s.m.select(c, nan, zero, r);
         self.as_float(r)
+    }
+
+    /// `LARP_LEGACY_NEUTRAL=1` / `LARP_LEGACY_FINITE=1`: the legacy product (0 × anything
+    /// = +0) of `a` and `b` with fewer tests ([`zero_test`]); `None`: the lowering's own
+    /// form. A zero may come out as -0 where the console gives +0.
+    pub(super) fn legacy_mul_lever(&mut self, a: V, b: V) -> Option<V> {
+        let (neutral, finite) = (once!("LARP_LEGACY_NEUTRAL"), once!("LARP_LEGACY_FINITE"));
+        if !neutral && !finite {
+            return None;
+        }
+        let m = &self.s.m;
+        let side = |x: V| (finite && m.assumed_finite(x, 8), m.float_k(x));
+        let test = zero_test(neutral, finite, side(a), side(b));
+        let c = self.cur;
+        let tested = match test {
+            ZeroTest::Both => return None,
+            ZeroTest::Plain => return Some(self.s.m.bin(c, Bin::Mul, a, b)),
+            ZeroTest::A => a,
+            ZeroTest::B => b,
+            ZeroTest::Min => {
+                // (DXIL FMin of a NaN and a number is the number: a NaN beside a 0 tests as 0.)
+                let f32t = self.s.t.f32;
+                let aa = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[a]);
+                let ab = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[b]);
+                self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[aa, ab])
+            }
+        };
+        let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let zero = self.s.m.f32(0);
+        let z = self.s.m.cmp(c, pred::OEQ, tested, zero);
+        Some(self.s.m.select(c, z, zero, m))
     }
 }
 
@@ -196,6 +292,41 @@ mod tests {
         assert!(!never_both_zero(Some(0.0), None));
         assert!(!never_both_zero(Some(-0.0), Some(0.0)));
         assert!(!never_both_zero(None, None));
+    }
+
+    /// Every [`ZeroTest`] gives the legacy product (up to the sign of a zero) wherever its
+    /// assumptions hold: factors taken as finite are finite.
+    #[test]
+    fn the_legacy_product_keeps_its_zero() {
+        let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
+        let made = |t: ZeroTest, a: f32, b: f32| match t {
+            ZeroTest::Plain => a * b,
+            ZeroTest::A => if a == 0.0 { 0.0 } else { a * b },
+            ZeroTest::B => if b == 0.0 { 0.0 } else { a * b },
+            ZeroTest::Min => if a.abs().min(b.abs()) == 0.0 { 0.0 } else { a * b },
+            ZeroTest::Both => legacy(a, b),
+        };
+        let same = |x: f32, y: f32| x == y || x.is_nan() && y.is_nan();
+        let values = [0.0, -0.0, 1.0, -2.5, 1e-40, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+        for neutral in [false, true] {
+            for finite in [false, true] {
+                for (a, b) in values.iter().flat_map(|&a| values.iter().map(move |&b| (a, b))) {
+                    for (fa, fb) in [(false, false), (true, false), (false, true), (true, true)] {
+                        if fa && !a.is_finite() || fb && !b.is_finite() {
+                            continue;
+                        }
+                        for (ka, kb) in [(None, None), (Some(a), None), (None, Some(b))] {
+                            let t = zero_test(neutral, finite, (fa, ka), (fb, kb));
+                            let r = made(t, a, b);
+                            assert!(same(r, legacy(a, b)), "{t:?} {a} {b}: {r}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(zero_test(false, false, (true, Some(2.0)), (true, None)), ZeroTest::Both, "both switches off");
+        assert_eq!(zero_test(true, false, (true, None), (true, None)), ZeroTest::Min, "finite off");
+        assert_eq!(zero_test(false, true, (false, Some(2.0)), (true, None)), ZeroTest::B, "neutral off");
     }
 
     /// The hardware's bit field extract, as [`Lower::bfe`] writes it.
