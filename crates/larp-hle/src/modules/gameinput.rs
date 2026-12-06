@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod binds;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;

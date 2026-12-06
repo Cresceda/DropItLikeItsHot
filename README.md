@@ -52,27 +52,65 @@ logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
 (`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
 default) lets the keyboard press the pad until a pad presses something, and a
-click in the window captures the mouse: Raw Input look on the right stick,
-left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
-D-pad Left/Right. Focus loss, Alt+Tab, F10, F2 or a pad's press lets it go
-(a click captures it again).
-`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
-`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
-`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
-sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
-crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
-move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
-Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
-`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
-`LARP_WHEEL_SCROLL_INVERT`).
+click in the window captures the mouse (Raw Input look on the right stick).
+Focus loss, Alt+Tab, F10, F2 or a pad's press lets it go (a click captures it
+again). `LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
 
-Mouse buttons bind like keys (after gamingwithhomie d2a79dd64): `Mouse1`/`LMB`,
-`Mouse2`/`RMB`, `Mouse3`/`MMB`, `Mouse4`, `Mouse5`, e.g. `melee = Mouse4`
-(`melee` is another name for `jump`, the pad's X). A bound mouse button does only
-that: Mouse3, Mouse4 and Mouse5 stop pressing R3, LB and RB, and a trigger bound
-to a mouse button (`shoot_key = Mouse4`) frees LMB or RMB from it. `focus`
-(default CapsLock; after greedtv92's c5b085494) presses both sticks at once
-(Focus / Special).
+The default keys are the owner's keymap (another larp build's F11 key mapper,
+preset 6; its on-foot, general and menu keys):
+
+| Keys | Action | Pad |
+|---|---|---|
+| W A S D | move_up/down/left/right | left stick |
+| mouse | | right stick |
+| Mouse1 / Mouse2 | shoot / aim | RT / LT |
+| Shift | sprint | A |
+| Space | jump | X |
+| X | pad_x | X |
+| Ctrl, C | crouch | L3 |
+| Z (long) | rest | L3 held (assumed) |
+| F | enter_vehicle (and interact) | Y |
+| R / V | reload / melee | B |
+| Backspace | cancel | B |
+| Enter | confirm | A |
+| Q | cover | RB |
+| E, Mouse5 | pad_rb | RB |
+| Tab, Mouse4 | weapon_wheel | LB held |
+| Mouse3 | look_behind | R3 |
+| T | focus | L3 + R3 |
+| Esc | menu (pause) | Menu |
+| M | map | View |
+| Y | phone (hold: waink) | D-pad Up |
+| B | partner_menu | D-pad Down (assumed) |
+| J (tap), . / (tap) | detonate, radio | D-pad Left (assumed) |
+| L (tap) | headlights | D-pad Right (assumed) |
+| H | horn | L3 (assumed) |
+| arrows, WheelUp/WheelDown | dpad_* | D-pad (wheel Up/Down) |
+
+"Assumed": the usual Rockstar pad layout, not yet seen in this game. There is
+one layout: larp cannot tell on foot from driving (no vehicle hook here), so in
+a car W/S stay the left stick and Mouse1 / Mouse2 are gas / brake.
+
+`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
+`larp.exe`'s own) changes them, `action = keys | how` a line: keys with commas
+(`crouch = Ctrl, C`): a letter, a digit, `F1`-`F24`, `Num0`-`Num9`, `Space Shift
+Ctrl Alt Tab Enter Esc Backspace CapsLock Up Down Left Right Insert Delete Home
+End PgUp PgDn`, punctuation (`,` `-` `.` `/` `=` `[` `\` `]` `'`; by name `Semicolon`,
+`Grave`), `Mouse1`-`Mouse5`,
+`WheelUp`, `WheelDown`; nothing unbinds. How: `held` (default), `tap` (a short
+press), `long` (held at least `long_press_ms`, 600) or `toggle`. Actions: the
+table's, `radio_menu` (LB held, assumed), `interact` (D-pad Right), `rs_up`
+`rs_down` `rs_left` `rs_right` (right stick), and `pad_a pad_b pad_x pad_y pad_lb
+pad_rb pad_ls pad_rs pad_view pad_menu pad_lt pad_rt` for any pad input; the
+keymap's names work too (`pause`, `run`, `enter_exit`, `move_forward`, `select`,
+`back`, `aim_key`, `shoot_key`, `look_up`...). A key bound in the file leaves
+the defaults it had (`melee = Mouse4`: Mouse4 no longer opens the weapon wheel);
+a trigger bound to keys only keeps its mouse button. Changed from before: no
+1-4 D-pad keys, no I/J/K/L right stick, `view` and `map` press View, `melee`
+presses B (it was another name for jump), `focus` is T (was CapsLock), the wheel
+is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `wheel_invert`
+(also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT`).
+Not expressible: combinations (`Shift+E`), per-context layouts.
 
 ## Ultrawide and other monitor shapes
 
