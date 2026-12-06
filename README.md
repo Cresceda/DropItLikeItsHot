@@ -113,6 +113,23 @@ state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
 
+## Ray-tracing build flags
+
+Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
+acceleration structures with `PREFER_FAST_TRACE` in place of the title's
+`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
+stay as the title asked, and the prebuild sizes the title is told take the same flags.
+
+| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
+|---|---|
+| `0` (default) | none: the title's flags |
+| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
+| `2` | every build, updates included |
+
+The mode is logged once; the RT report line of a diagnostics build
+(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
+counts the builds it changed a frame.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
