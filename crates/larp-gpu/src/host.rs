@@ -12977,6 +12977,27 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The NVIDIA display driver's version as NVIDIA names it (`61664` for 616.64) on native
+    /// Windows; `None` for other cards and under Wine. From gamingwithhomie/larp PR #452
+    /// (ZerefDragnee1l).
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
+            if on_wine() {
+                return None;
+            }
+            let adapter = self.adapter.as_ref()?;
+            // SAFETY: a descriptor query on the live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de {
+                return None;
+            }
+            // SAFETY: asks the user-mode driver's version for IDXGIDevice on this adapter.
+            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
+            Some(crate::shader_replace::nvidia_version(umd as u64))
+        })
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -13024,28 +13045,6 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
-    }
-
-    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
-    /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
-    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
-        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
-        *VERSION.get_or_init(|| {
-            if on_wine() {
-                return None;
-            }
-            let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            if desc.VendorId != 0x10de {
-                return None;
-            }
-            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
-            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
-            let c = ((umd >> 16) & 0xffff) as u32;
-            let d = (umd & 0xffff) as u32;
-            Some((c % 10) * 10_000 + d)
-        })
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
