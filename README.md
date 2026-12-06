@@ -56,6 +56,26 @@ of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the
 changes. Only those programs are translated anew; with the switch off no translation or
 cache key changes.
 
+## Sharpening and picture options
+
+All off by default; with them off the picture is as before.
+
+- `LARP_SHARPEN_MODE=nis|cas` (launcher: DLSS sharpener): which pass sharpens DLSS's picture
+  at the `LARP_SHARPENING` strength. `nis` (default) is NVIDIA Image Scaling's sharpen-only
+  pass; `cas` is AMD FidelityFX CAS's (`crates/larp-gpu/src/cas/`, MIT). Under FFX_HDR CAS
+  sharpens a tone mapped proxy of each channel, `x / (1 + x)`, and undoes it after
+  (`crates/larp-gpu/src/sharpen.rs`). FSR keeps its own RCAS.
+- `LARP_LUMASHARPEN=<0..3>` (launcher: Luma sharpen), `LARP_LUMASHARPEN_CLAMP=<limit>`
+  (default 0.035): an unsharp mask on luma (3x3 binomial blur), the change clamped to the
+  limit and added to each channel alike.
+- `LARP_VIBRANCE=<-1..1>` (launcher: Vibrance), `LARP_VIBRANCE_BALANCE=r,g,b` (default
+  1,1,1): saturation raised more in dull colours than in vivid ones, the luma kept; greys
+  stay grey; below 0 it takes colour away.
+
+Luma sharpen and vibrance run in one pass of ours right after the title's final composite
+(`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
+mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
+
 ## DLSS Ray Reconstruction
 
 Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10

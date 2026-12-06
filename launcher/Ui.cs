@@ -143,6 +143,8 @@ namespace Larp
         public string Key, Label, Otherwise, Hint;
         public string[] Values, Names;
         public bool Live;   // takes effect at once, in a running game
+        public string Tip;      // a tooltip on the row (null: none)
+        public string Disabled; // why the row is greyed out (null: it is not)
         public Opt(string key, string label, bool live, string otherwise, string[] values, string[] names, string hint)
         {
             Key = key; Label = label; Live = live; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
@@ -712,6 +714,7 @@ namespace Larp
         bool filling;
         // The card with the text of the setting in hand: placed by the window, beside the rows.
         public readonly HelpPane Help = new HelpPane();
+        readonly ToolTip tips = new ToolTip();
         public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
@@ -734,6 +737,10 @@ namespace Larp
                 c.Tag = o;
                 c.SelectedIndexChanged += OnPick;
                 c.Enter += delegate(object sender, EventArgs e) { Opt t = (Opt)((ComboBox)sender).Tag; Help.Set(t.Label, t.Hint); };
+                // A greyed-out list shows no tooltip of its own: the label carries it.
+                string tip = o.Disabled ?? o.Tip;
+                if (tip != null) { tips.SetToolTip(l, tip); tips.SetToolTip(c, tip); }
+                if (o.Disabled != null) c.Enabled = false;
                 Controls.Add(c);
                 boxes[o.Key] = c;
                 y += RowPitch;

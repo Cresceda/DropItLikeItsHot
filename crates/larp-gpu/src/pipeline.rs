@@ -66,6 +66,8 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// One of the title's final composite programs (`crate::postfx`).
+    pub(crate) composite: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -108,9 +110,11 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                composite: crate::postfx::is_composite(stage, &hash),
+                hash,
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
@@ -384,6 +388,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cull: first.cull,
+        composite: first.composite,
     }))
 }
 

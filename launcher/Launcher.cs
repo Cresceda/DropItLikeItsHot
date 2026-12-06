@@ -181,6 +181,52 @@ namespace Larp
         }
     }
 
+
+    // LARP_RT_POSITION_FETCH (crates/larp-gpu/src/posfetch.rs, shader_replace.rs), by larp's own rules.
+    static class PosFetch
+    {
+        // The preview runtime in D3D12-sm610\ beside larp.exe, or where larp copies it from (LARP_SM610_SDK, else
+        // %LOCALAPPDATA%\dilih\sm610-preview\...), and the 6.10 replacement shaders: the replacement folder's
+        // name with -610 (LARP_SHADER_REPLACE, else shader-replace beside larp.exe or two folders up).
+        // shortcut: variables given in Further switches are not looked at, only the launcher's own environment.
+        public static bool Present(string larp)
+        {
+            if (larp == null) return false;
+            string bin = Path.GetDirectoryName(larp);
+            string sdk = Environment.GetEnvironmentVariable("LARP_SM610_SDK");
+            string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (string.IsNullOrEmpty(sdk) && !string.IsNullOrEmpty(local))
+                sdk = Path.Combine(local, @"dilih\sm610-preview\agility\build\native\bin\x64");
+            foreach (string dll in new string[] { "D3D12Core.dll", "d3d12SDKLayers.dll" })
+                if (!File.Exists(Path.Combine(Path.Combine(bin, "D3D12-sm610"), dll))
+                    && (string.IsNullOrEmpty(sdk) || !File.Exists(Path.Combine(sdk, dll))))
+                    return false;
+            string replace = Environment.GetEnvironmentVariable("LARP_SHADER_REPLACE");
+            if (replace == "0" || replace == "off" || replace == "none") return false;
+            if (string.IsNullOrEmpty(replace))
+            {
+                replace = Path.Combine(bin, "shader-replace");
+                string up = Path.GetDirectoryName(bin);
+                up = up == null ? null : Path.GetDirectoryName(up);
+                if (!Directory.Exists(replace) && up != null) replace = Path.Combine(up, "shader-replace");
+            }
+            return Directory.Exists(replace.TrimEnd(Path.DirectorySeparatorChar, '/') + "-610");
+        }
+
+        // Windows Developer Mode, which the preview runtime needs (SetSDKVersion is refused without it).
+        public static bool DeveloperMode()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"))
+                {
+                    object v = k == null ? null : k.GetValue("AllowDevelopmentWithoutDevLicense");
+                    return v is int && (int)v == 1;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+    }
     static class Settings
     {
         // "From the F10 menu": the variable is not set, so the choice saved by the game's own menu (F10, kept in
@@ -198,7 +244,7 @@ namespace Larp
                 screens.Add(all[n].DeviceName);
                 screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
             }
-            return new Opt[] {
+            List<Opt> list = new List<Opt>(new Opt[] {
                 new Opt("console", "Console", false, "series-x",
                     new string[] { "series-x", "series-s" },
                     new string[] { "Xbox Series X (default)", "Xbox Series S (lighter)" },
@@ -224,7 +270,19 @@ namespace Larp
                 new Opt("sharpening", "Sharpening", false, Menu,
                     new string[] { Menu, "off", "0.3", "0.5", "0.8" },
                     new string[] { MenuName, "Off", "Light (0.3)", "Medium (0.5)", "Strong (0.8)" },
-                    "Sharpening of the upscaled picture (LARP_SHARPENING): FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the game's own upscaler."),
+                    "Sharpening of the upscaled picture (LARP_SHARPENING): FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (the next row), none with the game's own upscaler."),
+                new Opt("sharpen_mode", "DLSS sharpener", false, "nis",
+                    new string[] { "nis", "cas" },
+                    new string[] { "NVIDIA Image Scaling (default)", "AMD FidelityFX CAS" },
+                    "Which sharpener runs on DLSS's picture at the Sharpening row's strength (LARP_SHARPEN_MODE). Off while Sharpening is Off; FSR always uses its own."),
+                new Opt("lumasharpen", "Luma sharpen", false, "off",
+                    new string[] { "off", "0.4", "0.65", "1.0" },
+                    new string[] { "Off (default)", "Light (0.4)", "Medium (0.65)", "Strong (1.0)" },
+                    "Sharpening of the finished picture's brightness after the game's colour grading, before the HUD (LARP_LUMASHARPEN; its limit LARP_LUMASHARPEN_CLAMP, 0.035). Works with any upscaler."),
+                new Opt("vibrance", "Vibrance", false, "off",
+                    new string[] { "off", "0.15", "0.3", "0.5", "-0.3" },
+                    new string[] { "Off (default)", "Light (0.15)", "Medium (0.3)", "Strong (0.5)", "Less colour (-0.3)" },
+                    "More colour in dull colours than in vivid ones, after the game's colour grading, before the HUD (LARP_VIBRANCE). Greys stay grey."),
                 new Opt("framegen", "Frame generation", false, Menu,
                     new string[] { Menu, "off", "dlss-2x", "dlss-3x", "dlss-4x", "fsr-2x" },
                     new string[] { MenuName, "Off", "DLSS, 2x (RTX 40 and 50)", "DLSS, 3x (RTX 50)", "DLSS, 4x (RTX 50)", "AMD FSR, 2x (any card)" },
@@ -253,7 +311,19 @@ namespace Larp
                     new string[] { "info", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (LARP_LOG). The last 8 logs are kept."),
-            };
+            });
+            // Only where larp would find the preview runtime and the 6.10 shaders (never in the tester package).
+            if (PosFetch.Present(LarpExe()))
+            {
+                Opt fetch = new Opt("posfetch", "RT position fetch", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off (default)", "On" },
+                    "Ray tracing reads hit positions from the card's structures (LARP_RT_POSITION_FETCH=1): +~3 fps on RTX 50 (preview feature; dev only). Needs the Agility 1.722.0-preview runtime, the 6.10 replacement shaders and Windows Developer Mode.");
+                fetch.Tip = "+~3 fps on RTX 50 (preview feature; dev only)";
+                if (!PosFetch.DeveloperMode()) fetch.Disabled = "needs Windows Developer Mode";
+                list.Insert(list.FindIndex(o => o.Key == "vignette") + 1, fetch);
+            }
+            return list.ToArray();
         }
 
         // The Low-end preset: DLSS (RTX cards) or FSR at Performance, textures a level down, 30 fps, no frame
@@ -317,6 +387,11 @@ namespace Larp
             if (v != Menu) env["LARP_UPSCALER_SCALE"] = v;
             v = s.Get("sharpening", Menu);
             if (v != Menu) env["LARP_SHARPENING"] = v;
+            if (s.Get("sharpen_mode", "nis") == "cas") env["LARP_SHARPEN_MODE"] = "cas";
+            v = s.Get("lumasharpen", "off");
+            if (v != "off") env["LARP_LUMASHARPEN"] = v;
+            v = s.Get("vibrance", "off");
+            if (v != "off") env["LARP_VIBRANCE"] = v;
             v = s.Get("textures", Menu);
             if (v != Menu) env["LARP_TEXTURE_DETAIL"] = v;
             v = s.Get("framegen", Menu);
@@ -329,6 +404,7 @@ namespace Larp
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
             if (s.Get("vignette", "on") == "off") env["LARP_NO_VIGNETTE"] = "1";
+            if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -428,6 +504,13 @@ namespace Larp
             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
             Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, lowEnd, precompile, logs });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
+            // Taller than the screen holds (a 1080p screen with its taskbar): the window scrolls.
+            int room = Screen.PrimaryScreen.WorkingArea.Height - (Height - ClientSize.Height);
+            if (ClientSize.Height > room)
+            {
+                AutoScroll = true;
+                ClientSize = new Size(ClientSize.Width + SystemInformation.VerticalScrollBarWidth, room);
+            }
             AcceptButton = play;
             ActiveControl = play;
             watch.Interval = 250;

@@ -83,8 +83,9 @@ pub(crate) enum Pool {
     Bind,
     /// Frame generation's own textures (`crate::dlssfg`).
     FrameGen,
-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`)
-    /// and ray reconstruction's decoded guides (`crate::rrdecode`).
+    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`),
+    /// the picture pass's copy of the composite (`crate::postfx`) and ray
+    /// reconstruction's decoded guides (`crate::rrdecode`).
     Sharpen,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
