@@ -6525,12 +6525,15 @@ impl Host {
                     }
                 }
             }
-            crate::submitzones::to(crate::submitzones::Place::SmallCopies);
-            self.copy_send_refs(number, &copies);
+            // The dispatches first: with `LARP_COPY_SCATTER=2` they run beside
+            // the copy queue's copies of this submission (apart from them).
             if let Some((_, ref buffer)) = heap {
                 crate::submitzones::to(crate::submitzones::Place::SmallScatter);
                 self.scatter_send(number, buffer, &mut scattered);
             }
+            crate::submitzones::to(crate::submitzones::Place::SmallCopies);
+            self.copy_send_refs(number, &copies);
+            self.scatter_behind();
             drop(scattered);
             drop(copies);
             crate::submitzones::to(crate::submitzones::Place::SmallRest);

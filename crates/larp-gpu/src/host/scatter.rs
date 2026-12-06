@@ -187,12 +187,15 @@ fn pipe(device: &ID3D12Device) -> Option<&'static Pipe> {
     .as_ref()
 }
 
-/// `LARP_COPY_SCATTER=2`: the dispatches' compute queue, its fence and the
-/// last value signalled; made at the first use.
+/// `LARP_COPY_SCATTER=2`: the dispatches' compute queue, its fence, the
+/// last value signalled, the copy queue's fence value it last waited for,
+/// and the value the copy queue is still to wait for (0: none).
 struct Own {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     sent: std::sync::atomic::AtomicU64,
+    waited: std::sync::atomic::AtomicU64,
+    behind: std::sync::atomic::AtomicU64,
 }
 
 fn own(device: &ID3D12Device) -> Option<&'static Own> {
@@ -209,7 +212,13 @@ fn own(device: &ID3D12Device) -> Option<&'static Own> {
                         ..Default::default()
                     })?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                Ok(Own { queue, fence, sent: std::sync::atomic::AtomicU64::new(0) })
+                Ok(Own {
+                    queue,
+                    fence,
+                    sent: std::sync::atomic::AtomicU64::new(0),
+                    waited: std::sync::atomic::AtomicU64::new(0),
+                    behind: std::sync::atomic::AtomicU64::new(0),
+                })
             })()
         };
         made.map_err(|e| tracing::warn!(error = %e, "LARP_COPY_SCATTER=2: no compute queue")).ok()
@@ -277,7 +286,8 @@ impl Host {
 
     /// Ahead of submission `number`'s lists, behind the copies sent before:
     /// `pieces` (`(from, offset, at, len)`, apart, on whole dwords) into
-    /// `to`; the copy queue's next signal is behind them. The caller keeps
+    /// `to`; the copy queue's next signal is behind them once
+    /// [`Host::scatter_behind`] is called (`=2`). The caller keeps
     /// the upload buffers until `number` has finished, as for
     /// [`Host::copy_send`].
     pub(crate) fn scatter_send(&self, number: u64, to: &ID3D12Resource, pieces: &mut [(&ID3D12Resource, u64, u64, u64)]) {
@@ -363,12 +373,31 @@ impl Host {
         TABLES.lock().unwrap_or_else(|e| e.into_inner()).push((number, table, data, cap));
         COUNTS[1].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         COUNTS[2].fetch_add(pieces.iter().map(|p| p.3).sum::<u64>(), Ordering::Relaxed);
+        if mode() == 1 {
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// `LARP_COPY_SCATTER=2`, after this submission's copy-queue copies (which
+    /// write no byte the dispatches write, so they run beside them): the
+    /// copy queue waits for the dispatches sent, so its next signal is behind them.
+    pub(crate) fn scatter_behind(&self) {
+        let Some(own) = (mode() == 2).then(|| own(&self.device)).flatten() else { return };
+        let value = own.behind.swap(0, Ordering::Relaxed);
+        if value == 0 {
+            return;
+        }
+        // SAFETY: our queue and fence, at a value signalled on the dispatches' queue.
+        if let Err(e) = unsafe { self.copy_queue.Wait(&own.fence, value) } {
+            fail(format_args!("the copy queue could not be told to wait for the dispatches ({e})"));
+        }
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// `LARP_COPY_SCATTER=2`: what `record` records, on the dispatches' own
     /// queue behind everything sent to the copy queue so far (whose writes
-    /// into the fed heap came first), and the copy queue behind it.
+    /// into the fed heap came first); [`Host::scatter_behind`] puts the copy
+    /// queue behind it.
     fn scatter_own(&self, number: u64, record: impl FnOnce(&ID3D12GraphicsCommandList) -> windows::core::Result<()>) {
         let Some(own) = own(&self.device) else { return };
         let finished = FINISHED.load(Ordering::Acquire);
@@ -401,13 +430,13 @@ impl Host {
                     COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                 }
                 let behind = self.copy_sent.load(Ordering::Acquire);
-                if behind > 0 {
+                if behind > own.waited.swap(behind, Ordering::Relaxed) {
                     own.queue.Wait(&self.copy_fence, behind)?;
                 }
                 own.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 let value = own.sent.fetch_add(1, Ordering::Relaxed) + 1;
                 own.queue.Signal(&own.fence, value)?;
-                self.copy_queue.Wait(&own.fence, value)?;
+                own.behind.store(value, Ordering::Relaxed);
                 Ok((allocator, list))
             }
         });
