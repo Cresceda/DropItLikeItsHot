@@ -699,18 +699,14 @@ pub(crate) fn nvidia_version(umd: u64) -> u32 {
     ((c % 10) * 10_000 + d) as u32
 }
 
-/// Whether the replacement of `CS_ShadowRenderTiledCascades` is left out for the NVIDIA driver
-/// `version`: 616.x drivers' shader compiler takes all memory on its pipeline (tens of GB, the
-/// PC freezes or reboots; gamingwithhomie/larp #249), and the translated program, correct
-/// on 32-lane waves, runs instead. `LARP_NVIDIA_SHADOW_REPLACE=1` keeps the replacement,
-/// `0` leaves it out on any card. After gamingwithhomie/larp PR #452 (ZerefDragnee1l), whose
-/// range (to 621) is narrowed to 616.x: 617.42 compiles it.
-fn shadow_replacement_left_out(force: Option<&str>, version: Option<u32>) -> bool {
-    match force.map(str::trim) {
-        Some("1") => false,
-        Some("0") => true,
-        _ => version.is_some_and(|v| (61600..61700).contains(&v)),
-    }
+/// Whether the replacement of `CS_ShadowRenderTiledCascades` is left out: by default on every card
+/// (`LARP_NVIDIA_SHADOW_REPLACE=1` keeps it), so the translated program runs, as DILIH ran it (it had
+/// no replacements; 01c550ed6, 8f0a0c248: the tiled shadows and hair masks exact on 32-lane waves).
+/// With the replacement, soft shadows and RT local shadows above Low left 16 x 16 tile blocks
+/// (#180), whose edges first show in this program's output; on Low the hair has no shadow and is
+/// bleached in sun. 616.x drivers also run out of memory compiling it (gamingwithhomie/larp #249).
+fn shadow_replacement_left_out(force: Option<&str>) -> bool {
+    force.map(str::trim) != Some("1")
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -720,12 +716,12 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if hash == "191ecaed66eea3b1" && stage == "compute" {
         let version = crate::host::host().and_then(|h| h.nvidia_driver_version());
         let force = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-        if shadow_replacement_left_out(force.as_deref(), version) {
-            tracing::warn!(
+        if shadow_replacement_left_out(force.as_deref()) {
+            tracing::info!(
                 hash,
                 driver = ?version,
-                "shader replacement left out: NVIDIA 616.x drivers run out of memory compiling it (gamingwithhomie/larp \
-                 #249); the translation is used (LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+                "shader replacement left out: the translation runs (16 x 16 shadow blocks above Low soft and local \
+                 shadows with the replacement, #180; LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
             );
             return None;
         }
@@ -973,17 +969,14 @@ mod tests {
     }
 
     #[test]
-    fn the_shadow_replacement_is_left_out_on_616_drivers_only() {
+    fn the_shadow_replacement_is_left_out_unless_kept() {
         // 616.64 and 617.42: 32.0.16.1664 and 32.0.16.1742 as DXGI gives them
         let umd = |c: u64, d: u64| 32 << 48 | c << 16 | d;
         assert_eq!(nvidia_version(umd(16, 1664)), 61664);
         assert_eq!(nvidia_version(umd(16, 1742)), 61742);
-        assert!(shadow_replacement_left_out(None, Some(61656)));
-        assert!(shadow_replacement_left_out(None, Some(61664)));
-        assert!(!shadow_replacement_left_out(None, Some(61742)));
-        assert!(!shadow_replacement_left_out(None, Some(62147)));
-        assert!(!shadow_replacement_left_out(None, None));
-        assert!(!shadow_replacement_left_out(Some("1"), Some(61664)));
-        assert!(shadow_replacement_left_out(Some(" 0"), None));
+        assert!(shadow_replacement_left_out(None));
+        assert!(shadow_replacement_left_out(Some(" 0")));
+        assert!(!shadow_replacement_left_out(Some("1")));
+        assert!(!shadow_replacement_left_out(Some(" 1 ")));
     }
 }

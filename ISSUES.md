@@ -17,6 +17,10 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
   player found it; the tiles come from the soft-shadow pass above Low. From the next version larp sets Low
   when the setting is left at default (the game's own value is High); a value you pick is kept.
 - Other things players tried: RT local shadows on Low, Texture detail at full, Series S mode.
+- **Being tested:** larp now runs the translated `CS_ShadowRenderTiledCascades` (191ecaed66eea3b1), as DILIH did,
+  in place of its hand-written replacement, where the block edges first show. If it holds, soft shadows and RT local
+  shadows can go above Low again, which also gives hair its shadow back (bleached hair in sun on Low).
+  `LARP_NVIDIA_SHADOW_REPLACE=1` brings the replacement back.
 - If the blocks only show while shaders are still compiling and clear after a minute, that is the
   shader warm-up, not this bug.
 
