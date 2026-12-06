@@ -840,6 +840,8 @@ struct Structure {
     shape: u64,
     flags: u32,
     refits: u32,
+    /// A bottom level's [`crate::rtbuilds::inputs`] at its newest build or update; 0 for others.
+    inputs: u64,
 }
 
 impl Structure {
@@ -1991,8 +1993,9 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
-    /// Bottom level: its [`crate::rtbuilds::shape`].
+    /// Bottom level: its [`crate::rtbuilds::shape`] and [`crate::rtbuilds::inputs`].
     shape: u64,
+    inputs: u64,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -2012,6 +2015,7 @@ struct Job {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    crate::rtbuilds::call();
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
@@ -2299,6 +2303,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 shape: 0,
                 flags: 0,
                 refits: 0,
+                inputs: 0,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2350,6 +2355,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         scratch: None,
         posts: Vec::new(),
         shape: 0,
+        inputs: 0,
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2411,6 +2417,15 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     COPIES.with(|c| c.borrow_mut().extend(copies));
     let decoded: Vec<(usize, u64)> = job.decodes.iter().map(|d| (d.0, d.1.0 + d.1.1)).collect();
     job.shape = crate::rtbuilds::shape(&job.geometries, &decoded);
+    let vertices: Vec<u64> = job
+        .geometries
+        .iter()
+        // SAFETY: triangle descriptions (`geometry` makes only those).
+        .map(|g| unsafe { g.Anonymous.Triangles.VertexBuffer.StartAddress })
+        .chain(job.positions.iter().map(|p| p.1.0 + p.1.1))
+        .collect();
+    let transforms: Vec<[u32; 12]> = job.transforms.iter().map(|t| t.2).collect();
+    job.inputs = crate::rtbuilds::inputs(job.shape, &vertices, &transforms);
     Some(job)
 }
 
@@ -2614,17 +2629,19 @@ fn host_inputs(
 /// `LARP_RT_FAST_TRACE` (dev, off by default): 0 the title's flags; 1 `PREFER_FAST_TRACE` on
 /// top levels and on bottom levels built without `ALLOW_UPDATE` (never refitted); 2 on every
 /// build; 3 as 1, and `PREFER_FAST_BUILD` on bottom levels built with `ALLOW_UPDATE` (the ones
-/// the title refits: skinned and moving geometry). Said once.
+/// the title refits: skinned and moving geometry); 4 `PREFER_FAST_BUILD` on every build. Said
+/// once.
 fn fast_trace() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode: u8 =
-            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(3);
+            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(4);
         let what = [
             "off (the title's build flags)",
             "PREFER_FAST_TRACE on top levels and never-refitted bottom levels",
             "PREFER_FAST_TRACE on every build",
             "PREFER_FAST_TRACE on top levels and never-refitted bottom levels, PREFER_FAST_BUILD on refitted ones",
+            "PREFER_FAST_BUILD on every build",
         ];
         tracing::info!(mode, "host ray tracing: LARP_RT_FAST_TRACE {}", what[mode as usize]);
         mode
@@ -2643,7 +2660,7 @@ fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
     };
     if on {
         flags & !0x8 | 0x4
-    } else if mode == 3 {
+    } else if mode == 4 || (mode == 3 && !top) {
         flags & !0x4 | 0x8
     } else {
         flags
@@ -2941,6 +2958,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    crate::cardzones::own(l, "layer: ray-tracing structure inputs (decodes, positions, instances)");
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
@@ -3010,6 +3028,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    // LARP_RT_TOP_BATCH: the call's top levels share one upload of the bottom levels' table
+    // (the same [`Live`] while no bottom level changes) and one barrier before their passes
+    // (each writes its own array; another barrier only before an array written in the call).
+    let batch = crate::rtbuilds::top_batch();
+    let mut uploaded: Option<(Arc<Live>, u64, u64)> = None;
+    let mut barred: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3028,14 +3052,28 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let (table_gpu, offsets_gpu) = match uploaded.as_ref().filter(|u| batch && Arc::ptr_eq(&u.0, &live)) {
+            Some(u) => (u.1, u.2),
+            None => {
+                let bytes = (table.len() as u64 * 8).max(16);
+                let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the table fits.
+                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+                let bytes = (offsets.len() as u64 * 4).max(16);
+                let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+                crate::rtbuilds::table_uploaded(table.len() as u64 * 8 + offsets.len() as u64 * 4);
+                uploaded = Some((live.clone(), table_gpu, offsets_gpu));
+                (table_gpu, offsets_gpu)
+            }
+        };
+        // (without the batch, a barrier before every pass)
+        let bar = !batch || barred.is_empty() || barred.contains(&array.at);
+        if bar {
+            barred.clear();
+        }
+        barred.push(array.at);
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3056,7 +3094,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
             // read it.
-            l.list.ResourceBarrier(&[uav_barrier()]);
+            if bar {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+                crate::rtbuilds::instance_barrier();
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3114,7 +3155,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mapped = map()
                 .as_ref()
                 .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), (s.shape, s.flags, s.refits)));
+                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), (s.shape, s.flags, s.refits, s.inputs)));
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
@@ -3125,12 +3166,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // at this destination (not a prebuilt one's range) made an update in place.
             let standing = mapped
                 .as_ref()
-                .filter(|s| !s.0 && s.1 && s.4 == job.dest && s.5.is_none() && job.block.is_some())
+                .filter(|s| !s.0 && s.4 == job.dest && s.5.is_none() && job.block.is_some())
                 .map(|s| s.6);
             let refitted = !update
                 && !job.top
                 && !rehydrate
-                && crate::rtbuilds::refit(crate::rtbuilds::refit_on(), job.shape, flags, standing);
+                && crate::rtbuilds::refit(crate::rtbuilds::refit_on(), job.shape, job.inputs, flags, standing);
             if refitted {
                 flags |= 0x20;
             }
@@ -3291,6 +3332,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     shape: if job.top { 0 } else { job.shape },
                     flags: flags & !0x20,
                     refits,
+                    inputs: job.inputs,
                 },
             );
             descs.push((
@@ -5068,5 +5110,7 @@ mod tests {
         assert_eq!(fast_trace_flags(3, false, 0x4 | 0x1), 0x8 | 0x1);
         assert_eq!(fast_trace_flags(3, false, 0x8 | 0x2), 0x4 | 0x2);
         assert_eq!(fast_trace_flags(3, true, 0x8 | 0x1), 0x4 | 0x1);
+        assert_eq!(fast_trace_flags(4, true, 0x4 | 0x2), 0x8 | 0x2);
+        assert_eq!(fast_trace_flags(4, false, 0x4 | 0x1 | 0x20), 0x8 | 0x1 | 0x20);
     }
 }
