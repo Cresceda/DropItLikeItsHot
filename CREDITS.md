@@ -123,3 +123,7 @@ From gamingwithhomie/larp (GPL-3.0-or-later; branch `port/community-features`), 
   niiniiniintje, from lobomfz/VIctory-xmem (0a4aadf, 25b1a09), written by C-GDev (fork PR 613).
 - Mouse buttons bindable in `controls.ini` and the `melee` name: after d2a79dd64 by gamingwithhomie; the one-key Focus
   (`focus`, LS+RS): after c5b085494 by greedtv92.
+- From dfb445b01 by gamingwithhomie (HDR10, exposure and the AMD glass skip came earlier, see above; nv-profile is
+  CNF's own `nvprofile.rs` here): keyboard key-cap prompts (`LARP_PROMPTS=keys`, fed controls.ini's keys as upstream's
+  later `bound_keys` does) and the Z-ROX controller hold (`LARP_TRAINER`, `gameinput.rs` `menu_share`, from Darner /
+  Zettrox's `cgbj-controller-hold.patch`).

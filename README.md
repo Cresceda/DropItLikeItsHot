@@ -109,6 +109,21 @@ here changes a 16:9 output on a 16:9 monitor.
   from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
   intros), `=all` every movie (menu backgrounds then stay dark).
 
+## HDR, exposure, button prompts, mod-menu hold
+
+From gamingwithhomie/larp dfb445b01 (HDR10 and exposure were already here; the
+launcher now has rows for them).
+
+- `LARP_HDR=1` (launcher: HDR): with Windows' HDR on for the display, the game
+  renders HDR and larp presents HDR10 at the display's brightness
+  (`LARP_HDR_MAX_NITS`, `LARP_HDR_PAPER_WHITE` 80 to 500 nits for the HUD, 150).
+- `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
+- `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
+  shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
+  key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+- `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
+  LB and RB move the menu, not the game, while it is open (needs a mod loader).
+
 ## NVIDIA CPU-visible VRAM
 
 `LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload
