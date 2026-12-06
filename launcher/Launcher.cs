@@ -771,49 +771,72 @@ namespace Larp
 
         public void LowEnd() { status.Text = Settings.LowEnd(store); Push(); Fill(); }
 
-        // `larp nvprofile`: exit 0 set, 1 failed, 2 needs administrator rights, 3 nothing to do here.
+        // `larp nvprofile` (exit 0 set, 1 failed, 2 needs administrator rights, 3 nothing to do here; -1 not run,
+        // also when Windows' question about the rights was cancelled), off this thread so the window stays
+        // alive (it can take a minute); then `then` with the code, on this thread.
+        void Nvprofile(string larp, bool elevated, Action<int> then)
+        {
+            Busy(true);
+            status.Text = "Setting NVIDIA shader heap\u2026";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int code = -1;
+                try
+                {
+                    ProcessStartInfo i = new ProcessStartInfo(larp, "nvprofile");
+                    i.UseShellExecute = elevated; i.CreateNoWindow = true; i.WindowStyle = ProcessWindowStyle.Hidden;
+                    if (elevated) i.Verb = "runas";
+                    using (Process p = Process.Start(i)) { p.WaitForExit(60000); if (p.HasExited) code = p.ExitCode; }
+                }
+                catch (System.ComponentModel.Win32Exception) { }   // 1223: the rights were refused
+                try { BeginInvoke((MethodInvoker)delegate { Busy(false); status.Text = ""; then(code); }); }
+                catch (InvalidOperationException) { }   // the window closed meanwhile
+            });
+        }
+
+        // nvprofile, and where it needs administrator rights (2) the question `ask`, then nvprofile with them.
+        // `then` gets the last code and whether the player was asked.
+        void NvprofileAsking(string larp, string ask, Action<int, bool> then)
+        {
+            Nvprofile(larp, false, delegate(int code)
+            {
+                if (code != 2) { then(code, false); return; }
+                if (MessageBox.Show(this, ask, "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { then(code, true); return; }
+                Nvprofile(larp, true, delegate(int with) { then(with, true); });
+            });
+        }
+
+        // The Shader heap button.
         public void ShaderHeap()
         {
             string larp = Settings.LarpExe();
             if (larp == null) { status.Text = "larp.exe is not beside this launcher."; return; }
-            int code = RunNvprofile(larp, false);
-            if (code == 2)
+            NvprofileAsking(larp, "Writing larp's NVIDIA driver profile (the larger shader heap) needs administrator rights once. Windows will ask for them. Go on?", delegate(int code, bool asked)
             {
-                if (MessageBox.Show(this, "Writing larp's NVIDIA driver profile (the larger shader heap) needs administrator rights once. Windows will ask for them. Go on?",
-                    "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
-                code = RunNvprofile(larp, true);
-            }
-            status.Text = code == 0 ? "Shader heap: larp's driver profile is set (from the next start of the game)."
-                : code == 3 ? "Shader heap: nothing to do here (not an NVIDIA driver)."
-                : "Shader heap: not set (code " + code + ").";
+                status.Text = code == 0 ? "Shader heap: larp's driver profile is set (from the next start of the game)."
+                    : code == 3 ? "Shader heap: nothing to do here (not an NVIDIA driver)."
+                    : "Shader heap: not set (code " + code + ").";
+            });
         }
+
+        // Whether the first Play's shader heap step is over for good: the profile is set (0), there is nothing to
+        // do on this card (3), or the player was asked for the rights, whatever the answer: No, Windows'
+        // own question cancelled (-1) or a failure after Yes are not asked again at every Play (the Shader heap
+        // button under Advanced stays). A failure before any question (1, -1) is tried again, silently.
+        public static bool HeapSettled(int code, bool asked) { return asked || code == 0 || code == 3; }
 
         // Once per PC, at the first Play: larp's NVIDIA profile (the larger shader heap) is set without asking
         // where it can be; where it needs administrator rights the player is asked once (a 3090 without it lost
-        // its device, 2026-12-06). Nothing on other cards (exit 3).
-        void HeapOnce()
+        // its device, 2026-12-06). Then `then`.
+        void HeapOnce(Action then)
         {
-            if (store.Get("heap_checked", "") == "1") return;
             string larp = Settings.LarpExe();
-            if (larp == null) return;
-            int code = RunNvprofile(larp, false);
-            if (code == 2 && MessageBox.Show(this, "larp works best on NVIDIA cards with its driver profile (a larger shader heap). " +
-                    "Setting it needs administrator rights once; Windows will ask. Set it now?",
-                    "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
-                code = RunNvprofile(larp, true);
-            if (code == 0 || code == 3 || code == 2) { store.Set("heap_checked", "1"); store.Save(); }
-        }
-
-        static int RunNvprofile(string larp, bool elevated)
-        {
-            try
+            if (larp == null || store.Get("heap_checked", "") == "1") { then(); return; }
+            NvprofileAsking(larp, "larp works best on NVIDIA cards with its driver profile (a larger shader heap). Setting it needs administrator rights once; Windows will ask. Set it now?", delegate(int code, bool asked)
             {
-                ProcessStartInfo i = new ProcessStartInfo(larp, "nvprofile");
-                i.UseShellExecute = elevated; i.CreateNoWindow = true; i.WindowStyle = ProcessWindowStyle.Hidden;
-                if (elevated) i.Verb = "runas";
-                using (Process p = Process.Start(i)) { p.WaitForExit(60000); return p.HasExited ? p.ExitCode : -1; }
-            }
-            catch (System.ComponentModel.Win32Exception) { return -1; }
+                if (HeapSettled(code, asked)) { store.Set("heap_checked", "1"); store.Save(); }
+                then();
+            });
         }
 
         // larp.exe with `arguments` and a run's variables: only those, none taken over from the session this
@@ -887,10 +910,12 @@ namespace Larp
 
         void Play()
         {
-            if (game != null || precompiling != null) return;
-            HeapOnce();
-            if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
-            else Launch();
+            if (game != null || precompiling != null || !play.Enabled) return;
+            HeapOnce(delegate
+            {
+                if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+                else Launch();
+            });
         }
 
         void Launch()

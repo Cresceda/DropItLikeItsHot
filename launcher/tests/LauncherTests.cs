@@ -147,6 +147,12 @@ namespace Larp
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");
 
+            // The first Play's shader heap step: over once set, not needed, or asked (also when cancelled).
+            Same("heap: set / nothing to do / failed before asking / not run",
+                "" + MainForm.HeapSettled(0, false) + MainForm.HeapSettled(3, false) + MainForm.HeapSettled(1, false) + MainForm.HeapSettled(-1, false), "TrueTrueFalseFalse");
+            Same("heap: asked, then No / Windows' question cancelled / failed / set",
+                "" + MainForm.HeapSettled(2, true) + MainForm.HeapSettled(-1, true) + MainForm.HeapSettled(1, true) + MainForm.HeapSettled(0, true), "TrueTrueTrueTrue");
+
             // settings.ini: the file's other lines stay; F10's change comes in; the rows go out.
             string dir = Path.Combine(Path.GetTempPath(), "larp-launcher-test-" + Guid.NewGuid().ToString("N"));
             string ini = Path.Combine(dir, @"7952987A\settings.ini");
