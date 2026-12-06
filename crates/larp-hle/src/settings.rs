@@ -85,7 +85,11 @@ impl Opt {
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
-                Some(v) => format!("title ({})", self.number(v)),
+                // A value `floor` raises is not the title's: say what runs.
+                Some(v) => match floor(self.def.key, None, v) {
+                    Some(ours) => format!("default ({})", self.number(ours)),
+                    None => format!("title ({})", self.number(v)),
+                },
                 None => "title".to_owned(),
             },
         }
@@ -670,6 +674,22 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+    }
+
+    #[test]
+    fn the_menu_names_the_value_that_runs_for_a_raised_default() {
+        let opt = |key: &str, title: f64| super::Opt {
+            def: larp_game::settings::SETTINGS.iter().find(|d| d.key == key).unwrap(),
+            wanted: None,
+            running: None,
+            queued: None,
+            title: Some(title),
+            env: None,
+        };
+        assert_eq!(opt("shadow_soft_shadows", 2.0).text(None), "default (low)");
+        assert_eq!(opt("shadow_soft_shadows", 0.0).text(None), "title (low)");
+        assert_eq!(opt("rt_directional_shadows", 0.0).text(None), "default (medium)");
+        assert_eq!(opt("rt_directional_shadows", 2.0).text(None), "title (high)");
     }
 
     #[test]
