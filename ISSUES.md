@@ -52,8 +52,9 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 - **Do:** let the launcher's "Precompile shaders" run before Play; start the game a second time.
 
 ### Phone call audio
-- **Known:** gamingwithhomie's phone call audio fix (Opus / PCM decoding, XMA2 overlap) is not in yet.
-- **Status:** planned.
+- **Known:** phone call voices were missing. gamingwithhomie's fix (xapu Opus / PCM conversion, XMA2 overlap
+  carry, 1250552dd) is ported, with larp-dilih's crackle fix kept.
+- **Status:** fixed in the next build; not yet heard in game.
 
 ### Missing features other larp builds have
 - Settings such as `first_person`, `hud_scale`, `hud_placement`, `language` from other builds are ignored

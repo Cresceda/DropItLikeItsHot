@@ -140,8 +140,19 @@ On by default; each switch's `0` turns it off:
 ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
 (50: a stream whose input ran dry waits this long for a refill before it
 restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
-out plays on when the title refills it). The log's "audio switches" line
-says what is in effect.
+out plays on when the title refills it), and `LARP_XMA_CARRY` (an XMA
+frame that runs past the end of its input buffer is read on into the next
+one instead of dropped: a 10 ms click at buffer edges). `LARP_XMA_KEEP_DRY=1`
+(off) holds a voice that ran dry in the middle of a frame until it is
+refilled. The log's "audio switches" line says what is in effect; "XMA
+inputs since the start" counts frames read across and dry spells.
+
+Two audio options, off by default: `LARP_AUDIO_GAIN=<0.25..4>` (1:
+unchanged) scales every voice the layer decodes, peaks above 3/4 of full
+scale bent softly instead of clipped (the title mixes the voices itself, so
+many loud voices boosted together can still reach full scale), and
+`LARP_AUDIO_REVERB=0` takes the title's reverb out (its convolution reverb
+puts out silence; the dry sound is unchanged).
 
 ## Textures and culling (DILIH ports)
 
