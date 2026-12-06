@@ -1,5 +1,16 @@
 # larp-dilih changelog
 
+## 1.2.2 (2026-12-06)
+- **AMD Radeon:** compute programs that RDNA cards refused at 64-lane waves (and larp dropped) now translate,
+  retrying without early-outs, then in the 32-lane form tested on NVIDIA; the replacement shaders are compiled
+  pinned to 32-lane waves, the width they were tested at (PR #200 by c0ldpiston, with iceboerg00/larp-amd
+  750aabb by larp-amd-fix). No change on NVIDIA, but the shader cache is translated again once on the first start.
+- **Building from source:** `scripts\get-runtime.ps1` downloads the D3D12 Agility SDK, SDL3, FSR and (with `-Dlss`)
+  DLSS into the build folder, each checked by Microsoft's/AMD's/NVIDIA's signature or a pinned SHA-256
+  (PR #198 by c0ldpiston; SDL3 pin and `-NoFsr` / `-Dlss` added).
+- `LARP_RT_SUN_FLOOR=0` lets ray-traced sun shadows go below Medium again (the Medium floor was set when the
+  blocky tiles were blamed on them; they come from soft shadows).
+
 ## 1.2.1 (2026-12-06)
 - **Launcher: 3840x2160 in the resolution list.** In 1.2 the launcher had no 4K choice: a 4K value in its
   settings fell back to 2560x1440, and its resolution overrides the F10 menu, so 4K players got 1440p upscaled.

@@ -1,6 +1,6 @@
 # larp-dilih
 
-**Current version: 1.2.1** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
+**Current version: 1.2.2** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
 work and community fixes ported in; `ISSUES.md` lists known issues.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from
@@ -411,6 +411,11 @@ stay as the title asked, and the prebuild sizes the title is told take the same 
 The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
+
+## Ray-traced sun shadows floor
+
+Ray-traced sun shadows run at Medium at least (the title's own value is Low). `LARP_RT_SUN_FLOOR=0` lifts the
+floor, so a Low value (the title's, or one you choose) is used as it is.
 
 ## Memory and the submit path (1.2)
 

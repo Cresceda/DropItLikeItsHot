@@ -1,6 +1,6 @@
 # larp-dilih: known issues
 
-Current version: **1.2.1**. Changes: `CHANGELOG.md`.
+Current version: **1.2.2**. Changes: `CHANGELOG.md`.
 
 What players have reported with Larp-dilih, what we know about each, and what to do. Newest first.
 To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, or `logs\play.log`),

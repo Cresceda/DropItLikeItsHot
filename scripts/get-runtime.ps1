@@ -29,12 +29,16 @@
 #   -SdlVersion           default 3.4.22
 #   -Cache <folder>       downloads (default <LARP_CACHE_DIR>\downloads, else %LOCALAPPDATA%\larp\cache\downloads)
 #   -Force                download and copy again even when the files are there
+#   -NoFsr                skip AMD FSR (fsr\)
+#   -Dlss                 also put NVIDIA DLSS in dlss\ (left out unless asked)
 param(
     [string]$Target = '',
     [string]$AgilityVersion = '1.620.2',
     [string]$SdlVersion = '3.4.22',
     [string]$Cache = (Join-Path $(if ($env:LARP_CACHE_DIR) { $env:LARP_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'larp\cache' }) 'downloads'),
-    [switch]$Force
+    [switch]$Force,
+    [switch]$NoFsr,
+    [switch]$Dlss
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is many times slower with its progress bar
@@ -113,6 +117,11 @@ if ($Force -or $have -ne $SdlVersion) {
     Write-Host "present   $sdl ($have)"
 }
 if ((Get-DllVersion $sdl) -ne $SdlVersion) { throw "$sdl is $(Get-DllVersion $sdl), not $SdlVersion" }
+# SDL3.dll is not signed: the versions we know are pinned by SHA-256 (from SDL's own release zip).
+$sdlSha = @{ '3.4.22' = '6CFFCF8ABEA2D0368AC7685E1E9BDF02A4F8D02BC33F623801F5898DE70C9AA1' }
+if ($sdlSha.ContainsKey($SdlVersion)) {
+    if ((Get-FileHash $sdl -Algorithm SHA256).Hash -ne $sdlSha[$SdlVersion]) { throw "$sdl is not SDL $SdlVersion's release file (SHA-256 differs)" }
+} else { Write-Warning "SDL $SdlVersion has no pinned SHA-256 here: only its version was checked" }
 Write-Host "SDL3      $sdl ($SdlVersion)"
 
 # --- FSR and DLSS: single files of a tagged GitHub tree, pinned by hash -----------------------------------------
@@ -144,17 +153,21 @@ function Install-Pinned([string]$Label, [string]$BaseUrl, [string]$CacheName, [h
 New-Item -ItemType Directory -Force (Join-Path $Cache 'fsr-2.4.0'), (Join-Path $Cache 'dlss-310.9.16') | Out-Null
 
 $fsrDir = Join-Path $Target 'fsr'
+if (-not $NoFsr) {
 Install-Pinned 'FSR' 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin' 'fsr-2.4.0' @{
     'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
     'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
 } $fsrDir 'Advanced Micro Devices'
+}
 $dlssDir = Join-Path $Target 'dlss'
+if ($Dlss) {
 Install-Pinned 'DLSS' 'https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel' 'dlss-310.9.16' @{
     'nvngx_dlss.dll'  = 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E'
     'nvngx_dlssd.dll' = 'B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE'
     'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
 } $dlssDir 'NVIDIA Corporation'
+}
 
 # --- what larp.exe will find ------------------------------------------------
 $exe = Join-Path $Target 'larp.exe'
