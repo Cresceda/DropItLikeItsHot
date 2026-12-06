@@ -104,3 +104,19 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
   destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
   AI-assisted; contributed under the repository's GPL-3.0.
+
+From other public larp forks (all GPL-3.0; branch `port/other-forks`), each in a commit of its own that names
+the fork's commit and keeps its author:
+- Bad3r/larp (branch `linux-support`), by Bad3r: the range allocator's `slot_ensure` run under the title's own
+  lock and `is_free_node` refusing 0xFFFF (ce57e0e9b, 21809aacd; after VIctory pull request 466 via larp-linux
+  94fe1ed, 38dc0ce); 16-bit wave sums over the lanes that run on a 64-lane host (149dc4e1e, after larp-linux
+  58d61c9 by Spel0 and f704fb9); a saved frame's rows read only to the last row's texels (86f424933); a released
+  piece's queued uploads cancelled before its space rests (the `pieces.rs` part of d541cd53c).
+- brunofgmag/larp (gamingwithhomie/larp PR #595), by Bruno Magalhaes (brunofgmag): empty texture heaps kept while
+  the card has room (b776ea1bf; `crates/larp-gpu/d3d12ma/` changes marked `larp:`, `cardmem.rs`, `texheap.rs`).
+- tomasoft/larp, by Tom Stefanou: 64-bit integer compares dword by dword (1c7f13e89, after
+  Victory-Nvidia-optimized), here `LARP_I64_COMPARE_DWORDS`, on by default on AMD cards.
+- TrinityForever15/larp-rdna2, by TrinityForever15: no global barrier from a texture access to COMMON
+  (56861f089, `Global::global_takes`).
+- java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
+  (780f73ff5, `indirect::SPLIT`).
