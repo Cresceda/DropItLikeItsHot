@@ -25,8 +25,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace Larp
 {
@@ -439,7 +439,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih";
+            Text = "larp-dilih 1.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
