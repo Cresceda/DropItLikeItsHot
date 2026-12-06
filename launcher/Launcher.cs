@@ -78,8 +78,8 @@ namespace Larp
         }
 
         // A plain warning when the PC has less than larp needs to run well ("" when it has enough). Measured on the
-        // pans at Jason's house (feat/larp-lowend): larp itself holds some 12 GB of RAM; the card's use is near 8 GB at
-        // 1440p with full textures.
+        // pans at Jason's house (feat/larp-lowend, 2026-12-05, 1440p DLSS Quality): larp's working set 15-17 GB (22 GB
+        // committed), 9.2-9.5 GB of the card's own memory in use.
         public static string Warning()
         {
             double ram = RamGB(), vram;
@@ -89,6 +89,95 @@ namespace Larp
             if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
             if (low.Count == 0) return "";
             return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Press Low-end for lighter settings, and close other programs (browsers too) while you play.";
+        }
+    }
+
+    // Settings for this PC, set by themselves (DILIH's launcher, 3ad4fec76 and d8464af6e; its recommended-settings
+    // rules, eca53c52e and 4caeda24b, for larp's lists): at the first start and whenever the card, the monitor, the
+    // RAM or the processor changed. Only settings nobody chose are set: never set, or still the value set here
+    // (kept in "auto_values"); what the player picked in the lists stays, also on new hardware. Never 4K.
+    static class Recommended
+    {
+        // (list key, value) for this PC, and what it is: card, memory, threads, monitor.
+        public static List<KeyValuePair<string, string>> For(out string pc)
+        {
+            double vram, ram = Machine.RamGB();
+            string card = Machine.Card(out vram);
+            int threads = Environment.ProcessorCount;
+            pc = (card != null ? string.Format("{0} ({1:0} GB)", card, vram) : "no card found") + string.Format(", {0:0} GB RAM, {1} threads", Math.Ceiling(ram), threads);
+            return For(card, vram, ram, threads, Screen.PrimaryScreen.Bounds.Height);
+        }
+
+        // The rules, for a card (null: none found) with `vram` GB, `ram` GB, `threads` and a monitor `height` lines tall.
+        public static List<KeyValuePair<string, string>> For(string card, double vram, double ram, int threads, int height)
+        {
+            bool small = card != null && vram > 0 && vram < 10;
+            List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
+            Action<string, string> pick = delegate(string k, string v) { picks.Add(new KeyValuePair<string, string>(k, v)); };
+            // Under 10 GB of card memory: the Series S profile and 1080p, the lightest on memory (DILIH's rule);
+            // a monitor under 1440 lines gets 1080p too. Otherwise larp's default, 1440p.
+            if (small) pick("console", "series-s");
+            pick("resolution", small || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
+            if (card != null)
+            {
+                pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
+                // Under 10 GB: Performance; 10 to 19 GB: Balanced; 20 GB and more: Quality.
+                pick("upscaler_mode", small ? "0.5" : vram >= 19.5 ? "0.6666667" : "0.58");
+            }
+            if (small) pick("textures", "1");
+            // Frame generation only for a game that already renders a steady 30 (eca53c52e): off.
+            pick("framegen", "off");
+            // 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and 12 threads); else a steady 30.
+            pick("fps", ram >= 30 && threads >= 12 ? "60" : "30");
+            return picks;
+        }
+
+        // What the settings depend on: when it changes (a new card, more RAM), they are set again.
+        public static string Signature()
+        {
+            double vram;
+            string card = Machine.Card(out vram);
+            return string.Format("{0}|{1:0.#}|{2}|{3:0}|{4}", card, vram, Screen.PrimaryScreen.Bounds.Height, Math.Ceiling(Machine.RamGB()), Environment.ProcessorCount);
+        }
+
+        static Dictionary<string, string> AutoValues(Store store)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            foreach (string part in store.Get("auto_values", "").Split(','))
+            {
+                int c = part.IndexOf(':');
+                if (c > 0) d[part.Substring(0, c)] = part.Substring(c + 1);
+            }
+            return d;
+        }
+
+        // On a new PC (or the first start): sets the recommendations nobody chose; the status line's text, or null
+        // when nothing changed.
+        public static string ApplyIfNew(Store store)
+        {
+            string signature = Signature();
+            if (store.Get("hw_signature", "") == signature) return null;
+            store.Set("hw_signature", signature);
+            string pc;
+            List<KeyValuePair<string, string>> picks = For(out pc);
+            Dictionary<string, string> auto = AutoValues(store);
+            int set = 0, kept = 0;
+            foreach (KeyValuePair<string, string> p in picks)
+            {
+                string was;
+                bool free = !store.Has(p.Key) || (auto.TryGetValue(p.Key, out was) && was == store.Get(p.Key, ""));
+                if (!free) { if (store.Get(p.Key, "") != p.Value) kept++; continue; }
+                if (store.Get(p.Key, "") != p.Value) set++;
+                store.Set(p.Key, p.Value);
+                auto[p.Key] = p.Value;
+            }
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, string> p in auto) parts.Add(p.Key + ":" + p.Value);
+            parts.Sort(StringComparer.Ordinal);
+            store.Set("auto_values", string.Join(",", parts.ToArray()));
+            store.Save();
+            if (set == 0) return null;
+            return "Settings for this PC set (" + pc + ")" + (kept > 0 ? string.Format("; {0} of your own kept", kept) : "") + ".";
         }
     }
 
@@ -343,7 +432,10 @@ namespace Larp
             {
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
-                if (status.Text.Length == 0) status.Text = Machine.Warning();
+                string set = Recommended.ApplyIfNew(store);
+                if (set != null) panel.Fill();
+                string warning = Machine.Warning();
+                if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
             };
         }
 
