@@ -340,7 +340,8 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
-    let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
+    // `LARP_AUDIO_REVERB=0`: the convolutions are wet only, so silence takes the reverb out.
+    let conv = if super::audio::reverb() && kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 {
         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
         // SAFETY: the title's impulse response, `ir_floats` floats, read
         // (copied) here at activation as the hardware takes it.
@@ -446,6 +447,45 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mono 1024-frame convolution is computed while `LARP_AUDIO_REVERB` is on (the
+    /// default); off, the stream has no convolver and its output is silence (the branch every
+    /// other stream takes).
+    #[test]
+    fn a_convolution_is_computed_while_the_reverb_is_on() {
+        assert!(super::super::audio::reverb(), "default");
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 4, 2, &mut dsp),
+            S_OK
+        );
+        // One partition: the spectrum of an impulse a block late (bin k is (-1)^k), which
+        // puts the input out as it came in.
+        let ir: Vec<f32> = (0..conv::BLOCK).flat_map(|k| [if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0]).collect();
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: conv::BLOCK as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        let input = [0.5f32; conv::BLOCK];
+        let mut output = vec![0f32; conv::BLOCK];
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+        assert!(output.iter().any(|&s| s.abs() > 0.1), "the reverb was not computed");
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
 
     /// Submissions to one stream from several threads at once each get their own ticket, one
     /// to the total, and the status ends at the last (DropItLikeItsHot fba29a4a9's case).

@@ -476,6 +476,17 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // - `LARP_XMA_KEEP_DRY=1` (off): a voice dry in the middle of such a frame
 //   is held past `LARP_XMA_HOLD_MS`, until refilled or disabled.
 //   cond.: that the hardware waits so is inferred, not documented.
+// - `LARP_AUDIO_GAIN=<0.25..4>` (1: unchanged): every voice we decode (XMA
+//   here, Opus and converted PCM in `apu.rs`) is scaled, peaks past 0.75 of
+//   full scale bent softly toward it ([`apply_gain`]) so a boost does not
+//   clip harshly.
+//   shortcut: the title mixes the voices itself and writes the mix to the
+//   host's spatial audio stream, which the layer does not touch, so this is
+//   the voices' level, not the mix's: many loud voices boosted together can
+//   still reach full scale in the mix. Hooking the host stream's buffers
+//   would be the upgrade.
+// - `LARP_AUDIO_REVERB=0` (on): the title's reverb (the DSP's wet-only
+//   convolutions, `dsp.rs`) puts out silence; the dry sound is unchanged.
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go
 // on from each other: the title copies it from one to the next. A context
@@ -496,6 +507,44 @@ struct Tuning {
     hold_ms: u32,
     refill: bool,
     seams: Seams,
+    /// `LARP_AUDIO_GAIN`; `None` at 1 (samples untouched).
+    gain: Option<f32>,
+    reverb: bool,
+}
+
+/// A switch that is on unless set to `0`.
+fn on_unless_0(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// `LARP_AUDIO_GAIN`'s value: 1 when unset or not a number, else within 0.25..=4.
+fn parse_gain(value: Option<&str>) -> f32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|g| g.is_finite())
+        .map_or(1.0, |g| g.clamp(0.25, 4.0))
+}
+
+/// `x` (full scale 1) times `gain`; past 0.75 of full scale the result bends
+/// smoothly toward full scale (tanh, slope 1 at the bend), never past it.
+pub(crate) fn apply_gain(x: f32, gain: f32) -> f32 {
+    const KNEE: f32 = 0.75;
+    let y = x * gain;
+    let a = y.abs();
+    if a <= KNEE {
+        return y;
+    }
+    (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh()).copysign(y)
+}
+
+/// `LARP_AUDIO_GAIN`, `None` when it leaves the samples as they are.
+pub(crate) fn output_gain() -> Option<f32> {
+    tuning().gain
+}
+
+/// `LARP_AUDIO_REVERB`: false when the title's reverb is turned off.
+pub(crate) fn reverb() -> bool {
+    tuning().reverb
 }
 
 /// Milliseconds from a switch: `default` when unset or not a number, at most `max`.
@@ -508,14 +557,16 @@ fn tuning() -> &'static Tuning {
     TUNING.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
         let tuning = Tuning {
-            priority: var("LARP_AUDIO_PRIORITY").is_none_or(|v| v.trim() != "0"),
+            priority: on_unless_0(var("LARP_AUDIO_PRIORITY").as_deref()),
             lead_ms: parse_ms(var("LARP_AUDIO_BUFFER_MS").as_deref(), 60, 500),
             hold_ms: parse_ms(var("LARP_XMA_HOLD_MS").as_deref(), 50, 1000),
-            refill: var("LARP_XMA_REFILL").is_none_or(|v| v.trim() != "0"),
+            refill: on_unless_0(var("LARP_XMA_REFILL").as_deref()),
             seams: Seams {
-                carry: var("LARP_XMA_CARRY").is_none_or(|v| v.trim() != "0"),
+                carry: on_unless_0(var("LARP_XMA_CARRY").as_deref()),
                 keep_dry: var("LARP_XMA_KEEP_DRY").is_some_and(|v| v.trim() == "1"),
             },
+            gain: Some(parse_gain(var("LARP_AUDIO_GAIN").as_deref())).filter(|&g| g != 1.0),
+            reverb: on_unless_0(var("LARP_AUDIO_REVERB").as_deref()),
         };
         tracing::info!(
             priority = tuning.priority,
@@ -524,8 +575,10 @@ fn tuning() -> &'static Tuning {
             refill = tuning.refill,
             carry = tuning.seams.carry,
             keep_dry = tuning.seams.keep_dry,
+            gain = tuning.gain.unwrap_or(1.0),
+            reverb = tuning.reverb,
             "audio switches (LARP_AUDIO_PRIORITY, LARP_AUDIO_BUFFER_MS, LARP_XMA_HOLD_MS, LARP_XMA_REFILL, \
-             LARP_XMA_CARRY, LARP_XMA_KEEP_DRY)"
+             LARP_XMA_CARRY, LARP_XMA_KEEP_DRY, LARP_AUDIO_GAIN, LARP_AUDIO_REVERB)"
         );
         tuning
     })
@@ -1139,8 +1192,12 @@ fn fill_block(context: Context, voice: &mut Voice) -> Option<u32> {
     let write = context.field(0, 27, 5) % size;
     let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
     let out = heap_bytes(address as u32, BLOCK_BYTES)?;
+    let gain = output_gain();
     for pair in out.as_chunks_mut::<2>().0 {
-        let sample = voice.pcm.pop_front().unwrap_or(0);
+        let mut sample = voice.pcm.pop_front().unwrap_or(0);
+        if let Some(g) = gain {
+            sample = (apply_gain(f32::from(sample) / 32768.0, g) * 32767.0).round() as i16;
+        }
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
     }
@@ -1771,6 +1828,14 @@ mod tests {
 
     #[test]
     fn switch_values_parse_and_clamp() {
+        assert!(on_unless_0(None) && on_unless_0(Some("1")) && on_unless_0(Some("")));
+        assert!(!on_unless_0(Some("0")) && !on_unless_0(Some(" 0 ")));
+        assert_eq!(parse_gain(None), 1.0);
+        assert_eq!(parse_gain(Some(" 2.5 ")), 2.5);
+        assert_eq!(parse_gain(Some("9")), 4.0);
+        assert_eq!(parse_gain(Some("0")), 0.25);
+        assert_eq!(parse_gain(Some("NaN")), 1.0);
+        assert_eq!(parse_gain(Some("loud")), 1.0);
         assert_eq!(parse_ms(None, 60, 500), 60);
         assert_eq!(parse_ms(Some(" 80 "), 60, 500), 80);
         assert_eq!(parse_ms(Some("0"), 60, 500), 0);
@@ -1797,6 +1862,28 @@ mod tests {
                 stall_said: false,
             },
         }
+    }
+
+    /// `LARP_AUDIO_GAIN`: plain scaling up to the bend, then smooth and rising toward full
+    /// scale, never past it, the same both ways; a full-scale i16 boosted 4x stays in range.
+    #[test]
+    fn the_gain_bends_peaks_below_full_scale() {
+        assert_eq!(apply_gain(0.25, 2.0), 0.5);
+        assert_eq!(apply_gain(-0.3, 0.5), -0.15);
+        assert_eq!(apply_gain(0.75, 1.0), 0.75);
+        let mut last = 0.0;
+        for i in 1..=4000 {
+            let x = i as f32 / 1000.0;
+            let y = apply_gain(x, 4.0);
+            assert!(y >= last && y <= 1.0, "{x}: {y}");
+            assert_eq!(apply_gain(-x, 4.0), -y);
+            last = y;
+        }
+        // Slope 1 at the bend: no corner.
+        let (below, above) = (apply_gain(0.749, 1.0), apply_gain(0.751, 1.0));
+        assert!((above - below - 0.002).abs() < 1e-4);
+        let loudest = (apply_gain(-32768.0 / 32768.0, 4.0) * 32767.0).round();
+        assert!((-32767.0..=32767.0).contains(&loudest));
     }
 
     /// What is decoded ahead fills the ring's free blocks (as a read command does), only
