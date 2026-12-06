@@ -3,9 +3,11 @@
 //! up as one compute dispatch per upload buffer that reads a table of
 //! (where to, where from, dwords), in place of a `CopyBufferRegion` call
 //! each, whose driver cost (~0.45 us a call) was ~3 ms a frame on the
-//! title's submitting thread. The copy queue is then a compute queue
+//! title's submitting thread. `=1`: the copy queue is then a compute queue
 //! (`crate::allocators`' copy lists with it), so its other copies run as
-//! they did, in the same order, behind the same fence.
+//! they did, in the same order, behind the same fence. `=2`: the copy queue
+//! stays a copy queue; the dispatches go to a compute queue of their own,
+//! behind what the copy queue was sent, and the copy queue waits for them.
 //!
 //! The copies are first made apart ([`paint`]): each byte from the last copy
 //! that writes it, as the copies in order would leave it, so one dispatch
@@ -18,16 +20,30 @@
 
 use super::*;
 
-/// Whether `LARP_COPY_SCATTER=1`.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SCATTER").is_ok_and(|v| v == "1");
-        if on {
-            tracing::info!("LARP_COPY_SCATTER=1: the fed heap's copies go up as compute dispatches on a compute copy queue");
+/// `LARP_COPY_SCATTER`: 0 (off), 1 or 2.
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_COPY_SCATTER").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(mode, "LARP_COPY_SCATTER: the fed heap's copies go up as compute dispatches (1: on a compute copy queue, 2: on a compute queue of their own)");
         }
-        on
+        mode
     })
+}
+
+/// Whether the fed heap's copies go as dispatches.
+pub(crate) fn on() -> bool {
+    mode() != 0
+}
+
+/// Whether the copy queue is a compute queue (`LARP_COPY_SCATTER=1`).
+pub(crate) fn compute_copy_queue() -> bool {
+    mode() == 1
 }
 
 /// Copies `spans` (`(at, len)`), applied in order, as pieces apart that
@@ -98,22 +114,35 @@ fn paint_cluster(cluster: &mut [usize], spans: &[(u64, u64)], out: &mut Vec<(usi
     out[first..].sort_unstable_by_key(|p| p.1);
 }
 
-/// The dispatch's shader: a group of 64 threads per table entry of three
-/// dwords (where to and where from in dwords, dwords).
+/// The dispatch's shader: a group of 64 threads per table entry (at most
+/// [`CHUNK`] bytes) of three dwords (where to and where from in dwords,
+/// dwords), by 16 bytes where all three allow.
 const SCATTER: &str = r#"
 cbuffer Span : register(b0) { uint first; };
 StructuredBuffer<uint> table : register(t0);
 StructuredBuffer<uint> from : register(t1);
+StructuredBuffer<uint4> from4 : register(t2);
 RWStructuredBuffer<uint> to : register(u0);
+RWStructuredBuffer<uint4> to4 : register(u1);
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint e = (first + group.x) * 3u;
     uint d = table[e];
     uint s = table[e + 1u];
     uint n = table[e + 2u];
-    [loop]
-    for (uint i = t; i < n; i += 64u) {
-        to[d + i] = from[s + i];
+    if (((d | s | n) & 3u) == 0u) {
+        d /= 4u;
+        s /= 4u;
+        n /= 4u;
+        [loop]
+        for (uint i = t; i < n; i += 64u) {
+            to4[d + i] = from4[s + i];
+        }
+    } else {
+        [loop]
+        for (uint i = t; i < n; i += 64u) {
+            to[d + i] = from[s + i];
+        }
     }
 }
 "#;
@@ -136,6 +165,8 @@ fn pipe(device: &ID3D12Device) -> Option<&'static Pipe> {
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
                     root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
                 ],
             )?;
             // SAFETY: the code's own bytes; the root signature lives through the call.
@@ -153,12 +184,44 @@ fn pipe(device: &ID3D12Device) -> Option<&'static Pipe> {
     .as_ref()
 }
 
+/// `LARP_COPY_SCATTER=2`: the dispatches' compute queue, its fence and the
+/// last value signalled; made at the first use.
+struct Own {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sent: std::sync::atomic::AtomicU64,
+}
+
+fn own(device: &ID3D12Device) -> Option<&'static Own> {
+    static OWN: OnceLock<Option<Own>> = OnceLock::new();
+    OWN.get_or_init(|| {
+        // SAFETY: plain creations on a live device.
+        let made = unsafe {
+            (|| -> windows::core::Result<Own> {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() })?;
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                Ok(Own { queue, fence, sent: std::sync::atomic::AtomicU64::new(0) })
+            })()
+        };
+        made.map_err(|e| tracing::warn!(error = %e, "LARP_COPY_SCATTER=2: no compute queue")).ok()
+    })
+    .as_ref()
+}
+
+/// `LARP_COPY_SCATTER=2`: compute lists with their allocators and the
+/// submission that last ran them: one whose submission has finished is
+/// used again.
+static OWN_LISTS: Mutex<Vec<(u64, ID3D12CommandAllocator, ID3D12GraphicsCommandList)>> = Mutex::new(Vec::new());
+
 /// Table buffers (upload memory) with the submission that last read them:
 /// one whose submission has finished is used again.
 static TABLES: Mutex<Vec<(u64, ID3D12Resource, usize, u64)>> = Mutex::new(Vec::new());
 const TABLE_BYTES: u64 = 1 << 20;
+/// The most bytes a group copies.
+const CHUNK: u64 = 4096;
 
-/// Since the last line: dispatches, pieces, bytes; copies the old way.
+/// Since the last line: dispatches, pieces, bytes.
 static COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The line of [`COUNTS`] per frame, with `LARP_SUBMIT_TIMES`.
@@ -180,19 +243,24 @@ impl Host {
         // SAFETY: a plain query of a live buffer.
         on() && unsafe { to.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             && pipe(&self.device).is_some()
+            && (mode() != 2 || own(&self.device).is_some())
     }
 
-    /// Ahead of submission `number`'s lists, on the copy queue behind the
-    /// copies sent before: `pieces` (`(from, offset, at, len)`, apart, on
-    /// whole dwords) into `to`. The caller keeps the upload buffers until
-    /// `number` has finished, as for [`Host::copy_send`].
+    /// Ahead of submission `number`'s lists, behind the copies sent before:
+    /// `pieces` (`(from, offset, at, len)`, apart, on whole dwords) into
+    /// `to`; the copy queue's next signal is behind them. The caller keeps
+    /// the upload buffers until `number` has finished, as for
+    /// [`Host::copy_send`].
     pub(crate) fn scatter_send(&self, number: u64, to: &ID3D12Resource, pieces: &mut [(&ID3D12Resource, u64, u64, u64)]) {
         let Some(pipe) = pipe(&self.device) else { return };
         if pieces.is_empty() {
             return;
         }
         pieces.sort_by_key(|p| p.0.as_raw() as usize);
-        let need = pieces.len() as u64 * 12;
+        // A group copies at most `CHUNK` bytes: one long piece (the heap's
+        // first fill, 174 MB) is not one group's work.
+        let entries: usize = pieces.iter().map(|p| p.3.div_ceil(CHUNK) as usize).sum();
+        let need = entries as u64 * 12;
         let finished = FINISHED.load(Ordering::Acquire);
         let kept = {
             let mut pool = TABLES.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,50 +273,119 @@ impl Host {
         };
         // SAFETY: mapped upload memory of `cap` >= `need` bytes, read by no
         // submission that has not finished.
-        let words = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, pieces.len() * 3) };
-        for (w, p) in words.chunks_exact_mut(3).zip(pieces.iter()) {
-            w.copy_from_slice(&[(p.2 / 4) as u32, (p.1 / 4) as u32, (p.3 / 4) as u32]);
+        let words = unsafe { std::slice::from_raw_parts_mut(data as *mut u32, entries * 3) };
+        // Per upload buffer: its entries `[first, end)`.
+        let mut groups: Vec<(&ID3D12Resource, usize, usize)> = Vec::new();
+        let mut n = 0;
+        for &(from, offset, at, len) in pieces.iter() {
+            match groups.last_mut() {
+                Some(g) if g.0.as_raw() == from.as_raw() => {}
+                _ => groups.push((from, n, n)),
+            }
+            let mut k = 0;
+            while k < len {
+                let l = (len - k).min(CHUNK);
+                words[3 * n..3 * n + 3].copy_from_slice(&[((at + k) / 4) as u32, ((offset + k) / 4) as u32, (l / 4) as u32]);
+                n += 1;
+                k += l;
+            }
+            groups.last_mut().expect("pushed above").2 = n;
         }
-        let Some((lease, list)) = self.copy_list() else {
-            fail(format_args!("no list for the copy queue"));
-        };
-        // SAFETY: an open list of ours on the copy (compute) queue; the
-        // buffers live until `number` has finished (the caller's, the table here).
-        let sent = unsafe {
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                // Behind the writes of what the queue ran before.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-                list.SetComputeRootSignature(&pipe.root);
-                list.SetPipelineState(&pipe.pso);
-                list.SetComputeRootShaderResourceView(1, table.GetGPUVirtualAddress());
-                list.SetComputeRootUnorderedAccessView(3, to.GetGPUVirtualAddress());
-                let mut s = 0;
-                while s < pieces.len() {
-                    let from = pieces[s].0;
-                    let e = s + pieces[s..].iter().take_while(|p| p.0.as_raw() == from.as_raw()).count();
-                    list.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress());
-                    for first in (s..e).step_by(65_535) {
-                        let groups = (e - first).min(65_535) as u32;
-                        list.SetComputeRoot32BitConstants(0, 1, [first as u32].as_ptr().cast(), 0);
-                        list.Dispatch(groups, 1, 1);
-                        COUNTS[0].fetch_add(1, Ordering::Relaxed);
-                    }
-                    s = e;
+        // SAFETY: an open list of ours; the buffers live until `number` has
+        // finished (the caller's, the table here).
+        let record = |list: &ID3D12GraphicsCommandList| unsafe {
+            // Behind the writes of what the queue ran before.
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            list.SetComputeRootSignature(&pipe.root);
+            list.SetPipelineState(&pipe.pso);
+            list.SetComputeRootShaderResourceView(1, table.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, to.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(5, to.GetGPUVirtualAddress());
+            for &(from, s, e) in &groups {
+                list.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(4, from.GetGPUVirtualAddress());
+                for first in (s..e).step_by(65_535) {
+                    let count = (e - first).min(65_535) as u32;
+                    list.SetComputeRoot32BitConstants(0, 1, [first as u32].as_ptr().cast(), 0);
+                    list.Dispatch(count, 1, 1);
+                    COUNTS[0].fetch_add(1, Ordering::Relaxed);
                 }
-                list.Close()?;
-                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })
+            }
+            list.Close()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the fed heap's copies could not be sent as dispatches ({e})"));
+        if mode() == 2 {
+            self.scatter_own(number, record);
+        } else {
+            let Some((lease, list)) = self.copy_list() else {
+                fail(format_args!("no list for the copy queue"));
+            };
+            let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+                record(&list)?;
+                // SAFETY: our queue and a closed list of its type.
+                unsafe { self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]) };
+                Ok(())
+            });
+            if let Err(e) = sent {
+                fail(format_args!("the fed heap's copies could not be sent as dispatches ({e})"));
+            }
+            keep_copy(number, (lease, list));
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         }
-        keep_copy(number, (lease, list));
         TABLES.lock().unwrap_or_else(|e| e.into_inner()).push((number, table, data, cap));
         COUNTS[1].fetch_add(pieces.len() as u64, Ordering::Relaxed);
         COUNTS[2].fetch_add(pieces.iter().map(|p| p.3).sum::<u64>(), Ordering::Relaxed);
-        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
         COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// `LARP_COPY_SCATTER=2`: what `record` records, on the dispatches' own
+    /// queue behind everything sent to the copy queue so far (whose writes
+    /// into the fed heap came first), and the copy queue behind it.
+    fn scatter_own(&self, number: u64, record: impl FnOnce(&ID3D12GraphicsCommandList) -> windows::core::Result<()>) {
+        let Some(own) = own(&self.device) else { return };
+        let finished = FINISHED.load(Ordering::Acquire);
+        let kept = {
+            let mut pool = OWN_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            pool.iter().position(|l| l.0 <= finished).map(|i| pool.swap_remove(i))
+        };
+        let sent = crate::submitzones::host(|| -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+            // SAFETY: an allocator and list whose submission has finished, or
+            // new ones; our queues and fences.
+            unsafe {
+                let (allocator, list) = match kept {
+                    Some((_, allocator, list)) => {
+                        allocator.Reset()?;
+                        list.Reset(&allocator, None)?;
+                        (allocator, list)
+                    }
+                    None => {
+                        let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                        let list: ID3D12GraphicsCommandList =
+                            self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)?;
+                        (allocator, list)
+                    }
+                };
+                record(&list)?;
+                if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+                    let value = self.copy_sent.load(Ordering::Acquire) + 1;
+                    self.copy_queue.Signal(&self.copy_fence, value)?;
+                    self.copy_sent.store(value, Ordering::Release);
+                    COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+                }
+                let behind = self.copy_sent.load(Ordering::Acquire);
+                if behind > 0 {
+                    own.queue.Wait(&self.copy_fence, behind)?;
+                }
+                own.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                let value = own.sent.fetch_add(1, Ordering::Relaxed) + 1;
+                own.queue.Signal(&own.fence, value)?;
+                self.copy_queue.Wait(&own.fence, value)?;
+                Ok((allocator, list))
+            }
+        });
+        match sent {
+            Ok((allocator, list)) => OWN_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, allocator, list)),
+            Err(e) => fail(format_args!("the fed heap's copies could not be sent as dispatches ({e})")),
+        }
     }
 }
 

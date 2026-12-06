@@ -37,7 +37,7 @@ fn kinds(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
 /// The copy queue's type: a compute queue with `LARP_COPY_SCATTER`, whose
 /// dispatches it runs too (`crate::host::scatter`).
 pub(crate) fn copy_type() -> D3D12_COMMAND_LIST_TYPE {
-    if crate::host::scatter::on() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_COPY }
+    if crate::host::scatter::compute_copy_queue() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_COPY }
 }
 
 /// One allocator and what it is used for.
