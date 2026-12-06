@@ -105,6 +105,10 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
   interpolated; `LARP_FG_HUDLESS=0` turns the copy off.
 - **MVFG** (`LARP_FRAME_GENERATOR=mvfg`, or 3; settings `frame_generator=mvfg`): larp's own frame generation from the
   game's motion vectors and depth, on any card, 2x to 4x; never the default.
+- **DittoSR** (`LARP_UPSCALER=dittosr` or 4, `LARP_FRAME_GENERATOR=ditto` or 4): a second FidelityFX runtime, the
+  player's `amd_fidelityfx_dx12.dll` of DittoSR in `dittosr\` beside larp.exe or `LARP_DITTOSR_PATH` (not shipped).
+  Its frame generation (one frame, `frame_gen=1` in its `dittosr.ini`) is given the picture without the interface,
+  and the interface is put back over its frames unmoved (MVFG's interface pass).
 - **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
