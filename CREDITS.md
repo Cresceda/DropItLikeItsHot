@@ -113,3 +113,6 @@ From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each 
   (01fc8c85c; English only here, larp-dilih has no locales).
 - yyc160: the window's picture keeps the run's output size when the UI plane is larger
   (3bde1023c, `crates/larp-gpu/src/output_mode.rs`).
+- iws322112: replacement shaders built for both view heap sizes, the wide (2,097,152-view) variants in
+  `heap-2097152/` and the larger heap only when every replacement has one (9c0d435c6; Rust and build side only,
+  the HLSL is local); gamingwithhomie: no DXIL validator pin (c36328d1a).
