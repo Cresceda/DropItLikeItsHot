@@ -14,7 +14,7 @@
 //! - PC GTA keybinds, changed by `controls.ini` (`LARP_CONTROLS_INI`, else the
 //!   folder above `larp.exe`'s, else `larp.exe`'s own)
 //! - Cursor captured on a click in the window (in `mnk` mode, or `auto` before a
-//!   pad has pressed anything); let go on focus loss, `F10`, `Alt+Tab`, or once a
+//!   pad has pressed anything); let go on focus loss, `F10`, `F2`, `Alt+Tab`, or once a
 //!   pad presses something (the keyboard and mouse no longer press the pad then)
 
 use std::collections::HashMap;
@@ -458,8 +458,8 @@ pub(super) fn handle_window_message(
             };
             WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
         }
-        // F10 (larp's settings menu) gives the cursor back.
-        wm::WM_KEYDOWN if wparam == 0x79 => set_capture(hwnd, false),
+        // F10 (larp's settings menu) and F2 give the cursor back; a click takes it again.
+        wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => set_capture(hwnd, false),
         wm::WM_INPUT if CAPTURED.load(Ordering::Relaxed) => {
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;

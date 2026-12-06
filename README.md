@@ -54,7 +54,8 @@ From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
 default) lets the keyboard press the pad until a pad presses something, and a
 click in the window captures the mouse: Raw Input look on the right stick,
 left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
-D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
+D-pad Left/Right. Focus loss, Alt+Tab, F10, F2 or a pad's press lets it go
+(a click captures it again).
 `LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
 `controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
 `larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
@@ -104,6 +105,10 @@ here changes a 16:9 output on a 16:9 monitor.
   by Christopher Helmbold): the title's own first-person camera, on foot and
   driving. Off by default; F7 switches it and saves it, so a stuck first-person
   view after an update is F7 (or `first_person = off` in `settings.ini`).
+  `LARP_FIRST_PERSON_KEY` moves it to another key (`F1`..`F12`, a letter or a
+  digit) or `off`. The Kerosene mod menu also opens on F7 under larp builds: with
+  it loaded, set e.g. `LARP_FIRST_PERSON_KEY=F8` (launcher: the extra box), or F7
+  switches the view and opens the menu at once.
 - The launcher's Intro row: Skip (default, `-skipToIIS`) or Play. Without the
   launcher, `LARP_SKIP_INTRO=1` skips only the intro movie (by niiniiniintje,
   from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,

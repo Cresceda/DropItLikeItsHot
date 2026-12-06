@@ -346,10 +346,9 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// input the title gets a pad at rest and no keys.
 fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down.
-    const KEYS: [(u8, u32); 11] = [
+    // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
+    const KEYS: [(u8, u32); 10] = [
         (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -375,6 +374,9 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    if first_person_key().is_some_and(|vk| keys.iter().any(|k| k.virtual_key == vk)) {
+        held |= menu::FIRST_PERSON;
+    }
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -385,6 +387,36 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     let taken = menu::input(held, anything);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+}
+
+/// The key that switches first person (`first_person`): F7, or what
+/// `LARP_FIRST_PERSON_KEY` names (`F1`..`F12`, a letter or digit; `off` for
+/// none), e.g. where a mod menu (Kerosene) opens on F7 too.
+fn first_person_key() -> Option<u8> {
+    static KEY: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| first_person_key_of(std::env::var("LARP_FIRST_PERSON_KEY").ok().as_deref()))
+}
+
+/// [`first_person_key`] for the variable's text (`None`: unset, F7).
+fn first_person_key_of(text: Option<&str>) -> Option<u8> {
+    let Some(text) = text else { return Some(0x76) };
+    let key = parse_key(text);
+    if key.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0" | "") {
+        tracing::warn!("LARP_FIRST_PERSON_KEY={text}: not F1..F12, a letter or a digit; first person has no key");
+    }
+    key
+}
+
+/// A virtual key by name: `F1`..`F12`, or one letter or digit.
+fn parse_key(text: &str) -> Option<u8> {
+    let t = text.trim().to_ascii_uppercase();
+    if let Some(n) = t.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=12).contains(n)) {
+        return Some(0x6F + n);
+    }
+    match t.as_bytes() {
+        [c] if c.is_ascii_alphanumeric() => Some(*c),
+        _ => None,
+    }
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -1621,6 +1653,21 @@ mod host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod first_person_key_tests {
+    use super::first_person_key_of;
+
+    #[test]
+    fn f7_unless_the_variable_names_another_key_or_none() {
+        assert_eq!(first_person_key_of(None), Some(0x76));
+        assert_eq!(first_person_key_of(Some("F8")), Some(0x77));
+        assert_eq!(first_person_key_of(Some(" f12 ")), Some(0x7B));
+        assert_eq!(first_person_key_of(Some("v")), Some(b'V'));
+        assert_eq!(first_person_key_of(Some("off")), None);
+        assert_eq!(first_person_key_of(Some("F13")), None);
+    }
 }
 
 #[cfg(test)]

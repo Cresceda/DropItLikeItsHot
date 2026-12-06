@@ -334,7 +334,7 @@ namespace Larp
                 new Opt("first_person", "First person", false, Menu,
                     new string[] { Menu, "off", "on" },
                     new string[] { MenuName, "Off (larp's default)", "On" },
-                    "The view from the character's eyes, on foot and driving (LARP_FIRST_PERSON; game build 1.0.2.1). F7 in the game switches it at any time, and the F10 menu has it; a choice here is set again at every start."),
+                    "The view from the character's eyes, on foot and driving (LARP_FIRST_PERSON; game build 1.0.2.1). F7 in the game switches it at any time (LARP_FIRST_PERSON_KEY=F8 in the extra box moves it, e.g. beside the Kerosene mod menu, which opens on F7 too), and the F10 menu has it; a choice here is set again at every start."),
                 new Opt("priority", "Process priority", false, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
