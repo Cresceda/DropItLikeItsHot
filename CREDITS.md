@@ -33,3 +33,9 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   - `LARP_COLOUR_GUARD` (its `colour_guard.rs`: `DILIH_NAN_GUARD` with `DILIH_HDR_CLAMP`, the bound after Darner);
   - `LARP_BARRIER_UAV` (its `barrier_uav.rs`, after Tidewalk's `barrier_uav` by jarvixaiassistant-glitch, GPL-3.0-or-later);
   - `Module::float_k` in `emit/bitcode/opt.rs` (its `bitcode/opt.rs`).
+- From Darner (tyr0nsur/Darner, a VIctory fork, GPL-3.0), commits by cafe:
+  - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
+  - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
+  - `LARP_MOVREL_WATERFALL` in `src/resource.rs` (de329bf, `DARNER_MOVREL_WATERFALL`);
+  - `LARP_TILE_BALANCE_CAP`, on unless `0` (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
+    `CS_ShadowTileBalanceRTCost`).
