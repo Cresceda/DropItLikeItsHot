@@ -1732,7 +1732,10 @@ mod menu_share {
     }
 
     static PAGE: LazyLock<Option<&'static Page>> = LazyLock::new(|| {
-        let on = ["LARP_TRAINER", "DARNER_TRAINER"].iter().any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+        // trimmed: cmd keeps the space in `set LARP_TRAINER=1 && larp ...`
+        let on = ["LARP_TRAINER", "DARNER_TRAINER"]
+            .iter()
+            .any(|v| std::env::var(v).is_ok_and(|v| v.trim() == "1"));
         if on { map() } else { None }
     });
     static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
