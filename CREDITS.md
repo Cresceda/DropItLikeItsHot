@@ -104,3 +104,17 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
   destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
   AI-assisted; contributed under the repository's GPL-3.0.
+
+From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each commit names its upstream commit):
+- gamingwithhomie: phone call audio (1250552dd): xapu `DECODE_CONVERT_OPUS`/`CONVERT_PCM` in
+  `crates/larp-hle/src/modules/apu.rs`, the XMA2 overlap carry in `crates/larp-formats/src/xma.rs` and
+  `modules/audio.rs` (fitted to the XMA rings fix above), `ApuHeapGetState`, the coprocessor table's spare entries.
+- susu (860776819): the pipeline bar says "Loading cached pipelines" when the batch comes from the driver's cache
+  (01fc8c85c; English only here, larp-dilih has no locales).
+- yyc160: the window's picture keeps the run's output size when the UI plane is larger
+  (3bde1023c, `crates/larp-gpu/src/output_mode.rs`).
+- iws322112: replacement shaders built for both view heap sizes, the wide (2,097,152-view) variants in
+  `heap-2097152/` and the larger heap only when every replacement has one (9c0d435c6; Rust and build side only,
+  the HLSL is local); gamingwithhomie: no DXIL validator pin (c36328d1a).
+- feng: opt-in NVAPI CPU-visible VRAM (`LARP_CVV=1`, F10 "NVAPI CPU-Visible VRAM (CVV)", off by default;
+  `crates/larp-gpu/src/nvapi.rs`) for NVIDIA cards with a large BAR where D3D12 has no GPU upload heaps (54064444f).

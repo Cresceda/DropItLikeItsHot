@@ -297,15 +297,19 @@ pub(crate) fn probe_view_limit() {
         // this heap's slots (null slot 999,999); on a card that takes the
         // larger heap (AMD) they read other slots: black textures and RT
         // lighting (homie amd-test 88f695029). `LARP_VIEW_HEAP=uncapped`
-        // asks for the larger heap where the card takes it.
+        // asks for the larger heap where the card takes it and every
+        // replacement has its variant built for it (`heap-2097152`, iws322112
+        // 9c0d435c6); else the run keeps this heap.
         let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        let missing_wide_variants = if uncapped { crate::shader_replace::missing_wide_variants() } else { 0 };
+        let views = if uncapped && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );

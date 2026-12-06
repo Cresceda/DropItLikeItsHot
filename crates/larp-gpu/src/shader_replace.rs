@@ -147,6 +147,8 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Same program and interface compiled for the 2M-slot descriptor heap.
+    wide: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -190,7 +192,12 @@ static VARIANTS: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let key = (hash.to_owned(), STAGES.iter().find(|s| s.0 == stage)?.0);
     let variant = crate::posfetch::on().then(|| VARIANTS.get().and_then(|v| v.get(&key))).flatten();
-    variant.or_else(|| files().get(&key))
+    let file = variant.or_else(|| files().get(&key))?;
+    // The wide (2,097,152-view) heap takes the variant built for it, or none.
+    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        return file.wide.as_deref();
+    }
+    Some(file)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -255,6 +262,14 @@ fn switched_off() -> bool {
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+}
+
+/// Active replacements that cannot be used with the wide descriptor heap
+/// (the 6.10 variants counted too while position fetch is on).
+pub(super) fn missing_wide_variants() -> usize {
+    let missing = |files: &HashMap<(String, &'static str), File>| files.values().filter(|f| f.wide.is_none()).count();
+    let folder = FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, missing);
+    folder + if crate::posfetch::on() { VARIANTS.get().map_or(0, missing) } else { 0 }
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
@@ -350,6 +365,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    // A wide variant inherits the portable file's interface and structure views.
+    // Only installed replacements qualify, so removing one also removes its variant.
+    for file in files.values_mut() {
+        let path = dir.join("heap-2097152").join(file.path.file_name().expect("loaded from the folder"));
+        if path.is_file() {
+            match load(&path) {
+                Ok((_, mut wide)) => {
+                    wide.views.clone_from(&file.views);
+                    wide.interface.clone_from(&file.interface);
+                    wide.heap = file.heap;
+                    file.wide = Some(Box::new(wide));
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
+                }
+            }
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -507,6 +541,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        wide: None,
     };
     Ok(((hash, stage), file))
 }
