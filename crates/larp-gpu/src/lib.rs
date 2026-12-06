@@ -33,6 +33,9 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod drivercache;
+mod memline;
+#[cfg(not(feature = "diagnostics"))]
+mod heapcount;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -83,13 +86,17 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 mod host;
+pub(crate) mod hudless;
+mod mvfg;
 mod hostcaps;
+pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -139,6 +146,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -212,3 +220,5 @@ pub use watch::{
 pub(crate) fn switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
 }
+
+pub mod hud_layout;

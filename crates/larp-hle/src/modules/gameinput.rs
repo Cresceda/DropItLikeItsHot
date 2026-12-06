@@ -31,10 +31,12 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod binds;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 mod mouse;
 pub(crate) use mnk::aim_settings;
+pub(crate) use mouse::{direct_aim, setting};
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -44,6 +46,14 @@ mod playstation;
 mod script;
 mod sdl;
 mod stats;
+
+/// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
+/// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
+/// `bindings.ini` (`LARP_MNK_BINDINGS`) has the keyboard; `None` then.
+pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let ours = mouse::controls_mode() != mouse::ControlsMode::Pad && std::env::var_os("LARP_MNK_BINDINGS").is_none();
+    ours.then(mouse::bound_keys)
+}
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -144,10 +154,19 @@ impl PadState {
 /// first touch (or a drifting stick, or a virtual pad) left the mouse and keyboard dead.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A read takes control for the pad: a button or trigger newly down (`down` against what was down
-/// before), or a stick pushed past half way (a resting stick's drift stays well below that).
-fn taken_by_pad(before: u32, down: u32, pad: &PadState) -> bool {
-    down & !before != 0 || [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5)
+/// `down` (XInput's button bits, the triggers at 16 and 17) with bit 18 set while a stick is past
+/// half way (a resting stick's drift stays well below that).
+fn with_stick(down: u32, pad: &PadState) -> u32 {
+    let pushed = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
+    down | u32::from(pushed) << 18
+}
+
+/// A read takes control for the pad: a button or trigger newly down, or a stick newly pushed past
+/// half way ([`with_stick`]'s `down` against the one before). A stick held there does not take it
+/// again after a key or a mouse button took it back (it did each read, so the keyboard stayed dead
+/// while a thumb rested on a pushed stick, or a pad or virtual pad held an axis off centre).
+fn taken_by_pad(before: u32, down: u32) -> bool {
+    down & !before != 0
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -174,6 +193,7 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        let down = with_stick(down, pad);
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -195,7 +215,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down, pad) {
+        if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
@@ -366,6 +386,9 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
+    if first_person_key().is_some_and(|vk| keys.iter().any(|k| k.virtual_key == vk)) {
+        held |= menu::FIRST_PERSON;
+    }
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
         if on {
@@ -376,6 +399,36 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     let taken = menu::input(held, anything);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
     if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+}
+
+/// The key that switches first person (`first_person`): F7, or what
+/// `LARP_FIRST_PERSON_KEY` names (`F1`..`F12`, a letter or digit; `off` for
+/// none), e.g. where a mod menu (Kerosene) opens on F7 too.
+fn first_person_key() -> Option<u8> {
+    static KEY: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| first_person_key_of(std::env::var("LARP_FIRST_PERSON_KEY").ok().as_deref()))
+}
+
+/// [`first_person_key`] for the variable's text (`None`: unset, F7).
+fn first_person_key_of(text: Option<&str>) -> Option<u8> {
+    let Some(text) = text else { return Some(0x76) };
+    let key = parse_key(text);
+    if key.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "off" | "none" | "0" | "") {
+        tracing::warn!("LARP_FIRST_PERSON_KEY={text}: not F1..F12, a letter or a digit; first person has no key");
+    }
+    key
+}
+
+/// A virtual key by name: `F1`..`F12`, or one letter or digit.
+fn parse_key(text: &str) -> Option<u8> {
+    let t = text.trim().to_ascii_uppercase();
+    if let Some(n) = t.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=12).contains(n)) {
+        return Some(0x6F + n);
+    }
+    match t.as_bytes() {
+        [c] if c.is_ascii_alphanumeric() => Some(*c),
+        _ => None,
+    }
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -689,7 +742,14 @@ impl Hub {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            // `LARP_TRAINER=1`: the host pads' buttons to Z-ROX's page, its menu's buttons held back while it is open.
+            let held_by_trainer = menu_share::exchange(pads.iter().flatten().fold(0u32, |b, p| b | p.buttons));
+            if held_by_trainer != 0 {
+                for pad in pads.iter_mut().flatten() {
+                    pad.buttons &= !held_by_trainer;
+                }
+            }
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
@@ -1608,18 +1668,107 @@ mod host {
 }
 
 #[cfg(test)]
+mod first_person_key_tests {
+    use super::first_person_key_of;
+
+    #[test]
+    fn f7_unless_the_variable_names_another_key_or_none() {
+        assert_eq!(first_person_key_of(None), Some(0x76));
+        assert_eq!(first_person_key_of(Some("F8")), Some(0x77));
+        assert_eq!(first_person_key_of(Some(" f12 ")), Some(0x7B));
+        assert_eq!(first_person_key_of(Some("v")), Some(b'V'));
+        assert_eq!(first_person_key_of(Some("off")), None);
+        assert_eq!(first_person_key_of(Some("F13")), None);
+    }
+}
+
+#[cfg(test)]
 mod taken_tests {
-    use super::{PadState, taken_by_pad};
+    use super::{PadState, taken_by_pad, with_stick};
 
     #[test]
     fn a_pad_takes_control_on_a_new_press_or_a_full_push_only() {
-        let rest = PadState::default();
-        assert!(!taken_by_pad(0, 0, &rest));
-        assert!(taken_by_pad(0, 0x1000, &rest)); // A newly down
-        assert!(!taken_by_pad(0x1000, 0x1000, &rest)); // still held: no new press
-        let drift = PadState { right_x: 0.3, ..PadState::default() };
-        assert!(!taken_by_pad(0, 0, &drift)); // a drifting stick does not take the mouse away
-        let push = PadState { left_y: -0.8, ..PadState::default() };
-        assert!(taken_by_pad(0, 0, &push));
+        let rest = with_stick(0, &PadState::default());
+        assert!(!taken_by_pad(rest, rest));
+        assert!(taken_by_pad(rest, with_stick(0x1000, &PadState::default()))); // A newly down
+        assert!(!taken_by_pad(0x1000, 0x1000)); // still held: no new press
+        let drift = with_stick(0, &PadState { right_x: 0.3, ..PadState::default() });
+        assert!(!taken_by_pad(rest, drift)); // a drifting stick does not take the mouse away
+        let push = with_stick(0, &PadState { left_y: -0.8, ..PadState::default() });
+        assert!(taken_by_pad(rest, push)); // pushed past half way
+        // Held there while the keyboard took control back: it stays with the keyboard.
+        assert!(!taken_by_pad(push, push));
+        assert!(taken_by_pad(drift, push)); // back to rest and pushed again
+    }
+}
+
+/// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
+/// (the Z-ROX trainer). The host pads' buttons are published there, and while the menu says it is
+/// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
+/// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
+/// ends the hold within a second. Without the switch no page is mapped and nothing changes.
+/// Keyboard and mouse are not touched.
+///
+/// From gamingwithhomie/larp dfb445b01 (gamingwithhomie), ported there from Darner / Zettrox's
+/// `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
+mod menu_share {
+    use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// "ZROX" in the address, 64 KiB aligned; the menu looks for the page here.
+    const ADDRESS: usize = 0x5A52_4F58_0000;
+    const MAGIC: u32 = 0x5A52_4F58;
+    const MENU_BUTTONS: u32 = UP | DOWN | LEFT | RIGHT | A | B | LEFT_SHOULDER | RIGHT_SHOULDER;
+
+    #[repr(C)]
+    struct Page {
+        magic: AtomicU32,
+        version: AtomicU32,
+        buttons: AtomicU32,
+        menu_open: AtomicU32,
+        heartbeat: AtomicU32,
+    }
+
+    static PAGE: LazyLock<Option<&'static Page>> = LazyLock::new(|| {
+        let on = ["LARP_TRAINER", "DARNER_TRAINER"].iter().any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+        if on { map() } else { None }
+    });
+    static BEAT: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
+    fn map() -> Option<&'static Page> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh committed page at a fixed address, or null if it is taken.
+        let at = unsafe { VirtualAlloc(ADDRESS as *const _, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if at as usize != ADDRESS {
+            tracing::info!("trainer menu page not mapped (address taken)");
+            return None;
+        }
+        // SAFETY: committed, zeroed, ours for the process' life; only atomics live there.
+        let page = unsafe { &*(at as *const Page) };
+        page.version.store(1, Ordering::Relaxed);
+        page.magic.store(MAGIC, Ordering::Release);
+        tracing::info!("trainer menu page mapped (LARP_TRAINER=1)");
+        Some(page)
+    }
+
+    /// Publishes the host pads' `buttons`; returns the buttons to hold back from the title.
+    pub(super) fn exchange(buttons: u32) -> u32 {
+        let Some(page) = *PAGE else { return 0 };
+        page.buttons.store(buttons, Ordering::Release);
+        if page.menu_open.load(Ordering::Acquire) != 1 {
+            return 0;
+        }
+        let beat = page.heartbeat.load(Ordering::Acquire);
+        let mut last = BEAT.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if last.0 != beat || last.1.is_none() {
+            *last = (beat, Some(now));
+        }
+        if last.1.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1)) {
+            return 0;
+        }
+        MENU_BUTTONS
     }
 }

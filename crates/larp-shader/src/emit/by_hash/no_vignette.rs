@@ -13,8 +13,9 @@
 // The entry makes that compare `s_cmp_eq_u32 0, 0`: SCC is 1 and the branch after it always
 // skips the tint, the path the title itself takes with a strength of 0. Nothing else reads
 // the mask. Left as they are: the same mask's earlier blend toward another image (its own
-// compare of the 0x26c dword), the separate radial overlay (constants 0x210..0x230), grain,
-// LUTs and the rest of the program.
+// compare of the 0x26c dword), grain, LUTs and the rest of the program. The same switch also
+// takes out the separate radial term (constants 0x210..0x24c, the block Darner's
+// `DARNER_NO_VIGNETTE` skips): `emit::postfx`'s vignette guard.
 {
 /// `s_cmp_eq_u32 0, 0`.
 const ALWAYS: &[u32] = &[0xBF06_8080];

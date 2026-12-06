@@ -923,7 +923,10 @@ mod tests {
 
     fn reopen(dir: &Path, cap: u64) -> (Store, Files) {
         let store = store_in(dir, cap);
-        let files = load(&store, dir).unwrap();
+        let mut files = load(&store, dir).unwrap();
+        // The temp drive may be under MIN_FREE (then nothing is stored);
+        // these tests are about the files, not that rule.
+        files.room = Some((Instant::now() + Duration::from_secs(3600), true));
         (store, files)
     }
 

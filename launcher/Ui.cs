@@ -13,35 +13,11 @@ using System.Windows.Forms;
 
 namespace Larp
 {
-    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLinkObject { }
-
-    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
-    interface IShellLinkW
-    {
-        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int max, IntPtr data, uint flags);
-        void GetIDList(out IntPtr list);
-        void SetIDList(IntPtr list);
-        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int max);
-        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
-        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int max);
-        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
-        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
-        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
-        void GetHotkey(out short key);
-        void SetHotkey(short key);
-        void GetShowCmd(out int cmd);
-        void SetShowCmd(int cmd);
-        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, out int index);
-        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
-        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
-        void Resolve(IntPtr window, uint flags);
-        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
-    }
-
-    // launcher.ini (%LOCALAPPDATA%arp-launcher): key=value lines; in a value a line break is written as \n, a backslash as two.
+    // launcher.ini (%LOCALAPPDATA%\larp-launcher; LARP_LAUNCHER_DIR puts it elsewhere, for tests): key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp-launcher");
+        public static readonly string Dir = Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp-launcher");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         // The keys this launcher set since it last read or wrote the file, and the file's time then. When another
@@ -138,16 +114,38 @@ namespace Larp
         }
     }
 
+    // Where a row is shown: the main window's two cards, or the Advanced window.
+    enum Group { Main, Picture, Advanced }
+
+    // A row's control: a drop-down list, the values side by side, or a slider over them.
+    enum Kind { List, Segments, Slider }
+
+    // One row: a setting and the values it offers. Ini or Env says where larp reads it; a row with
+    // neither is used by the launcher itself (console, window, display, priority, precompile).
     class Opt
     {
+        public Group Group;
         public string Key, Label, Otherwise, Hint;
         public string[] Values, Names;
-        public bool Live;   // takes effect at once, in a running game
-        public string Tip;      // a tooltip on the row (null: none)
-        public string Disabled; // why the row is greyed out (null: it is not)
-        public Opt(string key, string label, bool live, string otherwise, string[] values, string[] names, string hint)
+        public string Ini;      // its key in the game's settings.ini, which the F10 menu also changes (null: not there)
+        public string Env;      // the variable larp reads it from (null: none)
+        public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
+        public string Disabled; // why the row is greyed out and not used (null: it is not)
+        public Kind Kind;
+        public string[] Notes;  // a line about each value, shown in the open list (null, or a null entry: none)
+        public string[] Tags;   // a word beside each value ("RTX 50"); a list also tags the default (null: none)
+        public Func<Store, string[]> NamesFor;   // names that depend on another row's value (null: Names stay)
+        public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
-            Key = key; Label = label; Live = live; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
+            Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
+            Kind = values.Length == 2 ? Kind.Segments : Kind.List;
+        }
+
+        // The row's value: the stored one if the list has it, else the default. What the list shows and what
+        // a run gets both come from here.
+        public string Of(Store s)
+        {
+            return Array.IndexOf(Values, s.Get(Key, Otherwise)) < 0 ? Otherwise : s.Get(Key, Otherwise);
         }
     }
 
@@ -178,11 +176,10 @@ namespace Larp
         public static void Fit(Form f)
         {
             float k = Dpi / 96f;
-            if (Math.Abs(k - 1f) < 0.01f) return;
             Point at = f.Location;
             Size before = f.ClientSize;
-            f.Scale(new SizeF(k, k));
-            f.Location = at;
+            if (Math.Abs(k - 1f) < 0.01f) k = 1f;
+            else { f.Scale(new SizeF(k, k)); f.Location = at; }
             // Windows keeps a window within the screen: what does not fit is reached by scrolling.
             Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
             Rectangle work = Screen.FromPoint(at).WorkingArea;
@@ -383,9 +380,11 @@ namespace Larp
         }
 
         // Dark scroll bars for a control of this program, where Windows has them.
-        public static void DarkScroll(Control c)
+        public static void DarkScroll(Control c) { DarkScroll(c.Handle); }
+
+        public static void DarkScroll(IntPtr window)
         {
-            try { SetWindowTheme(c.Handle, "DarkMode_Explorer", null); }
+            try { SetWindowTheme(window, "DarkMode_Explorer", null); }
             catch (Exception) { }
         }
 
@@ -496,38 +495,89 @@ namespace Larp
         }
     }
 
-    // A drop-down list drawn in the theme's colours (the field and the list's rows).
-    class ThemedCombo : ComboBox
+    // What a row's control tells the panel: which of the row's values is picked.
+    interface IPick
     {
-        bool hover;
+        int Picked { get; set; }
+        event EventHandler PickedChanged;
+    }
 
-        public ThemedCombo()
+    // A drop-down list drawn in the theme's colours: the field, and in the open list each value's name, its
+    // tag ("default", "RTX 50"), a line about it and a mark on the one picked.
+    class ThemedCombo : ComboBox, IPick
+    {
+        readonly Opt row;
+        bool hover;
+        int inUse = -1;   // the value picked when the list opened (while it is open SelectedIndex follows the mouse)
+        public event EventHandler PickedChanged;
+        public int Picked { get { return SelectedIndex; } set { SelectedIndex = value; } }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ComboInfo { public int Size; public Rectangle Item, Button; public int State; public IntPtr Combo, Edit, List; }
+        [DllImport("user32.dll")] static extern bool GetComboBoxInfo(IntPtr combo, ref ComboInfo info);
+
+        public ThemedCombo(Opt row)
         {
+            this.row = row;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             DropDownStyle = ComboBoxStyle.DropDownList;
             DrawMode = DrawMode.OwnerDrawVariable;
             FlatStyle = FlatStyle.Flat;
+            IntegralHeight = false;
             BackColor = Theme.Panel; ForeColor = Theme.Text; Font = Theme.Body;
             // (An owner-drawn list's height is its row's and 6 pixels: the scaling of the form leaves it alone.)
             ItemHeight = Theme.S(28) - 6;
+            Items.AddRange(row.Names);
         }
 
-        protected override void OnMeasureItem(MeasureItemEventArgs e) { e.ItemHeight = Theme.S(26); }
+        // The open list is a window of its own: dark scroll bars and edge for it too.
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            ComboInfo i = new ComboInfo();
+            i.Size = Marshal.SizeOf(typeof(ComboInfo));
+            if (GetComboBoxInfo(Handle, ref i)) Theme.DarkScroll(i.List);
+        }
+
+        string Note(int i) { return row.Notes != null ? row.Notes[i] : null; }
+
+        // A value's tag: the row's own for it, and "default" on the default.
+        string TagOf(int i)
+        {
+            string tag = row.Tags != null ? row.Tags[i] : null;
+            return row.Values[i] != row.Otherwise ? tag : tag == null ? "default" : tag + ", default";
+        }
+
+        protected override void OnMeasureItem(MeasureItemEventArgs e) { e.ItemHeight = Theme.S(e.Index >= 0 && Note(e.Index) != null ? 46 : 32); }
         protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
         protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
         protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
         protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
-        protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
         protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
         protected override void OnDropDownClosed(EventArgs e) { Invalidate(); base.OnDropDownClosed(e); }
 
-        // The list is as wide as its longest row.
+        protected override void OnSelectedIndexChanged(EventArgs e)
+        {
+            Invalidate();
+            base.OnSelectedIndexChanged(e);
+            if (PickedChanged != null) PickedChanged(this, e);
+        }
+
+        // The list is as wide as its longest row and as high as all of them.
         protected override void OnDropDown(EventArgs e)
         {
-            int widest = Width;
-            foreach (object item in Items)
-                widest = Math.Max(widest, TextRenderer.MeasureText(Convert.ToString(item), Font).Width + Theme.S(18));
+            int widest = Width, high = 2;
+            for (int i = 0; i < Items.Count; i++)
+            {
+                int name = TextRenderer.MeasureText(row.Names[i], Font).Width;
+                if (TagOf(i) != null) name += TextRenderer.MeasureText(TagOf(i), Theme.Caption).Width + Theme.S(22);
+                int note = Note(i) != null ? TextRenderer.MeasureText(Note(i), Theme.Small).Width : 0;
+                widest = Math.Max(widest, Math.Max(name, note) + Theme.S(52));
+                high += GetItemHeight(i);
+            }
             DropDownWidth = widest;
+            DropDownHeight = high;
+            inUse = SelectedIndex;
             Invalidate();
             base.OnDropDown(e);
         }
@@ -537,17 +587,18 @@ namespace Larp
             Graphics g = e.Graphics;
             Color behind = Theme.Behind(Parent);
             g.Clear(behind);
-            Color fill = Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45);
+            bool lit = Enabled && (hover || Focused || DroppedDown);
+            Color fill = !Enabled ? Theme.Mix(behind, Theme.Panel, 0.45) : hover ? Theme.Mix(Theme.Panel, Color.White, 0.05) : Theme.Panel;
             Color edge = !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused || DroppedDown ? Theme.Accent : hover ? Theme.BorderHot : Theme.Border;
             Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), fill, edge);
-            int arrow = Theme.S(26);
+            int arrow = Theme.S(28);
             if (SelectedIndex >= 0)
-                TextRenderer.DrawText(g, Convert.ToString(Items[SelectedIndex]), Font, new Rectangle(Theme.S(9), 0, Width - Theme.S(9) - arrow, Height),
+                TextRenderer.DrawText(g, row.Names[SelectedIndex], Font, new Rectangle(Theme.S(9), 0, Width - Theme.S(9) - arrow, Height),
                     Enabled ? Theme.Text : Theme.Faint, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            float cx = Width - arrow / 2f - Theme.S(2), cy = Height / 2f, a = Theme.S(4);
+            float cx = Width - arrow / 2f - Theme.S(1), cy = Height / 2f, a = Theme.S(5);
             SmoothingMode was = g.SmoothingMode;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (Pen pen = new Pen(Enabled ? Theme.Dim : Theme.Faint, Math.Max(1.4f, Theme.S(3) / 2f)))
+            using (Pen pen = new Pen(!Enabled ? Theme.Faint : lit ? Theme.Text : Theme.Dim, Theme.S(2)))
             {
                 pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
                 g.DrawLines(pen, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2) });
@@ -558,11 +609,183 @@ namespace Larp
         protected override void OnDrawItem(DrawItemEventArgs e)
         {
             if (e.Index < 0) return;
-            bool chosen = (e.State & DrawItemState.Selected) != 0;
-            using (SolidBrush b = new SolidBrush(chosen ? Theme.Mix(Theme.Panel, Theme.Accent, 0.30) : Theme.Panel)) e.Graphics.FillRectangle(b, e.Bounds);
-            Rectangle text = new Rectangle(e.Bounds.X + Theme.S(9), e.Bounds.Y, e.Bounds.Width - Theme.S(12), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, Convert.ToString(Items[e.Index]), Font, text, Theme.Text,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            Graphics g = e.Graphics;
+            Rectangle r = e.Bounds;
+            using (SolidBrush b = new SolidBrush(Theme.Panel)) g.FillRectangle(b, r);
+            if ((e.State & DrawItemState.Selected) != 0)
+                Theme.FillRound(g, new Rectangle(r.X + Theme.S(3), r.Y + Theme.S(2), r.Width - Theme.S(7), r.Height - Theme.S(4)), Theme.S(5), Theme.Mix(Theme.Panel, Theme.Accent, 0.30), Theme.Mix(Theme.Panel, Theme.Accent, 0.55));
+            const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            string note = Note(e.Index), tag = TagOf(e.Index);
+            // The name's line: the whole row, or its upper part over the line about it.
+            Rectangle line = note == null ? r : new Rectangle(r.X, r.Y + Theme.S(4), r.Width, Theme.S(22));
+            int x = r.X + Theme.S(12);
+            int name = TextRenderer.MeasureText(g, row.Names[e.Index], Font, Size.Empty, flags).Width;
+            TextRenderer.DrawText(g, row.Names[e.Index], Font, new Rectangle(x, line.Y, name, line.Height), Theme.Text, flags);
+            if (tag != null)
+            {
+                int wide = TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(14);
+                Rectangle pill = new Rectangle(x + name + Theme.S(8), line.Y + (line.Height - Theme.S(18)) / 2, wide, Theme.S(18));
+                Theme.FillRound(g, pill, Theme.S(9), Theme.Mix(Theme.Panel, Theme.Dim, 0.25), Color.Empty);
+                TextRenderer.DrawText(g, tag, Theme.Caption, pill, Theme.Dim, flags | TextFormatFlags.HorizontalCenter);
+            }
+            if (note != null)
+                TextRenderer.DrawText(g, note, Theme.Small, new Rectangle(x, r.Y + Theme.S(24), r.Width - Theme.S(48), Theme.S(18)), Theme.Dim, flags | TextFormatFlags.EndEllipsis);
+            if (e.Index != inUse) return;
+            // A tick on the value in use.
+            float cx = r.Right - Theme.S(20), cy = r.Y + r.Height / 2f, u = Theme.S(1);
+            SmoothingMode was = g.SmoothingMode;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(Theme.Accent, Theme.S(2)))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round; pen.LineJoin = LineJoin.Round;
+                g.DrawLines(pen, new PointF[] { new PointF(cx - 5 * u, cy), new PointF(cx - u, cy + 4 * u), new PointF(cx + 6 * u, cy - 4 * u) });
+            }
+            g.SmoothingMode = was;
+        }
+    }
+
+    // A row's control that is not a list: the mouse, the arrow keys and the wheel pick one of the row's values.
+    abstract class Picker : Control, IPick
+    {
+        protected readonly Opt Row;
+        protected int Hover = -1;
+        int picked;
+        public event EventHandler PickedChanged;
+
+        protected Picker(Opt row)
+        {
+            Row = row;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
+            Font = Theme.Body;
+        }
+
+        public int Picked
+        {
+            get { return picked; }
+            set
+            {
+                value = Math.Max(0, Math.Min(Row.Values.Length - 1, value));
+                if (value == picked) return;
+                picked = value;
+                Invalidate();
+                if (PickedChanged != null) PickedChanged(this, EventArgs.Empty);
+            }
+        }
+
+        // The value at x (-1: none there).
+        protected abstract int At(int x);
+        // What the wheel turned up does: the value before (a list's way) or the next (a slider's).
+        protected virtual int WheelUp { get { return -1; } }
+
+        protected override bool IsInputKey(Keys key) { return key == Keys.Left || key == Keys.Right || base.IsInputKey(key); }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Left) Picked--;
+            else if (e.KeyCode == Keys.Right) Picked++;
+            else if (e.KeyCode == Keys.Home) Picked = 0;
+            else if (e.KeyCode == Keys.End) Picked = Row.Values.Length - 1;
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e) { Picked += e.Delta > 0 ? WheelUp : -WheelUp; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            Focus();
+            if (e.Button == MouseButtons.Left && At(e.X) >= 0) Picked = At(e.X);
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int at = At(e.X);
+            if (e.Button == MouseButtons.Left && at >= 0) Picked = at;
+            if (at != Hover) { Hover = at; Invalidate(); }
+            base.OnMouseMove(e);
+        }
+
+        protected override void OnMouseLeave(EventArgs e) { Hover = -1; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
+        protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
+        protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    }
+
+    // A few values side by side, the one picked lit: for a row of two to four short values.
+    class Segmented : Picker
+    {
+        public Segmented(Opt row) : base(row) { }
+
+        protected override int At(int x) { return Math.Max(0, Math.Min(Row.Values.Length - 1, x * Row.Values.Length / Math.Max(1, Width))); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            Color behind = Theme.Behind(Parent);
+            g.Clear(behind);
+            Theme.FillRound(g, new Rectangle(0, 0, Width - 1, Height - 1), Theme.S(5), Enabled ? Theme.Panel : Theme.Mix(behind, Theme.Panel, 0.45),
+                !Enabled ? Theme.Mix(behind, Theme.Border, 0.6) : Focused && ShowFocusCues ? Theme.Accent : Theme.Border);
+            const TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+            int n = Row.Values.Length;
+            for (int i = 0; i < n; i++)
+            {
+                Rectangle seg = Rectangle.FromLTRB(i * Width / n + Theme.S(3), Theme.S(3), (i + 1) * Width / n - Theme.S(3) - 1, Height - Theme.S(3) - 1);
+                if (i == Picked) Theme.FillRound(g, seg, Theme.S(4), Enabled ? Theme.Mix(Theme.Panel, Theme.Accent, 0.30) : Theme.Raised, Enabled ? Theme.Accent : Color.Empty);
+                else if (i == Hover && Enabled) Theme.FillRound(g, seg, Theme.S(4), Theme.Raised, Color.Empty);
+                // The name, and after it the value's tag, smaller.
+                string tag = Row.Tags != null ? Row.Tags[i] : null;
+                int name = TextRenderer.MeasureText(g, Row.Names[i], Font, Size.Empty, flags).Width;
+                int after = tag == null ? 0 : TextRenderer.MeasureText(g, tag, Theme.Caption, Size.Empty, flags).Width + Theme.S(6);
+                int x = seg.X + (seg.Width - name - after) / 2;
+                TextRenderer.DrawText(g, Row.Names[i], Font, new Rectangle(x, 0, name, Height), !Enabled ? Theme.Faint : i == Picked ? Theme.Text : Theme.Dim, flags);
+                if (tag != null) TextRenderer.DrawText(g, tag, Theme.Caption, new Rectangle(x + name + Theme.S(6), 1, after, Height), Theme.Faint, flags);
+            }
+        }
+    }
+
+    // A strength: a track with a stop for each of the row's values, and the picked one's name beside it.
+    class Slider : Picker
+    {
+        public Slider(Opt row) : base(row) { }
+
+        protected override int WheelUp { get { return 1; } }
+
+        int First { get { return Theme.S(10); } }
+        int Last { get { return Width - Theme.S(126); } }
+        int Stop(int i) { return First + i * (Last - First) / (Row.Values.Length - 1); }
+
+        protected override int At(int x)
+        {
+            if (x > Last + Theme.S(12)) return -1;
+            return Math.Max(0, Math.Min(Row.Values.Length - 1, (int)Math.Round((x - First) * (Row.Values.Length - 1) / (double)(Last - First))));
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Theme.Behind(Parent));
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int mid = Height / 2, zero = Array.IndexOf(Row.Values, Row.Otherwise);
+            Color lit = Enabled ? Theme.Accent : Theme.Faint;
+            using (Pen track = new Pen(Enabled ? Theme.Border : Theme.Mix(Theme.Behind(Parent), Theme.Border, 0.6), Theme.S(4)))
+            using (Pen filled = new Pen(lit, Theme.S(4)))
+            using (SolidBrush dot = new SolidBrush(Theme.Faint))
+            using (SolidBrush thumb = new SolidBrush(!Enabled ? Theme.Faint : Hover >= 0 || Focused ? Color.White : Theme.Text))
+            using (Pen ring = new Pen(lit, Theme.S(2)))
+            {
+                track.StartCap = track.EndCap = filled.StartCap = filled.EndCap = LineCap.Round;
+                g.DrawLine(track, First, mid, Last, mid);
+                // Lit from the default's stop (Off) to the thumb.
+                if (Picked != zero) g.DrawLine(filled, Stop(zero), mid, Stop(Picked), mid);
+                for (int i = 0; i < Row.Values.Length; i++)
+                    if (i != Picked) g.FillEllipse(dot, Stop(i) - Theme.S(1), mid - Theme.S(1), Theme.S(2), Theme.S(2));
+                int r = Theme.S(7);
+                g.FillEllipse(thumb, Stop(Picked) - r, mid - r, 2 * r, 2 * r);
+                if (Enabled && (Picked != zero || (Focused && ShowFocusCues))) g.DrawEllipse(ring, Stop(Picked) - r, mid - r, 2 * r, 2 * r);
+            }
+            TextRenderer.DrawText(g, Row.Names[Picked], Font, new Rectangle(Last + Theme.S(18), 0, Width - Last - Theme.S(18), Height),
+                !Enabled ? Theme.Faint : Picked == zero ? Theme.Dim : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
         }
     }
 
@@ -641,6 +864,7 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
+            Set("Settings", "Select a setting to read what it does. A right click on a setting puts it back to its default.");
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
@@ -683,95 +907,74 @@ namespace Larp
         }
     }
 
-    // A few words in a rounded tag.
-    class Pill : Control
-    {
-        readonly Color ink;
-
-        public Pill(string text, Color ink)
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            this.ink = ink;
-            Text = text; Font = Theme.Small; TabStop = false;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Color behind = Theme.Behind(Parent);
-            e.Graphics.Clear(behind);
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Height / 2, Theme.Mix(behind, ink, 0.16), Color.Empty);
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ink,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        }
-    }
-
-    // The rows of options: a label and a list each.
+    // The rows of options: a label and the row's control each (a list, segments or a slider). A right click on
+    // a row puts it back to its default.
     class OptionsPanel : Panel
     {
         readonly Store store;
         readonly Opt[] options;
-        readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
+        readonly Dictionary<string, IPick> picks = new Dictionary<string, IPick>();
         bool filling;
-        // The card with the text of the setting in hand: placed by the window, beside the rows.
-        public readonly HelpPane Help = new HelpPane();
+        readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
         public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
-        public OptionsPanel(Store store, int width, Opt[] list)
+        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list)
         {
             this.store = store;
+            this.help = help;
             options = list;
             BackColor = Theme.Surface;
             Width = width;
             int y = 0;
             foreach (Opt o in options)
             {
+                Opt row = o;
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
                 l.Location = new Point(0, y + 5);
                 Controls.Add(l);
-                ComboBox c = new ThemedCombo();
-                c.Location = new Point(LabelWidth, y);
-                c.Width = width - LabelWidth;
-                c.Items.AddRange(o.Names);
-                c.Tag = o;
-                c.SelectedIndexChanged += OnPick;
-                c.Enter += delegate(object sender, EventArgs e) { Opt t = (Opt)((ComboBox)sender).Tag; Help.Set(t.Label, t.Hint); };
-                // A greyed-out list shows no tooltip of its own: the label carries it.
-                string tip = o.Disabled ?? o.Tip;
-                if (tip != null) { tips.SetToolTip(l, tip); tips.SetToolTip(c, tip); }
-                if (o.Disabled != null) c.Enabled = false;
+                Control c = o.Kind == Kind.Slider ? new Slider(o) : o.Kind == Kind.Segments ? (Control)new Segmented(o) : new ThemedCombo(o);
+                c.SetBounds(LabelWidth, y, width - LabelWidth, 28);
+                IPick pick = (IPick)c;
+                pick.PickedChanged += delegate { OnPick(row, pick.Picked); };
+                c.Enter += delegate { help.Set(row.Label, row.Hint); };
+                MouseEventHandler reset = delegate(object sender, MouseEventArgs e)
+                {
+                    if (e.Button == MouseButtons.Right && c.Enabled) pick.Picked = Array.IndexOf(row.Values, row.Otherwise);
+                };
+                c.MouseUp += reset;
+                l.MouseUp += reset;
+                // A greyed-out control shows no tooltip of its own: the label carries it.
+                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
                 Controls.Add(c);
-                boxes[o.Key] = c;
+                picks[o.Key] = pick;
                 y += RowPitch;
             }
             Height = y - (RowPitch - 28);
-            Help.Set("Settings", "Select a setting to read what it does.");
             Fill();
         }
 
-        // Selections from the store.
+        // What the controls show, from the store (and the names that depend on another row, made again).
         public void Fill()
         {
             filling = true;
             foreach (Opt o in options)
             {
-                ComboBox c = boxes[o.Key];
-                int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
-                c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
+                IPick pick = picks[o.Key];
+                if (o.NamesFor != null) o.Names = o.NamesFor(store);
+                pick.Picked = Array.IndexOf(o.Values, o.Of(store));
+                ((Control)pick).Invalidate();
             }
             filling = false;
         }
 
-        void OnPick(object sender, EventArgs e)
+        void OnPick(Opt o, int at)
         {
-            if (filling) return;
-            ComboBox c = (ComboBox)sender;
-            Opt o = (Opt)c.Tag;
-            if (c.SelectedIndex < 0) return;
-            store.Set(o.Key, o.Values[c.SelectedIndex]);
+            if (filling || at < 0) return;
+            store.Set(o.Key, o.Values[at]);
             store.Save();
-            Help.Set(o.Label, o.Hint);
+            help.Set(o.Label, o.Hint);
             if (Changed != null) Changed(o);
         }
     }

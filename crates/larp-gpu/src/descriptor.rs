@@ -541,6 +541,27 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 
+/// Views of placed memory that are table entries all the same, since the
+/// start: their address at or above 1 TiB, their shape with no number.
+static PLACED_IN_TABLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The minute (`crate::memline`'s count, low 8 bits, plus one) each shape
+/// was last numbered for a view, 0 never: the minute line's shapes in use.
+static SHAPE_MINUTE: [std::sync::atomic::AtomicU8; SHAPES] = [const { std::sync::atomic::AtomicU8::new(0) }; SHAPES];
+static MINUTE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Shapes numbered for a view since the minute before last and in all;
+/// starts the next minute.
+pub(crate) fn shapes_in_use() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = MINUTE.load(Relaxed);
+    let before = if now == 1 { u8::MAX } else { now - 1 };
+    let used = SHAPE_MINUTE.iter().filter(|m| matches!(m.load(Relaxed), m if m == now || m == before)).count();
+    MINUTE.store(if now == u8::MAX { 1 } else { now + 1 }, Relaxed);
+    let all = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shapes;
+    [used as u64, all as u64]
+}
+
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
@@ -632,9 +653,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Some(Some((s, n))) if *s == shape => Some(*n),
         _ => None,
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         had(0);
+        stamp(n);
         return known;
     }
     let n = match shape_indexed(&shape, h) {
@@ -655,7 +677,17 @@ fn shape_number(shape: Shape) -> Option<u32> {
         }
         kept[at] = Some((shape, n));
     });
+    stamp(n);
     Some(n)
+}
+
+/// Notes shape `n` used this minute (one relaxed store where it changes).
+fn stamp(n: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (now, at) = (MINUTE.load(Relaxed), &SHAPE_MINUTE[n as usize]);
+    if at.load(Relaxed) != now {
+        at.store(now, Relaxed);
+    }
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -703,8 +735,36 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// A view of placed memory with its descriptions' padding cleared: the
+/// title fills them on its stack and leaves the padding as it found it, so
+/// views of one shape differed there and every one was a new shape
+/// (N12-memfix3-long: 4,000 new shapes a second from the first minute,
+/// linear, never repeating; the shapes full at 11 minutes and every view of
+/// placed memory a table entry from then on, 13.9 million in 30 minutes).
+/// The resource description's words 1 and 13 (after `Dimension`, and at the
+/// end; `crate::resource::placed_desc_key`); a shader view's word 3 (before
+/// its union, which a 64-bit member aligns to 16 bytes); a buffer view's
+/// word 9 (its union's end). The host reads none of them.
+/// `LARP_PLACED_PADDING=0`: kept as the title wrote them.
+pub(crate) fn canonical_placed(unordered: bool, resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    const BUFFER: u32 = 1;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_PLACED_PADDING").is_none_or(|v| v != "0")) {
+        return (resource, desc);
+    }
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
+    }
+    (crate::resource::placed_desc_key(&resource), desc)
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    let (resource, desc) = canonical_placed(unordered, *resource, *desc);
+    let (resource, desc) = (&resource, &desc);
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
@@ -715,9 +775,9 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape`; `None` for an address at or above 1 TiB.
+fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
+    (address >> PLACED_ADDRESS_BITS == 0).then(|| kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address))
 }
 
 /// The view of placed memory [`placed_words`] named, or of a mip handle
@@ -755,6 +815,11 @@ impl Views {
             return None;
         }
         let at = self.shapes;
+        // A few new shapes in full, twice (the words that keep making new
+        // ones show where shapes differ).
+        if matches!(at, 50_000..50_004 | 1_000_000..1_000_004) {
+            tracing::info!("placed views: shape {at} new: unordered {} resource {:08x?} view {:08x?}", shape.0, shape.1, shape.2);
+        }
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
@@ -807,17 +872,36 @@ fn words_for(view: View) -> [u32; 2] {
             {
                 return mip_words(shape, address);
             }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            match shape_number(shape).map(|shape| placed_words(shape, address)) {
+                Some(Some(words)) => {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return words;
+                }
+                missed => {
+                    PLACED_IN_TABLE[usize::from(missed.is_none())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// For the minute line (`crate::memline`), every build: the table's
+/// entries and their room, views of placed memory that became entries all
+/// the same since the start (address at or above 1 TiB, shape none), shapes
+/// numbered.
+pub(crate) fn table_figures() -> [u64; 5] {
+    use std::sync::atomic::Ordering::Relaxed;
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    [
+        views.list.len() as u64,
+        views.list.capacity() as u64,
+        PLACED_IN_TABLE[0].load(Relaxed),
+        PLACED_IN_TABLE[1].load(Relaxed),
+        views.shapes as u64,
+    ]
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1431,6 +1515,7 @@ pub(crate) extern "system" fn create_placed_srv(
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
+        let (resource, desc) = canonical_placed(false, resource, desc);
         let view = View::Placed(false, resource, desc);
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
@@ -1513,6 +1598,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = canonical_placed(true, resource, desc);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1720,3 +1806,66 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod placed_tests {
+    use super::*;
+
+    fn placed(address: u64, size: u32) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[3] = size;
+        let mut desc = [0u32; 16];
+        desc[0] = 42;
+        desc[1] = 1;
+        desc[5] = size / 4;
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        View::Placed(false, resource, desc)
+    }
+
+    #[test]
+    fn a_view_of_placed_memory_is_named_whole() {
+        let view = placed(0x1234_5000, 4096);
+        let [i, generation] = words_for(view.clone());
+        assert_eq!(generation >> KIND_SHIFT, PLACED);
+        assert_eq!(view_at(i, generation), Some(view));
+        assert_eq!(placed_address(i, generation), Some(0x1234_5000));
+    }
+
+    #[test]
+    fn views_differing_only_in_padding_share_a_shape_and_a_view() {
+        let mut a = placed(0x2345_0000, 4096);
+        let mut b = a.clone();
+        if let (View::Placed(_, ra, da), View::Placed(_, rb, db)) = (&mut a, &mut b) {
+            (ra[1], ra[13], da[3], da[9]) = (0xdead_beef, 0x1234, 0x5555, 0x7777);
+            (rb[1], rb[13], db[3], db[9]) = (0x0bad_f00d, 0x9876, 0xaaaa, 0x3333);
+        }
+        let canon = |v: &View| match v {
+            View::Placed(u, r, d) => {
+                let (r, d) = canonical_placed(*u, *r, *d);
+                View::Placed(*u, r, d)
+            }
+            _ => unreachable!(),
+        };
+        let (ca, cb) = (canon(&a), canon(&b));
+        assert_eq!(ca, cb);
+        let View::Placed(u, r, d) = &a else { unreachable!() };
+        let View::Placed(_, r2, d2) = &b else { unreachable!() };
+        assert_eq!(shape_of(*u, r, d), shape_of(*u, r2, d2));
+        // The host's fields stay: format, dimension, elements, address.
+        let View::Placed(_, rc, dc) = &ca else { unreachable!() };
+        assert_eq!((rc[0], rc[3], dc[0], dc[1], dc[5], dc[10]), (1, 4096, 42, 1, 1024, 0x2345_0000));
+        let [i, generation] = words_for(ca.clone());
+        assert_eq!(view_at(i, generation), Some(ca));
+    }
+
+    #[test]
+    fn a_mip_record_keeps_its_shape_and_handle() {
+        let shape = shape_of(false, &[1; 14], &[3; 16]).0;
+        let n = shape_number(shape).unwrap();
+        let handle = crate::mips::HANDLE | 5;
+        let [i, generation] = mip_words(n, handle);
+        assert_eq!(generation >> KIND_SHIFT, MIP);
+        assert_eq!(placed_of(i, generation).map(|v| matches!(v, View::Placed(..))), Some(true));
+    }
+}

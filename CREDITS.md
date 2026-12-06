@@ -33,6 +33,15 @@ Third-party code shipped by larp:
   `DILIH_HW_RT_FAST_TRACE` (`dilih-gpu` `hwrt.rs`, branch `integrate/all-on`).
 - `LARP_NO_VIGNETTE` (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`, its switch in `by_hash.rs` and the
   launcher's Vignette row) is ours, made for larp-dilih.
+- `crates/larp-shader/src/emit/postfx.rs` (`LARP_NO_VIGNETTE`'s radial guard, `LARP_NO_SCREEN_GRADIENT`,
+  `LARP_NO_SCREEN_OVERLAY`, `LARP_NO_DOF`) is ported from Darner (TrustNo1/Darner, GPL-3.0) PR #483 by
+  theforgotten669, `darner-shader` `emit/postfx.rs`, itself ported from VIda (`victory-shader`'s `emit`); the
+  screen gradient after the idea of ZiZc3's VI-Patch "No Dark Edges" (github.com/ZiZc3/VI-Patch; no code or bytes
+  of it are here). The PR's executable patches (`vi_patch.rs`: no aim vignette, no lens flare) are not ported:
+  they are VI-Patch's, which has no licence. The launcher rows are ours.
+- `LARP_NO_LENS_FLARE` (`crates/larp-shader/src/emit/by_hash/no_lens_flare.rs`, its switch in `by_hash.rs` and the
+  launcher's Lens flare row) is ours, made for larp-dilih from the title's own programs; no VI-Patch or Darner code
+  or bytes.
 - `LARP_SHARPEN_MODE=cas` (the CAS path of `crates/larp-gpu/src/sharpen.rs`), `LARP_LUMASHARPEN` and `LARP_VIBRANCE`
   (`crates/larp-gpu/src/postfx.rs`) and their launcher rows are ours, made for larp-dilih; luma sharpening and
   vibrance are written from the published algorithms, with no ReShade or SweetFX source.
@@ -58,6 +67,11 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
 - Keeping the XMA rings full (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`, `LARP_XMA_REFILL`:
   `crates/larp-hle/src/modules/audio.rs`) is ours, ported from DropItLikeItsHot's crackle fix (commit a5bf04829,
   defaults from caa712a1b; `dilih-hle` `modules/audio.rs`), fitted to larp's two locks per context.
+- An XMA frame read on across the end of its input buffer (`LARP_XMA_CARRY`, `LARP_XMA_KEEP_DRY`;
+  `xma::read_frame_across` in `crates/larp-formats/src/xma.rs`, `modules/audio.rs`): ported from DropItLikeItsHot
+  4da900355 and 1fa25c727 (`victory-formats` `xma.rs`, `victory-hle` `modules/audio.rs`), with their tests.
+- The audio DSP's submissions in turn per stream, its status block of atomics (`crates/larp-hle/src/modules/dsp.rs`):
+  ported from DropItLikeItsHot fba29a4a9 by fuzeofficial.
 - DirectStorage (`crates/larp-hle/src/modules/dstorage/`) is ours where ported from DropItLikeItsHot: the
   decoded-result store written round under its cap with the index written aside and renamed over, and no growing
   under 20 GB free (ba9803b76, `DILIH_DSTORAGE_DISK_CACHE_GB`; into larp's `store.rs`, `LARP_DSTORAGE_CACHE_GB`),
@@ -65,6 +79,10 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78), and `same.rs` (`LARP_DSTORAGE_SAME`, 36749795e), which
   DropItLikeItsHot took from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (its 0433dc9, ad49c2d, d406463;
   GPL-3.0).
+- BCPack's lanes on AVX2 (`crates/larp-formats/src/bcpack/avx2.rs`, the dispatch and tests in `bcpack.rs`;
+  `LARP_BCPACK_SCALAR=1` turns it off): ported from DropItLikeItsHot e4d8ad75c (`DILIH_BCPACK_AVX2`), which
+  ported readmet3xt-lab/foxhound's `lanes_slice_avx2`, `ModelTable` and `decode_symbol_model` (its 2262afb by
+  Texbirds, "accelerate BCPack CPU decompression"; GPL-3.0). DILIH's `verify` mode is left out.
 - From Darner (tyr0nsur/Darner, GPL-3.0), commits by cafe:
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
@@ -90,6 +108,13 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
   `LARP_PRELOAD_THREADS`): gamingwithhomie, 6ad6d8778.
 - full keyboard and mouse without `bindings.ini` (`LARP_CONTROLS`, the Raw Input mouse look and `controls.ini`,
   `crates/larp-hle/src/modules/gameinput/mouse.rs`): gamingwithhomie, 6ad6d8778.
+- the direct 1:1 mouse camera for `controls.ini`'s keyboard and mouse (`LARP_MOUSE_MODE`): the look hook is larp's
+  own port of Darner's `mousehook.rs` (TrustNo1, GPL-3.0; `crates/larp-hle/src/mouselook.rs`), the same hook as
+  gamingwithhomie's `LARP_MOUSE_CAMERA=direct` (41d8c5f1d by IndianStalker, PR #46); after it, the mouse on the right
+  stick while the title has not run the look in 100 ms, and Alt held for the stick (449414335's `right_stick_mouse`,
+  greedtv92). The vehicle camera's auto-centre hold (`LARP_VEHICLE_AUTO_CENTER`, `crates/larp-hle/src/vehicle.rs`):
+  reduced from gamingwithhomie's `vehicle.rs` (cb4b72167 by r32601366, the 1.5 s `auto` mode 449414335 by greedtv92),
+  itself from Darner.
 
 From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror of larp with community PRs):
 - PR #432 by Bruno Magalhães (brunofgmag), "Shaders: the tiled shadow programs translate exactly on 32-lane hosts"
@@ -104,3 +129,86 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
   destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
   AI-assisted; contributed under the repository's GPL-3.0.
+
+From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each commit names its upstream commit):
+- gamingwithhomie: phone call audio (1250552dd): xapu `DECODE_CONVERT_OPUS`/`CONVERT_PCM` in
+  `crates/larp-hle/src/modules/apu.rs`, the XMA2 overlap carry in `crates/larp-formats/src/xma.rs` and
+  `modules/audio.rs` (fitted to the XMA rings fix above), `ApuHeapGetState`, the coprocessor table's spare entries.
+- susu (860776819): the pipeline bar says "Loading cached pipelines" when the batch comes from the driver's cache
+  (01fc8c85c; English only here, larp-dilih has no locales).
+- yyc160: the window's picture keeps the run's output size when the UI plane is larger
+  (3bde1023c, `crates/larp-gpu/src/output_mode.rs`).
+- iws322112: replacement shaders built for both view heap sizes, the wide (2,097,152-view) variants in
+  `heap-2097152/` and the larger heap only when every replacement has one (9c0d435c6; Rust and build side only,
+  the HLSL is local); gamingwithhomie: no DXIL validator pin (c36328d1a).
+- feng: opt-in NVAPI CPU-visible VRAM (`LARP_CVV=1`, F10 "NVAPI CPU-Visible VRAM (CVV)", off by default;
+  `crates/larp-gpu/src/nvapi.rs`) for NVIDIA cards with a large BAR where D3D12 has no GPU upload heaps (54064444f).
+From gamingwithhomie/larp (GPL-3.0-or-later; branch `port/community-features`), each credited in its commit:
+- Monitors that are not 16:9: the letterbox / pillarbox (`planes::aspect_viewport`, `LARP_STRETCH`), c0b99185e by
+  gamingwithhomie; the F10 menu and corner panels squeezed to keep their shape (`overlay.rs` `squeeze`), 8c1bd5396 by
+  compl3xity1337.
+- Native ultrawide output (`apps/larp` hooks `ultrawide_output`, the settings cave, `larp_core::NATIVE_OUTPUT`, the
+  dxgi mode, the pillarboxed UI plane and the frontend viewport in `draw.rs`): 8e0097f14 by j, itself Darner's native
+  output profile (GPL-3.0-or-later); here for every size wider than 16:9. The swap chain at the native size after
+  3bde1023c by yyc160.
+- Ultrawide HUD placement and scale (`crates/larp-gpu/src/hud_layout.rs`, the radar viewports in `draw.rs`,
+  `hud_placement`, `hud_scale`): 1558f093c by Kassadd (its experimental virtual HUD not ported).
+- `LARP_DISPLAY_MODE` (borderless at start): after 6ad6d8778 by gamingwithhomie and bd01a134e.
+- First-person view (`crates/larp-hle/src/firstperson.rs`, `first_person`, F7, the camera selector's detour):
+  93042a52c by Christopher Helmbold (PR #86 from SheppardX), with gamingwithhomie's merge fix 1d69211c2.
+- NVIDIA CPU-visible VRAM (`crates/larp-gpu/src/nvapi.rs`, `LARP_CVV`): 54064444f by feng (PR #104).
+- Skipping Bink movies (`crates/larp-hle/src/modules/bink.rs`, `LARP_SKIP_INTRO`, `LARP_SKIP_BINK`): eaf0d1c26 by
+  niiniiniintje, from lobomfz/VIctory-xmem (0a4aadf, 25b1a09), written by C-GDev (fork PR 613).
+- Mouse buttons bindable in `controls.ini` and the `melee` name: after d2a79dd64 by gamingwithhomie; the one-key Focus
+  (`focus`, LS+RS): after c5b085494 by greedtv92.
+- The log line naming every `controls.ini` path searched when none is found: 8e294100f by gamingwithhomie.
+- From dfb445b01 by gamingwithhomie (HDR10, exposure and the AMD glass skip came earlier, see above; nv-profile is
+  CNF's own `nvprofile.rs` here): keyboard key-cap prompts (`LARP_PROMPTS=keys`, fed controls.ini's keys as upstream's
+  later `bound_keys` does) and the Z-ROX controller hold (`LARP_TRAINER`, `gameinput.rs` `menu_share`, from Darner /
+  Zettrox's `cgbj-controller-hold.patch`).
+From other public larp forks (all GPL-3.0; branch `port/other-forks`), each in a commit of its own that names
+the fork's commit and keeps its author:
+- Bad3r/larp (branch `linux-support`), by Bad3r: the range allocator's `slot_ensure` run under the title's own
+  lock and `is_free_node` refusing 0xFFFF (ce57e0e9b, 21809aacd; after VIctory pull request 466 via larp-linux
+  94fe1ed, 38dc0ce); 16-bit wave sums over the lanes that run on a 64-lane host (149dc4e1e, after larp-linux
+  58d61c9 by Spel0 and f704fb9); a saved frame's rows read only to the last row's texels (86f424933); a released
+  piece's queued uploads cancelled before its space rests (the `pieces.rs` part of d541cd53c).
+- brunofgmag/larp (gamingwithhomie/larp PR #595), by Bruno Magalhaes (brunofgmag): empty texture heaps kept while
+  the card has room (b776ea1bf; `crates/larp-gpu/d3d12ma/` changes marked `larp:`, `cardmem.rs`, `texheap.rs`).
+- tomasoft/larp, by Tom Stefanou: 64-bit integer compares dword by dword (1c7f13e89, after
+  Victory-Nvidia-optimized), here `LARP_I64_COMPARE_DWORDS`, on by default on AMD cards.
+- TrinityForever15/larp-rdna2, by TrinityForever15: no global barrier from a texture access to COMMON
+  (56861f089, `Global::global_takes`).
+- java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
+  (780f73ff5, `indirect::SPLIT`).
+DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.rs`):
+- The NGX path (the feature made and evaluated through NGX's core, `DLSSG.MultiFrameCount`/`MultiFrameIndex` for
+  3x and 4x, shown and paced by larp) is CNF's, from larp's first import (f29cc5efb); larp's newer archive replaced
+  it with Streamline, gamingwithhomie/larp kept it. It is the default again; NGX's frame generation capability
+  is read with DLSS's (`fg_capability`).
+- Streamline as an explicit opt-in (`LARP_FG_BACKEND=streamline` or `sl`; nothing of it loaded otherwise) follows
+  gamingwithhomie/larp e79b2405e by r32601366 ("Streamline frame generation and Reflex backend, explicit opt-in");
+  the Streamline integration itself stays CNF's (`streamline.rs`).
+- The pacer's fixes are already here: "Skip superseded intermediate frames when the pacer wakes late" by yyc160
+  (gamingwithhomie/larp ffa799bf7; here b86ea3bb8) and "pace shown frames from when the first generated one is
+  made" by Oliwier Kulczycki (ba5dd55c0; here 8b9ecc3ed, `LARP_FG_PACE_MADE`).
+- More swap chain buffers for 3x and 4x (`swap_chain_buffers`) after DropItLikeItsHot's victory-line commit
+  04a98cb3b by dheerajc8073 (#1233, 8 buffers for up to 6x); here one more than the pictures shown per frame.
+- The mods loader and MFG Unlocker loading (`apps/larp/src/mods.rs`; `LARP_MFG_UNLOCKER`, `LARP_MFG_UNLOCKER_DLL`,
+  `LARP_NO_MODS`) are gamingwithhomie's, from gamingwithhomie/larp dfb445b01; the `winmm.dll` proxy handling (`load_all`,
+  `load_winmm`; its delay-load is left out, larp.exe imports nothing of `winmm.dll`) and `LARP_HOST_NAME` (`apps/larp/src/host_name.rs`) are ABDULKADİR ATEŞ's
+  (kadiratesdev), fc2b6b3b0. Here: a `winmm.dll` beside larp.exe counts as MFG Unlocker, `LARP_MFG_UNLOCKER=0` leaves it
+  unloaded, and NGX's frame generation capability is logged with the unlocker's state. The MFG Unlocker DLL itself is
+  a third party's and is not in the repository or the package.
+- The colour without the interface for frame generation (`crates/larp-gpu/src/hudless.rs`, its hooks in `draw.rs`
+  and `host.rs`, `DLSSG.HUDLess` and FSR's `hudless` in `dlssfg.rs`/`fsrfg.rs`) is SophieTheDoe's, gamingwithhomie/larp
+  0739949c2 (itself after the victory line's hudless capture), with `LARP_FG_HUDLESS=0` from gamingwithhomie,
+  334be942a. Here it is not taken while Streamline (which tags its own) generates.
+- MVFG, the layer's own motion-vector frame generator for any card (`crates/larp-gpu/src/mvfg.rs`, `mvfg.hlsl`, its
+  generator in `dlssfg.rs`, `frame_generator=mvfg`), is Yve's (omnicrash), gamingwithhomie/larp 8f9b63f9f (PR #98),
+  ported there from the PS5 version's frame generator as `mvfg.hlsl` says; its `interface` pass is Iván's (7bee226a3).
+- DittoSR as an upscaler (`LARP_UPSCALER=dittosr`) and frame generator (`frame_generator=ditto`), a second FidelityFX
+  runtime beside AMD's (`ffx::Library`; `crates/larp-gpu/src/ffx.rs`, `fsr.rs`, `fsrfg.rs`, `dlss.rs`, `dlssfg.rs`,
+  `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
+  (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
+  party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.

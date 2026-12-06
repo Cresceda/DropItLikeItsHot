@@ -468,7 +468,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
+        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > keep_bytes() {
             run_map.clear();
             run_map.shrink_to_fit();
         }
@@ -2288,6 +2288,8 @@ pub(crate) struct HostList {
     /// What the title's list holds that this host list does not show, as
     /// [`Repeat`] bits; set when a submission takes it ([`HostList::mark`]).
     repeat: std::sync::atomic::AtomicU8,
+    /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
+    hudless: std::sync::atomic::AtomicU64,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -3090,14 +3092,14 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
-fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
+    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-        return Some(made);
+        return Some((buffer, data, true));
     }
-    host.upload_buffer(Pool::Bind, size)
+    host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -3143,15 +3145,10 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = scratch_buffer(host, size)?;
+    let (buffer, data, card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    // SAFETY: as above; a plain query.
-    let card = unsafe {
-        let mut heap = D3D12_HEAP_PROPERTIES::default();
-        buffer.GetHeapProperties(Some(&mut heap), None).is_ok() && heap.Type.0 == 5 // GPU_UPLOAD
-    };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
     Some(Chunk {
@@ -3845,7 +3842,31 @@ impl Deferred {
 /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
-pub(crate) const KEEP_BYTES: usize = 256 << 10;
+///
+/// Some 50 containers a list and about 1,000 host lists alive put the bound
+/// at gigabytes, reached as more lists record more (N12-memfix-long: the
+/// process heaps 1.7 -> 6.0 GB over 40 minutes, the growth faster from the
+/// evening on, every other kind of memory flat). So the bound is
+/// `LARP_LIST_KEEP_KB` KiB ([`KEEP_KB`] by default; 256 as before).
+pub(crate) fn keep_bytes() -> usize {
+    static KEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    match KEEP.load(Ordering::Relaxed) {
+        usize::MAX => {
+            let kb = std::env::var("LARP_LIST_KEEP_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(KEEP_KB);
+            let bytes = kb_to_bytes(kb);
+            KEEP.store(bytes, Ordering::Relaxed);
+            bytes
+        }
+        bytes => bytes,
+    }
+}
+
+/// The default of [`keep_bytes`], KiB.
+const KEEP_KB: usize = 64;
+
+fn kb_to_bytes(kb: usize) -> usize {
+    kb.saturating_mul(1 << 10).min(usize::MAX - 1)
+}
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -3854,7 +3875,7 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
 pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
 pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
 
-/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
+/// Emptied for the next use, with its capacity kept up to [`keep_bytes`].
 /// The elements are dropped in the same order either way.
 pub(crate) trait Reuse {
     fn reuse(&mut self);
@@ -3862,7 +3883,7 @@ pub(crate) trait Reuse {
 
 impl<T> Reuse for Vec<T> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > keep_bytes() {
             *self = Vec::new();
         } else {
             self.clear();
@@ -3872,7 +3893,7 @@ impl<T> Reuse for Vec<T> {
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -3882,7 +3903,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
     fn reuse(&mut self) {
-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > keep_bytes() {
             *self = Self::default();
         } else {
             self.clear();
@@ -6279,6 +6300,7 @@ impl Host {
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -9385,6 +9407,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                // Frame generation's colour without the interface: a copy this list recorded
+                // before the title's interface composite is the frame's (`crate::hudless`).
+                crate::hudless::submitted(list.take_hudless());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -10228,6 +10253,7 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -10355,6 +10381,24 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    /// The host layout `copy` is in at this point of the list's recording:
+    /// the layouts the lists submitted so far left it in
+    /// ([`crate::resource::HostTexture::layouts`]) with this list's own
+    /// barrier entries of it applied in order. Only a texture of one
+    /// subresource (a presented frame's): `None` for any other.
+    pub(crate) fn layout_now(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        let mut layout = copy.layouts().first()?.1;
+        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if std::sync::Arc::ptr_eq(held, copy) {
+                layout = *stated;
+            }
+        }
+        Some(layout)
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -10637,6 +10681,22 @@ impl HostList {
     fn repeat(&self) -> Repeat {
         let bits = self.repeat.load(Ordering::Relaxed);
         Repeat { syncs: bits & 1 != 0, again: bits & 2 != 0, worked: bits & 4 != 0 }
+    }
+
+    /// A hudless copy of the colour without the interface was recorded into the list
+    /// (`crate::hudless` `before_target_draw`): its id, taken at the submission.
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The hudless copy the list recorded, if any.
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::hudless`], taken.
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -11043,7 +11103,7 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = scratch_buffer(host, len)?;
+            let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -12447,7 +12507,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -12456,8 +12516,6 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         _ => return None,
     })
 }
-
-const BUFFERS: u32 = 2;
 
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
@@ -12608,8 +12666,8 @@ struct Meter {
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
-    /// order (`crate::planes`); the window's picture has the size of the
-    /// largest of them. The title has handed them to the display, which
+    /// order (`crate::planes`), at the selected output size or, without an
+    /// override, the size of the largest plane. The title has handed them to the display, which
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
@@ -12646,10 +12704,22 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // A native ultrawide output (`larp_core::NATIVE_OUTPUT`) is the window's
+        // size whatever the planes' (the 4K UI plane is drawn into it); else
+        // `output_mode::for_planes` (gamingwithhomie/larp 3bde1023c by yyc160).
+        let (width, height) = larp_core::NATIVE_OUTPUT
+            .get()
+            .copied()
+            .unwrap_or_else(|| crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3))));
+        if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+        }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height) && !crate::planes::exposure_active();
+        let whole = own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12680,7 +12750,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(crate::dlssfg::swap_chain_buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -12869,7 +12939,8 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                // Two, or more where DLSS generates 3x or 4x (`crate::dlssfg`).
+                BufferCount: crate::dlssfg::swap_chain_buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -12891,6 +12962,11 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if start_borderless() {
+                // As Alt+Enter: posted, so the window's own thread switches it.
+                let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(1 << 29));
+                tracing::info!("display mode: borderless at start (LARP_DISPLAY_MODE)");
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -12898,6 +12974,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                buffers = desc.BufferCount,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -12940,6 +13017,22 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain client-rect query on the presentation window.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -13105,6 +13198,14 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
+    /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
+    pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
@@ -13244,17 +13345,57 @@ impl Host {
     }
 
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
-    /// (unordered access).
+    /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
+    /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
+    /// discrete NVIDIA cards whose BAR1 exceeds 256 MiB (e.g. RTX 20 Turing
+    /// with expanded BAR1 or Windows 10 / pre-24H2 RTX 30/40/50 with ReBAR).
     pub(crate) fn card_mapped_buffer_as(
         &self,
         pool: Pool,
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
-        if !crate::hostcaps::of(&self.device).upload_heaps {
-            return None;
+        #[derive(Clone, Copy)]
+        enum Kind {
+            GpuUpload,
+            Cvv,
         }
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        static KIND: OnceLock<Option<Kind>> = OnceLock::new();
+        let kind = (*KIND.get_or_init(|| {
+            if crate::hostcaps::of(&self.device).upload_heaps {
+                tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
+                Some(Kind::GpuUpload)
+            } else if self.is_discrete_nvidia()
+                && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
+            {
+                if crate::nvapi::has_expanded_bar(total) {
+                    let mib = total >> 20;
+                    tracing::info!(
+                        supported = true,
+                        way = "NVAPI CVV",
+                        cvv_mib = mib,
+                        "card memory the CPU maps"
+                    );
+                    crate::nvapi::note_status(format!("active: NVAPI CVV ({mib} MiB BAR1)"));
+                    Some(Kind::Cvv)
+                } else {
+                    let mib = total >> 20;
+                    tracing::info!(
+                        supported = false,
+                        cvv_mib = mib,
+                        "card memory the CPU maps (NVAPI CVV is not larger than 256 MiB)"
+                    );
+                    crate::nvapi::note_status(format!("inactive: BAR1 only {mib} MiB (needs > 256 MiB)"));
+                    None
+                }
+            } else {
+                tracing::info!(supported = false, "card memory the CPU maps");
+                crate::nvapi::note_status("off or unavailable");
+                None
+            }
+        }))?;
+        let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -13266,21 +13407,55 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
+        // Keep `placed_heap` declared before `buffer` so on any error path `buffer` drops first.
+        let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
-            self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+            let created = match kind {
+                Kind::GpuUpload => self.device.CreateCommittedResource(
+                    &reported_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                ),
+                Kind::Cvv => {
+                    let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
+                    match heap {
+                        Ok(heap) => {
+                            let r = self.device.CreatePlacedResource(
+                                &heap,
+                                0,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut buffer,
+                            );
+                            placed_heap = Some(heap);
+                            r
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            created.and_then(|()| {
+                let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                if let Some(heap) = &placed_heap {
+                    // Keep the NVAPI CVV heap alive at least as long as its placed buffer.
+                    const CVV_HEAP_KEY: windows::core::GUID =
+                        windows::core::GUID::from_u128(0x4f78_1c83_9b0a_4d62_a3f1_28e9_6c0d_5a11);
+                    b.SetPrivateDataInterface(&CVV_HEAP_KEY, heap)?;
+                }
+                b.Map(0, None, Some(&mut data))
+            })
         };
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
-                    crate::hostmem::committed(pool, &heap, b);
+                    crate::hostmem::committed(pool, &reported_heap, b);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -13587,6 +13762,15 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Whether `LARP_DISPLAY_MODE` asks for a borderless window at start
+/// (gamingwithhomie/larp 6ad6d8778 and bd01a134e, there also `fullscreen`:
+/// exclusive full screen shows nothing with this flip-model swap chain, see
+/// [`alt_enter`], so it is taken as borderless here).
+fn start_borderless() -> bool {
+    let mode = std::env::var("LARP_DISPLAY_MODE").unwrap_or_default().trim().to_ascii_lowercase();
+    matches!(mode.as_str(), "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive")
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -13760,3 +13944,22 @@ fn pump() {
 pub(crate) mod wait_test_support;
 /// The frame meter's methods ([`Meter`]).
 mod meter;
+
+#[cfg(test)]
+mod keep_tests {
+    use super::{Reuse, keep_bytes, kb_to_bytes};
+
+    #[test]
+    fn a_container_past_the_bound_starts_empty_one_under_keeps_its_room() {
+        assert_eq!(kb_to_bytes(64), 64 << 10);
+        let bound = keep_bytes();
+        let mut small: Vec<u8> = Vec::with_capacity(bound / 2);
+        small.push(1);
+        small.reuse();
+        assert!(small.is_empty() && small.capacity() >= bound / 2);
+        let mut large: Vec<u8> = Vec::with_capacity(bound + 1);
+        large.push(1);
+        large.reuse();
+        assert_eq!(large.capacity(), 0);
+    }
+}

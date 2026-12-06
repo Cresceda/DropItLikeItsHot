@@ -24,8 +24,8 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Status | Tested (RTX 5080) | Untested here; community reports | Untested anywhere we know of |
 | Upscaler default | DLSS, else FSR | FSR (FSR 4 on RDNA 4, else 3.1) | FSR 3.1 |
 | DLSS / DLSS-RR asked | Used | Gives FSR | Gives FSR |
-| Frame generation | DLSS-FG (RTX 40/50, Streamline) or FSR | FSR (DLSS asked gives FSR) | FSR |
-| Streamline | Loaded when its folder is there | Not loaded | Not loaded |
+| Frame generation | DLSS-FG through NGX (RTX 40 2x, RTX 50 up to 4x) or FSR | FSR (DLSS asked gives FSR) | FSR |
+| Streamline | Loaded only with `LARP_FG_BACKEND=streamline` and its folder | Not loaded | Not loaded |
 | Reflex | Driver's NVAPI, or through Streamline | Off (no AMD Anti-Lag in larp) | Off |
 | Driver profile (`larp nvprofile`) | Shader heap setting | Nothing to do | Nothing to do |
 | Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console | 32-lane forms |
@@ -62,6 +62,7 @@ generation, Reflex and the driver profile are used where the driver and the mode
   | `LARP_LOOP_EXIT` | A loop's iteration limit leaves through the loop's exit instead of a return in the latch. AMD's compiler kept every value live through such loops (256 VGPRs and spills, 144 without). | cool_fox 6becc5fc2 via homie amd-test ca64b8f7f |
   | `LARP_JOIN_EDGES` | Empty edge blocks are left out, so a loop has one exit block. Exact (144 to 72 VGPRs on one program). | cool_fox 1e316adbe via ca64b8f7f |
   | `LARP_MAD64_CARRY_DWORDS` | The `v_mad_u64_u32` carry is compared dword by dword. AMD's compiler got the 64-bit compare wrong in 124 of 324 cases on an RX 7900 XT. Exact everywhere. | DILIH 79c0c93f9 |
+  | `LARP_I64_COMPARE_DWORDS` | Every 64-bit integer compare (`v_cmp_*_u64`/`_i64`) is made dword by dword, high first. AMD's compiler orders 64-bit integers as if their dwords were swapped when the operands share a dword (RX 9070, gfx1036, R9700). Exact everywhere. | tomasoft/larp 1c7f13e89 (Tom Stefanou, after Victory-Nvidia-optimized) |
   | `LARP_BVH_FENCES` | A device memory fence before each atomic in the console's BVH builder programs. | Belobug's AMD fork 72e748ea, Darner `builder_fences`, homie amd-test 63a8adf4b |
 
 - **FSR switches** (any card, off unless set): `LARP_FSR_VERSION=3` (or `3.1`, `4.0.2`, ...) takes
@@ -125,7 +126,7 @@ By tester:
   - Run once more with `LARP_HOST_MAX_WAVE=32`: is it faster or slower than native wave64, and does the
     picture differ?
   - If something looks wrong, turn the AMD switches off one at a time (`LARP_LOOP_EXIT=0`,
-    `LARP_JOIN_EDGES=0`, `LARP_MAD64_CARRY_DWORDS=0`, `LARP_BVH_FENCES=0`) and say which one changes
+    `LARP_JOIN_EDGES=0`, `LARP_MAD64_CARRY_DWORDS=0`, `LARP_I64_COMPARE_DWORDS=0`, `LARP_BVH_FENCES=0`) and say which one changes
     it.
   - On RDNA 4 with dark shadows, try `LARP_FSR_AUTO_EXPOSURE=0` and `LARP_FSR_PRE_EXPOSURE=0.25`.
 - **Intel Arc card:**

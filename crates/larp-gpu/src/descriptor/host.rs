@@ -297,15 +297,19 @@ pub(crate) fn probe_view_limit() {
         // this heap's slots (null slot 999,999); on a card that takes the
         // larger heap (AMD) they read other slots: black textures and RT
         // lighting (homie amd-test 88f695029). `LARP_VIEW_HEAP=uncapped`
-        // asks for the larger heap where the card takes it.
+        // asks for the larger heap where the card takes it and every
+        // replacement has its variant built for it (`heap-2097152`, iws322112
+        // 9c0d435c6); else the run keeps this heap.
         let uncapped = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        let missing_wide_variants = if uncapped { crate::shader_replace::missing_wide_variants() } else { 0 };
+        let views = if uncapped && missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
         };
         tracing::info!(
             views,
+            missing_wide_variants,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -444,8 +448,11 @@ impl HostHeap {
             let size = null + 1;
             // The title's slots end where the translator was told.
             let end = title_end(size);
+            // Informational: the title's heap is larger than the slots it writes (the highest
+            // 331,559 in 290 diagnostics runs); a write past `end` is warned at the slot
+            // (`make_from`: "a title slot past its end").
             if count > end {
-                tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                tracing::info!(count, end, "host view heap: title slots past {end} read a null slot");
             }
             let fitted = count.min(end);
             match make(size) {
@@ -2784,15 +2791,19 @@ fn buffer_srv_on(
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
         null_buffer(why);
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "buffer view: the host would refuse it, left null"
-        );
+        // An empty view (the title's count 0) reads as a null one: not said, so the one warning
+        // is left for a real refusal (one empty UAV took it in every run, 2026-12).
+        if count > 0 {
+            once!(
+                format = desc.Format.0,
+                first,
+                count,
+                stride,
+                raw,
+                width,
+                "buffer view: the host would refuse it, left null"
+            );
+        }
         return None;
     }
     // The console has no component mapping; one the host does not know is the default's.
@@ -2897,15 +2908,19 @@ fn buffer_uav(
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
-        once!(
-            format = desc.Format.0,
-            first,
-            count,
-            stride,
-            raw,
-            width,
-            "unordered buffer view: the host would refuse it, left null"
-        );
+        // An empty view (the title's count 0) reads as a null one: not said, so the one warning
+        // is left for a real refusal (one empty UAV took it in every run, 2026-12).
+        if count > 0 {
+            once!(
+                format = desc.Format.0,
+                first,
+                count,
+                stride,
+                raw,
+                width,
+                "unordered buffer view: the host would refuse it, left null"
+            );
+        }
         return None;
     }
     let host = host()?;

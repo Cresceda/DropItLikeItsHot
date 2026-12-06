@@ -235,7 +235,7 @@ impl Caps {
                  (update the graphics driver: a newer one may add it)"
             );
         }
-        let lacks: [(bool, &str); 5] = [
+        let lacks: [(bool, &str); 4] = [
             (
                 self.mesh,
                 "mesh shaders: every mesh draw is dropped, most of the world is not drawn (no fallback yet)",
@@ -249,16 +249,18 @@ impl Caps {
                 "barycentrics: pixel programs that read them are not run",
             ),
             (
-                self.stencil_ref,
-                "a pixel program's stencil reference: programs that write it are not run",
-            ),
-            (
                 self.upload_heaps,
                 "GPU upload heaps (Resizable BAR): scratch memory is in the PC's memory, read over the bus",
             ),
         ];
         for (_, what) in lacks.iter().filter(|(has, _)| !has) {
             tracing::warn!("this card lacks {what}");
+        }
+        // No NVIDIA card has it, and no title program seen writes it (no refusal in our 25 larp
+        // runs nor in 4 players' logs): informational; a pipeline refused for it is warned at the
+        // refusal (`pipeline::host`).
+        if !self.stencil_ref {
+            tracing::info!("this card lacks a pixel program's stencil reference: programs that write it are not run");
         }
     }
 }

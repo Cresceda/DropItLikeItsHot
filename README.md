@@ -1,6 +1,6 @@
 # larp-dilih
 
-**Current version: 1.1** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
+**Current version: 1.2** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
 work and community fixes ported in; `ISSUES.md` lists known issues.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from
@@ -37,12 +37,24 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 .NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
-with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
-its quality, sharpening, frame generation, texture detail, the cache, data
-and Streamline folders and the mouse and keyboard bindings. A setting left at
-"As set in the game" is not set, so the F10 menu's choice applies. It
-moves the game's window onto the chosen display and makes it borderless
-there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
+The main window has Play and what players change (resolution, display mode,
+HDR, upscaler and its quality, frame generation, frame rate cap, console,
+first person, the picture options and the game's screen effects); Advanced has
+the rest (HUD placement and scale, intro, movies, button prompts, NVIDIA CVV,
+frame generator, DLSS sharpener, priority, precompile, log, further switches,
+the cache, data and Streamline folders, the mouse and keyboard bindings, the
+precompile, shader heap and low-end buttons). A row is a list (its open list
+tags the default and says a line about each value), segments or a slider; a
+right click puts it back to its default. The settings the F10 menu also has
+(upscaler, its quality, sharpening, exposure, frame generation and generator,
+frame rate cap, texture detail, first person, HUD placement and scale)
+are written to the game's `settings.ini` and read from it, so the launcher and
+the F10 menu show and change the same values; the others are given as `LARP_*`
+variables. It moves the game's window onto the chosen display and makes it
+borderless there (Alt+Enter). `larp-launcher.exe --print-env > file` writes
+what Play would start (arguments, variables, settings.ini values) and starts
+nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
+Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
 ## Keyboard and mouse without bindings.ini
@@ -50,18 +62,147 @@ logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
 (`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
 default) lets the keyboard press the pad until a pad presses something, and a
-click in the window captures the mouse: Raw Input look on the right stick,
-left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
-D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
+click in the window captures the mouse. Focus loss, Alt+Tab, F10, F2 or a
+pad's press lets it go (a click captures it again; a key or a mouse button
+after a pad's press gives control back to keyboard and mouse).
 `LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+
+The mouse turns the camera 1:1, as in a PC game: its raw counts go straight
+into the title's look (`crates/larp-hle/src/mouselook.rs`, Darner's look hook,
+retail b99f876b only), on foot, aiming (a scope's zoom slows it as the title
+does) and in vehicles. No dead zone, no acceleration, no smoothing. On the
+title's menus, the map, the weapon wheel, while Alt is held (lock picking and
+other mini-games that read the stick) and wherever the title is not running
+its look, the mouse is the right stick as before.
+
+| Setting (`controls.ini`) | Variable | Values |
+|---|---|---|
+| `mouse_mode` | `LARP_MOUSE_MODE` | `direct` (default): 1:1 camera; `stick`: the mouse is the right stick everywhere (before 1.2) |
+| `sensitivity` | `LARP_MOUSE_SENS` | a multiplier, 1.0 default: 0.0015 radians (0.086 degrees) a mouse count directly; the stick's speed with `stick` |
+| `invert_y` | `LARP_MOUSE_INVERT_Y` | `1`: mouse up looks down |
+| `vehicle_auto_center` | `LARP_VEHICLE_AUTO_CENTER` | `auto` (default): the vehicle camera stays where the mouse turned it until the mouse is still 1.5 s, then centres behind the vehicle; `off`: it stays; `on`: the title's own (as with a pad) |
+
+`controls.ini` wins over the variables (the launcher's Mouse rows are
+variables). With `bindings.ini` the 1:1 look is `NativeAim` there, as before.
+
+The default keys are the owner's keymap (another larp build's F11 key mapper,
+preset 6; its on-foot, general and menu keys):
+
+| Keys | Action | Pad |
+|---|---|---|
+| W A S D | move_up/down/left/right | left stick |
+| mouse | | camera 1:1 (right stick on menus, the map, the weapon wheel, Alt held) |
+| Mouse1 / Mouse2 | shoot / aim | RT / LT |
+| Shift | sprint | A |
+| Space | jump | X |
+| X | pad_x | X |
+| Ctrl, C | crouch | L3 |
+| Z (long) | rest | L3 held (assumed) |
+| F | enter_vehicle (and interact) | Y |
+| R / V | reload / melee | B |
+| Backspace | cancel | B |
+| Enter | confirm | A |
+| Q | cover | RB |
+| E, Mouse5 | pad_rb | RB |
+| Tab, Mouse4 | weapon_wheel | LB held |
+| Mouse3 | look_behind | R3 |
+| T | focus | L3 + R3 |
+| Esc | menu (pause) | Menu |
+| M | map | View |
+| Y | phone (hold: waink) | D-pad Up |
+| B | partner_menu | D-pad Down (assumed) |
+| J (tap), . / (tap) | detonate, radio | D-pad Left (assumed) |
+| L (tap) | headlights | D-pad Right (assumed) |
+| H | horn | L3 (assumed) |
+| arrows, WheelUp/WheelDown | dpad_* | D-pad (wheel Up/Down) |
+
+"Assumed": the usual Rockstar pad layout, not yet seen in this game. There is
+one layout: larp cannot tell on foot from driving (no vehicle hook here), so in
+a car W/S stay the left stick and Mouse1 / Mouse2 are gas / brake.
+
 `controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
-`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
-sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
-crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
-move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
-Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
-`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
-`LARP_WHEEL_SCROLL_INVERT`).
+`larp.exe`'s own) changes them, `action = keys | how` a line: keys with commas
+(`crouch = Ctrl, C`): a letter, a digit, `F1`-`F24`, `Num0`-`Num9`, `Space Shift
+Ctrl Alt Tab Enter Esc Backspace CapsLock Up Down Left Right Insert Delete Home
+End PgUp PgDn`, punctuation (`,` `-` `.` `/` `=` `[` `\` `]` `'`; by name `Semicolon`,
+`Grave`), `Mouse1`-`Mouse5`,
+`WheelUp`, `WheelDown`; nothing unbinds. How: `held` (default), `tap` (a short
+press), `long` (held at least `long_press_ms`, 600) or `toggle`. Actions: the
+table's, `radio_menu` (LB held, assumed), `interact` (D-pad Right), `rs_up`
+`rs_down` `rs_left` `rs_right` (right stick), and `pad_a pad_b pad_x pad_y pad_lb
+pad_rb pad_ls pad_rs pad_view pad_menu pad_lt pad_rt` for any pad input; the
+keymap's names work too (`pause`, `run`, `enter_exit`, `move_forward`, `select`,
+`back`, `aim_key`, `shoot_key`, `look_up`...). A key bound in the file leaves
+the defaults it had (`melee = Mouse4`: Mouse4 no longer opens the weapon wheel);
+a trigger bound to keys only keeps its mouse button. Changed from before: no
+1-4 D-pad keys, no I/J/K/L right stick, `view` and `map` press View, `melee`
+presses B (it was another name for jump), `focus` is T (was CapsLock), the wheel
+is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `mouse_mode`,
+`vehicle_auto_center` (above), `wheel_invert` (also `LARP_WHEEL_SCROLL_INVERT`).
+Not expressible: combinations (`Shift+E`), per-context layouts.
+
+## Ultrawide and other monitor shapes
+
+From the community repository gamingwithhomie/larp (see CREDITS.md). Nothing
+here changes a 16:9 output on a 16:9 monitor.
+
+- A 16:9 output on a monitor of another shape (a borderless window over a 21:9,
+  32:9 or 16:10 monitor) is drawn with black bars instead of stretched, and the
+  F10 menu and corner panels keep their shape. `LARP_STRETCH=1` stretches as before.
+- `LARP_RESOLUTION` (launcher: Resolution) also takes `2560x1080`, `3440x1440`,
+  `5120x1440` or any `WxH` wider than 16:9 (720 to 4320 lines, at most 16384
+  wide; `LARP_NATIVE_OUTPUT` / `LARP_NATIVE_SIZE` win over it). On the retail
+  build (1.0.2.1) such a size becomes the game's own display mode: the world
+  is rendered at that shape, the HUD and menus stay a centered 16:9. Use it with
+  the window borderless on a monitor of that size (launcher: Window). Another
+  build stops at start with "unsupported build for native ultrawide output".
+- `hud_placement` (`centered` | `screen edges`, `LARP_HUD_PLACEMENT`) and
+  `hud_scale` (`50%` to `150%`, `LARP_HUD_SCALE`), live in the F10 menu and in
+  the launcher: with such an output, the radar goes to the screen's left edge
+  and/or is made smaller or larger. Upstream's experimental virtual HUD
+  (`LARP_EXPERIMENTAL_VIRTUAL_HUD`, the whole HUD on a wider stage) is not ported.
+- `LARP_DISPLAY_MODE=borderless` starts the window borderless over its monitor,
+  as Alt+Enter does (for scripts; the launcher's Window row does the same).
+  `fullscreen` is taken as borderless (exclusive full screen shows nothing with
+  this swap chain).
+
+## First person, intro and movies
+
+- `first_person` (F10 menu, F7, `LARP_FIRST_PERSON=on`; game build 1.0.2.1,
+  by Christopher Helmbold): the title's own first-person camera, on foot and
+  driving. Off by default; F7 switches it and saves it, so a stuck first-person
+  view after an update is F7 (or `first_person = off` in `settings.ini`).
+  `LARP_FIRST_PERSON_KEY` moves it to another key (`F1`..`F12`, a letter or a
+  digit) or `off`. The Kerosene mod menu also opens on F7 under larp builds: with
+  it loaded, set e.g. `LARP_FIRST_PERSON_KEY=F8` (launcher: the extra box), or F7
+  switches the view and opens the menu at once.
+- The launcher's Intro row: Skip (default, `-skipToIIS`) or Play. Without the
+  launcher, `LARP_SKIP_INTRO=1` skips only the intro movie (by niiniiniintje,
+  from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
+  intros), `=all` every movie (menu backgrounds then stay dark).
+
+## HDR, exposure, button prompts, mod-menu hold
+
+From gamingwithhomie/larp dfb445b01 (HDR10 and exposure were already here; the
+launcher now has rows for them).
+
+- `LARP_HDR=1` (launcher: HDR): with Windows' HDR on for the display, the game
+  renders HDR and larp presents HDR10 at the display's brightness
+  (`LARP_HDR_MAX_NITS`, `LARP_HDR_PAPER_WHITE` 80 to 500 nits for the HUD, 150).
+- `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
+- `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
+  shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
+  key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+- `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
+  LB and RB move the menu, not the game, while it is open (needs a mod loader).
+
+## NVIDIA CPU-visible VRAM
+
+`LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload
+heaps (RTX 20; Windows 10 or before 24H2 on RTX 30/40/50), larp maps card memory
+for the processor through NVAPI's CPU-visible video memory, on a discrete NVIDIA
+card whose BAR1 is over 256 MB (Resizable BAR). Off by default; then `nvapi64.dll`
+is not loaded and nothing changes.
 
 ## No vignette
 
@@ -69,9 +210,30 @@ Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves o
 title's vignette, the darkening toward the screen's edges: in the twelve builds of its
 final composite pixel program (`PS_Composite` and its variants) the test of the
 vignette's strength is made to skip the tint, the path the title takes with a strength
-of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
-changes. Only those programs are translated anew; with the switch off no translation or
-cache key changes.
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`), and the guard of its radial
+edge colour (the constants from 0x220, also in `PS_LateComposite`) always skips it
+(`crates/larp-shader/src/emit/postfx.rs`, Darner's `DARNER_NO_VIGNETTE`). Nothing else in
+the picture changes. Only those programs are translated anew; with the switch off no
+translation or cache key changes.
+
+## Screen gradient, screen overlay, lens flare, depth of field
+
+All off by default (the launcher's Screen gradient, Screen overlay, Lens flare and Depth of
+field rows, On = the game's look). Each patches the title's programs before translation, only where a
+program has exactly the shape looked for (`crates/larp-shader/src/emit/postfx.rs`, ported
+from Darner PR #483). Only the programs a switch changes are translated anew, once; with the
+switches off no translation or cache key changes.
+
+| Switch | What it removes |
+| --- | --- |
+| `LARP_NO_SCREEN_GRADIENT=1` | The dark screen edges: the composite multiplies the scene by colour gradients down and across the screen (the timecycle's `postfx_grad_*`, darkest at night); its six multiplies become multiplies by 1, in the composite and in the local-exposure grid's copy (`CS_ComputeLuminanceBilateralGrid`); the six displacement-map builds of the composite, which the ported finder does not match, by hash (`by_hash/no_screen_gradient_dm.rs`) |
+| `LARP_NO_SCREEN_OVERLAY=1` | The full-screen texture the composite blends over the picture (constants from 0x480): the blend is always skipped, as with a weight of 0 |
+| `LARP_NO_LENS_FLARE=1` | Lens flares: `PS_CalculateGhosts` (the ghosts and halos of bright light) loads its two element counts as 0, and the 16 star-streak passes (`PS_GlareBlurPass_0..7`, `PS_MaskedGlareBlurPass_0..7`) load their direction masks as 0: the game's own path with no elements, black. Ours, by hash (`by_hash/no_lens_flare.rs`), not Darner's |
+| `LARP_NO_DOF=1` | Depth of field: each circle-of-confusion clamp (`v_med3_f32 coc, x, -23 or 0, 23`) becomes `coc = 0`, so everything is in focus |
+
+Darner's two executable patches (no aim/speed vignette, no lens flare) are not ported: they
+come from ZiZc3's VI-Patch, which carries no licence. `LARP_NO_LENS_FLARE` is our own, made
+in the shaders instead; there is no aim/speed vignette switch.
 
 ## Sharpening and picture options
 
@@ -92,6 +254,36 @@ All off by default; with them off the picture is as before.
 Luma sharpen and vibrance run in one pass of ours right after the title's final composite
 (`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
 mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
+
+## Frame generation, DLAA, MFG Unlocker and mods
+
+- **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through
+  NGX by default: `nvngx_dlssg.dll` in the dlss folder, no Streamline folder needed; larp shows and paces the
+  frames. RTX 40 gives 2x, RTX 50 up to 4x; a count the card does not give is held to what it gives, said once in the
+  log. `LARP_FG_BACKEND=streamline` uses NVIDIA Streamline instead (its files in `LARP_STREAMLINE_DIR` or a
+  `streamline` folder beside larp.exe).
+- **The interface out of generated frames**: where the game draws its HUD into the presented picture, the picture
+  just before that draw is copied and given to DLSS-G (`DLSSG.HUDLess`) and FSR (`hudless`), so the HUD is not
+  interpolated; `LARP_FG_HUDLESS=0` turns the copy off.
+- **MVFG** (`LARP_FRAME_GENERATOR=mvfg`, or 3; settings `frame_generator=mvfg`): larp's own frame generation from the
+  game's motion vectors and depth, on any card, 2x to 4x; never the default.
+- **DittoSR** (`LARP_UPSCALER=dittosr` or 4, `LARP_FRAME_GENERATOR=ditto` or 4): a second FidelityFX runtime, the
+  player's `amd_fidelityfx_dx12.dll` of DittoSR in `dittosr\` beside larp.exe or `LARP_DITTOSR_PATH` (not shipped).
+  Its frame generation (one frame, `frame_gen=1` in its `dittosr.ini`) is given the picture without the interface,
+  and the interface is put back over its frames unmoved (MVFG's interface pass).
+- **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
+  output's size, preset K unless `LARP_DLSS_PRESET` names one.
+- **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
+  loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
+  `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
+  device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
+  not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
+  The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
+- **Mods**: every `.dll`/`.asi` in `mods\` (beside larp.exe, the folder above, `%LOCALAPPDATA%\larp\mods`) is loaded at
+  the start; `LARP_NO_MODS=1` turns that off. `LARP_HOST_NAME=<file name>` shows larp's main module under that name
+  while the mods load, for mods that only start in a host program they know.
+  Kerosene's larp zip (its `bin` and `mods` folders copied into larp's folder) works as it is: a folder with
+  `ViceHook.dll` gets the hook alone (it loads the `.asi` plugins beside it). Kerosene's menu key is F7.
 
 ## DLSS Ray Reconstruction
 
@@ -140,8 +332,25 @@ On by default; each switch's `0` turns it off:
 ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
 (50: a stream whose input ran dry waits this long for a refill before it
 restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
-out plays on when the title refills it). The log's "audio switches" line
-says what is in effect.
+out plays on when the title refills it), and `LARP_XMA_CARRY` (an XMA
+frame that runs past the end of its input buffer is read on into the next
+one instead of dropped: a 10 ms click at buffer edges). `LARP_XMA_KEEP_DRY=1`
+(off) holds a voice that ran dry in the middle of a frame until it is
+refilled. The log's "audio switches" line says what is in effect; "XMA
+inputs since the start" counts frames read across and dry spells.
+Once a minute the log's "audio, last minute" line says how many XMA voices
+are enabled and how many are stuck (input used up, drained, still enabled),
+how full the rings are, how many reads found a ring empty, and how long the
+decoder's passes take, to show what grows in a long session.
+`LARP_XMA_PAD_END=1` (off) keeps an ended voice that the title leaves
+enabled going in silence, so the title can finish it.
+
+Two audio options, off by default: `LARP_AUDIO_GAIN=<0.25..4>` (1:
+unchanged) scales every voice the layer decodes, peaks above 3/4 of full
+scale bent softly instead of clipped (the title mixes the voices itself, so
+many loud voices boosted together can still reach full scale), and
+`LARP_AUDIO_REVERB=0` takes the title's reverb out (its convolution reverb
+puts out silence; the dry sound is unchanged).
 
 ## Textures and culling (DILIH ports)
 
@@ -159,6 +368,16 @@ indirect draws with another frame's counts). The log says each switch's
 state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
+
+## BCPack on AVX2 (DILIH port)
+
+DirectStorage's BCPack textures are unpacked with the lanes on AVX2 where
+the CPU has it (found at run time; the build still runs on CPUs without
+AVX2, which take the scalar lanes). The output is the scalar lanes' byte for
+byte (tests on every layout, valid and damaged streams). The log's
+"dstorage: BCPack lanes AVX2" (or "scalar") line says which run;
+`LARP_BCPACK_SCALAR=1` (read once) forces the scalar lanes, for an A/B. The
+"unpack" ms on the "dstorage time per request" line is what it speeds up.
 
 ## Ray-tracing build flags
 

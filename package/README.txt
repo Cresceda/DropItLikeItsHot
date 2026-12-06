@@ -3,7 +3,7 @@ BUILD.txt says which commit this is. You need your own copy of the game; nothing
 
 New here? Read HOW-TO-PLAY.txt first.
 
-What is new compared to CNF's larp (larp-dilih 1.1)
+What is new compared to CNF's larp (larp-dilih 1.2; full list in CHANGELOG.md)
 - Ray-traced sun shadows Medium at least (the game's own value is Low).
 - Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
   AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
@@ -17,7 +17,8 @@ Same in-game menus as CNF's larp (F9, F10), same folders, same scripts.
 Start, with the launcher
 1. larp-launcher.exe   asks once for the game's exe (game_scarlett_master.exe in the game's folder).
 2. Set resolution (1440p by default), frame rate, upscaler, frame generation, texture detail; Play.
-   A setting left at "As set in the game" is not set, so the F10 menu's choice applies.
+   Upscaler, its quality, sharpening, frame generation, frame rate and texture detail are the same
+   settings as the game's F10 menu: a change in either shows in the other. The rest is under Advanced.
    Its settings: %LOCALAPPDATA%\larp-launcher\launcher.ini; its logs: %LOCALAPPDATA%\larp-launcher\logs.
 
 Start, the way CNF's larp does (no launcher)

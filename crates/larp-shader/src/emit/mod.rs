@@ -111,6 +111,7 @@ pub mod host;
 mod lower;
 mod made;
 mod own_bits;
+mod postfx;
 mod rect;
 mod sampler;
 mod shader;
@@ -258,6 +259,17 @@ pub fn join_edges() -> bool {
 pub fn mad64_carry_dwords() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     amd_switch(&ASKED, "LARP_MAD64_CARRY_DWORDS")
+}
+
+/// `LARP_I64_COMPARE_DWORDS`: `v_cmp_*_u64`/`_i64` compared dword by dword (the high dwords
+/// decide, equal ones leave it to the low dwords, unsigned), not as one 64-bit compare, which
+/// AMD's D3D12 compiler orders as if the dwords were swapped when the operands share a dword
+/// (an RX 9070, a gfx1036 iGPU and an R9700; WARP and NVIDIA are right). Exact on every host;
+/// on by default on AMD cards ([`amd_default`]). Ported from tomasoft/larp 1c7f13e89 (Tom
+/// Stefanou, after Victory-Nvidia-optimized).
+pub fn i64_compare_dwords() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    amd_switch(&ASKED, "LARP_I64_COMPARE_DWORDS")
 }
 
 /// `LARP_BVH_FENCES`: in the console's ray-tracing structure builder (the programs that read a
@@ -521,7 +533,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -532,7 +544,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    native.postfx = postfx::words_for(c.raw, &native);
+    Ok(native)
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the

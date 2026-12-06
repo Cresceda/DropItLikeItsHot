@@ -3,14 +3,18 @@
 //! stand-in for a pad when `bindings.ini` (`mnk`, `LARP_MNK_BINDINGS`) is
 //! not set; with it set, `mnk` has the keyboard and mouse and this is off.
 //!
-//! - Raw Input (`WM_INPUT`) mouse look mapped to the right analog stick
-//! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
-//!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
-//! - Scroll wheel: up = D-pad Left, down = D-pad Right (`LARP_WHEEL_SCROLL_INVERT`)
-//! - PC GTA keybinds, changed by `controls.ini` (`LARP_CONTROLS_INI`, else the
-//!   folder above `larp.exe`'s, else `larp.exe`'s own)
+//! - Raw Input (`WM_INPUT`) mouse look: 1:1 through the title's look camera
+//!   (`crate::mouselook`, `mouse_mode = direct`, the default) where the title runs it, else
+//!   (menus, the map, the weapon wheel, Alt held, `mouse_mode = stick`) the right analog stick
+//! - Keys, mouse buttons and wheel notches press the pad as `controls.ini` binds them
+//!   (`binds.rs`: two keys an action, tap / long / held / toggle); the defaults are
+//!   the owner's keymap: LMB = RT (shoot), RMB = LT (aim), MMB = R3 (look behind),
+//!   Mouse4 = LB, Mouse5 = RB, the wheel D-pad Up/Down. Mouse buttons bindable after
+//!   gamingwithhomie/larp d2a79dd64, `focus` (LS+RS) after c5b085494 by greedtv92
+//! - `controls.ini`: `LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
+//!   `larp.exe`'s own; `sensitivity`, `invert_y`, `wheel_invert` beside the bindings
 //! - Cursor captured on a click in the window (in `mnk` mode, or `auto` before a
-//!   pad has pressed anything); let go on focus loss, `F10`, `Alt+Tab`, or once a
+//!   pad has pressed anything); let go on focus loss, `F10`, `F2`, `Alt+Tab`, or once a
 //!   pad presses something (the keyboard and mouse no longer press the pad then)
 
 use std::collections::HashMap;
@@ -18,6 +22,7 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
+use super::binds::{self, Binds};
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
@@ -67,53 +72,43 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
-struct Bindings {
-    /// Virtual key -> pad button bit.
-    buttons: Vec<(u8, u32)>,
-    left_trigger_vk: u8,
-    right_trigger_vk: u8,
-    move_up: u8,
-    move_down: u8,
-    move_left: u8,
-    move_right: u8,
+/// `controls.ini`'s `key = value` lines, read once with the bindings.
+static INI: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// A setting: `controls.ini`'s `name`, else the variable `var`.
+pub(crate) fn setting(name: &str, var: &str) -> Option<String> {
+    let _ = load_config();
+    INI.get().and_then(|ini| ini.get(name).cloned()).or_else(|| std::env::var(var).ok())
 }
 
-fn parse_vk(name: &str) -> Option<u8> {
-    let s = name.trim().to_ascii_uppercase();
-    if s.len() == 1 {
-        let b = s.as_bytes()[0];
-        if b.is_ascii_alphanumeric() {
-            return Some(b);
-        }
+/// `mouse_mode` (`LARP_MOUSE_MODE`): `stick` (or `pad`, `emulated`) makes the mouse the right
+/// stick as before; anything else, unset too, is `direct` (the title's look turned 1:1).
+fn direct_mode(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "stick" | "pad" | "emulated"))
+}
+
+/// The title's look hook's settings (`crate::mouselook`) for the keyboard and mouse of
+/// `controls.ini`: radians per count `sensitivity` times the hook's default, `invert_y`; the
+/// title's menus keep the stick. `None` (the mouse stays the right stick): pads only,
+/// `bindings.ini` in charge (`mnk`), or `mouse_mode = stick`.
+pub(crate) fn direct_aim() -> Option<super::mnk::AimSettings> {
+    if !mnk_enabled() || std::env::var_os("LARP_MNK_BINDINGS").is_some() {
+        return None;
     }
-    match s.as_str() {
-        "SPACE" => Some(0x20),
-        "SHIFT" | "LSHIFT" => Some(0x10),
-        "CTRL" | "LCTRL" | "CONTROL" => Some(0x11),
-        "ALT" | "LALT" => Some(0x12),
-        "TAB" => Some(0x09),
-        "ENTER" | "RETURN" => Some(0x0D),
-        "ESC" | "ESCAPE" => Some(0x1B),
-        "BACKSPACE" | "BACK" => Some(0x08),
-        "UP" => Some(0x26),
-        "DOWN" => Some(0x28),
-        "LEFT" => Some(0x25),
-        "RIGHT" => Some(0x27),
-        "CAPSLOCK" | "CAPS" => Some(0x14),
-        _ => None,
+    if !direct_mode(setting("mouse_mode", "LARP_MOUSE_MODE").as_deref()) {
+        tracing::info!("mouse aiming: through the right stick (mouse_mode = stick)");
+        return None;
     }
+    Some(super::mnk::AimSettings {
+        native: true,
+        sensitivity: Some(crate::mouselook::DEFAULT_SENS * f32::from_bits(SENS_BITS.load(Ordering::Relaxed))),
+        invert_y: INVERT_Y.load(Ordering::Relaxed),
+        menus: false,
+    })
 }
 
-/// `controls.ini`'s `key = value` lines (keys lowercased; `;` and `#` start a comment).
-fn parse_ini(text: &str) -> HashMap<String, String> {
-    text.lines()
-        .filter_map(|line| line.split([';', '#']).next().unwrap_or("").split_once('='))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect()
-}
-
-fn load_config() -> &'static Bindings {
-    static CONFIG: OnceLock<Bindings> = OnceLock::new();
+fn load_config() -> &'static Binds {
+    static CONFIG: OnceLock<Binds> = OnceLock::new();
     CONFIG.get_or_init(|| {
         let mut custom: HashMap<String, String> = HashMap::new();
         if let Ok(exe) = std::env::current_exe() {
@@ -125,84 +120,102 @@ fn load_config() -> &'static Bindings {
                     .map(|r| r.join("controls.ini")),
                 exe.parent().map(|p| p.join("controls.ini")),
             ];
+            let mut tried: Vec<String> = Vec::new();
+            let mut found = false;
             for path in candidates.into_iter().flatten() {
+                tried.push(path.display().to_string());
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     tracing::info!(path = %path.display(), "loaded custom controls.ini");
-                    custom = parse_ini(&text);
+                    custom = binds::parse_ini(&text);
+                    found = true;
                     break;
                 }
             }
+            if !found {
+                tracing::warn!(
+                    searched = %tried.join("; "),
+                    "no controls.ini found (default keybinds in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
+                );
+            }
         }
-        let env = |name: &str| {
-            std::env::var(format!("LARP_{name}"))
-                .or_else(|_| std::env::var(format!("DARNER_{name}")))
-        };
+        let env = |name: &str| std::env::var(name).or_else(|_| std::env::var(name.replacen("LARP_", "DARNER_", 1)));
         let truthy = |v: &str| v == "1" || v.eq_ignore_ascii_case("true");
 
         // controls.ini over the environment.
         let sens = custom
             .get("sensitivity")
             .cloned()
-            .or_else(|| env("MOUSE_SENS").ok())
+            .or_else(|| env("LARP_MOUSE_SENS").ok())
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
         let invert_y = custom.get("invert_y").map_or_else(
-            || env("MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
+            || env("LARP_MOUSE_INVERT_Y").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
         let wheel_inv = custom.get("wheel_invert").map_or_else(
-            || env("WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
+            || env("LARP_WHEEL_SCROLL_INVERT").is_ok_and(|v| v.trim() == "1"),
             |v| truthy(v),
         );
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-
-        let key_for = |name: &str, default: u8| -> u8 {
-            custom
-                .get(name)
-                .and_then(|s| parse_vk(s))
-                .unwrap_or(default)
-        };
-
-        // PC GTA keybinds (beside mouse look and the triggers).
-        let buttons = vec![
-            (key_for("menu", 0x1B), MENU),                  // Escape -> Start/Pause
-            (key_for("pause", b'P'), MENU),                 // P -> Pause
-            (key_for("view", b'V'), VIEW),                  // V -> Camera / View
-            (key_for("map", b'M'), MENU),                   // M -> Menu
-            (key_for("sprint", 0x10), A),                   // Shift -> A (Sprint / Handbrake)
-            (key_for("confirm", 0x0D), A),                  // Enter -> A
-            (key_for("jump", 0x20), X),                     // Space -> X (Jump / Handbrake)
-            (key_for("reload", b'R'), B),                   // R -> B (Reload / Back)
-            (key_for("cancel", 0x08), B),                   // Backspace -> B
-            (key_for("enter_vehicle", b'F'), Y),            // F -> Y (Enter/Exit vehicle)
-            (key_for("interact", b'E'), RIGHT),             // E -> D-pad Right (Interact)
-            (key_for("weapon_wheel", 0x09), LEFT_SHOULDER), // Tab -> LB (Weapon Wheel)
-            (key_for("cover", b'Q'), RIGHT_SHOULDER),       // Q -> RB (Cover)
-            (key_for("crouch", 0x11), LEFT_STICK),          // Ctrl -> L3 (Crouch/Stealth)
-            (key_for("look_behind", b'C'), RIGHT_STICK),    // C -> R3 (Look Behind)
-            (key_for("dpad_up", 0x26), UP),
-            (key_for("dpad_down", 0x28), DOWN),
-            (key_for("dpad_left", 0x25), LEFT),
-            (key_for("dpad_right", 0x27), RIGHT),
-            (b'1', UP),    // Phone / D-pad Up
-            (b'2', DOWN),  // Character wheel / D-pad Down
-            (b'3', LEFT),  // D-pad Left
-            (b'4', RIGHT), // D-pad Right
-        ];
-
-        Bindings {
-            buttons,
-            left_trigger_vk: key_for("aim_key", b'Z'),
-            right_trigger_vk: key_for("shoot_key", b'X'),
-            move_up: key_for("move_up", b'W'),
-            move_down: key_for("move_down", b'S'),
-            move_left: key_for("move_left", b'A'),
-            move_right: key_for("move_right", b'D'),
-        }
+        let binds = Binds::from_ini(&custom);
+        let _ = INI.set(custom);
+        binds
     })
+}
+
+/// The keys and mouse buttons `controls.ini` (or the defaults) bind to each pad
+/// control, first choice first: what the key-cap prompts show
+/// (`larp_game::prompts::use_bound_keys`, after gamingwithhomie/larp's `bound_keys`).
+/// The right stick's directions are the mouse and are left out, so their prompts
+/// keep the stick's picture.
+pub(super) fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    bound_keys_of(load_config())
+}
+
+fn bound_keys_of(b: &Binds) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use binds::{Dir, Out};
+    use larp_core::pad::PadControl as C;
+    let buttons = [
+        (C::Menu, MENU),
+        (C::View, VIEW),
+        (C::A, A),
+        (C::B, B),
+        (C::X, X),
+        (C::Y, Y),
+        (C::Up, UP),
+        (C::Down, DOWN),
+        (C::Left, LEFT),
+        (C::Right, RIGHT),
+        (C::LeftShoulder, LEFT_SHOULDER),
+        (C::RightShoulder, RIGHT_SHOULDER),
+        (C::LeftStick, LEFT_STICK),
+        (C::RightStick, RIGHT_STICK),
+    ];
+    let mut all: Vec<_> = buttons.iter().map(|&(c, bit)| (c, b.keys_of(Out::Buttons(bit)))).collect();
+    all.extend([
+        (C::LeftTrigger, b.keys_of(Out::LeftTrigger)),
+        (C::RightTrigger, b.keys_of(Out::RightTrigger)),
+        (C::LeftStickUp, b.keys_of(Out::LeftStick(Dir::Up))),
+        (C::LeftStickDown, b.keys_of(Out::LeftStick(Dir::Down))),
+        (C::LeftStickLeft, b.keys_of(Out::LeftStick(Dir::Left))),
+        (C::LeftStickRight, b.keys_of(Out::LeftStick(Dir::Right))),
+    ]);
+    all
+}
+
+/// The mouse button bit of a virtual key, `None` for a keyboard key.
+fn mouse_bit(vk: u8) -> Option<u32> {
+    match vk {
+        0x01 => Some(MB_LEFT),
+        0x02 => Some(MB_RIGHT),
+        0x04 => Some(MB_MIDDLE),
+        0x05 => Some(MB_X1),
+        0x06 => Some(MB_X2),
+        _ => None,
+    }
 }
 
 pub(super) fn mouse_captured() -> bool {
@@ -273,6 +286,7 @@ fn set_capture(hwnd: *mut c_void, capture: bool) {
             tracing::debug!("mouse: captured for camera look");
         } else {
             ClipCursor(std::ptr::null());
+            crate::mouselook::set_captured(hwnd, false);
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
@@ -345,8 +359,8 @@ pub(super) fn handle_window_message(
             };
             WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
         }
-        // F10 (larp's settings menu) gives the cursor back.
-        wm::WM_KEYDOWN if wparam == 0x79 => set_capture(hwnd, false),
+        // F10 (larp's settings menu) and F2 give the cursor back; a click takes it again.
+        wm::WM_KEYDOWN if wparam == 0x79 || wparam == 0x71 => set_capture(hwnd, false),
         wm::WM_INPUT if CAPTURED.load(Ordering::Relaxed) => {
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
             let mut size = size_of::<RAWINPUT>() as u32;
@@ -366,8 +380,9 @@ pub(super) fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE {
                     // SAFETY: a mouse's input.
                     let m = unsafe { &raw.data.mouse };
-                    // Relative motion only.
-                    if (m.usFlags & 1) == 0 {
+                    // Relative motion only: the title's look takes it 1:1 where it can
+                    // (Alt held keeps it on the stick, for mini-games that read the stick).
+                    if (m.usFlags & 1) == 0 && (alt_held() || !crate::mouselook::feed(m.lLastX, m.lLastY)) {
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                     }
@@ -379,56 +394,30 @@ pub(super) fn handle_window_message(
     false
 }
 
+/// Alt is held: the mouse is the right stick meanwhile (after gamingwithhomie/larp 449414335's
+/// `right_stick_mouse`, by greedtv92: lock picking, car jacking, fishing).
+fn alt_held() -> bool {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 }
+}
+
 /// The pad as the keyboard and mouse press it, when `LARP_CONTROLS=mnk` or the
 /// mouse is captured (`fallback`).
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+    static STATE: std::sync::Mutex<binds::State> = std::sync::Mutex::new(binds::State::new());
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
-    let mut buttons = cfg
-        .buttons
-        .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
-        .fold(0u32, |all, (_, bit)| all | bit);
-
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
-    }
-    if mb & MB_X1 != 0 {
-        buttons |= LEFT_SHOULDER;
-    }
-    if mb & MB_X2 != 0 {
-        buttons |= RIGHT_SHOULDER;
-    }
-
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
-
-    let left_trigger = if mb & MB_RIGHT != 0 {
-        1.0
-    } else {
-        on(cfg.left_trigger_vk)
+    let held = |vk: u8| match mouse_bit(vk) {
+        Some(bit) => mb & bit != 0,
+        None => keys.iter().any(|k| k.virtual_key == vk),
     };
-    let right_trigger = if mb & MB_LEFT != 0 {
-        1.0
-    } else {
-        on(cfg.right_trigger_vk)
-    };
+    let notch = |vk: u8| (vk == binds::WHEEL_UP && wheel > 0) || (vk == binds::WHEEL_DOWN && wheel < 0);
+    let pressed = STATE.lock().unwrap_or_else(|e| e.into_inner()).step(cfg, held, notch, std::time::Instant::now());
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -443,20 +432,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut ry = (dy * scale * y_sign).clamp(-1.0, 1.0);
 
-    // I/J/K/L as the right stick while the mouse is still.
+    // Keys bound to the right stick while the mouse is still.
     if rx == 0.0 {
-        rx = on(b'L') - on(b'J');
+        rx = pressed.right[0];
     }
     if ry == 0.0 {
-        ry = on(b'I') - on(b'K');
+        ry = pressed.right[1];
     }
 
     PadState {
-        buttons,
-        left_trigger,
-        right_trigger,
-        left_x: on(cfg.move_right) - on(cfg.move_left),
-        left_y: on(cfg.move_up) - on(cfg.move_down),
+        buttons: pressed.buttons,
+        left_trigger: pressed.left_trigger,
+        right_trigger: pressed.right_trigger,
+        left_x: pressed.left[0],
+        left_y: pressed.left[1],
         right_x: rx,
         right_y: ry,
     }
@@ -464,15 +453,32 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_ini, parse_vk};
+    use super::*;
 
     #[test]
-    fn ini_lines_and_keys() {
-        let ini = parse_ini("[x]\nSprint = Shift ; run\n# all comment\njump=space\nbad line\n");
-        assert_eq!(ini.get("sprint").map(String::as_str), Some("Shift"));
-        assert_eq!(ini.get("jump").and_then(|v| parse_vk(v)), Some(0x20));
-        assert_eq!(ini.len(), 2);
-        assert_eq!(parse_vk("f"), Some(b'F'));
-        assert_eq!(parse_vk("Mouse1"), None);
+    fn prompts_show_the_bound_keys() {
+        use larp_core::pad::PadControl as C;
+        let of = |b: &Binds, c: C| bound_keys_of(b).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
+        let b = Binds::from_ini(&HashMap::new());
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, 0x05]));
+        assert_eq!(of(&b, C::X), Some(vec![0x20, b'X']));
+        assert_eq!(of(&b, C::LeftStickUp), Some(vec![b'W']));
+        let b = Binds::from_ini(&binds::parse_ini("melee = Mouse4
+shoot_key = Mouse5
+"));
+        assert_eq!(of(&b, C::B), Some(vec![0x05, b'R', 0x08]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09]));
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06]));
+    }
+
+    #[test]
+    fn mouse_mode_is_direct_unless_stick() {
+        assert!(direct_mode(None));
+        assert!(direct_mode(Some("direct")));
+        assert!(direct_mode(Some("")));
+        assert!(!direct_mode(Some("stick")));
+        assert!(!direct_mode(Some(" Stick ")));
+        assert!(!direct_mode(Some("emulated")));
     }
 }

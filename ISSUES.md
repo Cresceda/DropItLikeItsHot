@@ -1,6 +1,6 @@
 # larp-dilih: known issues
 
-Current version: **1.1**.
+Current version: **1.2**. Changes: `CHANGELOG.md`.
 
 What players have reported with Larp-dilih, what we know about each, and what to do. Newest first.
 To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, or `logs\play.log`),
@@ -13,11 +13,14 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
   it grows over a play session. Reports say it is worse above 1080p.
 - **Known:** it is not caused by the ray-traced sun shadow setting (seen at Low, Medium and High).
   The cause is not found yet; the community repository has no fix either.
-- **Workarounds to try, one at a time** (F10 changes take effect at once):
-  1. F10: ray-traced **local** shadows (lamps and other local lights) on Low.
-  2. F10: Texture detail at full.
-  3. Series S mode (launcher Console row, or `series-s.cmd`).
-  Tell us which one helps; that points at the cause.
+- **Fix: Soft shadows on Low** (F10, or `shadow_soft_shadows = low` in `data\7952987A\settings.ini`). A
+  player found it; the tiles come from the soft-shadow pass above Low. From the next version larp sets Low
+  when the setting is left at default (the game's own value is High); a value you pick is kept.
+- Other things players tried: RT local shadows on Low, Texture detail at full, Series S mode.
+- **Being tested:** larp now runs the translated `CS_ShadowRenderTiledCascades` (191ecaed66eea3b1), as DILIH did,
+  in place of its hand-written replacement, where the block edges first show. If it holds, soft shadows and RT local
+  shadows can go above Low again, which also gives hair its shadow back (bleached hair in sun on Low).
+  `LARP_NVIDIA_SHADOW_REPLACE=1` brings the replacement back.
 - If the blocks only show while shaders are still compiling and clear after a minute, that is the
   shader warm-up, not this bug.
 
@@ -53,8 +56,9 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 - **Do:** let the launcher's "Precompile shaders" run before Play; start the game a second time.
 
 ### Phone call audio
-- **Known:** gamingwithhomie's phone call audio fix (Opus / PCM decoding, XMA2 overlap) is not in yet.
-- **Status:** planned.
+- **Known:** phone call voices were missing. gamingwithhomie's fix (xapu Opus / PCM conversion, XMA2 overlap
+  carry, 1250552dd) is ported, with larp-dilih's crackle fix kept.
+- **Status:** fixed in the next build; not yet heard in game.
 
 ### Missing features other larp builds have
 - Settings such as `first_person`, `hud_scale`, `hud_placement`, `language` from other builds are ignored
@@ -70,6 +74,13 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Fixed
 
+### 1.2
+- **Audio crackle and stalls after 30-40 minutes:** memory no longer grows over a session (texture-view
+  shapes keyed on the game's unused padding filled a table until RAM ran out). 45-minute test: memory flat.
+- NVIDIA driver shader cache trimmed all session; audio clicks at buffer edges; phone call voices; a drifting
+  stick no longer takes keyboard and mouse away; GPU device-removed fixes from other forks; launcher
+  shader-heap step asked once.
+
 ### 1.1
 - **Mouse and keyboard stopped working** for the rest of a session once any controller registered input
   (a plugged-in pad, a drifting stick, Steam Input or DS4Windows virtual pads). Now the last device used
@@ -84,6 +95,8 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Notes
 
-- Frame generation 3x / 4x is an RTX 50 feature; other RTX cards get 2x.
+- Frame generation 3x / 4x is an RTX 50 feature; other RTX cards get 2x (the log says so once).
+- DLSS frame generation is larp's own through NGX (no Streamline folder needed); NVIDIA Streamline only with
+  `LARP_FG_BACKEND=streamline`.
 - Ray tracing position fetch is a developer option (needs a preview runtime and Windows Developer Mode);
   it is not in the release package.
