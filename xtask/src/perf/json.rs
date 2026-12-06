@@ -254,11 +254,11 @@ mod tests {
 
     #[test]
     fn round_trip_meta_like() {
-        let v = parse(r#"{"commit": "c15fa82b4", "seconds": 480, "dirty": false, "env": {"VICTORY_LOG": "a\\b \"q\""}, "x": [1, 2.5, null]}"#).unwrap();
+        let v = parse(r#"{"commit": "c15fa82b4", "seconds": 480, "dirty": false, "env": {"DILIH_LOG": "a\\b \"q\""}, "x": [1, 2.5, null]}"#).unwrap();
         assert_eq!(v.get("commit").unwrap().text(), "c15fa82b4");
         assert_eq!(v.get("seconds").unwrap().text(), "480");
         assert_eq!(
-            v.get("env").unwrap().get("VICTORY_LOG").unwrap().text(),
+            v.get("env").unwrap().get("DILIH_LOG").unwrap().text(),
             "a\\b \"q\""
         );
         let again = parse(&v.to_json()).unwrap();

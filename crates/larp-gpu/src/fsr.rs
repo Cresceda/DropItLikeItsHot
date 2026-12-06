@@ -101,7 +101,7 @@ const DEPTH_INVERTED: u32 = 1 << 3;
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
 /// `LARP_FSR_AUTO_EXPOSURE=0`: the upscaler made without the title's auto
-/// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; VIctory-xmem
+/// exposure (FSR 4's dark, half-bright shadows on RDNA 3 and 4; lobomfz's xmem fork
 /// PR #442, homie amd-test e576f3f25). Off unless asked.
 fn without_auto_exposure() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();

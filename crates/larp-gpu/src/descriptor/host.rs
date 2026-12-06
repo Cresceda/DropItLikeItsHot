@@ -190,7 +190,7 @@ fn view_stride(view: &View) -> Option<u32> {
 
 /// What else the table of strides says of a typed buffer view of an integer
 /// format (`larp_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), OR'ed into
-/// the stride; 0 for any other view. (VIctory 4243a96a, by cool_fox
+/// the stride; 0 for any other view. (commit 4243a96a, by cool_fox
 /// 9a6c829d6.)
 fn view_kind(view: &View) -> u32 {
     use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};

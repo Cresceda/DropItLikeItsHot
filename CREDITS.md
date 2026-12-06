@@ -2,7 +2,7 @@
 
 This branch (`larp-base`) is **larp** by CNF, imported on 2026-12-05 from the
 source archive the owner provided (`src.zip`); updated the same day from a newer archive (SHA-256 `936c4c11afc04b820ba17ac63f12114678adad36cccf2d78339cf5ce776a193b`).
-larp is GPL-3.0-or-later (`LICENSE`) and derives from VIctory (fxceless/victory-gta6, GPL-3.0).
+larp is GPL-3.0-or-later (`LICENSE`) and is based on VIctory by Marvisak and its contributors (GPL-3.0).
 Changes made at import: the `xtask` policy check and hook, `LARP_SHADERS_DIR` in `apps/larp/build.rs`, this file. Later changes are the commits on top.
 
 Not in the repository: `shaders/replace/*.hlsl|.views|.interface|.hlsli` are larp's translations
@@ -63,9 +63,9 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   under 20 GB free (ba9803b76, `DILIH_DSTORAGE_DISK_CACHE_GB`; into larp's `store.rs`, `LARP_DSTORAGE_CACHE_GB`),
   hits read straight into the destination (`LARP_DSTORAGE_HIT_DIRECT`) and the workers' stage timing
   (`LARP_DSTORAGE_STAGES`, in `stats.rs`) (0d6870a78), and `same.rs` (`LARP_DSTORAGE_SAME`, 36749795e), which
-  DropItLikeItsHot took from readmet3xt-lab/foxhound's `VICTORY_DSTORAGE_SAME` (its 0433dc9, ad49c2d, d406463;
+  DropItLikeItsHot took from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (its 0433dc9, ad49c2d, d406463;
   GPL-3.0).
-- From Darner (tyr0nsur/Darner, a VIctory fork, GPL-3.0), commits by cafe:
+- From Darner (tyr0nsur/Darner, GPL-3.0), commits by cafe:
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
   - `LARP_MOVREL_WATERFALL` in `src/resource.rs` (de329bf, `DARNER_MOVREL_WATERFALL`);
@@ -75,8 +75,8 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
 - Vendor support (`docs/vendor-support.md`; `crates/larp-gpu/src/vendor.rs` is ours). From gamingwithhomie/larp's
   `amd-test` branch (GPL-3.0): `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (ca64b8f7f by ambrosia-works, after
   cool_fox 6becc5fc2 and 1e316adbe); by gamingwithhomie: `LARP_BVH_FENCES` and `LARP_FSR_VERSION` (63a8adf4b, the fences after
-  VIctory-Belobug-AMD 72e748ea and Darner's `builder_fences`), `LARP_FSR_AUTO_EXPOSURE` and `LARP_FSR_PRE_EXPOSURE`
-  (e576f3f25, after lobomfz/VIctory-xmem PR #442), the 1,000,000-view heap with `LARP_VIEW_HEAP=uncapped` (88f695029,
+  Belobug's AMD fork 72e748ea and Darner's `builder_fences`), `LARP_FSR_AUTO_EXPOSURE` and `LARP_FSR_PRE_EXPOSURE`
+  (e576f3f25, after lobomfz's xmem fork PR #442), the 1,000,000-view heap with `LARP_VIEW_HEAP=uncapped` (88f695029,
   after iceboerg00/larp-amd 45cc4f60); here the shader switches are on by default for AMD cards only. `LARP_MAD64_CARRY_DWORDS` is
   ported from DropItLikeItsHot (79c0c93f9, `DILIH_MAD64_CARRY_DWORDS`).
 
@@ -93,7 +93,7 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
 
 From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror of larp with community PRs):
 - PR #432 by Bruno Magalhães (brunofgmag), "Shaders: the tiled shadow programs translate exactly on 32-lane hosts"
-  (commit 4f98d8ec0, itself ported from his VIctory commit 077f9da): the six `CS_ShadowRenderTiledCascades*` /
+  (commit 4f98d8ec0, itself ported from his earlier commit 077f9da): the six `CS_ShadowRenderTiledCascades*` /
   `MiscAlphaPPPC` programs moved from `Rule::LanePairs` to `STRIPPED_GONE`, and in `crates/larp-shader/src/ir.rs` the
   far-jump early-out, scalar phis followed by `without_skips(deep)` and parked pairs in reused lanes (`unspill`), with
   their tests (`ir/tests.rs`), and its `LOOPS_OPEN` list (`emit/by_hash.rs`), which opens the cautious half of

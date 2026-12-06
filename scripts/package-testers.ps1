@@ -179,7 +179,7 @@ $today = Get-Date
     "Written offer for source code (GNU General Public License version 3, section 6(b))"
     ''
     "This package holds larp-dilih, built $($today.ToString('yyyy-MM-dd')) from commit $full ($Branch). It is"
-    'larp by CNF (from VIctory, GPL-3.0) with changes by DropItLikeItsHot; CREDITS.md names every project it'
+    'larp by CNF (GPL-3.0) with changes by DropItLikeItsHot; CREDITS.md names every project it'
     'comes from. bin\larp.exe and larp-launcher.exe are licensed under the GNU General Public License, version 3'
     'or (at your option) any later version; the full text is in LICENSE.'
     ''
