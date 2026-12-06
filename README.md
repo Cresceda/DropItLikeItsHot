@@ -113,6 +113,20 @@ state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
 
+## Profiling (DILIH port)
+
+`LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
+of the process for `LARP_CPU_SAMPLE_SECONDS` (60) from second
+`LARP_CPU_SAMPLE_FROM` (120) on, and writes `cpu-sample\cpu-sample-<time>.txt`
+in `LARP_CACHE_DIR` (or `LARP_CPU_SAMPLE_OUT=<file>`); the log's
+"LARP_CPU_SAMPLE: written to" line names it. `cargo xtask cpu-report <file or
+run folder>` makes it a report: functions of every thread together, then by
+thread group (larp's threads by name, the title's by where they began), and
+the time by larp subsystem (`larp_gpu::host` and so on). larp's functions
+are named from its `.pdb` (`--exe` for a copy of the build); the title's code
+is listed by image and offset only, and nothing of it is read. The doc of
+`crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
