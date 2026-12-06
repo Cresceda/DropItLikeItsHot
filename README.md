@@ -103,16 +103,21 @@ mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
 - **The interface out of generated frames**: where the game draws its HUD into the presented picture, the picture
   just before that draw is copied and given to DLSS-G (`DLSSG.HUDLess`) and FSR (`hudless`), so the HUD is not
   interpolated; `LARP_FG_HUDLESS=0` turns the copy off.
+- **MVFG** (`LARP_FRAME_GENERATOR=mvfg`, or 3; settings `frame_generator=mvfg`): larp's own frame generation from the
+  game's motion vectors and depth, on any card, 2x to 4x; never the default.
 - **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
   output's size, preset K unless `LARP_DLSS_PRESET` names one.
 - **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
-  loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`) before the D3D12
+  loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
+  `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
   device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
   not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
   The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
 - **Mods**: every `.dll`/`.asi` in `mods\` (beside larp.exe, the folder above, `%LOCALAPPDATA%\larp\mods`) is loaded at
   the start; `LARP_NO_MODS=1` turns that off. `LARP_HOST_NAME=<file name>` shows larp's main module under that name
   while the mods load, for mods that only start in a host program they know.
+  Kerosene's larp zip (its `bin` and `mods` folders copied into larp's folder) works as it is: a folder with
+  `ViceHook.dll` gets the hook alone (it loads the `.asi` plugins beside it). Kerosene's menu key is F7.
 
 ## DLSS Ray Reconstruction
 
