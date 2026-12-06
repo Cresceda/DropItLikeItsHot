@@ -226,6 +226,36 @@ Luma sharpen and vibrance run in one pass of ours right after the title's final 
 (`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
 mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
 
+## Frame generation, DLAA, MFG Unlocker and mods
+
+- **DLSS frame generation** (`LARP_FRAME_GENERATION=2x|3x|4x`, `LARP_FRAME_GENERATOR=dlss`) is larp's own through
+  NGX by default: `nvngx_dlssg.dll` in the dlss folder, no Streamline folder needed; larp shows and paces the
+  frames. RTX 40 gives 2x, RTX 50 up to 4x; a count the card does not give is held to what it gives, said once in the
+  log. `LARP_FG_BACKEND=streamline` uses NVIDIA Streamline instead (its files in `LARP_STREAMLINE_DIR` or a
+  `streamline` folder beside larp.exe).
+- **The interface out of generated frames**: where the game draws its HUD into the presented picture, the picture
+  just before that draw is copied and given to DLSS-G (`DLSSG.HUDLess`) and FSR (`hudless`), so the HUD is not
+  interpolated; `LARP_FG_HUDLESS=0` turns the copy off.
+- **MVFG** (`LARP_FRAME_GENERATOR=mvfg`, or 3; settings `frame_generator=mvfg`): larp's own frame generation from the
+  game's motion vectors and depth, on any card, 2x to 4x; never the default.
+- **DittoSR** (`LARP_UPSCALER=dittosr` or 4, `LARP_FRAME_GENERATOR=ditto` or 4): a second FidelityFX runtime, the
+  player's `amd_fidelityfx_dx12.dll` of DittoSR in `dittosr\` beside larp.exe or `LARP_DITTOSR_PATH` (not shipped).
+  Its frame generation (one frame, `frame_gen=1` in its `dittosr.ini`) is given the picture without the interface,
+  and the interface is put back over its frames unmoved (MVFG's interface pass).
+- **DLAA**: `LARP_UPSCALER_SCALE=1.0` (settings `upscaler_mode=dlaa`, the launcher's "DLAA (100%)"): DLSS at the
+  output's size, preset K unless `LARP_DLSS_PRESET` names one.
+- **MFG Unlocker** (`LARP_MFG_UNLOCKER=1`, or `LARP_MFG_UNLOCKER_DLL=<path>`; the launcher's MFG Unlocker row):
+  loads the MFG Unlocker mod's `winmm.dll` (beside larp.exe, in `mfg\`, `%LOCALAPPDATA%\larp\mfg\`; or
+  `bin\mfg\MFGUnlocker.dll`, GIMZZY's layout) before the D3D12
+  device and NGX are made, for DLSS frame generation on cards NVIDIA does not offer it on. It is a third party's and
+  not shipped with larp: the player supplies it. `LARP_MFG_UNLOCKER=0` leaves a `winmm.dll` beside larp.exe unloaded.
+  The log line "DLSS: NGX's frame generation capability" says what NGX reports, and whether the unlocker was loaded.
+- **Mods**: every `.dll`/`.asi` in `mods\` (beside larp.exe, the folder above, `%LOCALAPPDATA%\larp\mods`) is loaded at
+  the start; `LARP_NO_MODS=1` turns that off. `LARP_HOST_NAME=<file name>` shows larp's main module under that name
+  while the mods load, for mods that only start in a host program they know.
+  Kerosene's larp zip (its `bin` and `mods` folders copied into larp's folder) works as it is: a folder with
+  `ViceHook.dll` gets the hook alone (it loads the `.asi` plugins beside it). Kerosene's menu key is F7.
+
 ## DLSS Ray Reconstruction
 
 Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10

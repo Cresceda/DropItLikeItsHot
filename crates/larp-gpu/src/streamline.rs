@@ -1,10 +1,12 @@
 //! NVIDIA Streamline (`sl.interposer.dll` and its plugins): DLSS frame
 //! generation, generated, presented and paced by Streamline itself, with
-//! Reflex through Streamline as DLSS-G requires. It is how the layer does
-//! DLSS frame generation ([`crate::dlssfg`]); pacing generated frames is
-//! what Streamline is for, and the layer has no pacing of its own for them.
+//! Reflex through Streamline as DLSS-G requires. A second backend for DLSS
+//! frame generation ([`crate::dlssfg`]), only where `LARP_FG_BACKEND` is
+//! `streamline` (or `sl`): by default the layer makes NGX's frame
+//! generation itself and shows and paces the frames, Reflex is the
+//! driver's own, and nothing of Streamline is loaded.
 //!
-//! Set up at the start of every run whose folder has the files, on a card
+//! Set up, where asked for, at the start of every run whose folder has the files, on a card
 //! and driver that support DLSS frame generation: Streamline has to be
 //! there before the swap chain is made, which is then made through
 //! Streamline's factory and is Streamline's proxy (Present, GetBuffer,
@@ -336,15 +338,36 @@ pub fn status() -> Option<String> {
 
 /// Sets Streamline up for `device`: right after the host device is made,
 /// before any swap chain.
+/// `LARP_FG_BACKEND`: Streamline is the backend of DLSS frame generation
+/// where it says `streamline` or `sl` (any case); anything else, or nothing,
+/// is the layer's own through NGX.
+pub fn asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| is_streamline(std::env::var("LARP_FG_BACKEND").ok().as_deref()))
+}
+
+fn is_streamline(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| v.eq_ignore_ascii_case("streamline") || v.eq_ignore_ascii_case("sl"))
+}
+
 pub(crate) fn init(device: &ID3D12Device) {
+    if !asked() {
+        let _ = API.set(Err("not the backend: LARP_FG_BACKEND=streamline asks for it".to_owned()));
+        tracing::info!(
+            "Streamline: not loaded; DLSS frame generation is larp's own through NGX (shown and paced by larp), \
+             Reflex the driver's own; LARP_FG_BACKEND=streamline for Streamline's"
+        );
+        return;
+    }
     let found = API.get_or_init(|| load(device));
     match found {
         Ok(_) => tracing::info!(
-            "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
+            "Streamline: on (LARP_FG_BACKEND=streamline); DLSS frame generation and Reflex go through it, the swap \
+             chain is its proxy"
         ),
-        Err(why) => tracing::info!(
-            "Streamline: not set up ({why}); no DLSS frame generation, Reflex is the driver's own, the swap chain \
-             the system's"
+        Err(why) => tracing::warn!(
+            "Streamline: not set up ({why}); DLSS frame generation is larp's own through NGX, Reflex the driver's \
+             own, the swap chain the system's"
         ),
     }
 }
@@ -768,7 +791,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> bool {
         flags: RETAIN_RESOURCES_WHEN_OFF,
         dynamic_res_width: 0,
         dynamic_res_height: 0,
-        num_back_buffers: 0,
+        num_back_buffers: crate::dlssfg::swap_chain_buffers(),
         mvec_depth_width: 0,
         mvec_depth_height: 0,
         color_width: 0,
@@ -818,4 +841,16 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+#[cfg(test)]
+#[test]
+fn streamline_only_when_named() {
+    for named in ["streamline", "Streamline", " sl ", "SL"] {
+        assert!(is_streamline(Some(named)), "{named}");
+    }
+    // Unset, empty or anything else: larp's own through NGX.
+    for other in [None, Some(""), Some("ngx"), Some("native"), Some("dlss"), Some("streamlined")] {
+        assert!(!is_streamline(other), "{other:?}");
+    }
 }

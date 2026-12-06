@@ -8,8 +8,10 @@ mod census;
 mod copyback;
 mod heap_events;
 mod hooks;
+mod host_name;
 mod inspect;
 mod mips;
+mod mods;
 mod pieces;
 mod precompile;
 mod run;
@@ -215,7 +217,15 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            if execute {
+                // Before anything that can pull a mod in (`host_name::apply`); MFG Unlocker
+                // before the D3D12 device, NGX and Streamline are set up in `run`.
+                let host = host_name::apply();
+                mods::load_all(host);
+            }
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
         Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),

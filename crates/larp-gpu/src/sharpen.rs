@@ -617,6 +617,7 @@ pub fn status() -> String {
         }
         crate::dlss::DLSS | crate::dlss::DLSS_RR => format!("{name} on DLSS's picture."),
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
+        crate::dlss::DITTO => "DittoSR sharpens by its own dittosr.ini (sharpness).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
     }
 }
