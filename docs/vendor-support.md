@@ -28,7 +28,7 @@ heaps (ReBAR), memory, and what larp does differently on that card. Testers: alw
 | Streamline | Loaded only with `LARP_FG_BACKEND=streamline` and its folder | Not loaded | Not loaded |
 | Reflex | Driver's NVAPI, or through Streamline | Off (no AMD Anti-Lag in larp) | Off |
 | Driver profile (`larp nvprofile`) | Shader heap setting | Nothing to do | Nothing to do |
-| Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console | 32-lane forms |
+| Console wave64 compute | 32-lane forms (the console's wave split into two host waves) | Runs at wave64, as on the console; a program that does not translate so gets the 32-lane forms | 32-lane forms |
 | AMD shader switches | Off | On (see below) | Off |
 | View heap | 1,000,000 views (the driver's cap) | 1,000,000 by default (was 2,097,152) | 1,000,000, or the driver's cap |
 | Known issues | - | Breakable glass prepass crashes `amdxc64` (left out; `LARP_AMD_GLASS_PREPASS=1` keeps it); amdxc64 null fault on buffer size queries (fixed, from port/larp-homie) | Arc B580 hung with a mesh pipeline left bound (upstream fix 63d8873c2); not ported (see below) |
@@ -49,6 +49,13 @@ generation, Reflex and the driver profile are used where the driver and the mode
   On NVIDIA and Intel the same programs need the 32-lane forms (exchanges, lane pairs, local waves),
   some of them approximate. So native wave64 should be the faster and more exact path on AMD.
   It has not been measured. `LARP_HOST_MAX_WAVE=32` makes the 32-lane forms on AMD too, for an A/B.
+  A wave64 program refused where not every lane runs (16-bit wave sums under a per-lane branch,
+  lane masks read as data) is tried again without its early-outs and skips. One that still does
+  not translate is translated with the 32-lane forms and declares `WaveSize(32)`, which RDNA also
+  runs. Before this, such programs were dropped on AMD. Every program that translated before is
+  unchanged (iceboerg00/larp-amd@750aabb, by larp-amd-fix). The replacement shaders, made on NVIDIA, run in
+  waves of 32 on AMD too: the build pins `[WaveSize(32)]` on each compute replacement that declares
+  no wave size (750aabb pinned four in the sources, which are not in this repository).
 - **View heap.** The replacement shaders are built for the 1,000,000-view heap: null slot 999,999,
   the title's end and heap view at fixed slots. An AMD card takes a 2,097,152-view heap, and
   the replacements then read other slots, giving black textures and black RT lighting (homie
