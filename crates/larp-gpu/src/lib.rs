@@ -33,6 +33,7 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod drivercache;
+mod memline;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
