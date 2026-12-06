@@ -5,7 +5,8 @@
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
   while holding locks; `LARP_MEMORY_LINE=1` turns it back on) and the driver shader cache re-trim under memory
   pressure (the driver then paged its cache back in; `LARP_DRIVER_CACHE_PRESSURE_MB=3072` restores it). The
-  memory leak fix itself (1.2) is unchanged.
+  memory leak fix itself (1.2) is unchanged. The driver shader cache is again looked for during the first 5
+  minutes only, as in 1.1 (each look walked the whole address space; in 1.2 it ran every minute all session).
 - **AMD Radeon:** compute programs that RDNA cards refused at 64-lane waves (and larp dropped) now translate,
   retrying without early-outs, then in the 32-lane form tested on NVIDIA; the replacement shaders are compiled
   pinned to 32-lane waves, the width they were tested at (PR #200 by c0ldpiston, with iceboerg00/larp-amd

@@ -27,7 +27,10 @@
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
 //!
-//! The looks go on for the whole session, not the first [`LOOKS`] only: the
+//! Since 1.2.2 the looks stop after the first [`LOOKS`] (as in 1.1), unless the
+//! memory line or the pressure re-trim is on: each look walks the address space,
+//! and a look every minute all session hung the game for seconds (1.2). In 1.2 the
+//! looks went on for the whole session, not the first [`LOOKS`] only: the
 //! driver maps another of its files when it first compiles a pipeline with
 //! no blob, which can be half an hour in (N12-long: at 22 minutes, a few
 //! pipelines made without their blob, and the working set grew 1.8 GB in
@@ -148,6 +151,13 @@ fn run(every: u64) {
         }
         if line {
             crate::memline::line(&mut last, cache_mb);
+        }
+        // Each look walks the address space (`find`) while the title maps and
+        // unmaps memory: in 1.2, looking every minute all session hung the game
+        // for seconds each minute. As in 1.1, look only during the first LOOKS,
+        // unless the memory line or the pressure re-trim was asked for.
+        if looks >= LOOKS && !line && low_mb == 0 {
+            break;
         }
     }
 }
