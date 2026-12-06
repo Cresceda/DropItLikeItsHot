@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace Larp
 {
@@ -335,7 +335,7 @@ namespace Larp
             // larp's 16:9 sizes, then the 21:9 and 32:9 ones and the size of a monitor here that is wider than
             // 16:9 (up to 1600 lines: never 4K); the main display's own size first.
             string own = Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height;
-            List<string> sizes = new List<string>(new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
+            List<string> sizes = new List<string>(new string[] { "2560x1440", "3840x2160", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
             foreach (Screen screen in all)
             {
                 Rectangle b = screen.Bounds;
@@ -692,7 +692,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2";
+            Text = "larp-dilih 1.2.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -701,7 +701,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih 1.2", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih 1.2.1", "Runs your own copy of the game. No game files are included.");
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
             advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate
