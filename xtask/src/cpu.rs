@@ -1,7 +1,8 @@
 //! `cargo xtask cpu-report`: the file of the sampling CPU profiler
-//! (`DILIH_CPU_SAMPLE`, `crates/dilih-gpu/src/cpusample.rs`, whose doc has
-//! the file's format) as functions. The title is one block: the file holds
-//! none of its addresses, and nothing here opens its files.
+//! (`LARP_CPU_SAMPLE`, `crates/larp-gpu/src/cpusample.rs`, whose doc has
+//! the file's format) as functions, overall, by thread group and by larp
+//! subsystem. The title's code is listed by image and offset alone: nothing
+//! here opens its files or names its addresses.
 
 mod symbols;
 
@@ -39,7 +40,7 @@ struct Sample {
     callers: Vec<u32>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Profile {
     exe: String,
     symbols: String,
@@ -51,8 +52,8 @@ struct Profile {
 
 fn parse(text: &str) -> Result<Profile> {
     let mut lines = text.lines();
-    if lines.next() != Some("dilih-cpu-sample 1") {
-        bail!("not a CPU sample file (its first line should be \"dilih-cpu-sample 1\")");
+    if lines.next() != Some("larp-cpu-sample 1") {
+        bail!("not a CPU sample file (its first line should be \"larp-cpu-sample 1\")");
     }
     let mut p = Profile::default();
     for (i, line) in lines.enumerate() {
@@ -162,14 +163,40 @@ struct Group {
     /// Time with a function of ours anywhere on the stack: its own and
     /// what it calls, in the executable or outside.
     within: HashMap<String, f64>,
+    /// The title's code by `<image>+<offset>`.
+    title_places: HashMap<String, f64>,
+    /// By the larp subsystem ([`subsystem`]) of the innermost function of
+    /// ours that is not a library's: its own time and what it calls.
+    subsystems: HashMap<String, f64>,
+}
+
+/// The section of every thread together.
+const ALL: &str = "all threads";
+
+/// The larp crate and module a function is in (`larp_gpu::host`), else its
+/// crate (`larp_gpu` for a type's method at the crate's root).
+fn subsystem(name: &str) -> String {
+    let path = &name[name.find("larp_").unwrap_or(0)..];
+    let mut parts = path.trim_start_matches('<').split("::").map(|p| {
+        p.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("")
+    });
+    let krate = parts.next().unwrap_or("");
+    match parts.next() {
+        Some(m) if krate.starts_with("larp") && m.starts_with(|c: char| c.is_ascii_lowercase()) => {
+            format!("{krate}::{m}")
+        }
+        _ => krate.into(),
+    }
 }
 
 /// Whether a function is a library's built into the executable (its caller
 /// says more).
 fn library(name: &str) -> bool {
     let name = name.trim_start_matches('<');
-    // (A library's function made for a closure of ours, `FnOnce::call_once<dilih_gpu::...>`.)
-    if name.contains("dilih_") {
+    // (A library's function made for a closure of ours, `FnOnce::call_once<larp_gpu::...>`.)
+    if name.contains("larp_") {
         return false;
     }
     [
@@ -223,6 +250,9 @@ fn groups(p: &Profile, names: &mut dyn Names) -> Vec<(String, Group)> {
         *g.modules.entry(place.into()).or_default() += ms;
         if module.is_some_and(|m| m.kind == 't') {
             g.title += ms;
+            let at = format!("{}+{:#x}", short(place), s.rva);
+            *g.title_places.entry(at).or_default() += ms;
+            *g.subsystems.entry("(the title's code)".into()).or_default() += ms;
             continue;
         }
         let mut name = |key: Option<usize>, module: Option<&Module>, rva: u32| {
@@ -243,6 +273,13 @@ fn groups(p: &Profile, names: &mut dyn Names) -> Vec<(String, Group)> {
         if let Some(leaf) = &leaf {
             stack.push(&leaf.function);
         }
+        let owner = leaf.iter().chain(&callers).find(|c| !library(&c.function));
+        let owner = match owner {
+            Some(c) => subsystem(&c.function),
+            None if s.end == 't' => "(called by the title's code)".into(),
+            None => "(no function of ours)".into(),
+        };
+        *g.subsystems.entry(owner).or_default() += ms;
         stack.sort_unstable();
         stack.dedup();
         for f in stack.into_iter().filter(|f| !f.is_empty()) {
@@ -369,7 +406,15 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
     let threads = groups.iter().map(|g| g.1.threads).sum();
     row(&mut o, "**all**", sum, threads, samples);
 
-    for (name, g) in groups.iter().filter(|g| g.1.ms >= total * 0.005) {
+    // Every thread as one group, first.
+    let mut whole = p.clone();
+    whole
+        .threads
+        .values_mut()
+        .for_each(|t| t.group = ALL.into());
+    let whole = self::groups(&whole, names);
+    let shown = groups.iter().filter(|g| g.1.ms >= total * 0.005);
+    for (name, g) in whole.iter().chain(shown) {
         let ms = |v: f64| format!("{:7.2}", v / per);
         let _ = writeln!(o, "\n## {name}: {:.1} {unit}\n", g.ms / per);
         let modules: Vec<String> = sorted(&g.modules)
@@ -381,7 +426,11 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
         if g.unseen > 0.0 {
             let _ = writeln!(o, "Threads never caught running: {:.2}", g.unseen / per);
         }
-        let mut threads: Vec<&Thread> = p.threads.values().filter(|t| t.group == *name).collect();
+        let mut threads: Vec<&Thread> = p
+            .threads
+            .values()
+            .filter(|t| name == ALL || t.group == *name)
+            .collect();
         threads.sort_by(|a, b| b.ms.total_cmp(&a.ms));
         let threads: Vec<String> = threads
             .iter()
@@ -396,6 +445,17 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
             })
             .collect();
         let _ = writeln!(o, "Busiest threads: {}", threads.join(", "));
+        let _ = writeln!(
+            o,
+            "\nBy larp subsystem (the innermost function of ours, with what it calls outside larp.exe):\n\n```"
+        );
+        for (f, v) in sorted(&g.subsystems)
+            .into_iter()
+            .filter(|s| s.1 >= g.ms * 0.002)
+        {
+            let _ = writeln!(o, "{} {f}", ms(v));
+        }
+        let _ = writeln!(o, "```");
         if !g.functions.is_empty() {
             let _ = writeln!(o, "\nOur functions by their own time:\n\n```");
             for (f, e) in entries(&g.functions).into_iter().take(top) {
@@ -423,7 +483,7 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
         if !g.called.is_empty() {
             let _ = writeln!(
                 o,
-                "\nOutside dilih.exe, by the function of ours that called:\n\n```"
+                "\nOutside larp.exe, by the function of ours that called:\n\n```"
             );
             for (f, e) in entries(&g.called).into_iter().take(top) {
                 let _ = writeln!(
@@ -433,6 +493,16 @@ fn render(p: &Profile, names: &mut dyn Names, top: usize, notes: &[String]) -> S
                     cut(f),
                     parts(&e.parts, e.ms, 5)
                 );
+            }
+            let _ = writeln!(o, "```");
+        }
+        if !g.title_places.is_empty() {
+            let _ = writeln!(
+                o,
+                "\nThe title's code by image and offset (not named: nothing of the title is read):\n\n```"
+            );
+            for (f, v) in sorted(&g.title_places).into_iter().take(top) {
+                let _ = writeln!(o, "{} {f}", ms(v));
             }
             let _ = writeln!(o, "```");
         }
@@ -474,13 +544,13 @@ fn find(arg: &str) -> Result<PathBuf> {
         }
     }
     bail!(
-        "no cpu-sample.txt in {} and no \"DILIH_CPU_SAMPLE: written to\" in its log: was the run made with DILIH_CPU_SAMPLE, and did it last past the window?",
+        "no cpu-sample.txt in {} and no \"LARP_CPU_SAMPLE: written to\" in its log: was the run made with LARP_CPU_SAMPLE, and did it last past the window?",
         dir.display()
     )
 }
 
 fn written_to(log: &str) -> Option<PathBuf> {
-    let (_, rest) = log.rsplit_once("DILIH_CPU_SAMPLE: written to ")?;
+    let (_, rest) = log.rsplit_once("LARP_CPU_SAMPLE: written to ")?;
     let line = rest.lines().next()?;
     // (A coloured log may end the line with an escape.)
     let line = line.split('\u{1b}').next()?.trim();
@@ -523,11 +593,13 @@ fn who(p: &Profile, names: &mut dyn Names, text: &str, top: usize) -> String {
     }
     let mut rows: Vec<_> = all.into_iter().collect();
     rows.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut o = format!("
+    let mut o = format!(
+        "
 ## Who calls `{text}` (ms a frame; the function, then its callers)
 
 ```
-");
+"
+    );
     for ((group, chain), ms) in rows.into_iter().take(top) {
         let _ = writeln!(o, "{:7.2} [{group}] {chain}", ms / per);
     }
@@ -567,11 +639,13 @@ fn lines(p: &Profile, names: &mut symbols::Symbols, text: &str, top: usize) -> S
                 t.ms / f64::from(t.samples.max(1)) * f64::from(s.count);
         }
     }
-    let mut o = format!("
+    let mut o = format!(
+        "
 ## Lines of `{text}` (ms a frame, all threads)
 
 ```
-");
+"
+    );
     for (place, ms) in sorted(&all).into_iter().take(top) {
         let _ = writeln!(o, "{:7.2} {place}", ms / per);
     }
@@ -607,19 +681,20 @@ pub fn report(
 mod tests {
     use super::*;
 
-    const FILE: &str = "dilih-cpu-sample 1\n\
-        exe C:\\x\\dilih.exe\n\
+    const FILE: &str = "larp-cpu-sample 1\n\
+        exe C:\\x\\larp.exe\n\
         symbols 00ff\n\
         window from 120.0 seconds 5.000 frames 100 hz 250 rounds 1250 own_ms 50.0\n\
-        module 0 o 1000 2000 5 dilih.exe\n\
-        module 1 t 0 0 0 title\n\
+        module 0 o 1000 2000 5 larp.exe\n\
+        module 1 t 0 0 0 larp-image-0011.dll\n\
         module 2 n 5000 1000 6 ntdll.dll\n\
         module 3 p 9000 1000 7 nvwgf2umx.dll\n\
         module 4 p a000 1000 7 D3D12Core.dll\n\
         thread 0 11 1000.000 10 title other|\n\
-        thread 1 12 400.000 4 list translation (dilih-list)|dilih-list-0\n\
-        thread 2 13 50.000 0 other of ours|dilih-x\n\
-        s 0 5 1 0 - t\n\
+        thread 1 12 400.000 4 list translation (larp-list)|larp-list-0\n\
+        thread 2 13 50.000 0 other of ours|larp-x\n\
+        s 0 4 1 abc - t\n\
+        s 0 1 1 def - t\n\
         s 0 2 0 10 - t 30\n\
         s 0 1 2 100 - t\n\
         s 0 1 3 0 4 m 20 30\n\
@@ -632,9 +707,9 @@ mod tests {
     impl Names for Fake {
         fn at(&mut self, module: &Module, rva: u32) -> Named {
             let (function, inlined) = match (module.kind, rva) {
-                ('o', 0x10 | 0x11) => ("dilih_gpu::list::decode", Some("hot::loop")),
-                ('o', 0x20) => ("dilih_gpu::queue::send", None),
-                ('o', 0x30) => ("dilih_gpu::queue::execute", None),
+                ('o', 0x10 | 0x11) => ("larp_gpu::list::decode", Some("hot::loop")),
+                ('o', 0x20) => ("larp_gpu::queue::send", None),
+                ('o', 0x30) => ("larp_gpu::queue::execute", None),
                 ('o', 0x40) => ("alloc::vec::push", None),
                 ('n', 0x100) => ("ntdll!RtlAllocateHeap", None),
                 _ => panic!("{module:?} {rva:#x} is not to be named"),
@@ -649,7 +724,7 @@ mod tests {
     #[test]
     fn a_sample_file_becomes_a_report() {
         let p = parse(FILE).unwrap();
-        assert_eq!((p.threads.len(), p.samples.len()), (3, 7));
+        assert_eq!((p.threads.len(), p.samples.len()), (3, 8));
         let text = render(&p, &mut Fake, 20, &["a note".into()]);
         // (1450 ms of 100 frames; the title other group's ten samples are 1 ms a frame each.)
         for part in [
@@ -657,39 +732,64 @@ mod tests {
             "100 frames (50.0 ms each)",
             "- **a note**",
             "| title other | 1 | 10 | 10.0 | 2.0 | 2.0 | 5.0 | 1.0 | 0.0 |",
-            "| list translation (dilih-list) | 1 | 4 | 4.0 | 3.0 | 0.0 | 0.0 | 0.0 | 1.0 |",
+            "| list translation (larp-list) | 1 | 4 | 4.0 | 3.0 | 0.0 | 0.0 | 0.0 | 1.0 |",
             "| **all** | 3 | 14 | 14.5 | 5.0 | 2.0 | 5.0 | 1.0 | 1.0 |",
-            "   2.00 dilih_gpu::list::decode\n          inlined in it: hot::loop 100 %\n          called by: dilih_gpu::queue::execute 100 %",
-            "   1.00 dilih_gpu::queue::send\n          in: D3D12Core > nvwgf2umx.dll 100 %",
+            "   2.00 larp_gpu::list::decode\n          inlined in it: hot::loop 100 %\n          called by: larp_gpu::queue::execute 100 %",
+            "   1.00 larp_gpu::queue::send\n          in: D3D12Core > nvwgf2umx.dll 100 %",
             // The vector's growth is charged to the function that pushed.
-            "   1.00 dilih_gpu::queue::execute\n          in: ntdll!RtlAllocateHeap 100 %",
+            "   1.00 larp_gpu::queue::execute\n          in: ntdll!RtlAllocateHeap 100 %",
             "   2.00 ntdll!RtlAllocateHeap",
             // With what it calls: its own sample, the driver's under `send`, the heap's under the push.
-            "   4.00 dilih_gpu::queue::execute
+            "   4.00 larp_gpu::queue::execute
 ",
-            "   3.00 dilih_gpu::list::decode
+            "   3.00 larp_gpu::list::decode
 ```",
             "Threads never caught running: 0.50",
+            // The title's code by offset; every thread together first, with its subsystems.
+            "   4.00 larp-image-0011+0xabc\n   1.00 larp-image-0011+0xdef\n```",
+            "## all threads: 14.5 ms a frame",
+            "   5.00 (the title's code)\n   5.00 larp_gpu::list\n   2.00 larp_gpu::queue\n   1.00 (called by the title's code)\n   1.00 (no function of ours)\n```",
         ] {
             assert!(text.contains(part), "{part:?} is not in\n{text}");
         }
     }
 
     #[test]
+    fn functions_go_to_their_subsystem() {
+        for (name, want) in [
+            ("larp_gpu::host::Host::submit", "larp_gpu::host"),
+            ("larp::run::main", "larp::run"),
+            (
+                "<larp_gpu::list::Foo as core::ops::drop::Drop>::drop",
+                "larp_gpu::list",
+            ),
+            (
+                "core::ops::function::FnOnce::call_once<larp_hle::modules::closure_env$0>",
+                "larp_hle::modules",
+            ),
+            ("larp_gpu::Device::new", "larp_gpu"),
+            ("tracing_subscriber::fmt::x", "tracing_subscriber"),
+            ("larp.exe+0x1234", "larp"),
+        ] {
+            assert_eq!(subsystem(name), want, "{name}");
+        }
+    }
+
+    #[test]
     fn other_files_and_broken_lines_are_refused() {
         assert!(parse("").is_err());
-        assert!(parse("dilih-cpu-sample 2\n").is_err());
-        assert!(parse("dilih-cpu-sample 1\ns 0 x 0 0 - t\n").is_err());
-        assert!(parse("dilih-cpu-sample 1\nlater 1 2 3\n").is_ok());
+        assert!(parse("larp-cpu-sample 2\n").is_err());
+        assert!(parse("larp-cpu-sample 1\ns 0 x 0 0 - t\n").is_err());
+        assert!(parse("larp-cpu-sample 1\nlater 1 2 3\n").is_ok());
     }
 
     #[test]
     fn closures_of_ours_are_ours_and_long_names_are_cut() {
         assert!(library("alloc::vec::Vec<u8>::push"));
         assert!(library("memcpy"));
-        assert!(!library("dilih_gpu::list::decode"));
+        assert!(!library("larp_gpu::list::decode"));
         assert!(!library(
-            "core::ops::function::FnOnce::call_once<dilih_gpu::x::closure_env$0>"
+            "core::ops::function::FnOnce::call_once<larp_gpu::x::closure_env$0>"
         ));
         assert_eq!(cut("short"), "short");
         assert_eq!(cut(&"x".repeat(300)).len(), 163);
@@ -697,7 +797,7 @@ mod tests {
 
     #[test]
     fn the_file_is_found_by_the_log() {
-        let log = "x\n WARN DILIH_CPU_SAMPLE: written to C:\\a b\\cpu.txt\u{1b}[0m\r\nmore\n";
+        let log = "x\n WARN LARP_CPU_SAMPLE: written to C:\\a b\\cpu.txt\u{1b}[0m\r\nmore\n";
         assert_eq!(written_to(log), Some("C:\\a b\\cpu.txt".into()));
         assert_eq!(written_to("nothing"), None);
         let dir = std::env::temp_dir().join(format!("xtask-cpu-{}", std::process::id()));
