@@ -697,7 +697,10 @@ pub unsafe fn applying(block: *mut u8) {
 /// (owner); the title's own value is Low. The blocky-tile bug is not this setting's (ISSUES.md).
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
-    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+    // `LARP_RT_SUN_FLOOR=0`: no Medium floor (Low allowed again; the blocks were soft shadows', 089a1e886).
+    static SUN_FLOOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sun_floor = *SUN_FLOOR.get_or_init(|| std::env::var("LARP_RT_SUN_FLOOR").map_or(true, |v| v.trim() != "0"));
+    if sun_floor && key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
     }
     // Soft shadows left at "default" run at Low: above it the soft-shadow pass leaves 16 x 16 blocky

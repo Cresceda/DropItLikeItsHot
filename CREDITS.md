@@ -97,6 +97,10 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   (e576f3f25, after lobomfz's xmem fork PR #442), the 1,000,000-view heap with `LARP_VIEW_HEAP=uncapped` (88f695029,
   after iceboerg00/larp-amd 45cc4f60); here the shader switches are on by default for AMD cards only. `LARP_MAD64_CARRY_DWORDS` is
   ported from DropItLikeItsHot (79c0c93f9, `DILIH_MAD64_CARRY_DWORDS`).
+- The AMD retry for console wave64 compute programs a 64-lane host refused (`larp_shader::emit::translate`,
+  `with_forced_wave32`): iceboerg00/larp-amd (GPL-3.0), 750aabb by larp-amd-fix, cherry-picked as ae8ef35. Its four
+  replacement shaders' `WaveSize(32)` is made here at build time (`apps/larp/build.rs`), the sources not being in
+  this repository.
 
 From gamingwithhomie/larp (the larp community repository, github.com/gamingwithhomie/larp, GPL-3.0; branch
 `port/larp-homie`): its fixes are cherry-picked with `-x`, keeping each author (translator, crash, saves, storage,
@@ -104,6 +108,10 @@ pipeline cache, readback and GPU CPU-overhead fixes; DualSense/DualShock 4 HID, 
 prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
 - the AMD breakable-glass prepass skip and `LARP_LEAVE_OUT`, HDR10 output (`LARP_HDR`, `crates/larp-gpu/src/hdr.rs`,
   ported there from Darner) and live exposure (`LARP_EXPOSURE`): gamingwithhomie, dfb445b01;
+- HDR fixes (GPL-3.0): the HDR10 scene plane as the present's base, Mathi5 (gamingwithhomie/larp 0271a2a76, #1146);
+  premultiplied HUD over PQ and PQ-aware frame generation, ZerefDragnee1l (gamingwithhomie/larp 2e9e9fd87);
+  `pq_encode`/`pq_word`, their ST 2084 tests and the HDR display pick, after Darner's `host/hdr.rs`
+  (d416116ad, 0c5888c9d from Broadside-RT, 45faf75ff #129 by trustno1-coder);
 - the DirectStorage and preload tuning switches (`LARP_DSTORAGE_STAGING_MB`, `LARP_DSTORAGE_WORKERS`,
   `LARP_PRELOAD_THREADS`): gamingwithhomie, 6ad6d8778.
 - full keyboard and mouse without `bindings.ini` (`LARP_CONTROLS`, the Raw Input mouse look and `controls.ini`,

@@ -1,5 +1,38 @@
 # larp-dilih changelog
 
+## 1.2.2 (2026-12-06)
+- **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
+  in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
+  while holding locks; `LARP_MEMORY_LINE=1` turns it back on) and the driver shader cache re-trim under memory
+  pressure (the driver then paged its cache back in; `LARP_DRIVER_CACHE_PRESSURE_MB=3072` restores it). The
+  memory leak fix itself (1.2) is unchanged. The driver shader cache is again looked for during the first 5
+  minutes only, as in 1.1 (each look walked the whole address space; in 1.2 it ran every minute all session).
+- **Launcher:** Further switches take several switches on one line, separated by spaces (in 1.2 `LARP_A=0 LARP_B=0`
+  on one line was read as one switch with the value `0 LARP_B=0`). One per line still works.
+- **AMD Radeon:** compute programs that RDNA cards refused at 64-lane waves (and larp dropped) now translate,
+  retrying without early-outs, then in the 32-lane form tested on NVIDIA; the replacement shaders are compiled
+  pinned to 32-lane waves, the width they were tested at (PR #200 by c0ldpiston, with iceboerg00/larp-amd
+  750aabb by larp-amd-fix). No change on NVIDIA, but the shader cache is translated again once on the first start.
+- **Building from source:** `scripts\get-runtime.ps1` downloads the D3D12 Agility SDK, SDL3, FSR and (with `-Dlss`)
+  DLSS into the build folder, each checked by Microsoft's/AMD's/NVIDIA's signature or a pinned SHA-256
+  (PR #198 by c0ldpiston; SDL3 pin and `-NoFsr` / `-Dlss` added).
+- `LARP_RT_SUN_FLOOR=0` (testing only) lets ray-traced sun shadows go below Medium; a 1.2.2 test run showed their
+  Low brings back the blocky tiles, so the Medium floor stays.
+- **Launcher: a Ray tracing row** (Auto, Ultra, High, Medium, Low) that sets the game's ray-traced shadow and
+  structure settings together; Low lowers lamp shadows and structures and turns distant-light shadows off, the
+  sun's shadows stay Medium. A mix set in F10 shows as Custom and is left alone.
+- **Launcher: a choice in the Advanced window now stays** (MVFG went back to AMD FSR after closing it; HUD placement
+  and scale too).
+
+### HDR (`LARP_HDR=1`)
+- With a custom resolution HDR10 never turned on (black start screen, then a washed-out picture): the HDR10
+  scene plane is now the base and the HUD plane is laid over it (gamingwithhomie 0271a2a76 by Mathi5).
+- HUD edges and shadows over HDR were too bright (premultiplied alpha); frame generation (DLSS-G, FSR, MVFG)
+  took the HDR10 picture for SDR (ZerefDragnee1l 2e9e9fd87).
+- The F10/F3 panels showed white at 10,000 nits; now at paper white. HDR is found on a second monitor or a
+  monitor on the CPU's graphics; the swap chain carries HDR10 metadata at the display's peak (from Darner).
+- `LARP_HDR=1 ` (a space after it, as cmd's `set LARP_HDR=1 && ...` leaves) turns HDR on (gamingwithhomie 39f2d1ae7, #982).
+
 ## 1.2.1 (2026-12-06)
 - **Launcher: 3840x2160 in the resolution list.** In 1.2 the launcher had no 4K choice: a 4K value in its
   settings fell back to 2560x1440, and its resolution overrides the F10 menu, so 4K players got 1440p upscaled.

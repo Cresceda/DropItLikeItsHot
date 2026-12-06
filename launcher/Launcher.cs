@@ -1,4 +1,4 @@
-// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
+﻿// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
 // `larp.exe run "<game.exe>" --execute -- -skipToIIS` and writes larp's output to a log file. A setting the
 // game's F10 menu also has is kept in the game's settings.ini, which both change (GameIni); the others are
 // given as LARP_* variables (Settings.Options says which row goes where). The look and most of the code are DILIH's launcher's
@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace Larp
 {
@@ -382,6 +382,23 @@ namespace Larp
                 new string[] { "30 fps", "40 fps", "60 fps" },
                 "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
                 { Ini = "frame_rate", Kind = Kind.Segments });
+            list.Add(new Opt(Group.Main, "raytracing", "Ray tracing", "auto",
+                new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
+                new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu): Low by default, and above Low they can show blocky tiles." + f10)
+                {
+                    Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
+                    Presets = new string[][] {
+                        new string[] { "default", "default", "default", "default", "default" },
+                        new string[] { "ultra", "ultra", "ultra", "on", "on" },
+                        new string[] { "high", "high", "high", "on", "on" },
+                        new string[] { "medium", "medium", "medium", "default", "default" },
+                        // The sun stays Medium: its Low brings back the blocky tiles (owner, 1.2.2 test run).
+                        new string[] { "medium", "low", "low", "default", "off" },
+                        null },
+                    Notes = new string[] { "The game's own for the console chosen; sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
+                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
                 new string[] { "Xbox Series X", "Xbox Series S (lighter)" },
@@ -597,6 +614,13 @@ namespace Larp
                 if (first && Array.IndexOf(o.Values, s.Get(o.Key, "")) >= 0) continue;
                 s.Set(o.Key, v);
             }
+            // A row over several keys: the value whose texts the file holds (a key it lacks is default), else custom.
+            foreach (Opt o in opts)
+            {
+                if (o.Inis == null) continue;
+                int at = Array.FindIndex(o.Presets, p => p != null && Array.TrueForAll(o.Inis, k => (file.ContainsKey(k) ? file[k] : "default") == p[Array.IndexOf(o.Inis, k)]));
+                s.Set(o.Key, at < 0 ? "custom" : o.Values[at]);
+            }
         }
 
         // The rows that have a key in settings.ini, written there.
@@ -604,6 +628,15 @@ namespace Larp
         {
             Dictionary<string, string> set = new Dictionary<string, string>();
             foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
+            // A row over several keys: each key's text for the row's value. "default" is not written for a key
+            // the file does not hold; custom writes nothing.
+            Dictionary<string, string> file = GameIni.Read(ini);
+            foreach (Opt o in opts)
+            {
+                string[] texts = o.Inis == null ? null : o.Presets[Array.IndexOf(o.Values, o.Of(s))];
+                for (int k = 0; texts != null && k < texts.Length; k++)
+                    if (texts[k] != "default" || file.ContainsKey(o.Inis[k])) set[o.Inis[k]] = texts[k];
+            }
             GameIni.Write(ini, set);
         }
 
@@ -642,16 +675,32 @@ namespace Larp
                 if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
                 if (v != null) env[o.Env] = v;
             }
-            foreach (string raw in s.Get("extra", "").Split('\n'))
+            foreach (string item in ExtraItems(s.Get("extra", "")))
             {
-                string line = raw.Trim();
-                int eq = line.IndexOf('=');
-                if (eq <= 0 || line.StartsWith("#")) continue;
-                string name = line.Substring(0, eq).Trim().ToUpperInvariant();
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
                 if (!name.StartsWith("LARP_")) name = "LARP_" + name;
-                env[name] = line.Substring(eq + 1).Trim();
+                env[name] = item.Substring(eq + 1).Trim();
             }
             return env;
+        }
+
+        // Further switches: one NAME=value a line, or several on one line separated by spaces
+        // ("LARP_A=0 LARP_B=0" was read as one value in 1.2) when every word of it is NAME=value;
+        // a line with a value holding spaces (a folder) stays one switch.
+        public static List<string> ExtraItems(string text)
+        {
+            List<string> items = new List<string>();
+            foreach (string raw in text.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.IndexOf('=') <= 0) continue;
+                string[] words = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                bool each = words.Length > 1;
+                foreach (string w in words) if (w.IndexOf('=') <= 0) { each = false; break; }
+                if (each) items.AddRange(words); else items.Add(line);
+            }
+            return items;
         }
 
         // What Play would do, as text (larp-launcher.exe --print-env): nothing is started or written.
@@ -666,6 +715,8 @@ namespace Larp
             foreach (string l in lines) b.AppendLine(l);
             b.AppendLine("# " + IniFile(s, larp));
             foreach (Opt o in opts) if (o.Ini != null) b.AppendLine(o.Ini + " = " + o.Of(s));
+            foreach (Opt o in opts)
+                if (o.Inis != null) b.AppendLine(string.Join(", ", o.Inis) + " = " + (o.Presets[Array.IndexOf(o.Values, o.Of(s))] == null ? "(left alone)" : string.Join(", ", o.Presets[Array.IndexOf(o.Values, o.Of(s))])));
             b.AppendLine("# the launcher's own");
             foreach (Opt o in opts) if (o.Ini == null && o.Env == null) b.AppendLine(o.Key + " = " + o.Of(s));
             return b.ToString();
@@ -692,7 +743,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2.1";
+            Text = "larp-dilih 1.2.2";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -701,7 +752,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih 1.2.1", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih 1.2.2", "Runs your own copy of the game. No game files are included.");
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
             advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate
@@ -721,17 +772,15 @@ namespace Larp
             logs.Enter += delegate { help.Set("Open logs folder", "Opens the folder of larp's logs in Explorer: one file a run, the last 8 kept. Send the newest with a bug report."); };
             Section gameCard = new Section("Game");
             gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
-            main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main));
+            main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main), delegate { Push(); main.Fill(); });   // the render sizes follow the resolution
             main.Location = new Point(pad, 38 + 34);
             gameCard.Controls.Add(main);
             gameCard.SetBounds(m, top, leftW, main.Bottom + 18);
             Section pictureCard = new Section("Picture");
-            picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture));
+            picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture), Push);
             picture.Location = new Point(pad, 38);
             pictureCard.Controls.Add(picture);
             pictureCard.SetBounds(m, gameCard.Bottom + gap, leftW, picture.Bottom + 18);
-            main.Changed += delegate { Push(); main.Fill(); };   // the render sizes follow the resolution
-            picture.Changed += delegate { Push(); };
             play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;
             play.Font = Theme.Head;
@@ -769,7 +818,7 @@ namespace Larp
 
         // The game's settings.ini, read into the rows / written from them (nothing without larp.exe).
         void Pull() { string larp = Settings.LarpExe(); if (larp != null) Settings.Pull(store, opts, Settings.IniFile(store, larp)); }
-        void Push() { string larp = Settings.LarpExe(); if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp)); }
+        public void Push() { string larp = Settings.LarpExe(); if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp)); }
         void Fill() { main.Fill(); picture.Fill(); }
 
         // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
@@ -1123,7 +1172,7 @@ namespace Larp
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, top = 20;
             HelpPane help = new HelpPane();
             Section rows = new Section("Advanced");
-            OptionsPanel panel = new OptionsPanel(store, help, w, Settings.In(opts, Group.Advanced));
+            OptionsPanel panel = new OptionsPanel(store, help, w, Settings.In(opts, Group.Advanced), main.Push);
             panel.Location = new Point(pad, 38);
             int y = panel.Bottom + (OptionsPanel.RowPitch - 28);
             Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);

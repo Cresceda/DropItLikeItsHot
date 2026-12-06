@@ -1,4 +1,4 @@
-// The launcher's logic, without its windows and without starting anything: the settings-for-this-PC rules
+﻿// The launcher's logic, without its windows and without starting anything: the settings-for-this-PC rules
 // (Recommended.For), every row against larp's own source (its settings.ini values and the variables larp
 // reads), what a run is given (Settings.Environment_, Arguments) and the game's settings.ini (GameIni, Pull,
 // Push). Run by scripts\test-launcher.ps1 with the repository's folder; exit code 1 on a failure.
@@ -80,13 +80,25 @@ namespace Larp
                 Same(o.Key + ": no name says (default); the list tags it", string.Join("|", o.Names).Contains("default").ToString(), "False");
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
-                if (o.Ini == null && o.Env == null)
+                if (o.Ini == null && o.Inis == null && o.Env == null)
                     Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro" }, o.Key) >= 0).ToString(), "True");
                 if (o.Env != null && !all.Contains("\"" + o.Env + "\""))
                 {
                     string on = Array.Find(branches, b => Git(repo, "grep -l -w " + o.Env + " " + b + " -- crates apps").Length > 0);
                     Same(o.Key + ": larp reads " + o.Env, (on != null).ToString(), "True");
                     Console.WriteLine("note " + o.Key + ": " + o.Env + " is read on " + on + ", not in this tree yet");
+                }
+                if (o.Inis != null)
+                {
+                    Same(o.Key + ": texts for every value", o.Presets.Length.ToString(), o.Values.Length.ToString());
+                    for (int k = 0; k < o.Inis.Length; k++)
+                    {
+                        Match m = Regex.Match(settings[0], "untested\\(\"" + o.Inis[k] + "\",[^\n]*?Kind::\\w+, (\\w+), When");
+                        string list = Regex.Match(settings[0], "const " + m.Groups[1].Value + ": &\\[Choice\\] = &\\[(.*?)\\];").Groups[1].Value;
+                        Same(o.Key + ": settings.ini has " + o.Inis[k], (m.Success && list.Length > 0).ToString(), "True");
+                        foreach (string[] texts in o.Presets)
+                            if (texts != null) Same(o.Key + ": " + o.Inis[k] + " takes " + texts[k], (texts[k] == "default" || list.Contains("c(\"" + texts[k] + "\"")).ToString(), "True");
+                    }
                 }
                 if (o.Ini == null) continue;
                 List<string> takes = new List<string>(new string[] { "default" });
@@ -110,6 +122,8 @@ namespace Larp
 
         static int Main(string[] args)
         {
+            // The launcher's own settings file (a panel saves it at every pick): in a folder of this run.
+            Environment.SetEnvironmentVariable("LARP_LAUNCHER_DIR", Path.Combine(Path.GetTempPath(), "larp-launcher-test-store-" + Guid.NewGuid().ToString("N")));
             // 8 GB cards, 16 GB of RAM, 6 cores: the lightest settings, never 4K.
             Check("NVIDIA GeForce RTX 4060", 8, 15.8, 12, 1080, "console=series-s resolution=1920x1080 upscaler=dlss upscaler_mode=performance textures=1 level down framegen=off fps=30");
             Check("AMD Radeon RX 6600", 8, 15.8, 6, 1440, "console=series-s resolution=1920x1080 upscaler=fsr upscaler_mode=performance textures=1 level down framegen=off fps=30");
@@ -132,6 +146,8 @@ namespace Larp
                 "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
             Same("env, values no list has", Env(Stored("resolution", "7680x4320", "lumasharpen", "off", "vignette", "menu"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("further switches, several on a line", string.Join("|", Settings.ExtraItems("LARP_MEMORY_LINE=0 LARP_DRIVER_CACHE_PRESSURE_MB=0\nLARP_CACHE_DIR=C:\\My Games\\x\n# c=1\nreflex=boost")),
+                "LARP_MEMORY_LINE=0|LARP_DRIVER_CACHE_PRESSURE_MB=0|LARP_CACHE_DIR=C:\\My Games\\x|reflex=boost");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
                 "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
@@ -186,6 +202,60 @@ namespace Larp
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);
                 Same("F10's change after that", s.Get("upscaler", ""), "off");
+                // Ray tracing: each choice's keys; Auto writes nothing; the file's keys name the choice again.
+                string rt = Path.Combine(dir, @"rt\settings.ini");
+                Opt[] rays = Array.FindAll(opts, o => o.Key == "raytracing");
+                Func<string, string> chosen = delegate(string choice)
+                {
+                    Settings.Push(Stored("raytracing", choice), rays, rt);
+                    Store back = Stored("synced", "1");
+                    Settings.Pull(back, rays, rt);
+                    return (File.Exists(rt) ? File.ReadAllText(rt).Replace("\r\n", "|") : "(no file)") + " -> " + back.Get("raytracing", "");
+                };
+                Same("ray tracing auto, no file", chosen("auto"), "(no file) -> auto");
+                Same("ray tracing ultra", chosen("ultra"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = ultra|rt_local_shadows = ultra|rt_directional_shadows = ultra| -> ultra");
+                Same("ray tracing high", chosen("high"), "[picture]|rt_lod_light_shadows = on|rt_dynamic_shadows = on|bvh_quality = high|rt_local_shadows = high|rt_directional_shadows = high| -> high");
+                Same("ray tracing medium", chosen("medium"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = medium|rt_local_shadows = medium|rt_directional_shadows = medium| -> medium");
+                Same("ray tracing low", chosen("low"), "[picture]|rt_lod_light_shadows = off|rt_dynamic_shadows = default|bvh_quality = low|rt_local_shadows = low|rt_directional_shadows = medium| -> low");
+                Same("ray tracing auto, over low", chosen("auto"), "[picture]|rt_lod_light_shadows = default|rt_dynamic_shadows = default|bvh_quality = default|rt_local_shadows = default|rt_directional_shadows = default| -> auto");
+                // A mix from the F10 menu is Custom, and Play leaves it alone.
+                File.WriteAllText(rt, "[untested]\r\nrt_local_shadows = high\r\nbvh_quality = low\r\n");
+                Store mix = Stored("synced", "1", "raytracing", "ultra");
+                Settings.Pull(mix, rays, rt);
+                Settings.Push(mix, rays, rt);
+                Same("ray tracing custom", mix.Get("raytracing", "") + " " + File.ReadAllText(rt).Replace("\r\n", "|"), "custom [untested]|rt_local_shadows = high|bvh_quality = low|");
+                // No preset lets the sun's shadows below Medium (their Low gives blocky tiles).
+                foreach (string other in new string[] { "auto", "ultra", "high", "medium", "low", "custom" })
+                    Same("env, ray tracing " + other, Env(Stored("raytracing", other), opts).Contains("SUN_FLOOR").ToString(), "False");
+
+                // A pick in any window stays: after the window closes (the main window reads settings.ini again),
+                // in a window opened again, and in a launcher started again. (1.2.x: MVFG picked in Advanced was
+                // AMD FSR again after Close, the file's old value: Advanced did not write the file.)
+                string shared = Path.Combine(dir, @"shared\settings.ini");
+                Directory.CreateDirectory(Path.GetDirectoryName(shared));
+                File.WriteAllText(shared, "[picture]\r\nframe_generator = fsr\r\nhud_scale = 75%\r\nupscaler = fsr\r\n");
+                Store live = Store.Load();
+                live.Set("synced", "1");
+                Settings.Pull(live, opts, shared);
+                foreach (Group g in new Group[] { Group.Advanced, Group.Main, Group.Picture })
+                {
+                    Opt[] rows = Settings.In(opts, g);
+                    OptionsPanel window = new OptionsPanel(live, new HelpPane(), 500, rows, delegate { Settings.Push(live, opts, shared); });
+                    foreach (Opt o in rows)
+                    {
+                        if ((o.Ini == null && o.Inis == null) || o.Disabled != null) continue;
+                        // MVFG for the generator; else a value that is not the one shown (not Custom).
+                        int at = o.Key == "framegen_by" ? Array.IndexOf(o.Values, "mvfg") : window.Picked(o.Key) == 0 ? 1 : 0;
+                        window.Pick(o.Key, at);
+                        Settings.Pull(live, opts, shared);
+                        OptionsPanel again = new OptionsPanel(live, new HelpPane(), 500, rows, delegate { });
+                        Store restarted = Store.Load();
+                        Settings.Pull(restarted, opts, shared);
+                        Same(o.Key + " picked, window closed and opened / launcher restarted", o.Values[again.Picked(o.Key)] + " / " + o.Of(restarted), o.Values[at] + " / " + o.Values[at]);
+                    }
+                }
+                try { Directory.Delete(Store.Dir, true); } catch (IOException) { }
+
                 // The logs button's folder: made if missing; a log file's own folder.
                 string logs = Path.Combine(dir, "logs");
                 Same("logs folder, missing", Settings.LogFolder(logs) + "," + Directory.Exists(logs), logs + ",True");

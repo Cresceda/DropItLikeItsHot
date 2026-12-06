@@ -1,6 +1,6 @@
 # larp-dilih
 
-**Current version: 1.2.1** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
+**Current version: 1.2.2** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
 work and community fixes ported in; `ISSUES.md` lists known issues.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from
@@ -31,6 +31,22 @@ cargo build --release -p larp
 target\release\larp.exe run <game dir>\<the title's exe> --execute
 ```
 
+`scripts\get-runtime.ps1` downloads the runtime `larp.exe` loads beside itself
+into `target\release`: the Agility SDK's `D3D12\` (the version `agility.rs`
+names; without it the system's runtime has no buffer views by byte offset)
+and `SDL3.dll` (DualShock 4 and DualSense pads), which it finds there, and
+FSR into `fsr\` and DLSS into `dlss\`, which it reads from the folders
+`LARP_FSR_PATH` and `LARP_DLSS_PATH` name. FSR's and DLSS's files are pinned by SHA-256.
+
+The replacement shaders' sources are not in the repository; the build compiles
+them into `target\shader-replace` from the folder `LARP_SHADERS_DIR` names
+(the one holding `replace\`):
+
+```powershell
+$env:LARP_SHADERS_DIR = '<folder holding replace\>'
+cargo build --release -p larp
+```
+
 ## Launcher
 
 `scripts\build-launcher.ps1` builds `target\launcher\larp-launcher.exe` (the
@@ -48,7 +64,10 @@ tags the default and says a line about each value), segments or a slider; a
 right click puts it back to its default. The settings the F10 menu also has
 (upscaler, its quality, sharpening, exposure, frame generation and generator,
 frame rate cap, texture detail, first person, HUD placement and scale)
-are written to the game's `settings.ini` and read from it, so the launcher and
+and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
+shadows, the structures' quality and the moving and distant-light shadows
+together; Low also sets `LARP_RT_SUN_FLOOR=0`; a mix made in F10 shows as
+Custom and is left alone) are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
 borderless there (Alt+Enter). `larp-launcher.exe --print-env > file` writes
@@ -189,6 +208,12 @@ launcher now has rows for them).
 - `LARP_HDR=1` (launcher: HDR): with Windows' HDR on for the display, the game
   renders HDR and larp presents HDR10 at the display's brightness
   (`LARP_HDR_MAX_NITS`, `LARP_HDR_PAPER_WHITE` 80 to 500 nits for the HUD, 150).
+  With an interface plane of its own (a custom resolution) the game gives the HUD
+  plane first and the HDR10 scene second: the scene is the base and the HUD is
+  laid over it in PQ (before, HDR10 never turned on: black start screen, washed
+  out picture). The display asked is the first one in HDR on any card; the swap
+  chain carries HDR10 metadata at the display's peak; the F10/F3 panels show at
+  paper white; DLSS-G, FSR FG and MVFG treat the HDR10 picture as PQ.
 - `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
 - `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
   shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
@@ -396,6 +421,12 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
+## Ray-traced sun shadows floor
+
+Ray-traced sun shadows run at Medium at least (the title's own value is Low). `LARP_RT_SUN_FLOOR=0` lifts the
+floor, so a Low value (the title's, or one you choose) is used as it is. Testing only: in a 1.2.2 run their Low
+brought back the blocky tiles.
+
 ## Memory and the submit path (1.2)
 
 - `LARP_PLACED_PADDING=0`: keep the unused padding words of the title's placed texture views (before 1.2).
@@ -404,9 +435,10 @@ counts the builds it changed a frame.
   audio stalled).
 - `LARP_DRIVER_CACHE_TRIM=0`: leave NVIDIA's driver shader cache views in the working set (by default they
   are taken out at start and at each minute for the whole session). `LARP_DRIVER_CACHE_PRESSURE_MB=<MB>`
-  (default 3072, `0` off): under that much available RAM the views are taken out again at each look.
+  (default `0`, off since 1.2.2; 1.2 used 3072): under that much available RAM the views are taken out again
+  at each look.
 - `LARP_LIST_KEEP_KB=<KiB>` (default 64): what each host list's containers keep across a reset (256 before 1.2).
-- `LARP_MEMORY_LINE=0`: no "memory, last minute" line (process memory by kind, the layer's own heap and its
+- `LARP_MEMORY_LINE=1`: the "memory, last minute" line (off by default since 1.2.2; on in 1.2) (process memory by kind, the layer's own heap and its
   blocks of 16 MB and more, the views' table and shapes).
 - `LARP_SUBMIT_TIMES=1`: per-frame lines of where the title's submit thread spends its time (measuring only).
 - `LARP_COPY_SCATTER=1|2` (off): the fed heap's small copies are sent as compute dispatches instead of

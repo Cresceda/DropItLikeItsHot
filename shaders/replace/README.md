@@ -154,6 +154,8 @@ samplers from the console's sampler words. One the translation uses for comparis
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
   with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
+  A compute source that declares no wave size is compiled with `[WaveSize(32)]` (`apps/larp/build.rs`),
+  so an AMD card runs it in waves of 32 as NVIDIA does; declare `[WaveSize(64)]` for one made for 64.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
