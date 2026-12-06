@@ -103,14 +103,6 @@ fn plan(vendor: u32, native_wave64: bool) -> String {
     said.join("; ")
 }
 
-/// Reads one feature structure; its default where the device does not answer.
-fn feature<T: Default>(device: &ID3D12Device, kind: D3D12_FEATURE) -> T {
-    let mut data = T::default();
-    // SAFETY: a structure of the kind's type and size.
-    let _ = unsafe { device.CheckFeatureSupport(kind, (&raw mut data).cast(), size_of::<T>() as u32) };
-    data
-}
-
 /// The host device is made: finds its card's maker and features, tells the
 /// translator its vendor and wave size, and says it all in one line (the
 /// log, and [`line`] for the start's output).
@@ -128,22 +120,18 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     VENDOR.store(desc.VendorId, Relaxed);
     larp_shader::emit::set_host_vendor(desc.VendorId);
 
-    let o1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 = feature(device, D3D12_FEATURE_D3D12_OPTIONS1);
+    // The features, from the one query of `crate::hostcaps` (less what LARP_PRETEND_GPU hides).
+    let caps = crate::hostcaps::of(device);
     let asked = std::env::var("LARP_HOST_MAX_WAVE").ok();
-    let wave = effective_max_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax, asked.as_deref());
+    let wave = effective_max_wave(caps.waves.0, caps.waves.1, asked.as_deref());
     larp_shader::emit::set_host_max_wave(wave);
-    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_8 };
-    // SAFETY: as in `feature`, with the highest model asked about set first.
-    if unsafe { device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32) }.is_err() {
-        sm.HighestShaderModel = D3D_SHADER_MODEL(0);
-    }
-    let o5: D3D12_FEATURE_DATA_D3D12_OPTIONS5 = feature(device, D3D12_FEATURE_D3D12_OPTIONS5);
-    let o7: D3D12_FEATURE_DATA_D3D12_OPTIONS7 = feature(device, D3D12_FEATURE_D3D12_OPTIONS7);
-    let o16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 = feature(device, D3D12_FEATURE_D3D12_OPTIONS16);
+    // The narrowest wave: where every wave has one size, the retry after a refusal leaves the
+    // wave-size pin out (`crate::pipeline::host`).
+    larp_shader::emit::set_host_min_wave(caps.waves.0);
     let card = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
-    let sm = sm.HighestShaderModel.0;
+    let sm = caps.shader_model;
     let line = format!(
-        "{} {card} (vendor {:#06x}, device {:#06x}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh tier {}, ray \
+        "{} {card} (vendor {:#06x}, device {:#06x}), driver {}; SM {}.{}, waves {}-{} lanes{}, mesh shaders {}, ray \
          tracing tier {}.{}, int64 ops {}, GPU upload heaps (ReBAR) {}, {} MiB own memory; {}",
         name(desc.VendorId),
         desc.VendorId,
@@ -151,21 +139,17 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         driver_text(desc.VendorId, umd),
         sm >> 4,
         sm & 0xf,
-        o1.WaveLaneCountMin,
-        o1.WaveLaneCountMax,
-        if wave == o1.WaveLaneCountMax { String::new() } else { format!(" (made for {wave}: LARP_HOST_MAX_WAVE)") },
-        o7.MeshShaderTier.0 / 10,
-        o5.RaytracingTier.0 / 10,
-        o5.RaytracingTier.0 % 10,
-        if o1.Int64ShaderOps.as_bool() { "yes" } else { "no" },
-        if o16.GPUUploadHeapSupported.as_bool() { "yes" } else { "no" },
+        caps.waves.0,
+        caps.waves.1,
+        if wave == caps.waves.1 { String::new() } else { format!(" (made for {wave}: LARP_HOST_MAX_WAVE)") },
+        if caps.mesh { "yes" } else { "no" },
+        caps.rt_tier / 10,
+        caps.rt_tier % 10,
+        if caps.int64 { "yes" } else { "no" },
+        if caps.upload_heaps { "yes" } else { "no" },
         desc.DedicatedVideoMemory >> 20,
         plan(desc.VendorId, wave >= 64),
     );
-    // The features the translations use (`hostcaps`): a card without one refuses every
-    // pipeline whose program uses it. The narrowest wave goes to the translator.
-    let caps = crate::hostcaps::Caps::of(device);
-    larp_shader::emit::set_host_min_wave(caps.waves.0);
     let missing = caps.missing();
     let line = if missing.is_empty() {
         format!("{line}; has every device feature the translations use")
@@ -173,12 +157,7 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         format!("{line}; lacks {}", missing.join(", "))
     };
     tracing::info!("host GPU: {line}");
-    if !missing.is_empty() {
-        tracing::error!(
-            ?missing,
-            "host card: lacks what the translated programs use; every pipeline whose program uses it is refused              (a newer driver may add it)"
-        );
-    }
+    caps.warn_missing();
     let _ = LINE.set(line);
 }
 
