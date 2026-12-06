@@ -1,5 +1,8 @@
 # larp-dilih changelog
 
+## 1.3 (not released yet)
+- Launcher: 3840x2160 in the resolution list.
+
 ## 1.2 (2026-12-06)
 
 ### Fixed

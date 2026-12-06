@@ -335,7 +335,7 @@ namespace Larp
             // larp's 16:9 sizes, then the 21:9 and 32:9 ones and the size of a monitor here that is wider than
             // 16:9 (up to 1600 lines: never 4K); the main display's own size first.
             string own = Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height;
-            List<string> sizes = new List<string>(new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
+            List<string> sizes = new List<string>(new string[] { "2560x1440", "3840x2160", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
             foreach (Screen screen in all)
             {
                 Rectangle b = screen.Bounds;
