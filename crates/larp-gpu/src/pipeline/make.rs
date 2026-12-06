@@ -1,5 +1,6 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
+//! the list of an earlier run names that an earlier run drew with ([`warm`];
+//! `LARP_WARM=all`: every one) ([`listed`], `super::created`) and
 //! every one the title creates is queued at once, and the title is kept at
 //! its menu until the queue is empty ([`holding_input`]), with the count
 //! across the top of the picture ([`progress`]). Translating a shader and
@@ -51,6 +52,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A draw or dispatch of an earlier run used it ([`used`]): made before
+    /// the title's world and kept, not released for its blob.
+    used: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -77,6 +81,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -95,6 +100,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -136,7 +142,9 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes()
+            && !self.used.load(Ordering::Relaxed)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -157,7 +165,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || self.used.load(Ordering::Relaxed) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -316,10 +324,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        match &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            Some(base) => super::created::note_quad(&base.key),
+            // And this one before the title's world, kept.
+            None => super::created::note_used(&p.key),
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -800,6 +811,10 @@ fn queue(p: &Arc<Pending>) {
     if p.warmed.load(Ordering::Relaxed) {
         return;
     }
+    // Only the used ones ([`warm`]): the rest are made at their first draw.
+    if !p.computes() && p.base.is_none() && !is_used(p) {
+        return;
+    }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
@@ -836,9 +851,17 @@ fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
+        if warm() == Warm::Off {
+            tracing::info!("pipelines: none of the listed ones made at the start (LARP_WARM=0)");
+            LISTED_QUEUED.store(true, Ordering::Relaxed);
+            return;
+        }
+        let mut list = super::created::list();
+        // Compute pipelines first: the slowest to compile (up to 14 s each).
+        // shortcut: by kind, not by each one's measured time; record make times if the tail still waits on one.
+        list.sort_by_key(|listed| listed.graphics().is_some());
         let containers = super::created::containers();
-        let with_variant = super::created::quads();
+        let with_variant = super::created::keys(super::created::QUAD);
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
@@ -859,6 +882,10 @@ fn listed() {
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
             queue(&p);
+            if !p.computes() && used_keys().is_some() && !p.used.load(Ordering::Relaxed) {
+                // Not used by any run: made at its first draw.
+                continue;
+            }
             queued += 1;
             if variant {
                 queue(&shared(Pending::quad_of(&p)));
@@ -868,6 +895,8 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            warm = ?warm(),
+            used_listed = used_keys().map_or(0, HashSet::len),
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -881,6 +910,57 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// What the start makes before the title's world (`LARP_WARM`), as DILIH's
+/// `warm --used` did: unset, every compute pipeline and the graphics
+/// pipelines a draw of an earlier run used (`used-pipelines.txt`), the
+/// latter kept rather than released for their blobs, so the world's first
+/// frames load none on the title's threads; the others are made at their
+/// first draw. `all`: every listed one, released (as before; also while no
+/// run has written the used list). `0`: none.
+///
+/// With every listed one, a start after a translator switch held the menu
+/// for some 40,000 new compiles (about an hour); runs draw with a few
+/// thousand.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Warm {
+    Used,
+    All,
+    Off,
+}
+
+fn warm() -> Warm {
+    static WARM: OnceLock<Warm> = OnceLock::new();
+    *WARM.get_or_init(|| match std::env::var("LARP_WARM").unwrap_or_default().trim() {
+        "0" | "off" => Warm::Off,
+        "all" => Warm::All,
+        _ => Warm::Used,
+    })
+}
+
+/// The keys of the used list under [`Warm::Used`]; `None` (every pipeline
+/// queued, as before) otherwise or while the list is empty.
+fn used_keys() -> Option<&'static HashSet<String>> {
+    static USED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    USED.get_or_init(|| {
+        (warm() == Warm::Used)
+            .then(|| super::created::keys(super::created::USED))
+            .filter(|keys| !keys.is_empty())
+    })
+    .as_ref()
+}
+
+/// Whether `p` is to be queued under the used list ([`used_keys`]), and
+/// marks it used if so.
+fn is_used(p: &Pending) -> bool {
+    used_keys().is_none_or(|keys| {
+        let used = keys.contains(&p.key);
+        if used {
+            p.used.store(true, Ordering::Relaxed);
+        }
+        used
+    })
 }
 
 /// Whether [`listed`] has queued all it had.
