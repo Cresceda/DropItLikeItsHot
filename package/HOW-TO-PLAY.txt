@@ -35,8 +35,8 @@ Controls
 - In the game: F9 = performance panel (frame rate, frame time, memory), F10 = settings menu.
 
 Good to know
-- Ray-traced sun shadows can't be set below High: Low and Medium made blocky tiles on people and lit
-  floors and walls.
+- Ray-traced sun shadows are Medium at least (the game's own value is Low).
+- Blocky square patches on lit floors, walls or people: see ISSUES.md (known bug, workarounds there).
 - Picture options in the launcher (all off by default): DLSS sharpener (NIS or CAS), luma sharpen,
   vibrance, vignette.
 - Your saves and settings are in data\ beside the launcher; shader caches are in cache\.

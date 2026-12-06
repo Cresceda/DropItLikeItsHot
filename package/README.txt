@@ -4,7 +4,7 @@ BUILD.txt says which commit this is. You need your own copy of the game; nothing
 New here? Read HOW-TO-PLAY.txt first.
 
 What is new compared to CNF's larp (Larp-dilih 1.0)
-- Ray-traced sun shadows never below High (Low and Medium left blocky 16 x 16 tiles that grew over a run).
+- Ray-traced sun shadows Medium at least (the game's own value is Low).
 - Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
   AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
 - Memory: the NVIDIA driver's shader cache no longer fills RAM.

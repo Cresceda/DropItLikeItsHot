@@ -641,11 +641,10 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to a floor for the settings that have one. Ray-traced sun shadows run at High (2) at least:
-/// at Low and Medium they left 16 x 16 tile blocks on people and lit surfaces that grew over a
-/// run (players' reports; LA2..SB2 at Low, a 1.0 player's interior at Medium); High (SB3) did not.
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at least
+/// (owner); the title's own value is Low. The blocky-tile bug is not this setting's (ISSUES.md).
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 2.0;
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
     }
@@ -657,11 +656,11 @@ mod floor_tests {
     use super::floor;
 
     #[test]
-    fn rt_sun_shadows_never_below_high() {
-        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(2.0));
-        assert_eq!(floor("rt_directional_shadows", None, 1.0), Some(2.0));
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
         assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
-        assert_eq!(floor("rt_directional_shadows", Some(1.0), 3.0), Some(2.0));
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
     }

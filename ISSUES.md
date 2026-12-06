@@ -6,6 +6,19 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 
 ## Open
 
+### Blocky 16 x 16 tiles on lit floors, walls and people (base larp bug)
+- **Seen:** every larp build so far, before and after our changes; on sunlit interiors and on characters;
+  it grows over a play session. Reports say it is worse above 1080p.
+- **Known:** it is not caused by the ray-traced sun shadow setting (seen at Low, Medium and High).
+  The cause is not found yet; the community repository has no fix either.
+- **Workarounds to try, one at a time** (F10 changes take effect at once):
+  1. F10: ray-traced **local** shadows (lamps and other local lights) on Low.
+  2. F10: Texture detail at full.
+  3. Series S mode (launcher Console row, or `series-s.cmd`).
+  Tell us which one helps; that points at the cause.
+- If the blocks only show while shaders are still compiling and clear after a minute, that is the
+  shader warm-up, not this bug.
+
 ### GPU crash ("device removed", 0x887A0005) on an RTX 3090
 - **Seen:** 1.0, RTX 3090 24 GB, driver 621.47, 1440p, every option at default, about 12 minutes in.
 - **Known:** the log ends with `host GPU device removed`; seven compute programs and several mesh programs
@@ -56,9 +69,6 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 ## Fixed
 
 ### 1.0.1
-- **Blocky 16 x 16 tiles on sunlit floors, walls and people.** The game's own ray-traced sun shadow
-  setting is Low; Low and Medium both left the tiles, growing over time. Ray-traced sun shadows are now
-  High or Ultra only. (1.0 had Medium as the floor, which was not enough indoors.)
 - **PlayStation controllers not seen.** `SDL3.dll` is now in the package; DualShock 4 and DualSense work.
 - **NVIDIA shader heap not set for launcher users.** The first Play sets it (one admin prompt).
 
