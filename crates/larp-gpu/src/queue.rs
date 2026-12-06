@@ -1239,6 +1239,7 @@ mod split_tests {
     /// queues (0xb8, 0xc0), and are a success.
     #[test]
     fn suspend_and_resume_are_in_the_newer_table() {
+        use super::{S_OK, queue_table, resume, suspend};
         let newer = queue_table(true);
         assert_eq!(newer[0xb8 / 8], suspend as *const ());
         assert_eq!(newer[0xc0 / 8], resume as *const ());
