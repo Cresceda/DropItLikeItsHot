@@ -1599,7 +1599,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod edge_tests {
     use super::*;
 
     #[test]
