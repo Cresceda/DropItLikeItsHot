@@ -187,6 +187,13 @@ takes; minutes later the laptop's device hung.
 - `larp translate --conservative` translates as the retry does
   (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
 
+## Shadow tile balance cap
+
+`LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
+1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
+frame on an RTX 2080 Ti). Off by default: with it, run LA2 showed the sun
+shadow in 16 x 16 tile staircases that grew over the run (shorts, railings).
+
 ## Older cards (GeForce GTX 10)
 
 At the start the log's `host GPU` line has the card's features and a warning follows for each
