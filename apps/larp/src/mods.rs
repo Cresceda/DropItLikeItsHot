@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    // SAFETY: NUL-terminated UTF-16 path. The altered search finds a mod's own
+    // libraries in its folder (an .asi that imports the script hook beside it).
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
@@ -57,6 +58,8 @@ fn find_mfg_dll() -> Option<PathBuf> {
         if let Some(root) = bin_dir.parent() {
             candidates.push(root.join("mfg").join("winmm.dll"));
         }
+        // GIMZZY's larp build's layout.
+        candidates.push(bin_dir.join("mfg").join("MFGUnlocker.dll"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         candidates.push(local.join("larp").join("mfg").join("winmm.dll"));
@@ -70,7 +73,7 @@ pub fn load_mfg() {
     let Some(dll) = find_mfg_dll() else {
         if std::env::var("LARP_MFG_UNLOCKER").is_ok_and(|v| v.trim() == "1") {
             tracing::warn!(
-                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found beside larp.exe, in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
+                "LARP_MFG_UNLOCKER=1 set, but winmm.dll was not found beside larp.exe, in bin\\mfg\\MFGUnlocker.dll, in mfg\\, %LOCALAPPDATA%\\larp\\mfg\\, or %LOCALAPPDATA%\\darner\\mfg\\"
             );
             eprintln!("MFG Unlocker: no winmm.dll beside larp.exe or in mfg; running without it.");
         }
@@ -125,6 +128,12 @@ pub fn load_mods() {
             })
             .collect();
         found.sort();
+        // A script hook that loads the .asi plugins beside it itself (Kerosene's larp
+        // zip: mods\ViceHook.dll, mods\Kerosene.asi): the hook alone, else each plugin
+        // would load before it, and twice.
+        if found.iter().any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ViceHook.dll"))) {
+            found.retain(|p| !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asi")));
+        }
         for path in found {
             if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
                 && seen_names.insert(file_name)
