@@ -39,6 +39,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
+    Exposure,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -63,6 +65,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Exposure => Some("0.0 EV"),
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -79,6 +82,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail => false,
@@ -253,7 +257,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off). dlss-rr: DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing).",
+        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off). dlss-rr: DLSS Ray Reconstruction (denoises and upscales from the G-buffer's guides; Super Resolution stands in where they or the camera are missing). DLSS and dlss-rr on a card without them (AMD, Intel) give FSR.",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dlss-rr", 3.0)],
         when: When::Reset,
@@ -297,6 +301,30 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_SHARPENING"),
     },
     Setting {
+        key: "exposure",
+        page: Page::Picture,
+        label: "Exposure (EV)",
+        about: "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
+        target: Target::Exposure,
+        choices: &[
+            c("-2.0", -2.0),
+            c("-1.5", -1.5),
+            c("-1.0", -1.0),
+            c("-0.75", -0.75),
+            c("-0.5", -0.5),
+            c("-0.25", -0.25),
+            c("0.0", 0.0),
+            c("+0.25", 0.25),
+            c("+0.5", 0.5),
+            c("+0.75", 0.75),
+            c("+1.0", 1.0),
+            c("+1.5", 1.5),
+            c("+2.0", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -310,7 +338,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer). Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (through NVIDIA Streamline, which shows and paces them; RTX 40 and 50 cards) or AMD FSR's (any card; shown by the layer). Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0)],
         when: When::Now,

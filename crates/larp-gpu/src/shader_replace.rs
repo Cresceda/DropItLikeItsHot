@@ -198,7 +198,19 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// which names the folders looked for. With `LARP_RT_POSITION_FETCH=1`, also
 /// the 6.10 variants' folder ([`variants`]).
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)?;
+    FOLDER
+        .get_or_init(|| {
+            if switched_off() {
+                tracing::info!(
+                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+                );
+                return Ok(HashMap::new());
+            }
+            folder().and_then(|dir| read(&dir))
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)?;
     if crate::posfetch::asked() {
         VARIANTS.get_or_init(variants);
     }
@@ -233,12 +245,20 @@ fn variants() -> HashMap<(String, &'static str), File> {
     variants
 }
 
+/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
+/// shader is the translation's, to tell a fault that goes with a
+/// replacement from one that does not without moving the folder.
+fn switched_off() -> bool {
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "none"))
+}
+
 /// The usable files, read by [`open`] at the start.
 fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
+/// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
 fn folder() -> Result<PathBuf, String> {
@@ -637,10 +657,44 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// NVIDIA's version (`61664` for 616.64) of the user-mode driver version DXGI gives
+/// (`a.b.1c.dddd`, e.g. 32.0.16.1664): the last digit of `c` and `d`.
+pub(crate) fn nvidia_version(umd: u64) -> u32 {
+    let (c, d) = ((umd >> 16) & 0xffff, umd & 0xffff);
+    ((c % 10) * 10_000 + d) as u32
+}
+
+/// Whether the replacement of `CS_ShadowRenderTiledCascades` is left out for the NVIDIA driver
+/// `version`: 616.x drivers' shader compiler takes all memory on its pipeline (tens of GB, the
+/// PC freezes or reboots; gamingwithhomie/larp #249), and the translated program, correct
+/// on 32-lane waves, runs instead. `LARP_NVIDIA_SHADOW_REPLACE=1` keeps the replacement,
+/// `0` leaves it out on any card. After gamingwithhomie/larp PR #452 (ZerefDragnee1l), whose
+/// range (to 621) is narrowed to 616.x: 617.42 compiles it.
+fn shadow_replacement_left_out(force: Option<&str>, version: Option<u32>) -> bool {
+    match force.map(str::trim) {
+        Some("1") => false,
+        Some("0") => true,
+        _ => version.is_some_and(|v| (61600..61700).contains(&v)),
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
+    if hash == "191ecaed66eea3b1" && stage == "compute" {
+        let version = crate::host::host().and_then(|h| h.nvidia_driver_version());
+        let force = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        if shadow_replacement_left_out(force.as_deref(), version) {
+            tracing::warn!(
+                hash,
+                driver = ?version,
+                "shader replacement left out: NVIDIA 616.x drivers run out of memory compiling it (gamingwithhomie/larp \
+                 #249); the translation is used (LARP_NVIDIA_SHADOW_REPLACE=1 keeps it)"
+            );
+            return None;
+        }
+    }
     let file = file(hash, stage)?;
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
@@ -881,5 +935,20 @@ mod tests {
         let at = |d: &str| variants_folder(Path::new(d));
         assert_eq!(at(r"C:\larp\target\shader-replace"), Path::new(r"C:\larp\target\shader-replace-610"));
         assert_eq!(at(r"C:\larp\target\shader-replace\"), Path::new(r"C:\larp\target\shader-replace-610"));
+    }
+
+    #[test]
+    fn the_shadow_replacement_is_left_out_on_616_drivers_only() {
+        // 616.64 and 617.42: 32.0.16.1664 and 32.0.16.1742 as DXGI gives them
+        let umd = |c: u64, d: u64| 32 << 48 | c << 16 | d;
+        assert_eq!(nvidia_version(umd(16, 1664)), 61664);
+        assert_eq!(nvidia_version(umd(16, 1742)), 61742);
+        assert!(shadow_replacement_left_out(None, Some(61656)));
+        assert!(shadow_replacement_left_out(None, Some(61664)));
+        assert!(!shadow_replacement_left_out(None, Some(61742)));
+        assert!(!shadow_replacement_left_out(None, Some(62147)));
+        assert!(!shadow_replacement_left_out(None, None));
+        assert!(!shadow_replacement_left_out(Some("1"), Some(61664)));
+        assert!(shadow_replacement_left_out(Some(" 0"), None));
     }
 }

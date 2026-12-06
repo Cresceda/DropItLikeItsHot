@@ -113,7 +113,7 @@ mod imp {
                 notes.push(format!(
                     "{wrong}. Our functions are offsets below; `--exe <file>` names a copy of that build (its .pdb beside it)"
                 ));
-                s.bases.insert("dilih.exe".into(), 0);
+                s.bases.insert("larp.exe".into(), 0);
             } else {
                 let base = s.load(exe);
                 if !s.has_pdb(base) {
@@ -121,9 +121,9 @@ mod imp {
                         "no .pdb of {} was found: our functions are offsets below",
                         exe.display()
                     ));
-                    s.bases.insert("dilih.exe".into(), 0);
+                    s.bases.insert("larp.exe".into(), 0);
                 } else {
-                    s.bases.insert("dilih.exe".into(), base);
+                    s.bases.insert("larp.exe".into(), base);
                 }
             }
             (s, notes)
@@ -167,7 +167,7 @@ mod imp {
         /// when first asked for, if they are still the ones sampled.
         fn base(&mut self, module: &Module) -> u64 {
             if module.kind == 'o' {
-                return self.bases["dilih.exe"];
+                return self.bases["larp.exe"];
             }
             if let Some(base) = self.bases.get(&module.name) {
                 return *base;
@@ -225,11 +225,15 @@ mod imp {
             let text = |line: &IMAGEHLP_LINEW64| {
                 // SAFETY: a name the session returned, ended by a zero.
                 let file = unsafe {
-                    let n = (0..1024).take_while(|&i| *line.FileName.add(i) != 0).count();
+                    let n = (0..1024)
+                        .take_while(|&i| *line.FileName.add(i) != 0)
+                        .count();
                     String::from_utf16_lossy(std::slice::from_raw_parts(line.FileName, n))
                 };
                 // (The standard library's and other crates' sources say less.)
-                let ours = file.contains(r"crates\dilih") || file.contains("crates/dilih");
+                let ours = [r"crates\larp", "crates/larp", r"apps\larp", "apps/larp"]
+                    .iter()
+                    .any(|p| file.contains(p));
                 let name = file.rsplit(['\\', '/']).next().unwrap_or("").to_string();
                 (ours, format!("{name}:{}", line.LineNumber))
             };
@@ -378,7 +382,7 @@ mod tests {
             windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null())
         } as usize;
         info[0] = a_function_to_be_named as *const () as usize - base;
-        let ours = s.at(&module('o', 0, "dilih.exe"), info[0] as u32);
+        let ours = s.at(&module('o', 0, "larp.exe"), info[0] as u32);
         assert!(ours.function.contains("a_function_to_be_named"), "{ours:?}");
 
         // A library that is not the one sampled is not named.
@@ -388,7 +392,7 @@ mod tests {
         // Another build's sample: no names, and it says so.
         let (mut s, notes) = Symbols::new(&exe, "00");
         assert!(notes[0].contains("another build"), "{notes:?}");
-        let ours = s.at(&module('o', 0, "dilih.exe"), 0x1234);
-        assert_eq!(ours.function, "dilih.exe+0x1234");
+        let ours = s.at(&module('o', 0, "larp.exe"), 0x1234);
+        assert_eq!(ours.function, "larp.exe+0x1234");
     }
 }

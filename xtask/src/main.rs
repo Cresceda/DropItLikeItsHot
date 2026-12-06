@@ -54,7 +54,7 @@ enum Cmd {
         all: bool,
     },
     /// Which functions the CPU time goes to, per thread group: the file of a
-    /// run made with DILIH_CPU_SAMPLE (README "Profiling").
+    /// run made with LARP_CPU_SAMPLE (README "Profiling").
     /// RUN is that file, or a run as in perf-report.
     CpuReport {
         run: String,

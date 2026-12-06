@@ -38,6 +38,149 @@ namespace Larp
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
     }
 
+    // What the PC has, for the low-RAM / small-card warning and the Low-end preset.
+    static class Machine
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        class MemoryStatus { public uint Length = 64, Load; public ulong Total, Avail, PageTotal, PageAvail, VirtualTotal, VirtualAvail, Extended; }
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatus m);
+
+        // Installed RAM as Windows counts it, in GB (0: not told).
+        public static double RamGB()
+        {
+            MemoryStatus m = new MemoryStatus();
+            return GlobalMemoryStatusEx(m) ? m.Total / 1073741824.0 : 0;
+        }
+
+        // The card with the most memory of its own: its name and GB, from its driver's registry key (null: none found).
+        public static string Card(out double gb)
+        {
+            gb = 0;
+            string name = null;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    foreach (string sub in cls == null ? new string[0] : cls.GetSubKeyNames())
+                    {
+                        Microsoft.Win32.RegistryKey k;
+                        try { k = cls.OpenSubKey(sub); } catch (System.Security.SecurityException) { continue; }
+                        if (k == null) continue;
+                        using (k)
+                        {
+                            object q = k.GetValue("HardwareInformation.qwMemorySize"), d = k.GetValue("HardwareInformation.MemorySize");
+                            double bytes = q is long ? (long)q : d is int ? (uint)(int)d : d is byte[] && ((byte[])d).Length >= 4 ? BitConverter.ToUInt32((byte[])d, 0) : 0;
+                            if (bytes / 1073741824.0 > gb) { gb = bytes / 1073741824.0; name = (k.GetValue("DriverDesc") ?? "").ToString(); }
+                        }
+                    }
+            }
+            catch (Exception) { }
+            return name;
+        }
+
+        // A plain warning when the PC has less than larp needs to run well ("" when it has enough). Measured on the
+        // pans at Jason's house (feat/larp-lowend, 2026-12-05, 1440p DLSS Quality): larp's working set 15-17 GB (22 GB
+        // committed), 9.2-9.5 GB of the card's own memory in use.
+        public static string Warning()
+        {
+            double ram = RamGB(), vram;
+            string card = Card(out vram);
+            List<string> low = new List<string>();
+            if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
+            if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
+            if (low.Count == 0) return "";
+            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Press Low-end for lighter settings, and close other programs (browsers too) while you play.";
+        }
+    }
+
+    // Settings for this PC, set by themselves (DILIH's launcher, 3ad4fec76 and d8464af6e; its recommended-settings
+    // rules, eca53c52e and 4caeda24b, for larp's lists): at the first start and whenever the card, the monitor, the
+    // RAM or the processor changed. Only settings nobody chose are set: never set, or still the value set here
+    // (kept in "auto_values"); what the player picked in the lists stays, also on new hardware. Never 4K.
+    static class Recommended
+    {
+        // (list key, value) for this PC, and what it is: card, memory, threads, monitor.
+        public static List<KeyValuePair<string, string>> For(out string pc)
+        {
+            double vram, ram = Machine.RamGB();
+            string card = Machine.Card(out vram);
+            int threads = Environment.ProcessorCount;
+            pc = (card != null ? string.Format("{0} ({1:0} GB)", card, vram) : "no card found") + string.Format(", {0:0} GB RAM, {1} threads", Math.Ceiling(ram), threads);
+            return For(card, vram, ram, threads, Screen.PrimaryScreen.Bounds.Height);
+        }
+
+        // The rules, for a card (null: none found) with `vram` GB, `ram` GB, `threads` and a monitor `height` lines tall.
+        public static List<KeyValuePair<string, string>> For(string card, double vram, double ram, int threads, int height)
+        {
+            bool small = card != null && vram > 0 && vram < 10;
+            List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
+            Action<string, string> pick = delegate(string k, string v) { picks.Add(new KeyValuePair<string, string>(k, v)); };
+            // Under 10 GB of card memory: the Series S profile and 1080p, the lightest on memory (DILIH's rule);
+            // a monitor under 1440 lines gets 1080p too. Otherwise larp's default, 1440p.
+            if (small) pick("console", "series-s");
+            pick("resolution", small || (height > 0 && height < 1440) ? "1920x1080" : "2560x1440");
+            if (card != null)
+            {
+                pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
+                // Under 10 GB: Performance; 10 to 19 GB: Balanced; 20 GB and more: Quality.
+                pick("upscaler_mode", small ? "0.5" : vram >= 19.5 ? "0.6666667" : "0.58");
+            }
+            if (small) pick("textures", "1");
+            // Frame generation only for a game that already renders a steady 30 (eca53c52e): off.
+            pick("framegen", "off");
+            // 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and 12 threads); else a steady 30.
+            pick("fps", ram >= 30 && threads >= 12 ? "60" : "30");
+            return picks;
+        }
+
+        // What the settings depend on: when it changes (a new card, more RAM), they are set again.
+        public static string Signature()
+        {
+            double vram;
+            string card = Machine.Card(out vram);
+            return string.Format("{0}|{1:0.#}|{2}|{3:0}|{4}", card, vram, Screen.PrimaryScreen.Bounds.Height, Math.Ceiling(Machine.RamGB()), Environment.ProcessorCount);
+        }
+
+        static Dictionary<string, string> AutoValues(Store store)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            foreach (string part in store.Get("auto_values", "").Split(','))
+            {
+                int c = part.IndexOf(':');
+                if (c > 0) d[part.Substring(0, c)] = part.Substring(c + 1);
+            }
+            return d;
+        }
+
+        // On a new PC (or the first start): sets the recommendations nobody chose; the status line's text, or null
+        // when nothing changed.
+        public static string ApplyIfNew(Store store)
+        {
+            string signature = Signature();
+            if (store.Get("hw_signature", "") == signature) return null;
+            store.Set("hw_signature", signature);
+            string pc;
+            List<KeyValuePair<string, string>> picks = For(out pc);
+            Dictionary<string, string> auto = AutoValues(store);
+            int set = 0, kept = 0;
+            foreach (KeyValuePair<string, string> p in picks)
+            {
+                string was;
+                bool free = !store.Has(p.Key) || (auto.TryGetValue(p.Key, out was) && was == store.Get(p.Key, ""));
+                if (!free) { if (store.Get(p.Key, "") != p.Value) kept++; continue; }
+                if (store.Get(p.Key, "") != p.Value) set++;
+                store.Set(p.Key, p.Value);
+                auto[p.Key] = p.Value;
+            }
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, string> p in auto) parts.Add(p.Key + ":" + p.Value);
+            parts.Sort(StringComparer.Ordinal);
+            store.Set("auto_values", string.Join(",", parts.ToArray()));
+            store.Save();
+            if (set == 0) return null;
+            return "Settings for this PC set (" + pc + ")" + (kept > 0 ? string.Format("; {0} of your own kept", kept) : "") + ".";
+        }
+    }
+
     static class Settings
     {
         // "From the F10 menu": the variable is not set, so the choice saved by the game's own menu (F10, kept in
@@ -73,7 +216,7 @@ namespace Larp
                 new Opt("upscaler", "Upscaler", false, Menu,
                     new string[] { Menu, "dlss", "dlss-rr", "fsr", "off" },
                     new string[] { MenuName, "NVIDIA DLSS", "AMD FSR", "Off (the game's own)" },
-                    "What upscales the picture (LARP_UPSCALER): NVIDIA DLSS (RTX cards; nvngx_dlss.dll in the dlss folder beside larp.exe), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1; the fsr folder beside larp.exe), or the game's own, which renders at two thirds of the output size. dlss-rr: DLSS Ray Reconstruction (nvngx_dlssd.dll in the dlss folder). larp's default: DLSS where the card has it, else FSR."),
+                    "What upscales the picture (LARP_UPSCALER): NVIDIA DLSS (RTX cards; nvngx_dlss.dll in the dlss folder beside larp.exe), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1; the fsr folder beside larp.exe), or the game's own, which renders at two thirds of the output size. dlss-rr: DLSS Ray Reconstruction (nvngx_dlssd.dll in the dlss folder). larp's default: DLSS where the card has it, else FSR. On AMD and Intel cards the DLSS choices give FSR."),
                 new Opt("upscaler_mode", "Upscaler quality", false, Menu,
                     new string[] { Menu, "0.6666667", "0.58", "0.5", "0.3333333" },
                     new string[] { MenuName, "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra performance (33%)" },
@@ -85,7 +228,7 @@ namespace Larp
                 new Opt("framegen", "Frame generation", false, Menu,
                     new string[] { Menu, "off", "dlss-2x", "dlss-3x", "dlss-4x", "fsr-2x" },
                     new string[] { MenuName, "Off", "DLSS, 2x (RTX 40 and 50)", "DLSS, 3x (RTX 50)", "DLSS, 4x (RTX 50)", "AMD FSR, 2x (any card)" },
-                    "Pictures generated between the game's frames (LARP_FRAME_GENERATION, LARP_FRAME_GENERATOR): smoother, not more responsive. Needs DLSS or FSR upscaling. DLSS frame generation goes through NVIDIA Streamline (the Streamline folder above, or a streamline folder beside larp.exe)."),
+                    "Pictures generated between the game's frames (LARP_FRAME_GENERATION, LARP_FRAME_GENERATOR): smoother, not more responsive. Needs DLSS or FSR upscaling. DLSS frame generation goes through NVIDIA Streamline (the Streamline folder above, or a streamline folder beside larp.exe). On AMD and Intel cards the DLSS choices give FSR's."),
                 new Opt("fps", "Frame rate", false, "60",
                     new string[] { "30", "40", "60" },
                     new string[] { "30 fps (the game's own)", "40 fps", "60 fps (default)" },
@@ -94,15 +237,39 @@ namespace Larp
                     new string[] { Menu, "0", "1", "2" },
                     new string[] { MenuName, "Full", "1 level down (less card memory)", "2 levels down" },
                     "The levels below the game's choice every streamed texture is asked for (LARP_TEXTURE_DETAIL): for a card whose memory fills."),
+                new Opt("vignette", "Vignette", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "On (the game's)", "Off" },
+                    "The game's darkening toward the screen's edges (LARP_NO_VIGNETTE=1 turns it off). Nothing else in the picture changes."),
                 new Opt("priority", "Process priority", false, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."),
+                new Opt("precompile", "Precompile shaders", false, "auto",
+                    new string[] { "auto", "off" },
+                    new string[] { "Before play, when needed (default)", "Skip" },
+                    "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
                 new Opt("log", "Log", false, "info",
                     new string[] { "info", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (LARP_LOG). The last 8 logs are kept."),
             };
+        }
+
+        // The Low-end preset: DLSS (RTX cards) or FSR at Performance, textures a level down, 30 fps, no frame
+        // generation. Returns what it set, for the status line.
+        public static string LowEnd(Store s)
+        {
+            double vram;
+            string card = Machine.Card(out vram) ?? "";
+            string upscaler = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr";
+            s.Set("upscaler", upscaler);
+            s.Set("upscaler_mode", "0.5");
+            s.Set("textures", "1");
+            s.Set("fps", "30");
+            s.Set("framegen", "off");
+            s.Save();
+            return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
         }
 
         // larp.exe beside this program, or in a bin folder beside it (null: none).
@@ -161,6 +328,7 @@ namespace Larp
                 env["LARP_FRAME_GENERATOR"] = parts[0];
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
+            if (s.Get("vignette", "on") == "off") env["LARP_NO_VIGNETTE"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -210,6 +378,11 @@ namespace Larp
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
             Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
             heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
+            Button lowEnd = Theme.Button("Low-end", ButtonKind.Ghost);
+            lowEnd.SetBounds(heap.Left - 2 - 80, 24, 80, 32);
+            Button precompile = Theme.Button("Precompile shaders", ButtonKind.Ghost);
+            precompile.SetBounds(lowEnd.Left - 2 - 140, 24, 140, 32);
+            precompile.Click += delegate { Precompile(false, null); };
             Section folders = new Section("Folders");
             gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
@@ -250,8 +423,10 @@ namespace Larp
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             heap.Click += delegate { ShaderHeap(); };
+            lowEnd.Click += delegate { status.Text = Settings.LowEnd(store); panel.Fill(); };
+            lowEnd.Enter += delegate { panel.Help.Set("Low-end", "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."); };
             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, logs });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, lowEnd, precompile, logs });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -269,6 +444,10 @@ namespace Larp
             {
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
+                string set = Recommended.ApplyIfNew(store);
+                if (set != null) panel.Fill();
+                string warning = Machine.Warning();
+                if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
             };
         }
 
@@ -428,9 +607,78 @@ namespace Larp
             catch (System.ComponentModel.Win32Exception) { return -1; }
         }
 
+        // ---- precompiling ----
+
+        Process precompiling;
+
+        // `larp precompile` with the game's switches, in a console window of its own (its progress bar); then
+        // `then` (null: nothing). With `ifNeeded` it returns at once when nothing changed since the last one.
+        void Precompile(bool ifNeeded, Action then)
+        {
+            if (game != null || precompiling != null) return;
+            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            store.Save();
+            string larp = Settings.LarpExe();
+            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
+            string exe = store.Get("game_exe", "");
+            Dictionary<string, string> env = Settings.Environment_(store, larp);
+            StringBuilder args = new StringBuilder("precompile");
+            if (ifNeeded) args.Append(" --if-needed");
+            // The game's own shaders: read here and translated, nothing of them leaves this PC.
+            if (File.Exists(exe))
+                foreach (string name in new string[] { "shaders.rpf", Path.GetFileName(exe), "XboxBvhBuilder.dll", "amd_fidelityfx_upscaler_xbox.dll" })
+                {
+                    string f = Path.Combine(Path.GetDirectoryName(exe), name);
+                    if (File.Exists(f)) args.Append(" \"").Append(f).Append("\"");
+                }
+            try
+            {
+                Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
+                ProcessStartInfo i = new ProcessStartInfo(larp, args.ToString());
+                i.UseShellExecute = false; i.CreateNoWindow = false;
+                i.WorkingDirectory = Settings.Root(larp);
+                List<string> inherited = new List<string>();
+                foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
+                    if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
+                foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
+                foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
+                Process p2 = new Process();
+                p2.StartInfo = i;
+                p2.EnableRaisingEvents = true;
+                p2.Exited += delegate
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        int code = p2.ExitCode;
+                        p2.Dispose();
+                        precompiling = null;
+                        play.Enabled = true;
+                        status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
+                        if (then != null) then();
+                    });
+                };
+                p2.Start();
+                precompiling = p2;
+                play.Enabled = false;
+                status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
+            }
+            catch (Exception e)
+            {
+                status.Text = "larp precompile could not be started: " + e.Message;
+                if (then != null) then();
+            }
+        }
+
         // ---- starting ----
 
         void Play()
+        {
+            if (game != null || precompiling != null) return;
+            if (store.Get("precompile", "auto") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+            else Launch();
+        }
+
+        void Launch()
         {
             if (game != null) return;
             store.Set("extra", extraBox.Text.Replace("\r", ""));

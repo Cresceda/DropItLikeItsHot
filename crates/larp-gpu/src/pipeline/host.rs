@@ -267,10 +267,16 @@ impl GraphicsState {
         )
     }
 
-    /// The targets it draws to, as text: their formats and the depth
-    /// format (`make::listed`'s choice of quad mask variants).
-    pub(crate) fn target_set(&self) -> String {
-        format!("{:?} {}", self.targets, self.depth_format.0)
+    /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
+    /// no vertex input, no depth or stencil test, a target, triangles. Such
+    /// passes fill what later passes and frames read, so one is never
+    /// skipped while its pipeline is made (`make::ready`).
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
@@ -714,6 +720,14 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
+        // driver's refusal of each pipeline.
+        let caps = crate::hostcaps::of(&host.device);
+        for &(s, _, quad) in &stages {
+            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad)?.host.dxil)) {
+                return refuse(why, shaders);
+            }
+        }
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1413,5 +1427,30 @@ mod refusal_tests {
             ]
         );
         assert!(super::refusals("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_over_the_screen_is_told_from_geometry() {
+        let mut g = GraphicsState { topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, ..Default::default() };
+        g.targets.NumRenderTargets = 1;
+        assert!(g.screen_pass());
+        // Depth bound but not tested: still over the screen (the default tests it).
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        assert!(g.screen_pass());
+        g.depth.StencilEnable = true.into();
+        assert!(!g.screen_pass(), "stencil tested: geometry");
+        g.depth.StencilEnable = false.into();
+        g.inputs.push(D3D12_INPUT_ELEMENT_DESC::default());
+        assert!(!g.screen_pass(), "vertex input: geometry");
+        g.inputs.clear();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.screen_pass(), "no target: a depth-only pass");
     }
 }

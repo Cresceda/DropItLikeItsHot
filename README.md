@@ -46,6 +46,16 @@ moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
+## No vignette
+
+Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
+title's vignette, the darkening toward the screen's edges: in the twelve builds of its
+final composite pixel program (`PS_Composite` and its variants) the test of the
+vignette's strength is made to skip the tint, the path the title takes with a strength
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
+changes. Only those programs are translated anew; with the switch off no translation or
+cache key changes.
+
 ## DLSS Ray Reconstruction
 
 Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
@@ -113,6 +123,37 @@ state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
 
+## Ray-tracing build flags
+
+Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
+acceleration structures with `PREFER_FAST_TRACE` in place of the title's
+`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
+stay as the title asked, and the prebuild sizes the title is told take the same flags.
+
+| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
+|---|---|
+| `0` (default) | none: the title's flags |
+| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
+| `2` | every build, updates included |
+
+The mode is logged once; the RT report line of a diagnostics build
+(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
+counts the builds it changed a frame.
+
+## Profiling (DILIH port)
+
+`LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
+of the process for `LARP_CPU_SAMPLE_SECONDS` (60) from second
+`LARP_CPU_SAMPLE_FROM` (120) on, and writes `cpu-sample\cpu-sample-<time>.txt`
+in `LARP_CACHE_DIR` (or `LARP_CPU_SAMPLE_OUT=<file>`); the log's
+"LARP_CPU_SAMPLE: written to" line names it. `cargo xtask cpu-report <file or
+run folder>` makes it a report: functions of every thread together, then by
+thread group (larp's threads by name, the title's by where they began), and
+the time by larp subsystem (`larp_gpu::host` and so on). larp's functions
+are named from its `.pdb` (`--exe` for a copy of the build); the title's code
+is listed by image and offset only, and nothing of it is read. The doc of
+`crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
+
 ## Pipelines the host card refuses
 
 A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
@@ -123,9 +164,10 @@ player's NVIDIA laptop GPU for three 1024-thread compute programs
 `CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
 takes; minutes later the laptop's device hung.
 
-- At the start the log's "host card" line names the card, its driver
-  version (NVIDIA's as its tools show it) and the device features the
-  translations use; a card without one of them gets an error line naming it.
+- At the start the log's "host GPU" line names the card, its driver
+  version (NVIDIA's as its tools show it) and whether it has the device
+  features the translations use; a card without one of them also gets an
+  error line naming it.
 - A refused compute pipeline is made once more from the program's
   conservative translation: the same code without its `WaveSize` pin where
   every wave of the card has that size anyway (NVIDIA: 32). The log says it
@@ -144,6 +186,23 @@ takes; minutes later the laptop's device hung.
   driver; `:all` refuses the conservative retry too.
 - `larp translate --conservative` translates as the retry does
   (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
+
+## Shadow tile balance cap
+
+`LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
+1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
+frame on an RTX 2080 Ti). Off by default: with it, run LA2 showed the sun
+shadow in 16 x 16 tile staircases that grew over the run (shorts, railings).
+
+## Older cards (GeForce GTX 10)
+
+At the start the log's `host GPU` line has the card's features and a warning follows for each
+one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
+(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
+tracing is off), barycentrics and a pixel program's stencil reference output (programs that
+need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
+asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
+newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
 
 ## License
 

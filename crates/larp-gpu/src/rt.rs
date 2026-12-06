@@ -220,16 +220,7 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    let tier = crate::hostcaps::of(&host.device).rt_tier;
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
@@ -693,9 +684,11 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Builds (and updates, and top levels) whose flags [`fast_trace_flags`] changed.
+const C_FAST_TRACE: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -2585,9 +2578,11 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        // (bottom levels: ALLOW_DATA_ACCESS under position fetch, at the prebuild and the build alike)
+        // (bottom levels: ALLOW_DATA_ACCESS under position fetch; LARP_RT_FAST_TRACE; at the
+        // prebuild and the build alike, so the sizes the title is told fit the build)
         Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
-            (flags | if top { 0 } else { crate::posfetch::blas_flag() }) as i32,
+            (fast_trace_flags(fast_trace(), top, flags) | if top { 0 } else { crate::posfetch::blas_flag() })
+                as i32,
         ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -2597,6 +2592,37 @@ fn host_inputs(
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geometries.as_ptr() }
         },
     }
+}
+
+/// `LARP_RT_FAST_TRACE` (dev, off by default): 0 the title's flags; 1 `PREFER_FAST_TRACE` on
+/// top levels and on bottom levels built without `ALLOW_UPDATE` (never refitted); 2 on every
+/// build. Said once.
+fn fast_trace() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode: u8 =
+            std::env::var("LARP_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2);
+        let what = [
+            "off (the title's build flags)",
+            "PREFER_FAST_TRACE on top levels and never-refitted bottom levels",
+            "PREFER_FAST_TRACE on every build",
+        ];
+        tracing::info!(mode, "host ray tracing: LARP_RT_FAST_TRACE {}", what[mode as usize]);
+        mode
+    })
+}
+
+/// `flags` (the title's) under [`fast_trace`] `mode`: `PREFER_FAST_TRACE` in place of
+/// `PREFER_FAST_BUILD` (the two exclude each other); `ALLOW_UPDATE`, `ALLOW_COMPACTION`,
+/// `MINIMIZE_MEMORY` and `PERFORM_UPDATE` as asked. Takes only the level and `ALLOW_UPDATE`,
+/// which a structure's whole build and its updates share, so an update keeps its build's flags.
+fn fast_trace_flags(mode: u8, top: bool, flags: u32) -> u32 {
+    let on = match mode {
+        1 => top || flags & 0x1 == 0,
+        2 => true,
+        _ => false,
+    };
+    if on { flags & !0x8 | 0x4 } else { flags }
 }
 
 /// In place of the DLL's `GetRaytracingAccelerationStructurePrebuildInfo(inputs, stream,
@@ -3073,6 +3099,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            if fast_trace_flags(fast_trace(), job.top, flags) != flags {
+                C[C_FAST_TRACE].fetch_add(1, Ordering::Relaxed);
+            }
             let info = job.info;
             let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
@@ -4671,7 +4700,7 @@ pub(crate) fn report(frames: f64) {
     let all: Vec<u64> = LEAVES[1].iter().map(|v| v.load(Ordering::Relaxed)).collect();
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
-        "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
+        "  host ray tracing (tier {}.{}), per frame: made PREFER_FAST_TRACE by LARP_RT_FAST_TRACE {:.2}, builds {:.2}, updates {:.2}, top-level builds \
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
@@ -4682,6 +4711,7 @@ pub(crate) fn report(frames: f64) {
          structures not read: unreadable {}, in a buffer the card owns {}",
         tier / 10,
         tier % 10,
+        per(C_FAST_TRACE),
         per(C_BUILDS),
         per(C_UPDATES),
         per(C_TOPS),
@@ -4951,5 +4981,30 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fast_trace_flags;
+
+    // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8,
+    // MINIMIZE_MEMORY 0x10, PERFORM_UPDATE 0x20
+    #[test]
+    fn fast_trace_rewrite() {
+        for top in [false, true] {
+            assert_eq!(fast_trace_flags(0, top, 0x9), 0x9);
+        }
+        // mode 1: top levels and never-refitted bottom levels
+        assert_eq!(fast_trace_flags(1, false, 0x8 | 0x2 | 0x10), 0x4 | 0x2 | 0x10);
+        assert_eq!(fast_trace_flags(1, false, 0x8 | 0x1), 0x8 | 0x1);
+        assert_eq!(fast_trace_flags(1, false, 0x8 | 0x1 | 0x20), 0x8 | 0x1 | 0x20);
+        assert_eq!(fast_trace_flags(1, true, 0x8 | 0x1), 0x4 | 0x1);
+        assert_eq!(fast_trace_flags(1, true, 0x8 | 0x1 | 0x20), 0x4 | 0x1 | 0x20);
+        // mode 2: every build, updates keep their build's flags
+        assert_eq!(fast_trace_flags(2, false, 0x8 | 0x1 | 0x20), 0x4 | 0x1 | 0x20);
+        assert_eq!(fast_trace_flags(2, false, 0x0), 0x4);
+        // asked already: unchanged (not counted)
+        assert_eq!(fast_trace_flags(1, false, 0x4), 0x4);
     }
 }

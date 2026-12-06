@@ -23,9 +23,10 @@
 //! - `LARP_MOVREL_WATERFALL`: waterfall loops over an M0 register index
 //!   (`v_movrels`/`v_movreld`) proven like a descriptor's and run once for every lane
 //!   (Darner de329bf, `DARNER_MOVREL_WATERFALL`). In `resource.rs`.
-//! - `LARP_TILE_BALANCE_CAP` (off unless `1`; it left RT shadow tiles without work here: 16x16 shadow staircases and over-bright hair in sun): `CS_ShadowTileBalanceRTCost`'s loops stop
+//! - `LARP_TILE_BALANCE_CAP` (off unless `1`): `CS_ShadowTileBalanceRTCost`'s loops stop
 //!   after 1,024 rounds instead of the compute stage's 4,096 (Darner de329bf,
-//!   `DARNER_SHADER_LOOP_LIMIT_OF`'s default).
+//!   `DARNER_SHADER_LOOP_LIMIT_OF`'s default). Off by default: on here (LA2, 2026-12-05) the
+//!   sun shadow showed 16 x 16 tile staircases that grew over the run.
 
 use std::collections::HashSet;
 
@@ -73,7 +74,8 @@ fn barrier_uav_on() -> bool {
 /// replayed frame took 0.88 ms less, picture unchanged (cafe, 2026-12-02).
 const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
-/// The loop limit of the program `hash` of its own (`LARP_TILE_BALANCE_CAP`, off unless `1`).
+/// The loop limit of the program `hash` of its own (`LARP_TILE_BALANCE_CAP`, off unless `1`:
+/// with it, tiles were left without their ray-traced shadow work, as 16 x 16 staircases).
 pub(super) fn own_loop_limit(hash: u64) -> Option<u32> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("LARP_TILE_BALANCE_CAP").is_some_and(|v| v == "1"));
