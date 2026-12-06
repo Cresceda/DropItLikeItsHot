@@ -295,9 +295,9 @@ namespace Larp
                     new string[] { Menu, "0", "1", "2" },
                     new string[] { MenuName, "Full", "1 level down (less card memory)", "2 levels down" },
                     "The levels below the game's choice every streamed texture is asked for (LARP_TEXTURE_DETAIL): for a card whose memory fills."),
-                new Opt("vignette", "Vignette", false, "on",
+                new Opt("vignette", "Vignette", false, "off",
                     new string[] { "on", "off" },
-                    new string[] { "On (the game's)", "Off" },
+                    new string[] { "On (the game's)", "Off (default)" },
                     "The game's darkening toward the screen's edges (LARP_NO_VIGNETTE=1 turns it off). Nothing else in the picture changes."),
                 new Opt("priority", "Process priority", false, "normal",
                     new string[] { "normal", "above", "high" },
@@ -403,7 +403,7 @@ namespace Larp
                 env["LARP_FRAME_GENERATOR"] = parts[0];
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
-            if (s.Get("vignette", "on") == "off") env["LARP_NO_VIGNETTE"] = "1";
+            if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
             if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
