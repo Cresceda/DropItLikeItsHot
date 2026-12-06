@@ -153,10 +153,19 @@ impl PadState {
 /// first touch (or a drifting stick, or a virtual pad) left the mouse and keyboard dead.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// A read takes control for the pad: a button or trigger newly down (`down` against what was down
-/// before), or a stick pushed past half way (a resting stick's drift stays well below that).
-fn taken_by_pad(before: u32, down: u32, pad: &PadState) -> bool {
-    down & !before != 0 || [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5)
+/// `down` (XInput's button bits, the triggers at 16 and 17) with bit 18 set while a stick is past
+/// half way (a resting stick's drift stays well below that).
+fn with_stick(down: u32, pad: &PadState) -> u32 {
+    let pushed = [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5);
+    down | u32::from(pushed) << 18
+}
+
+/// A read takes control for the pad: a button or trigger newly down, or a stick newly pushed past
+/// half way ([`with_stick`]'s `down` against the one before). A stick held there does not take it
+/// again after a key or a mouse button took it back (it did each read, so the keyboard stayed dead
+/// while a thumb rested on a pushed stick, or a pad or virtual pad held an axis off centre).
+fn taken_by_pad(before: u32, down: u32) -> bool {
+    down & !before != 0
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -183,6 +192,7 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        let down = with_stick(down, pad);
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -204,7 +214,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down, pad) {
+        if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
@@ -1673,18 +1683,21 @@ mod first_person_key_tests {
 
 #[cfg(test)]
 mod taken_tests {
-    use super::{PadState, taken_by_pad};
+    use super::{PadState, taken_by_pad, with_stick};
 
     #[test]
     fn a_pad_takes_control_on_a_new_press_or_a_full_push_only() {
-        let rest = PadState::default();
-        assert!(!taken_by_pad(0, 0, &rest));
-        assert!(taken_by_pad(0, 0x1000, &rest)); // A newly down
-        assert!(!taken_by_pad(0x1000, 0x1000, &rest)); // still held: no new press
-        let drift = PadState { right_x: 0.3, ..PadState::default() };
-        assert!(!taken_by_pad(0, 0, &drift)); // a drifting stick does not take the mouse away
-        let push = PadState { left_y: -0.8, ..PadState::default() };
-        assert!(taken_by_pad(0, 0, &push));
+        let rest = with_stick(0, &PadState::default());
+        assert!(!taken_by_pad(rest, rest));
+        assert!(taken_by_pad(rest, with_stick(0x1000, &PadState::default()))); // A newly down
+        assert!(!taken_by_pad(0x1000, 0x1000)); // still held: no new press
+        let drift = with_stick(0, &PadState { right_x: 0.3, ..PadState::default() });
+        assert!(!taken_by_pad(rest, drift)); // a drifting stick does not take the mouse away
+        let push = with_stick(0, &PadState { left_y: -0.8, ..PadState::default() });
+        assert!(taken_by_pad(rest, push)); // pushed past half way
+        // Held there while the keyboard took control back: it stays with the keyboard.
+        assert!(!taken_by_pad(push, push));
+        assert!(taken_by_pad(drift, push)); // back to rest and pushed again
     }
 }
 
