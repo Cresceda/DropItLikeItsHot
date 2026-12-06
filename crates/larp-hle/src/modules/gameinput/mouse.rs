@@ -5,7 +5,11 @@
 //!
 //! - Raw Input (`WM_INPUT`) mouse look mapped to the right analog stick
 //! - Mouse buttons: LMB = Right Trigger (Shoot/Gas), RMB = Left Trigger (Aim/Brake),
-//!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB
+//!   MMB = Right Stick Click, XButton1 = LB, XButton2 = RB; each bindable to any
+//!   action in `controls.ini` (`Mouse1`..`Mouse5`), which then does only that
+//!   (gamingwithhomie/larp d2a79dd64)
+//! - `focus` (CapsLock) presses both sticks at once (LS+RS, Focus / Special),
+//!   after gamingwithhomie/larp c5b085494 by greedtv92
 //! - Scroll wheel: up = D-pad Left, down = D-pad Right (`LARP_WHEEL_SCROLL_INVERT`)
 //! - PC GTA keybinds, changed by `controls.ini` (`LARP_CONTROLS_INI`, else the
 //!   folder above `larp.exe`'s, else `larp.exe`'s own)
@@ -72,6 +76,8 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     left_trigger_vk: u8,
     right_trigger_vk: u8,
+    /// Presses LS and RS together (Focus / Special).
+    focus_vk: u8,
     move_up: u8,
     move_down: u8,
     move_left: u8,
@@ -100,6 +106,12 @@ fn parse_vk(name: &str) -> Option<u8> {
         "LEFT" => Some(0x25),
         "RIGHT" => Some(0x27),
         "CAPSLOCK" | "CAPS" => Some(0x14),
+        // Mouse buttons, by their virtual keys.
+        "MOUSE1" | "LMB" | "LEFTMOUSE" => Some(0x01),
+        "MOUSE2" | "RMB" | "RIGHTMOUSE" => Some(0x02),
+        "MOUSE3" | "MMB" | "MIDDLEMOUSE" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" => Some(0x06),
         _ => None,
     }
 }
@@ -158,51 +170,103 @@ fn load_config() -> &'static Bindings {
         SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
         INVERT_Y.store(invert_y, Ordering::Relaxed);
         WHEEL_INVERT.store(wheel_inv, Ordering::Relaxed);
-
-        let key_for = |name: &str, default: u8| -> u8 {
-            custom
-                .get(name)
-                .and_then(|s| parse_vk(s))
-                .unwrap_or(default)
-        };
-
-        // PC GTA keybinds (beside mouse look and the triggers).
-        let buttons = vec![
-            (key_for("menu", 0x1B), MENU),                  // Escape -> Start/Pause
-            (key_for("pause", b'P'), MENU),                 // P -> Pause
-            (key_for("view", b'V'), VIEW),                  // V -> Camera / View
-            (key_for("map", b'M'), MENU),                   // M -> Menu
-            (key_for("sprint", 0x10), A),                   // Shift -> A (Sprint / Handbrake)
-            (key_for("confirm", 0x0D), A),                  // Enter -> A
-            (key_for("jump", 0x20), X),                     // Space -> X (Jump / Handbrake)
-            (key_for("reload", b'R'), B),                   // R -> B (Reload / Back)
-            (key_for("cancel", 0x08), B),                   // Backspace -> B
-            (key_for("enter_vehicle", b'F'), Y),            // F -> Y (Enter/Exit vehicle)
-            (key_for("interact", b'E'), RIGHT),             // E -> D-pad Right (Interact)
-            (key_for("weapon_wheel", 0x09), LEFT_SHOULDER), // Tab -> LB (Weapon Wheel)
-            (key_for("cover", b'Q'), RIGHT_SHOULDER),       // Q -> RB (Cover)
-            (key_for("crouch", 0x11), LEFT_STICK),          // Ctrl -> L3 (Crouch/Stealth)
-            (key_for("look_behind", b'C'), RIGHT_STICK),    // C -> R3 (Look Behind)
-            (key_for("dpad_up", 0x26), UP),
-            (key_for("dpad_down", 0x28), DOWN),
-            (key_for("dpad_left", 0x25), LEFT),
-            (key_for("dpad_right", 0x27), RIGHT),
-            (b'1', UP),    // Phone / D-pad Up
-            (b'2', DOWN),  // Character wheel / D-pad Down
-            (b'3', LEFT),  // D-pad Left
-            (b'4', RIGHT), // D-pad Right
-        ];
-
-        Bindings {
-            buttons,
-            left_trigger_vk: key_for("aim_key", b'Z'),
-            right_trigger_vk: key_for("shoot_key", b'X'),
-            move_up: key_for("move_up", b'W'),
-            move_down: key_for("move_down", b'S'),
-            move_left: key_for("move_left", b'A'),
-            move_right: key_for("move_right", b'D'),
-        }
+        bindings(&custom)
     })
+}
+
+/// The bindings `controls.ini`'s lines `custom` give, over the defaults.
+fn bindings(custom: &HashMap<String, String>) -> Bindings {
+    let key_for = |name: &str, default: u8| -> u8 {
+        custom
+            .get(name)
+            .and_then(|s| parse_vk(s))
+            .unwrap_or(default)
+    };
+
+    // `melee` names the same button as `jump` (X).
+    let jump = custom.get("jump").or_else(|| custom.get("melee")).and_then(|s| parse_vk(s)).unwrap_or(0x20);
+    // PC GTA keybinds (beside mouse look and the triggers).
+    let buttons = vec![
+        (key_for("menu", 0x1B), MENU),                  // Escape -> Start/Pause
+        (key_for("pause", b'P'), MENU),                 // P -> Pause
+        (key_for("view", b'V'), VIEW),                  // V -> Camera / View
+        (key_for("map", b'M'), MENU),                   // M -> Menu
+        (key_for("sprint", 0x10), A),                   // Shift -> A (Sprint / Handbrake)
+        (key_for("confirm", 0x0D), A),                  // Enter -> A
+        (jump, X),                                      // Space -> X (Jump / Handbrake)
+        (key_for("reload", b'R'), B),                   // R -> B (Reload / Back)
+        (key_for("cancel", 0x08), B),                   // Backspace -> B
+        (key_for("enter_vehicle", b'F'), Y),            // F -> Y (Enter/Exit vehicle)
+        (key_for("interact", b'E'), RIGHT),             // E -> D-pad Right (Interact)
+        (key_for("weapon_wheel", 0x09), LEFT_SHOULDER), // Tab -> LB (Weapon Wheel)
+        (key_for("cover", b'Q'), RIGHT_SHOULDER),       // Q -> RB (Cover)
+        (key_for("crouch", 0x11), LEFT_STICK),          // Ctrl -> L3 (Crouch/Stealth)
+        (key_for("look_behind", b'C'), RIGHT_STICK),    // C -> R3 (Look Behind)
+        (key_for("dpad_up", 0x26), UP),
+        (key_for("dpad_down", 0x28), DOWN),
+        (key_for("dpad_left", 0x25), LEFT),
+        (key_for("dpad_right", 0x27), RIGHT),
+        (b'1', UP),    // Phone / D-pad Up
+        (b'2', DOWN),  // Character wheel / D-pad Down
+        (b'3', LEFT),  // D-pad Left
+        (b'4', RIGHT), // D-pad Right
+    ];
+
+    Bindings {
+        buttons,
+        left_trigger_vk: key_for("aim_key", b'Z'),
+        right_trigger_vk: key_for("shoot_key", b'X'),
+        focus_vk: key_for("focus", 0x14),
+        move_up: key_for("move_up", b'W'),
+        move_down: key_for("move_down", b'S'),
+        move_left: key_for("move_left", b'A'),
+        move_right: key_for("move_right", b'D'),
+    }
+}
+
+/// The mouse button bit of a virtual key, `None` for a keyboard key.
+fn mouse_bit(vk: u8) -> Option<u32> {
+    match vk {
+        0x01 => Some(MB_LEFT),
+        0x02 => Some(MB_RIGHT),
+        0x04 => Some(MB_MIDDLE),
+        0x05 => Some(MB_X1),
+        0x06 => Some(MB_X2),
+        _ => None,
+    }
+}
+
+/// Whether `vk` is held: a mouse button from the buttons `mb`, else a key.
+fn held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
+    match mouse_bit(vk) {
+        Some(bit) => mb & bit != 0,
+        None => keys.iter().any(|k| k.virtual_key == vk),
+    }
+}
+
+/// The pad buttons and triggers the keys `keys` and mouse buttons `mb` press:
+/// `(buttons, left trigger, right trigger)`. A mouse button bound in
+/// `controls.ini` does only what it is bound to; MMB, Mouse4 and Mouse5 press
+/// RS, LB and RB only while unbound, and RMB / LMB the triggers while those are
+/// not bound to a mouse button.
+fn pressed(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32) {
+    let mut buttons = cfg.buttons.iter().filter(|&&(vk, _)| held(keys, mb, vk)).fold(0u32, |all, &(_, bit)| all | bit);
+    let claimed = |vk: u8| {
+        cfg.buttons.iter().any(|&(k, _)| k == vk)
+            || [cfg.focus_vk, cfg.left_trigger_vk, cfg.right_trigger_vk].contains(&vk)
+    };
+    for (vk, bit, button) in [(0x04, MB_MIDDLE, RIGHT_STICK), (0x05, MB_X1, LEFT_SHOULDER), (0x06, MB_X2, RIGHT_SHOULDER)] {
+        if mb & bit != 0 && !claimed(vk) {
+            buttons |= button;
+        }
+    }
+    if held(keys, mb, cfg.focus_vk) {
+        buttons |= LEFT_STICK | RIGHT_STICK;
+    }
+    let trigger = |vk: u8, hard: u32| {
+        if held(keys, mb, vk) || (mouse_bit(vk).is_none() && mb & hard != 0) { 1.0 } else { 0.0 }
+    };
+    (buttons, trigger(cfg.left_trigger_vk, MB_RIGHT), trigger(cfg.right_trigger_vk, MB_LEFT))
 }
 
 pub(super) fn mouse_captured() -> bool {
@@ -391,26 +455,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
-    let mut buttons = cfg
-        .buttons
-        .iter()
-        .filter(|(vk, _)| on(*vk) != 0.0)
-        .fold(0u32, |all, (_, bit)| all | bit);
-
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    if mb & MB_MIDDLE != 0 {
-        buttons |= RIGHT_STICK;
-    }
-    if mb & MB_X1 != 0 {
-        buttons |= LEFT_SHOULDER;
-    }
-    if mb & MB_X2 != 0 {
-        buttons |= RIGHT_SHOULDER;
-    }
+    let (mut buttons, left_trigger, right_trigger) = pressed(cfg, keys, mb);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -418,17 +468,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else if wheel < 0 {
         buttons |= RIGHT;
     }
-
-    let left_trigger = if mb & MB_RIGHT != 0 {
-        1.0
-    } else {
-        on(cfg.left_trigger_vk)
-    };
-    let right_trigger = if mb & MB_LEFT != 0 {
-        1.0
-    } else {
-        on(cfg.right_trigger_vk)
-    };
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -464,7 +503,33 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_ini, parse_vk};
+    use super::*;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false }
+    }
+
+    #[test]
+    fn mouse_buttons_bind_and_then_do_only_that() {
+        // The defaults: as before.
+        let b = bindings(&HashMap::new());
+        assert_eq!(pressed(&b, &[], MB_X1), (LEFT_SHOULDER, 0.0, 0.0));
+        assert_eq!(pressed(&b, &[], MB_LEFT | MB_RIGHT), (0, 1.0, 1.0));
+        assert_eq!(pressed(&b, &[key(0x14)], 0).0, LEFT_STICK | RIGHT_STICK);
+        // `melee = Mouse4`: Mouse4 presses X (melee), not LB.
+        let b = bindings(&parse_ini("melee = Mouse4
+"));
+        assert_eq!(pressed(&b, &[], MB_X1).0, X);
+        // `shoot_key = Mouse4`: Mouse4 is the right trigger, and LMB no longer is.
+        let b = bindings(&parse_ini("shoot_key = Mouse4
+"));
+        assert_eq!(pressed(&b, &[], MB_X1), (0, 0.0, 1.0));
+        assert_eq!(pressed(&b, &[], MB_LEFT), (0, 0.0, 0.0));
+        // `focus = Mouse5`: both sticks, not RB.
+        let b = bindings(&parse_ini("focus = Mouse5
+"));
+        assert_eq!(pressed(&b, &[], MB_X2).0, LEFT_STICK | RIGHT_STICK);
+    }
 
     #[test]
     fn ini_lines_and_keys() {
@@ -473,6 +538,8 @@ mod tests {
         assert_eq!(ini.get("jump").and_then(|v| parse_vk(v)), Some(0x20));
         assert_eq!(ini.len(), 2);
         assert_eq!(parse_vk("f"), Some(b'F'));
-        assert_eq!(parse_vk("Mouse1"), None);
+        assert_eq!(parse_vk("Mouse1"), Some(0x01));
+        assert_eq!(parse_vk("rmb"), Some(0x02));
+        assert_eq!(parse_vk("Mouse5"), Some(0x06));
     }
 }
