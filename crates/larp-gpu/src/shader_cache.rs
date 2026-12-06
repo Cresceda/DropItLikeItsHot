@@ -81,6 +81,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::mad64_carry_dwords()),
+            u8::from(larp_shader::emit::i64_compare_dwords()),
         ]);
         // And whether its waves are all of one size, where the conservative translation
         // leaves the wave-size pin out (`host_shader_conservative`).

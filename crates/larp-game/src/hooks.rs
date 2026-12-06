@@ -344,6 +344,57 @@ pub struct Capacities {
     pub backbuffer_budget: [(usize, u8, u32); 2],
 }
 
+/// The title's range allocator with 16-bit node indices (its node array
+/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
+/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names
+/// a node for each of its two ranges), and the race that breaks its lists.
+///
+/// `slot_ensure(owner, size, slot)` reads a slot's two range sizes with no
+/// lock held, then frees and allocates each range through functions that
+/// each take the allocator's lock for themselves. The allocation zeroes the
+/// slot's size and writes its node in place without freeing it. Two worker
+/// threads that ensure the same slot at once both find it too small and
+/// both allocate its node, which links a live node twice; the lists then
+/// hold a cycle (a worker walks it forever in the allocation's search, the
+/// frame never begins and the title's watchdog writes to 0 at +0x2215C35)
+/// or a -1 link (a write far off the array). Holding the lock across the
+/// whole of `slot_ensure`, and so across `+0xBC0750` it ends in, keeps the
+/// lists whole: the lock is recursive, and nothing `slot_ensure` reaches
+/// takes another lock or waits. A second worker can still resize a slot
+/// right after the first, as the title's own order allows.
+///
+/// Found and fixed in victory (lobomfz/VIctory-xmem issues 57 and 142,
+/// pull request 466); the offsets are this build's.
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(owner, size, slot) -> u64` (`0x140BC0380`), whose only
+    /// caller is `+0x82CD41`. Its entry: four pushes and the frame's
+    /// allocation.
+    pub slot_ensure: Function,
+    /// Offsets in the image of the allocator's lock token
+    /// (`0x1476B8E70`), and of `sys_cs_enter(token)` and
+    /// `sys_cs_leave(token)`, the title's recursive lock, owned by the
+    /// thread id it caches at +0x1454 of the thread's TLS block (the same
+    /// functions as the pager's `lock_fn` and `unlock_fn`).
+    pub lock: usize,
+    pub lock_fn: usize,
+    pub unlock_fn: usize,
+    /// Offset in the image of the head sentinel's index (a u16;
+    /// `0x14908F030`): the node count less two, with the tail sentinel's
+    /// right after it (the count less one). No node lies above the tail.
+    pub head: usize,
+    /// In `is_free_node(index)` (`0x140AD52D0`), `cmp [head], cx; je` (`66
+    /// 39 0D disp32 74 0A`, the displacement aimed at `head`): an index is
+    /// free if it is not below the first free slot and is neither
+    /// sentinel, so 0xFFFF, the link of a node off the lists, counts as
+    /// free, and a free that meets one merges with node 0xFFFF, past the
+    /// array. `jbe` in place of `je` refuses every index from the head up.
+    /// Hardening for a list that is already broken, not a repair: such a
+    /// free then faults where it reads the 0xFFFF link, in place of
+    /// writing past the array and going on.
+    pub is_free_node_head: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1213,6 +1264,7 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1647,6 +1699,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+    }),
+    range_allocator: Some(RangeAllocator {
+        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
+        slot_ensure: Function { rva: 0xBC_0380, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        lock: 0x76B_8E70,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+        head: 0x908_F030,
+        is_free_node_head: 0xAD_52DB,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
