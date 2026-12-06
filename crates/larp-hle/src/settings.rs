@@ -602,7 +602,7 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match o.written() {
+        match floor(o.def.key, o.written(), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -637,6 +637,33 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+    }
+}
+
+/// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at
+/// least: at Low they left 16 x 16 tile staircases on people and surfaces that grew over a
+/// run (players' report; LA2..SB2, 2026-12-05); Medium (SB4) and High (SB3) did not.
+fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
+    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
+    if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
+        return Some(RT_SUN_SHADOWS_MIN);
+    }
+    written
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::floor;
+
+    #[test]
+    fn rt_sun_shadows_never_below_medium() {
+        assert_eq!(floor("rt_directional_shadows", None, 0.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", None, 1.0), None);
+        assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
+        assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
+        assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
     }
 }
 
