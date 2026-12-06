@@ -4173,6 +4173,16 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
 
+/// With `LARP_SUBMIT_TIMES`: a title submission's host lists and when its
+/// `execute_late` began, counted when it ends (`crate::submitzones::sized`).
+struct TimedSubmission(usize, std::time::Instant);
+
+impl Drop for TimedSubmission {
+    fn drop(&mut self) {
+        crate::submitzones::sized(self.0, self.1.elapsed().as_micros() as u64);
+    }
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -6439,6 +6449,7 @@ impl Host {
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
+        crate::submitzones::to(crate::submitzones::Place::SmallTake);
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
@@ -6455,10 +6466,12 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
+            crate::submitzones::to(crate::submitzones::Place::SmallTiles);
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
+            crate::submitzones::to(crate::submitzones::Place::SmallCopies);
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -6494,6 +6507,7 @@ impl Host {
             }
             self.copy_send_refs(number, &copies);
             drop(copies);
+            crate::submitzones::to(crate::submitzones::Place::SmallRest);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -6933,10 +6947,13 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        crate::submitzones::to(crate::submitzones::Place::TexMips);
         self.mips_send(number);
+        crate::submitzones::to(crate::submitzones::Place::TexDrain);
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        crate::submitzones::to(crate::submitzones::Place::TexDue);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -6948,6 +6965,7 @@ impl Host {
         }
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
+        crate::submitzones::to(crate::submitzones::Place::TexLinger);
         for (handle, hosted) in crate::texevents::lingered(finished()) {
             // (A slot shows only a texture that was made.)
             if let Some(texture) = hosted.made()
@@ -8968,6 +8986,7 @@ impl Host {
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        let _timed = crate::submitzones::timed().then(|| TimedSubmission(order.len(), std::time::Instant::now()));
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -9465,6 +9484,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -9497,6 +9517,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);

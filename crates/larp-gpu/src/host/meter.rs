@@ -159,7 +159,45 @@ impl Meter {
                 r[7],
             );
         }
+        if crate::submitzones::timed() {
+            // The flights' debug lines' main counts at info (a release
+            // build logs no debug lines); read before `late_line` takes them.
+            let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.load(Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+            let s: Vec<f64> = LATE_STATS.iter().map(|s| s.load(Ordering::Relaxed) as f64 / frames).collect();
+            let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.load(Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "flights a frame (LARP_SUBMIT_TIMES): {:.1} sent ahead, {:.1} settles; ms waiting in settles by what settled: sync {:.2}, value {:.2}, stale {:.2}, read {:.2}, step {:.2}, most {:.2}, fence {:.2}; relay: {:.1} landings, {:.2} ms waiting for the card, {:.2} ms fetching, {:.2} ms landing",
+                s[0],
+                s[1],
+                w[WHY_SYNC],
+                w[WHY_VALUE],
+                w[WHY_STALE],
+                w[WHY_READ],
+                w[WHY_RUN],
+                w[WHY_MOST],
+                w[WHY_FENCE],
+                r[0],
+                r[2] / 1000.0,
+                r[3] / 1000.0,
+                r[4] / 1000.0,
+            );
+            let c: Vec<f64> = COPY_COUNTS.iter().map(|c| c.load(Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "copy queue a frame (LARP_SUBMIT_TIMES): copies (MB) heap {:.0} ({:.2}), objects {:.0} ({:.2}), taken {:.0} ({:.2}), pieces {:.0} ({:.2}); {:.1} lists, {:.1} signals",
+                c[0],
+                c[1] / 1e6,
+                c[2],
+                c[3] / 1e6,
+                c[4],
+                c[5] / 1e6,
+                c[6],
+                c[7] / 1e6,
+                c[COPY_LIST_COUNT],
+                c[COPY_SIGNAL_COUNT],
+            );
+        }
         late_line(frames);
+        crate::submitzones::times_line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
