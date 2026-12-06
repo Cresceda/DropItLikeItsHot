@@ -75,7 +75,7 @@ if (Test-Path $BuildDir) {
 if ($LASTEXITCODE -ne 0) { throw "could not check out $full into $BuildDir" }
 
 # The runtime's D3D12 DLLs must be the version larp.exe exports (D3D12SDKVersion): never the preview.
-$sdk = [regex]::Match((Get-Content -Raw (Join-Path $BuildDir 'apps\larp\src\agility.rs')), 'D3D12SDKVersion: u32 = (\d+)').Groups[1].Value
+$sdk = [regex]::Match((Get-Content -Raw (Join-Path $BuildDir 'apps\larp\src\agility.rs')), 'D3D12SDKVersion: (?:u32 = |AtomicU32 = AtomicU32::new\()(\d+)').Groups[1].Value
 foreach ($f in 'D3D12Core.dll', 'd3d12SDKLayers.dll') {
     $v = (Get-Item (Join-Path $Runtime "D3D12\$f")).VersionInfo.FileVersion
     if (-not $sdk -or -not $v.StartsWith("1.$sdk.")) { throw "$Runtime\D3D12\$f is $v, larp.exe asks for 1.$sdk" }
