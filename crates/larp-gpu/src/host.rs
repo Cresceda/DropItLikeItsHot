@@ -12641,10 +12641,22 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // A native ultrawide output (`larp_core::NATIVE_OUTPUT`) is the window's
+        // size whatever the planes' (the 4K UI plane is drawn into it); else
+        // `output_mode::for_planes` (gamingwithhomie/larp 3bde1023c by yyc160).
+        let (width, height) = larp_core::NATIVE_OUTPUT
+            .get()
+            .copied()
+            .unwrap_or_else(|| crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3))));
+        if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+        }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height) && !crate::planes::exposure_active();
+        let whole = own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -12886,6 +12898,11 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if start_borderless() {
+                // As Alt+Enter: posted, so the window's own thread switches it.
+                let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(1 << 29));
+                tracing::info!("display mode: borderless at start (LARP_DISPLAY_MODE)");
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -12935,6 +12952,22 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
+pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    // SAFETY: plain client-rect query on the presentation window.
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
+    (w > 0 && h > 0).then_some([w, h])
+}
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -13662,6 +13695,15 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .recv()
         .map_err(|_| windows::core::Error::empty())??;
     Ok(HWND(hwnd as *mut _))
+}
+
+/// Whether `LARP_DISPLAY_MODE` asks for a borderless window at start
+/// (gamingwithhomie/larp 6ad6d8778 and bd01a134e, there also `fullscreen`:
+/// exclusive full screen shows nothing with this flip-model swap chain, see
+/// [`alt_enter`], so it is taken as borderless here).
+fn start_borderless() -> bool {
+    let mode = std::env::var("LARP_DISPLAY_MODE").unwrap_or_default().trim().to_ascii_lowercase();
+    matches!(mode.as_str(), "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive")
 }
 
 extern "system" fn window_proc(

@@ -244,21 +244,41 @@ namespace Larp
                 screens.Add(all[n].DeviceName);
                 screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
             }
+            // larp's 16:9 sizes, the 21:9 and 32:9 ones (made the game's own display mode, after gamingwithhomie/larp
+            // 8e0097f14), and the size of a monitor here that is wider than 16:9 (up to 1600 lines: never 4K).
+            List<string> sizes = new List<string> { "2560x1440", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" };
+            List<string> sizeNames = new List<string> { "2560x1440 (default)", "1920x1080", "1664x936", "1280x720", "2560x1080 (21:9)", "3440x1440 (21:9)", "5120x1440 (32:9)" };
+            foreach (Screen screen in all)
+            {
+                Rectangle b = screen.Bounds;
+                string size = b.Width + "x" + b.Height;
+                if ((long)b.Width * 9 > (long)b.Height * 16 && b.Height >= 720 && b.Height <= 1600 && !sizes.Contains(size))
+                {
+                    sizes.Add(size);
+                    sizeNames.Add(size + " (a monitor's own)");
+                }
+            }
             List<Opt> list = new List<Opt>(new Opt[] {
                 new Opt("console", "Console", false, "series-x",
                     new string[] { "series-x", "series-s" },
                     new string[] { "Xbox Series X (default)", "Xbox Series S (lighter)" },
                     "The console the game is told it runs on (larp run --console): its device type and memory. Series S sets the game's lighter settings and a smaller budget for streamed textures."),
-                new Opt("resolution", "Resolution", false, "2560x1440",
-                    new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720" },
-                    new string[] { "2560x1440 (default)", "1920x1080", "1664x936", "1280x720" },
-                    "The game's output size (LARP_RESOLUTION): its window, its back buffers and the targets sized from them. The game takes it once, at its start, so it is set here and not in the F10 menu."),
+                new Opt("resolution", "Resolution", false, "2560x1440", sizes.ToArray(), sizeNames.ToArray(),
+                    "The game's output size (LARP_RESOLUTION): its window, its back buffers and the targets sized from them. The game takes it once, at its start, so it is set here and not in the F10 menu. A 21:9 or 32:9 size (2560x1080, 3440x1440, 5120x1440, a monitor's own) becomes the game's own display mode, for an ultrawide monitor of that size with the window fullscreen borderless; the HUD stays a centered 16:9 (the HUD rows move the radar). A 16:9 size on a wider monitor is shown with black bars at the sides (LARP_STRETCH=1 in the extra box stretches it)."),
                 new Opt("display", "Display", false, Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
                     "The monitor or TV the game is shown on. Once the game's window appears, it is moved there. Choose a resolution of that display's size for a sharp picture (1920x1080 for a 1080p TV)."),
                 new Opt("window", "Window", false, "borderless",
                     new string[] { "borderless", "window" },
                     new string[] { "Fullscreen borderless (default)", "With a caption" },
                     "Fullscreen borderless: once the window is on its display, the launcher gives it the Alt+Enter that larp answers by making it a borderless window over that display. Alt+Enter in the game switches back and forth at any time."),
+                new Opt("hud_placement", "HUD placement", false, Menu,
+                    new string[] { Menu, "centered", "screen edges" },
+                    new string[] { MenuName, "Centered (larp's default)", "Radar at the screen's edge" },
+                    "With a 21:9 or 32:9 resolution: the radar stays with the rest of the HUD in the centered 16:9, or goes to the screen's left edge (LARP_HUD_PLACEMENT; also live in the F10 menu). Nothing changes at a 16:9 resolution."),
+                new Opt("hud_scale", "HUD scale", false, Menu,
+                    new string[] { Menu, "50%", "75%", "100%", "125%", "150%" },
+                    new string[] { MenuName, "50%", "75%", "100% (larp's default)", "125%", "150%" },
+                    "With a 21:9 or 32:9 resolution: the radar's size, anchored at the bottom left (LARP_HUD_SCALE; also live in the F10 menu). Nothing changes at a 16:9 resolution."),
                 new Opt("upscaler", "Upscaler", false, Menu,
                     new string[] { Menu, "dlss", "dlss-rr", "fsr", "off" },
                     new string[] { MenuName, "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off (the game's own)" },
@@ -295,10 +315,26 @@ namespace Larp
                     new string[] { Menu, "0", "1", "2" },
                     new string[] { MenuName, "Full", "1 level down (less card memory)", "2 levels down" },
                     "The levels below the game's choice every streamed texture is asked for (LARP_TEXTURE_DETAIL): for a card whose memory fills."),
+                new Opt("hdr", "HDR", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off, SDR (default)", "HDR10 (Windows HDR on)" },
+                    "HDR10 output (LARP_HDR=1): with Windows' HDR on for the display, the game renders HDR and larp presents it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: LARP_HDR_PAPER_WHITE (80 to 500 nits, 150) in the extra box; the peak: LARP_HDR_MAX_NITS."),
+                new Opt("exposure", "Exposure", false, Menu,
+                    new string[] { Menu, "-1.0", "-0.5", "0.0", "+0.5", "+1.0" },
+                    new string[] { MenuName, "-1.0 EV (darker)", "-0.5 EV", "0.0 EV (larp's default)", "+0.5 EV", "+1.0 EV (brighter)" },
+                    "The finished picture's brightness, in EV (LARP_EXPOSURE, -2.0 to +2.0; also live in the F10 menu, in quarter steps)."),
+                new Opt("prompts", "Button prompts", false, "auto",
+                    new string[] { "auto", "xbox", "playstation", "keys" },
+                    new string[] { "PlayStation with a DualSense/DS4, else Xbox (default)", "Xbox", "PlayStation", "Keyboard key caps" },
+                    "The button pictures in the game's prompts (LARP_PROMPTS), set at the start: Keyboard key caps show the keys and mouse buttons controls.ini binds (its defaults without one)."),
                 new Opt("vignette", "Vignette", false, "off",
                     new string[] { "on", "off" },
                     new string[] { "On (the game's)", "Off (default)" },
                     "The game's darkening toward the screen's edges (LARP_NO_VIGNETTE=1 turns it off). Nothing else in the picture changes."),
+                new Opt("first_person", "First person", false, Menu,
+                    new string[] { Menu, "off", "on" },
+                    new string[] { MenuName, "Off (larp's default)", "On" },
+                    "The view from the character's eyes, on foot and driving (LARP_FIRST_PERSON; game build 1.0.2.1). F7 in the game switches it at any time (LARP_FIRST_PERSON_KEY=F8 in the extra box moves it, e.g. beside the Kerosene mod menu, which opens on F7 too), and the F10 menu has it; a choice here is set again at every start."),
                 new Opt("priority", "Process priority", false, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -307,6 +343,18 @@ namespace Larp
                     new string[] { "auto", "off" },
                     new string[] { "Before play, when needed (default)", "Skip" },
                     "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
+                new Opt("intro", "Intro", false, "skip",
+                    new string[] { "skip", "play" },
+                    new string[] { "Skip, straight to the menu (default)", "Play the intro" },
+                    "Skip: the game starts with -skipToIIS, past the intro, as before. Play: without it, so the game's own intro plays first."),
+                new Opt("movies", "Movies", false, "play",
+                    new string[] { "play", "1", "all" },
+                    new string[] { "Play them (default)", "Skip logos and intros", "Skip all (menu backgrounds stay dark)" },
+                    "The game's Bink movies (LARP_SKIP_BINK): those that play once (logos, intros) can be skipped, or all of them, the looping menu backgrounds too."),
+                new Opt("cvv", "NVIDIA CVV", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off (default)", "On" },
+                    "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI (LARP_CVV=1). Does nothing where those heaps are there or BAR1 is 256 MB."),
                 new Opt("log", "Log", false, "info",
                     new string[] { "info", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -404,6 +452,20 @@ namespace Larp
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
             if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
+            if (s.Get("hdr", "off") == "on") env["LARP_HDR"] = "1";
+            v = s.Get("exposure", Menu);
+            if (v != Menu) env["LARP_EXPOSURE"] = v;
+            v = s.Get("prompts", "auto");
+            if (v != "auto") env["LARP_PROMPTS"] = v;
+            v = s.Get("hud_placement", Menu);
+            if (v != Menu) env["LARP_HUD_PLACEMENT"] = v;
+            v = s.Get("hud_scale", Menu);
+            if (v != Menu) env["LARP_HUD_SCALE"] = v;
+            v = s.Get("first_person", Menu);
+            if (v != Menu) env["LARP_FIRST_PERSON"] = v;
+            v = s.Get("movies", "play");
+            if (v != "play") env["LARP_SKIP_BINK"] = v;
+            if (s.Get("cvv", "off") == "on") env["LARP_CVV"] = "1";
             if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
@@ -801,7 +863,8 @@ namespace Larp
                 logPath = Path.Combine(Store.LogDir, "larp-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
-                string arguments = "run \"" + exe + "\" --console " + console + " --execute -- -skipToIIS";
+                // Intro: skip (-skipToIIS, past the intro) or play (the game's own start).
+                string arguments = "run \"" + exe + "\" --console " + console + " --execute" + (store.Get("intro", "skip") == "play" ? "" : " -- -skipToIIS");
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);

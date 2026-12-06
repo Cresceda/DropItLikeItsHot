@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -147,10 +147,30 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// Whether an output of `w` x `h` is wider than 16:9 (21:9, 32:9): one made
+/// the title's own display mode (`apps/larp` `ultrawide_output`).
+pub fn wider_than_16_9((w, h): (u32, u32)) -> bool {
+    u64::from(w) * 9 > u64::from(h) * 16
+}
+
+/// A `WxH` text of a size wider than 16:9, 720 to 4320 high and at most
+/// 16384 wide (the largest texture side).
+fn wide_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().to_ascii_lowercase().split_once('x').map(|(w, h)| (w.trim().parse().ok(), h.trim().parse().ok()))?;
+    let size = (w?, h?);
+    (wider_than_16_9(size) && (720..=4320).contains(&size.1) && size.0 <= 16384).then_some(size)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = std::env::var(var).ok()?;
+    let text = if matches!(s.target, Target::OutputSize { .. }) {
+        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
+    } else {
+        std::env::var(var).ok()?
+    };
     let value = match s.target {
         Target::UpscalerScale => text
             .trim()
@@ -182,7 +202,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
         Target::FrameGeneration => match text.trim() {
@@ -192,13 +212,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
-        // The levels down, 0 to 2, or one of the option's own values.
-        Target::TextureDetail => match text.trim() {
+        // One of the listed sizes, by its text (`2560x1440`), or any size
+        // wider than 16:9 (a monitor's own, made the title's mode).
+        Target::OutputSize { .. } => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value)
+            .or_else(|| wide_size(&text).map(|(w, h)| larp_game::settings::size(w, h))),
+        // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+        // option's own values.
+        Target::TextureDetail | Target::FirstPerson => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
-            "2" => Some(2.0),
+            "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
@@ -233,8 +260,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+        Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
@@ -249,10 +279,11 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -556,10 +587,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FirstPerson
             | Target::NvapiCvv => None,
         }
     }
@@ -584,10 +618,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::FirstPerson
             | Target::NvapiCvv => {}
         }
     }
@@ -686,6 +723,24 @@ mod floor_tests {
         assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0)); // the title's High -> Low
         assert_eq!(floor("shadow_soft_shadows", None, 0.0), None);
         assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // the player's High stays
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{wide_size, wider_than_16_9};
+
+    #[test]
+    fn only_sizes_wider_than_16_9_go_native() {
+        assert_eq!(wide_size("3440x1440"), Some((3440, 1440)));
+        assert_eq!(wide_size(" 5120X1440 "), Some((5120, 1440)));
+        assert_eq!(wide_size("2560x1080"), Some((2560, 1080)));
+        assert_eq!(wide_size("3840x1600"), Some((3840, 1600)));
+        assert_eq!(wide_size("2560x1440"), None);
+        assert_eq!(wide_size("1920x1200"), None);
+        assert_eq!(wide_size("20000x1440"), None);
+        assert_eq!(wide_size("3440x"), None);
+        assert!(!wider_than_16_9((3840, 2160)) && wider_than_16_9((2560, 1080)));
     }
 }
 

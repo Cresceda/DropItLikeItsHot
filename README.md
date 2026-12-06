@@ -37,9 +37,11 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 .NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
-with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
-its quality, sharpening, frame generation, texture detail, the cache, data
-and Streamline folders and the mouse and keyboard bindings. A setting left at
+(without `-skipToIIS` when its Intro row is on Play, so the game's own intro
+plays) with its settings as `LARP_*` variables: resolution, frame rate,
+upscaler and its quality, sharpening, frame generation, texture detail, HUD
+placement and scale, first person, movies, NVIDIA CVV, the cache, data and
+Streamline folders and the mouse and keyboard bindings. A setting left at
 "As set in the game" is not set, so the F10 menu's choice applies. It
 moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
@@ -50,18 +52,128 @@ logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
 (`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
 default) lets the keyboard press the pad until a pad presses something, and a
-click in the window captures the mouse: Raw Input look on the right stick,
-left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
-D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
-`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+click in the window captures the mouse (Raw Input look on the right stick).
+Focus loss, Alt+Tab, F10, F2 or a pad's press lets it go (a click captures it
+again). `LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+
+The default keys are the owner's keymap (another larp build's F11 key mapper,
+preset 6; its on-foot, general and menu keys):
+
+| Keys | Action | Pad |
+|---|---|---|
+| W A S D | move_up/down/left/right | left stick |
+| mouse | | right stick |
+| Mouse1 / Mouse2 | shoot / aim | RT / LT |
+| Shift | sprint | A |
+| Space | jump | X |
+| X | pad_x | X |
+| Ctrl, C | crouch | L3 |
+| Z (long) | rest | L3 held (assumed) |
+| F | enter_vehicle (and interact) | Y |
+| R / V | reload / melee | B |
+| Backspace | cancel | B |
+| Enter | confirm | A |
+| Q | cover | RB |
+| E, Mouse5 | pad_rb | RB |
+| Tab, Mouse4 | weapon_wheel | LB held |
+| Mouse3 | look_behind | R3 |
+| T | focus | L3 + R3 |
+| Esc | menu (pause) | Menu |
+| M | map | View |
+| Y | phone (hold: waink) | D-pad Up |
+| B | partner_menu | D-pad Down (assumed) |
+| J (tap), . / (tap) | detonate, radio | D-pad Left (assumed) |
+| L (tap) | headlights | D-pad Right (assumed) |
+| H | horn | L3 (assumed) |
+| arrows, WheelUp/WheelDown | dpad_* | D-pad (wheel Up/Down) |
+
+"Assumed": the usual Rockstar pad layout, not yet seen in this game. There is
+one layout: larp cannot tell on foot from driving (no vehicle hook here), so in
+a car W/S stay the left stick and Mouse1 / Mouse2 are gas / brake.
+
 `controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
-`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
-sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
-crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
-move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
-Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
-`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
-`LARP_WHEEL_SCROLL_INVERT`).
+`larp.exe`'s own) changes them, `action = keys | how` a line: keys with commas
+(`crouch = Ctrl, C`): a letter, a digit, `F1`-`F24`, `Num0`-`Num9`, `Space Shift
+Ctrl Alt Tab Enter Esc Backspace CapsLock Up Down Left Right Insert Delete Home
+End PgUp PgDn`, punctuation (`,` `-` `.` `/` `=` `[` `\` `]` `'`; by name `Semicolon`,
+`Grave`), `Mouse1`-`Mouse5`,
+`WheelUp`, `WheelDown`; nothing unbinds. How: `held` (default), `tap` (a short
+press), `long` (held at least `long_press_ms`, 600) or `toggle`. Actions: the
+table's, `radio_menu` (LB held, assumed), `interact` (D-pad Right), `rs_up`
+`rs_down` `rs_left` `rs_right` (right stick), and `pad_a pad_b pad_x pad_y pad_lb
+pad_rb pad_ls pad_rs pad_view pad_menu pad_lt pad_rt` for any pad input; the
+keymap's names work too (`pause`, `run`, `enter_exit`, `move_forward`, `select`,
+`back`, `aim_key`, `shoot_key`, `look_up`...). A key bound in the file leaves
+the defaults it had (`melee = Mouse4`: Mouse4 no longer opens the weapon wheel);
+a trigger bound to keys only keeps its mouse button. Changed from before: no
+1-4 D-pad keys, no I/J/K/L right stick, `view` and `map` press View, `melee`
+presses B (it was another name for jump), `focus` is T (was CapsLock), the wheel
+is D-pad Up/Down (was Left/Right). `sensitivity`, `invert_y`, `wheel_invert`
+(also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT`).
+Not expressible: combinations (`Shift+E`), per-context layouts.
+
+## Ultrawide and other monitor shapes
+
+From the community repository gamingwithhomie/larp (see CREDITS.md). Nothing
+here changes a 16:9 output on a 16:9 monitor.
+
+- A 16:9 output on a monitor of another shape (a borderless window over a 21:9,
+  32:9 or 16:10 monitor) is drawn with black bars instead of stretched, and the
+  F10 menu and corner panels keep their shape. `LARP_STRETCH=1` stretches as before.
+- `LARP_RESOLUTION` (launcher: Resolution) also takes `2560x1080`, `3440x1440`,
+  `5120x1440` or any `WxH` wider than 16:9 (720 to 4320 lines, at most 16384
+  wide; `LARP_NATIVE_OUTPUT` / `LARP_NATIVE_SIZE` win over it). On the retail
+  build (1.0.2.1) such a size becomes the game's own display mode: the world
+  is rendered at that shape, the HUD and menus stay a centered 16:9. Use it with
+  the window borderless on a monitor of that size (launcher: Window). Another
+  build stops at start with "unsupported build for native ultrawide output".
+- `hud_placement` (`centered` | `screen edges`, `LARP_HUD_PLACEMENT`) and
+  `hud_scale` (`50%` to `150%`, `LARP_HUD_SCALE`), live in the F10 menu and in
+  the launcher: with such an output, the radar goes to the screen's left edge
+  and/or is made smaller or larger. Upstream's experimental virtual HUD
+  (`LARP_EXPERIMENTAL_VIRTUAL_HUD`, the whole HUD on a wider stage) is not ported.
+- `LARP_DISPLAY_MODE=borderless` starts the window borderless over its monitor,
+  as Alt+Enter does (for scripts; the launcher's Window row does the same).
+  `fullscreen` is taken as borderless (exclusive full screen shows nothing with
+  this swap chain).
+
+## First person, intro and movies
+
+- `first_person` (F10 menu, F7, `LARP_FIRST_PERSON=on`; game build 1.0.2.1,
+  by Christopher Helmbold): the title's own first-person camera, on foot and
+  driving. Off by default; F7 switches it and saves it, so a stuck first-person
+  view after an update is F7 (or `first_person = off` in `settings.ini`).
+  `LARP_FIRST_PERSON_KEY` moves it to another key (`F1`..`F12`, a letter or a
+  digit) or `off`. The Kerosene mod menu also opens on F7 under larp builds: with
+  it loaded, set e.g. `LARP_FIRST_PERSON_KEY=F8` (launcher: the extra box), or F7
+  switches the view and opens the menu at once.
+- The launcher's Intro row: Skip (default, `-skipToIIS`) or Play. Without the
+  launcher, `LARP_SKIP_INTRO=1` skips only the intro movie (by niiniiniintje,
+  from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
+  intros), `=all` every movie (menu backgrounds then stay dark).
+
+## HDR, exposure, button prompts, mod-menu hold
+
+From gamingwithhomie/larp dfb445b01 (HDR10 and exposure were already here; the
+launcher now has rows for them).
+
+- `LARP_HDR=1` (launcher: HDR): with Windows' HDR on for the display, the game
+  renders HDR and larp presents HDR10 at the display's brightness
+  (`LARP_HDR_MAX_NITS`, `LARP_HDR_PAPER_WHITE` 80 to 500 nits for the HUD, 150).
+- `exposure` (F10 menu, live; `LARP_EXPOSURE` -2.0 to +2.0 EV).
+- `LARP_PROMPTS=auto|playstation|xbox|keys` (launcher: Button prompts): `auto`
+  shows PlayStation symbols with a DualSense/DS4, else Xbox; `keys` shows keyboard
+  key caps of what `controls.ini` binds (mouse buttons as LMB, RMB, MMB, M4, M5).
+- `LARP_TRAINER=1`: shares a page with a Z-ROX mod menu so the pad's D-pad, A, B,
+  LB and RB move the menu, not the game, while it is open (needs a mod loader).
+
+## NVIDIA CPU-visible VRAM
+
+`LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload
+heaps (RTX 20; Windows 10 or before 24H2 on RTX 30/40/50), larp maps card memory
+for the processor through NVAPI's CPU-visible video memory, on a discrete NVIDIA
+card whose BAR1 is over 256 MB (Resizable BAR). Off by default; then `nvapi64.dll`
+is not loaded and nothing changes.
 
 ## No vignette
 

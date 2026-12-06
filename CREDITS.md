@@ -123,3 +123,25 @@ From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each 
   the HLSL is local); gamingwithhomie: no DXIL validator pin (c36328d1a).
 - feng: opt-in NVAPI CPU-visible VRAM (`LARP_CVV=1`, F10 "NVAPI CPU-Visible VRAM (CVV)", off by default;
   `crates/larp-gpu/src/nvapi.rs`) for NVIDIA cards with a large BAR where D3D12 has no GPU upload heaps (54064444f).
+From gamingwithhomie/larp (GPL-3.0-or-later; branch `port/community-features`), each credited in its commit:
+- Monitors that are not 16:9: the letterbox / pillarbox (`planes::aspect_viewport`, `LARP_STRETCH`), c0b99185e by
+  gamingwithhomie; the F10 menu and corner panels squeezed to keep their shape (`overlay.rs` `squeeze`), 8c1bd5396 by
+  compl3xity1337.
+- Native ultrawide output (`apps/larp` hooks `ultrawide_output`, the settings cave, `larp_core::NATIVE_OUTPUT`, the
+  dxgi mode, the pillarboxed UI plane and the frontend viewport in `draw.rs`): 8e0097f14 by j, itself Darner's native
+  output profile (GPL-3.0-or-later); here for every size wider than 16:9. The swap chain at the native size after
+  3bde1023c by yyc160.
+- Ultrawide HUD placement and scale (`crates/larp-gpu/src/hud_layout.rs`, the radar viewports in `draw.rs`,
+  `hud_placement`, `hud_scale`): 1558f093c by Kassadd (its experimental virtual HUD not ported).
+- `LARP_DISPLAY_MODE` (borderless at start): after 6ad6d8778 by gamingwithhomie and bd01a134e.
+- First-person view (`crates/larp-hle/src/firstperson.rs`, `first_person`, F7, the camera selector's detour):
+  93042a52c by Christopher Helmbold (PR #86 from SheppardX), with gamingwithhomie's merge fix 1d69211c2.
+- NVIDIA CPU-visible VRAM (`crates/larp-gpu/src/nvapi.rs`, `LARP_CVV`): 54064444f by feng (PR #104).
+- Skipping Bink movies (`crates/larp-hle/src/modules/bink.rs`, `LARP_SKIP_INTRO`, `LARP_SKIP_BINK`): eaf0d1c26 by
+  niiniiniintje, from lobomfz/VIctory-xmem (0a4aadf, 25b1a09), written by C-GDev (fork PR 613).
+- Mouse buttons bindable in `controls.ini` and the `melee` name: after d2a79dd64 by gamingwithhomie; the one-key Focus
+  (`focus`, LS+RS): after c5b085494 by greedtv92.
+- From dfb445b01 by gamingwithhomie (HDR10, exposure and the AMD glass skip came earlier, see above; nv-profile is
+  CNF's own `nvprofile.rs` here): keyboard key-cap prompts (`LARP_PROMPTS=keys`, fed controls.ini's keys as upstream's
+  later `bound_keys` does) and the Z-ROX controller hold (`LARP_TRAINER`, `gameinput.rs` `menu_share`, from Darner /
+  Zettrox's `cgbj-controller-hold.patch`).
