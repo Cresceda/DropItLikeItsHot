@@ -1,4 +1,4 @@
-// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
+﻿// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
 // `larp.exe run "<game.exe>" --execute -- -skipToIIS` and writes larp's output to a log file. A setting the
 // game's F10 menu also has is kept in the game's settings.ini, which both change (GameIni); the others are
 // given as LARP_* variables (Settings.Options says which row goes where). The look and most of the code are DILIH's launcher's
@@ -676,16 +676,32 @@ namespace Larp
                 if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
                 if (v != null) env[o.Env] = v;
             }
-            foreach (string raw in s.Get("extra", "").Split('\n'))
+            foreach (string item in ExtraItems(s.Get("extra", "")))
             {
-                string line = raw.Trim();
-                int eq = line.IndexOf('=');
-                if (eq <= 0 || line.StartsWith("#")) continue;
-                string name = line.Substring(0, eq).Trim().ToUpperInvariant();
+                int eq = item.IndexOf('=');
+                string name = item.Substring(0, eq).Trim().ToUpperInvariant();
                 if (!name.StartsWith("LARP_")) name = "LARP_" + name;
-                env[name] = line.Substring(eq + 1).Trim();
+                env[name] = item.Substring(eq + 1).Trim();
             }
             return env;
+        }
+
+        // Further switches: one NAME=value a line, or several on one line separated by spaces
+        // ("LARP_A=0 LARP_B=0" was read as one value in 1.2) when every word of it is NAME=value;
+        // a line with a value holding spaces (a folder) stays one switch.
+        public static List<string> ExtraItems(string text)
+        {
+            List<string> items = new List<string>();
+            foreach (string raw in text.Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.IndexOf('=') <= 0) continue;
+                string[] words = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                bool each = words.Length > 1;
+                foreach (string w in words) if (w.IndexOf('=') <= 0) { each = false; break; }
+                if (each) items.AddRange(words); else items.Add(line);
+            }
+            return items;
         }
 
         // What Play would do, as text (larp-launcher.exe --print-env): nothing is started or written.
