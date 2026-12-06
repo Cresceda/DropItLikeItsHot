@@ -46,5 +46,5 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   - `LARP_LEGACY_NEUTRAL` (6f070e3, `rdna::NEUTRAL` with `DARNER_RDNA_FLOAT`'s legacy products);
   - `LARP_LEGACY_FINITE` and `Module::assumed_finite` (de329bf, `DARNER_LEGACY_FINITE`);
   - `LARP_MOVREL_WATERFALL` in `src/resource.rs` (de329bf, `DARNER_MOVREL_WATERFALL`);
-  - `LARP_TILE_BALANCE_CAP`, on unless `0` (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
+  - `LARP_TILE_BALANCE_CAP`, off unless `1` since 2026-12-05: it left RT shadow tiles without work here (16x16 shadow staircases, over-bright hair in sun) (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
     `CS_ShadowTileBalanceRTCost`).
