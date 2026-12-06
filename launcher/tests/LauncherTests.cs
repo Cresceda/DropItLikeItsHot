@@ -127,22 +127,22 @@ namespace Larp
 
             // The variables: nothing chosen, every row changed, a stored value no list has (the default runs, as
             // the list shows), Further switches.
-            Same("env, nothing chosen", Env(new Store(), opts), "LARP_LUMASHARPEN=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("env, nothing chosen", Env(new Store(), opts), "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, every row changed", Env(Stored("resolution", "1280x720", "vignette", "on", "lumasharpen", "0.65", "vibrance", "-0.3", "sharpen_mode", "cas", "log", "warn"), opts),
-                "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
+                "LARP_LOG=warn LARP_LUMASHARPEN=0.65 LARP_MFG_UNLOCKER=0 LARP_RESOLUTION=1280x720 LARP_SHARPEN_MODE=cas LARP_VIBRANCE=-0.3");
             Same("env, values no list has", Env(Stored("resolution", "3840x2160", "lumasharpen", "off", "vignette", "menu"), opts),
-                "LARP_LUMASHARPEN=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("env, further switches", Env(Stored("extra", "reflex=boost\n# no\nLARP_RESOLUTION = 1920x1080"), opts),
-                "LARP_LUMASHARPEN=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
-            Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
-                "LARP_CVV=1 LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_RESOLUTION=3440x1440 LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_REFLEX=boost LARP_RESOLUTION=1920x1080 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+            Same("env, the other rows changed", Env(Stored("gradient", "off", "overlay", "off", "flare", "off", "dof", "off", "hdr", "on", "mfg_unlocker", "on", "fg_backend", "streamline", "movies", "all", "prompts", "keys", "cvv", "on", "resolution", "3440x1440", "vignette", "on"), opts),
+                "LARP_CVV=1 LARP_FG_BACKEND=streamline LARP_HDR=1 LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=1 LARP_NO_DOF=1 LARP_NO_LENS_FLARE=1 LARP_NO_SCREEN_GRADIENT=1 LARP_NO_SCREEN_OVERLAY=1 LARP_PROMPTS=keys LARP_RESOLUTION=3440x1440 LARP_SHARPEN_MODE=nis LARP_SKIP_BINK=all LARP_VIBRANCE=0");
             // The names of Upscaler quality: the render sizes larp makes (dlss.rs render_size), also of a wide size.
-            Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
-            Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "DLAA 100% \u00B7 1920x1072|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
+            Same("quality names, 1440p", string.Join("|", Settings.QualityNames("2560x1440")), "DLAA 100% \u00B7 2560x1440|Ultra quality 77% \u00B7 1968x1104|Quality 67% \u00B7 1712x960|Balanced 58% \u00B7 1488x832|Performance 50% \u00B7 1280x720|Ultra performance 33% \u00B7 848x480");
+            Same("quality names, 1080p", string.Join("|", Settings.QualityNames("1920x1080")), "DLAA 100% \u00B7 1920x1072|Ultra quality 77% \u00B7 1472x832|Quality 67% \u00B7 1280x720|Balanced 58% \u00B7 1120x624|Performance 50% \u00B7 960x544|Ultra performance 33% \u00B7 640x368");
             Same("shapes", Settings.Shape("2560x1440") + "," + Settings.Shape("3440x1440") + "," + Settings.Shape("2560x1080") + "," + Settings.Shape("5120x1440"), ",21:9,21:9,32:9");
             // The rows the F10 menu has are never given as variables (a variable fixes them there).
             Same("env, F10's rows", Env(Stored("upscaler", "fsr", "upscaler_mode", "dlaa", "framegen", "4x", "fps", "30", "textures", "2 levels down", "sharpening", "0.5", "framegen_by", "fsr", "exposure", "+1.0", "first_person", "on", "hud_scale", "150%", "hud_placement", "screen edges"), opts),
-                "LARP_LUMASHARPEN=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
+                "LARP_LUMASHARPEN=0 LARP_MFG_UNLOCKER=0 LARP_NO_VIGNETTE=1 LARP_RESOLUTION=2560x1440 LARP_SHARPEN_MODE=nis LARP_VIBRANCE=0");
             Same("arguments", Settings.Arguments(Stored("game_exe", @"D:\g\game.exe", "console", "series-s"), opts), "run \"D:\\g\\game.exe\" --console series-s --execute -- -skipToIIS");
             Same("arguments, the intro played", Settings.Arguments(Stored("game_exe", "g.exe", "intro", "play"), opts), "run \"g.exe\" --console series-x --execute");
             Same("arguments, console not in the list", Settings.Arguments(Stored("game_exe", "g.exe", "console", "xbox"), opts), "run \"g.exe\" --console series-x --execute -- -skipToIIS");

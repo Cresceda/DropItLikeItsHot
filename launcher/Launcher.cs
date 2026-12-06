@@ -299,8 +299,8 @@ namespace Larp
         // (crates\larp-gpu\src\dlss.rs render_size: each side to the nearest 16 pixels, not above the output).
         public static string[] QualityNames(string resolution)
         {
-            string[] names = { "DLAA", "Quality", "Balanced", "Performance", "Ultra performance" };
-            double[] scales = { 1, 2.0 / 3, 0.58, 0.5, 1.0 / 3 };
+            string[] names = { "DLAA", "Ultra quality", "Quality", "Balanced", "Performance", "Ultra performance" };
+            double[] scales = { 1, 0.77, 2.0 / 3, 0.58, 0.5, 1.0 / 3 };
             for (int n = 0; n < names.Length; n++)
             {
                 List<string> sides = new List<string>();
@@ -363,19 +363,19 @@ namespace Larp
                 new string[] { "Off (SDR)", "HDR10" },
                 "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
-                new string[] { "dlss", "dlss-rr", "fsr", "off" },
-                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off" },
+                new string[] { "dlss", "dlss-rr", "fsr", "dittosr", "off" },
+                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "DittoSR", "Off" },
                 "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10)
-                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "RTX cards. Also cleans up the ray tracing.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "The game's own upscaling, from two thirds of the size." } });
+                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "RTX cards. Also cleans up the ray tracing.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
             list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
-                new string[] { "dlaa", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
+                new string[] { "dlaa", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
                 "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
                 { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s)),
-                  Notes = new string[] { "The full size, anti-aliasing only: sharpest, heaviest.", "Sharper, more work for the card.", "Between Quality and Performance.", "Less work for the card.", "The softest picture, the least work." } });
+                  Notes = new string[] { "The full size, anti-aliasing only: sharpest, heaviest.", "Between DLAA and Quality.", "Sharper, more work for the card.", "Between Quality and Performance.", "Less work for the card.", "The softest picture, the least work." } });
             list.Add(new Opt(Group.Main, "framegen", "Frame generation", "off",
                 new string[] { "off", "2x", "3x", "4x" },
                 new string[] { "Off", "2x", "3x", "4x" },
-                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. 2x: RTX 40 and 50 cards with DLSS, any card with FSR. 3x and 4x: RTX 50 cards only. Which one generates them is in Advanced." + f10)
+                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. DLSS frame generation is larp's own through the driver (no Streamline needed): 2x on RTX 40 and 50 cards, 3x and 4x on RTX 50; a larger request than the card can do gives what it can. FSR makes 2x on any card. The generator and its backend are in Advanced." + f10)
                 { Ini = "frame_generation", Kind = Kind.Segments, Tags = new string[] { null, null, "RTX 50", "RTX 50" } });
             list.Add(new Opt(Group.Main, "fps", "Frame rate cap", "60",
                 new string[] { "30", "40", "60" },
@@ -457,10 +457,18 @@ namespace Larp
                 new string[] { "Off", "On" },
                 "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI. Does nothing where those heaps are there or BAR1 is 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Advanced, "framegen_by", "Frame generator", "default",
-                new string[] { "default", "dlss", "fsr" },
-                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR" },
+                new string[] { "default", "dlss", "fsr", "mvfg", "ditto" },
+                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto" },
                 "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10)
-                { Ini = "frame_generator", Notes = new string[] { "DLSS where the card has it, else FSR.", "RTX 40 and 50 cards.", "Any card; 2x only." } });
+                { Ini = "frame_generator", Notes = new string[] { "DLSS where the card has it, else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null } });
+            list.Add(new Opt(Group.Advanced, "fg_backend", "Frame gen. backend", "native",
+                new string[] { "native", "streamline" },
+                new string[] { "Native", "NVIDIA Streamline" },
+                "How DLSS frame generation runs. Native: larp's own through the driver, shown and paced by larp. NVIDIA Streamline: through the Streamline SDK (the Streamline folder below, or a streamline folder beside larp.exe).") { Env = "LARP_FG_BACKEND", Sets = new string[] { null, "streamline" } });
+            list.Add(new Opt(Group.Advanced, "mfg_unlocker", "MFG Unlocker", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "Loads the MFG Unlocker mod you put in bin\\mfg\\ or beside larp.exe (its winmm.dll; not part of larp): it unlocks DLSS frame generation on cards NVIDIA doesn't enable it for. Off leaves a winmm.dll beside larp.exe unloaded.") { Env = "LARP_MFG_UNLOCKER", Sets = new string[] { "0", "1" } });
             list.Add(new Opt(Group.Advanced, "sharpen_mode", "DLSS sharpener", "nis",
                 new string[] { "nis", "cas" },
                 new string[] { "NVIDIA Image Scaling", "AMD FidelityFX CAS" },
