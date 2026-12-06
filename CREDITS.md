@@ -79,6 +79,8 @@ prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
   ported there from Darner) and live exposure (`LARP_EXPOSURE`): gamingwithhomie, dfb445b01;
 - the DirectStorage and preload tuning switches (`LARP_DSTORAGE_STAGING_MB`, `LARP_DSTORAGE_WORKERS`,
   `LARP_PRELOAD_THREADS`): gamingwithhomie, 6ad6d8778.
+- full keyboard and mouse without `bindings.ini` (`LARP_CONTROLS`, the Raw Input mouse look and `controls.ini`,
+  `crates/larp-hle/src/modules/gameinput/mouse.rs`): gamingwithhomie, 6ad6d8778.
 
 From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror of larp with community PRs):
 - PR #432 by Bruno Magalhães (brunofgmag), "Shaders: the tiled shadow programs translate exactly on 32-lane hosts"

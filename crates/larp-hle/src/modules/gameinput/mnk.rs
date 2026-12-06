@@ -592,8 +592,9 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // Without bindings.ini: the keyboard and mouse of `LARP_CONTROLS` (`mouse`).
     if !enabled() {
-        return None;
+        return super::mouse::handle_window_message(hwnd, message, wparam, lparam).then_some(0);
     }
     crate::mouselook::window_message(hwnd, message, lparam);
     // The title's menus and map: the cursor shows and is theirs.
