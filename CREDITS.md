@@ -104,3 +104,8 @@ From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror o
   d5c2908ad; here 25304780c): `crates/larp-hle/src/modules/dstorage/destinations.rs`, the index of the queued reads'
   destinations the streaming pager asks (`destination_in_flight`), and its tests. The commit says it was
   AI-assisted; contributed under the repository's GPL-3.0.
+
+From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each commit names its upstream commit):
+- gamingwithhomie: phone call audio (1250552dd): xapu `DECODE_CONVERT_OPUS`/`CONVERT_PCM` in
+  `crates/larp-hle/src/modules/apu.rs`, the XMA2 overlap carry in `crates/larp-formats/src/xma.rs` and
+  `modules/audio.rs` (fitted to the XMA rings fix above), `ApuHeapGetState`, the coprocessor table's spare entries.
