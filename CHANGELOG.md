@@ -1,7 +1,8 @@
 # larp-dilih changelog
 
-## 1.3 (not released yet)
-- Launcher: 3840x2160 in the resolution list.
+## 1.2.1 (2026-12-06)
+- **Launcher: 3840x2160 in the resolution list.** In 1.2 the launcher had no 4K choice: a 4K value in its
+  settings fell back to 2560x1440, and its resolution overrides the F10 menu, so 4K players got 1440p upscaled.
 
 ## 1.2 (2026-12-06)
 

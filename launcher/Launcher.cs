@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 
 namespace Larp
 {
@@ -692,7 +692,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2";
+            Text = "larp-dilih 1.2.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -701,7 +701,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih 1.2", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih 1.2.1", "Runs your own copy of the game. No game files are included.");
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
             advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate

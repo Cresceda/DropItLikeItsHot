@@ -1,6 +1,6 @@
 # larp-dilih
 
-**Current version: 1.2** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
+**Current version: 1.2.1** (2026-12-06). larp-dilih is CNF's larp with the DropItLikeItsHot (DILIH)
 work and community fixes ported in; `ISSUES.md` lists known issues.
 
 A compatibility layer that runs an Xbox Series title natively on Windows from
