@@ -1969,7 +1969,7 @@ fn create() -> windows::core::Result<Host> {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Type: crate::allocators::copy_type(),
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -6493,19 +6493,39 @@ impl Host {
                     len: send.len,
                 });
             }
+            // `LARP_COPY_SCATTER`: the heap's copies made apart, those on whole
+            // dwords sent as dispatches, the rest with the others.
+            let mut scattered: Vec<(&ID3D12Resource, u64, u64, u64)> = Vec::new();
             if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
+                if self.scatter_usable(buffer) && !copies.iter().any(|c| c.to.as_raw() == buffer.as_raw()) {
+                    let spans: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.len)).collect();
+                    for (i, at, len) in scatter::paint(&spans) {
+                        let q = &queued[i];
+                        let offset = q.offset + (at - q.at);
+                        if (at | offset | len) % 4 == 0 {
+                            scattered.push((&q.buffer, offset, at, len));
+                        } else {
+                            copies.push(CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset, at, len });
+                        }
+                    }
+                } else {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
+                    }
                 }
             }
             self.copy_send_refs(number, &copies);
+            if let Some((_, ref buffer)) = heap {
+                self.scatter_send(number, buffer, &mut scattered);
+            }
+            drop(scattered);
             drop(copies);
             crate::submitzones::to(crate::submitzones::Place::SmallRest);
             if !pieces.is_empty() {
@@ -13965,6 +13985,8 @@ fn pump() {
 pub(crate) mod wait_test_support;
 /// The frame meter's methods ([`Meter`]).
 mod meter;
+/// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
+pub(crate) mod scatter;
 
 #[cfg(test)]
 mod keep_tests {

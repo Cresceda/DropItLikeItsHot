@@ -195,6 +195,7 @@ impl Meter {
                 c[COPY_LIST_COUNT],
                 c[COPY_SIGNAL_COUNT],
             );
+            scatter::line(frames);
         }
         late_line(frames);
         crate::submitzones::times_line(frames);
