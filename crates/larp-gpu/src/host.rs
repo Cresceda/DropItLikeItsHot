@@ -13409,7 +13409,15 @@ impl Host {
         }
         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
         let kind = (*KIND.get_or_init(|| {
-            if crate::hostcaps::of(&self.device).upload_heaps {
+            // Testing (owner 2026-12-06, ReBAR + CVV A/B): LARP_CARD_MAP=off keeps all of this in the
+            // PC's memory, as a PC without a large BAR; =cvv skips GPU_UPLOAD so NVAPI CVV (with LARP_CVV=1) is used.
+            let pick = std::env::var("LARP_CARD_MAP").unwrap_or_default();
+            if pick.trim() == "off" {
+                tracing::info!(supported = false, "card memory the CPU maps: off (LARP_CARD_MAP=off)");
+                crate::nvapi::note_status("off (LARP_CARD_MAP=off)");
+                return None;
+            }
+            if crate::hostcaps::of(&self.device).upload_heaps && pick.trim() != "cvv" {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
