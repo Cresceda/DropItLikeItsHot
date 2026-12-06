@@ -295,8 +295,33 @@ namespace Larp
 
     static class Settings
     {
+        // Upscaler quality's names for an output size: the share, and the render size larp makes of it
+        // (crates\larp-gpu\src\dlss.rs render_size: each side to the nearest 16 pixels, not above the output).
+        public static string[] QualityNames(string resolution)
+        {
+            string[] names = { "DLAA", "Quality", "Balanced", "Performance", "Ultra performance" };
+            double[] scales = { 1, 2.0 / 3, 0.58, 0.5, 1.0 / 3 };
+            for (int n = 0; n < names.Length; n++)
+            {
+                List<string> sides = new List<string>();
+                foreach (string side in resolution.Split('x'))
+                    sides.Add((Math.Max(1, Math.Min((int)Math.Floor(int.Parse(side) * scales[n] / 16 + 0.5), int.Parse(side) / 16)) * 16).ToString());
+                names[n] += string.Format(" {0:0}% · {1}", scales[n] * 100, string.Join("x", sides.ToArray()));
+            }
+            return names;
+        }
+
+        // "21:9" or "32:9" for a size wider than 16:9 (ultrawide), null for the others.
+        public static string Shape(string size)
+        {
+            string[] side = size.Split('x');
+            double wide = double.Parse(side[0]) / double.Parse(side[1]);
+            return wide <= 16.0 / 9 + 0.01 ? null : wide > 3 ? "32:9" : "21:9";
+        }
+
         // Every row. A new one is one entry here: its group says where it is shown, Ini or Env where larp
-        // reads it (launcher\tests check both against larp's source).
+        // reads it (launcher\tests check both against larp's source). Two values make segments, more a list,
+        // unless Kind says otherwise; Notes are a line about each value in the open list, Tags a word beside it.
         public static Opt[] Options()
         {
             List<string> screens = new List<string>(), screenNames = new List<string>();
@@ -307,84 +332,146 @@ namespace Larp
                 screens.Add(all[n].DeviceName);
                 screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
             }
-            double vram;
-            // 3x and 4x are the RTX 50 cards': said in the list on any other card (they can still be chosen).
-            string rtx50 = (Machine.Card(out vram) ?? "").IndexOf("RTX 50", StringComparison.OrdinalIgnoreCase) >= 0 ? "" : " (needs an RTX 50 card)";
+            // larp's 16:9 sizes, then the 21:9 and 32:9 ones and the size of a monitor here that is wider than
+            // 16:9 (up to 1600 lines: never 4K); the main display's own size first.
+            string own = Screen.PrimaryScreen.Bounds.Width + "x" + Screen.PrimaryScreen.Bounds.Height;
+            List<string> sizes = new List<string>(new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720", "2560x1080", "3440x1440", "5120x1440" });
+            foreach (Screen screen in all)
+            {
+                Rectangle b = screen.Bounds;
+                if (Shape(b.Width + "x" + b.Height) != null && b.Height >= 720 && b.Height <= 1600 && !sizes.Contains(b.Width + "x" + b.Height)) sizes.Add(b.Width + "x" + b.Height);
+            }
+            if (sizes.Remove(own)) sizes.Insert(0, own);
             const string f10 = " Also in the game's F10 menu: a change made there shows here.";
             List<Opt> list = new List<Opt>();
 
             // ---- the main window: Game ----
-            list.Add(new Opt(Group.Main, "resolution", "Resolution", "2560x1440",
-                new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720" },
-                new string[] { "2560x1440 (default)", "1920x1080", "1664x936", "1280x720" },
-                "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu.") { Env = "LARP_RESOLUTION" });
+            Opt resolution = new Opt(Group.Main, "resolution", "Resolution", "2560x1440", sizes.ToArray(), sizes.ToArray(),
+                "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu. A 21:9 or 32:9 size is for an ultrawide monitor of that size with Borderless fullscreen; the HUD stays a centered 16:9 (the HUD rows in Advanced move the radar). A 16:9 size on a wider monitor is shown with black bars at the sides.")
+                { Env = "LARP_RESOLUTION", Tags = sizes.ConvertAll(v => v != own ? Shape(v) : Shape(v) == null ? "this display" : Shape(v) + ", this display").ToArray() };
+            list.Add(resolution);
             list.Add(new Opt(Group.Main, "window", "Display mode", "borderless",
                 new string[] { "borderless", "window" },
-                new string[] { "Borderless fullscreen (default)", "Windowed" },
+                new string[] { "Borderless fullscreen", "Windowed" },
                 "Borderless fullscreen: about 3 seconds after the game's window appears the launcher gives it Alt+Enter, which makes it a borderless window over its display. Alt+Enter in the game switches back and forth at any time. larp has no exclusive fullscreen."));
             // Only with a second display: once the game's window appears, it is moved there.
             if (all.Length > 1)
                 list.Add(new Opt(Group.Main, "display", "Display", Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
                     "The monitor or TV the game is shown on. Once the game's window appears, it is moved there. Choose a resolution of that display's size for a sharp picture (1920x1080 for a 1080p TV)."));
+            list.Add(new Opt(Group.Main, "hdr", "HDR", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off (SDR)", "HDR10" },
+                "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
                 new string[] { "dlss", "dlss-rr", "fsr", "off" },
-                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off (the game's own)" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10) { Ini = "upscaler" });
+                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off" },
+                "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10)
+                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "RTX cards. Also cleans up the ray tracing.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "The game's own upscaling, from two thirds of the size." } });
             list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
-                new string[] { "dlaa", "quality", "balanced", "performance", "ultra performance" },
-                new string[] { "DLAA (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%, default)", "Ultra performance (33%)" },
-                "The render size while DLSS or FSR upscales, each side as a part of the output's. A smaller scene is less work for the card; where the processor is the limit it changes nothing. DLAA renders at the full size: the sharpest and the heaviest." + f10) { Ini = "upscaler_mode" });
+                new string[] { "dlaa", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
+                "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
+                { Ini = "upscaler_mode", NamesFor = s => QualityNames(resolution.Of(s)),
+                  Notes = new string[] { "The full size, anti-aliasing only: sharpest, heaviest.", "Sharper, more work for the card.", "Between Quality and Performance.", "Less work for the card.", "The softest picture, the least work." } });
             list.Add(new Opt(Group.Main, "framegen", "Frame generation", "off",
                 new string[] { "off", "2x", "3x", "4x" },
-                new string[] { "Off (default)", "2x", "3x" + rtx50, "4x" + rtx50 },
-                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. 2x: RTX 40 and 50 cards with DLSS, any card with FSR. 3x and 4x: RTX 50 cards only. Which one generates them is in Advanced." + f10) { Ini = "frame_generation" });
+                new string[] { "Off", "2x", "3x", "4x" },
+                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. 2x: RTX 40 and 50 cards with DLSS, any card with FSR. 3x and 4x: RTX 50 cards only. Which one generates them is in Advanced." + f10)
+                { Ini = "frame_generation", Kind = Kind.Segments, Tags = new string[] { null, null, "RTX 50", "RTX 50" } });
             list.Add(new Opt(Group.Main, "fps", "Frame rate cap", "60",
                 new string[] { "30", "40", "60" },
-                new string[] { "30 fps (the game's own)", "40 fps", "60 fps (default)" },
-                "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10) { Ini = "frame_rate" });
+                new string[] { "30 fps", "40 fps", "60 fps" },
+                "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10)
+                { Ini = "frame_rate", Kind = Kind.Segments });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },
-                new string[] { "Xbox Series X (default)", "Xbox Series S (lighter)" },
+                new string[] { "Xbox Series X", "Xbox Series S (lighter)" },
                 "The console the game is told it runs on. Series S sets the game's lighter settings and a smaller budget for streamed textures."));
+
+            list.Add(new Opt(Group.Main, "first_person", "First person", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "The view from the character's eyes, on foot and driving (game build 1.0.2.1). F7 in the game switches it at any time." + f10) { Ini = "first_person" });
 
             // ---- the main window: Picture ----
             list.Add(new Opt(Group.Picture, "vignette", "Vignette", "off",
-                new string[] { "on", "off" },
-                new string[] { "On (the game's)", "Off (default)" },
-                "The game's darkening toward the screen's edges. Nothing else in the picture changes.") { Env = "LARP_NO_VIGNETTE", Sets = new string[] { null, "1" } });
+                new string[] { "off", "on" },
+                new string[] { "Off", "On (the game's)" },
+                "The game's darkening toward the screen's edges. Nothing else in the picture changes.") { Env = "LARP_NO_VIGNETTE", Sets = new string[] { "1", null } });
+            // The game's own effects: Off leaves one out (LARP_NO_...=1).
+            string[] effects = {
+                "gradient", "Screen gradient", "LARP_NO_SCREEN_GRADIENT", "The game's dark screen edges: the colour gradients down and across the screen that darken the top, bottom and sides, most at night.",
+                "overlay", "Screen overlay", "LARP_NO_SCREEN_OVERLAY", "The full-screen texture the game blends over the picture.",
+                "flare", "Lens flare", "LARP_NO_LENS_FLARE", "The game's lens flares: the ghosts and halos of bright light and the star streaks of bright points.",
+                "dof", "Depth of field", "LARP_NO_DOF", "The blur of what is nearer or farther than the focus. Off: everything in focus." };
+            for (int n = 0; n < effects.Length; n += 4)
+                list.Add(new Opt(Group.Picture, effects[n], effects[n + 1], "on", new string[] { "off", "on" }, new string[] { "Off", "On (the game's)" }, effects[n + 3])
+                    { Env = effects[n + 2], Sets = new string[] { "1", null } });
             list.Add(new Opt(Group.Picture, "sharpening", "Sharpening", "off",
                 new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
-                new string[] { "Off (default)", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
-                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (DLSS sharpener, in Advanced), none with the game's own upscaler." + f10) { Ini = "upscaler_sharpening" });
+                new string[] { "Off", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
+                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (DLSS sharpener, in Advanced), none with the game's own upscaler." + f10) { Ini = "upscaler_sharpening", Kind = Kind.Slider });
             list.Add(new Opt(Group.Picture, "lumasharpen", "Luma sharpen", "0",
-                new string[] { "0", "0.4", "0.65", "1.0" },
-                new string[] { "Off (default)", "Light (0.4)", "Medium (0.65)", "Strong (1.0)" },
-                "Sharpening of the finished picture's brightness after the game's colour grading, before the HUD. Works with any upscaler.") { Env = "LARP_LUMASHARPEN" });
+                new string[] { "0", "0.2", "0.4", "0.65", "0.8", "1.0" },
+                new string[] { "Off", "0.2", "0.4 (light)", "0.65 (medium)", "0.8", "1.0 (strong)" },
+                "Sharpening of the finished picture's brightness after the game's colour grading, before the HUD. Works with any upscaler.") { Env = "LARP_LUMASHARPEN", Kind = Kind.Slider });
             list.Add(new Opt(Group.Picture, "vibrance", "Vibrance", "0",
-                new string[] { "0", "0.15", "0.3", "0.5", "-0.3" },
-                new string[] { "Off (default)", "Light (0.15)", "Medium (0.3)", "Strong (0.5)", "Less colour (-0.3)" },
-                "More colour in dull colours than in vivid ones, after the game's colour grading, before the HUD. Greys stay grey.") { Env = "LARP_VIBRANCE" });
+                new string[] { "-0.3", "-0.15", "0", "0.15", "0.3", "0.5" },
+                new string[] { "-0.3 (less colour)", "-0.15", "Off", "0.15 (light)", "0.3 (medium)", "0.5 (strong)" },
+                "More colour in dull colours than in vivid ones, after the game's colour grading, before the HUD. Greys stay grey. Left of Off: less colour.") { Env = "LARP_VIBRANCE", Kind = Kind.Slider });
+            list.Add(new Opt(Group.Picture, "exposure", "Exposure", "0.0",
+                new string[] { "-2.0", "-1.5", "-1.0", "-0.75", "-0.5", "-0.25", "0.0", "+0.25", "+0.5", "+0.75", "+1.0", "+1.5", "+2.0" },
+                new string[] { "-2.0 EV", "-1.5 EV", "-1.0 EV", "-0.75 EV", "-0.5 EV", "-0.25 EV", "Off", "+0.25 EV", "+0.5 EV", "+0.75 EV", "+1.0 EV", "+1.5 EV", "+2.0 EV" },
+                "The finished picture's brightness, in EV: left darker, right brighter." + f10) { Ini = "exposure", Kind = Kind.Slider });
             list.Add(new Opt(Group.Picture, "textures", "Texture detail", "full",
                 new string[] { "full", "1 level down", "2 levels down" },
-                new string[] { "Full (default)", "1 level down (less card memory)", "2 levels down" },
-                "Streamed textures one or two levels coarser than the game asks for: for a card whose memory fills." + f10) { Ini = "texture_detail" });
+                new string[] { "Full", "1 level down", "2 levels down" },
+                "Streamed textures one or two levels coarser than the game asks for: for a card whose memory fills. Each level down takes about three quarters off the nearest textures' memory." + f10)
+                { Ini = "texture_detail", Kind = Kind.Segments });
 
             // ---- the Advanced window ----
+            list.Add(new Opt(Group.Advanced, "hud_placement", "HUD placement", "centered",
+                new string[] { "centered", "screen edges" },
+                new string[] { "Centered", "Radar at the screen's edge" },
+                "With a 21:9 or 32:9 resolution: the radar stays with the rest of the HUD in the centered 16:9, or goes to the screen's left edge. Nothing changes at a 16:9 resolution." + f10) { Ini = "hud_placement" });
+            list.Add(new Opt(Group.Advanced, "hud_scale", "HUD scale", "100%",
+                new string[] { "50%", "75%", "100%", "125%", "150%" },
+                new string[] { "50%", "75%", "100%", "125%", "150%" },
+                "With a 21:9 or 32:9 resolution: the radar's size, anchored at the bottom left. Nothing changes at a 16:9 resolution." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
+            list.Add(new Opt(Group.Advanced, "intro", "Intro", "skip",
+                new string[] { "skip", "play" },
+                new string[] { "Skip, straight to the menu", "Play" },
+                "Skip: the game starts with -skipToIIS, past the intro. Play: without it, so the game's own intro plays first."));
+            list.Add(new Opt(Group.Advanced, "movies", "Movies", "play",
+                new string[] { "play", "1", "all" },
+                new string[] { "Play", "Skip logos and intros", "Skip all" },
+                "The game's Bink movies: those that play once (logos, intros) can be skipped, or all of them, the looping menu backgrounds too.")
+                { Env = "LARP_SKIP_BINK", Sets = new string[] { null, "1", "all" }, Notes = new string[] { "As the game plays them.", "The movies that play once.", "The menu backgrounds too: they stay dark." } });
+            list.Add(new Opt(Group.Advanced, "prompts", "Button prompts", "auto",
+                new string[] { "auto", "xbox", "playstation", "keys" },
+                new string[] { "Automatic", "Xbox", "PlayStation", "Keyboard key caps" },
+                "The button pictures in the game's prompts, set at the start.")
+                { Env = "LARP_PROMPTS", Sets = new string[] { null, "xbox", "playstation", "keys" },
+                  Notes = new string[] { "PlayStation with a DualSense or DS4, else Xbox.", null, null, "The keys and mouse buttons controls.ini binds." } });
+            list.Add(new Opt(Group.Advanced, "cvv", "NVIDIA CVV", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI. Does nothing where those heaps are there or BAR1 is 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Advanced, "framegen_by", "Frame generator", "default",
                 new string[] { "default", "dlss", "fsr" },
-                new string[] { "Automatic (DLSS where the card has it, else FSR)", "NVIDIA DLSS (RTX 40 and 50)", "AMD FSR (any card, 2x)" },
-                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10) { Ini = "frame_generator" });
+                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR" },
+                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10)
+                { Ini = "frame_generator", Notes = new string[] { "DLSS where the card has it, else FSR.", "RTX 40 and 50 cards.", "Any card; 2x only." } });
             list.Add(new Opt(Group.Advanced, "sharpen_mode", "DLSS sharpener", "nis",
                 new string[] { "nis", "cas" },
-                new string[] { "NVIDIA Image Scaling (default)", "AMD FidelityFX CAS" },
+                new string[] { "NVIDIA Image Scaling", "AMD FidelityFX CAS" },
                 "Which sharpener runs on DLSS's picture at the Sharpening row's strength. FSR always uses its own.") { Env = "LARP_SHARPEN_MODE" });
             list.Add(new Opt(Group.Advanced, "priority", "Process priority", "normal",
                 new string[] { "normal", "above", "high" },
                 new string[] { "Normal", "Above normal", "High" },
-                "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."));
+                "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy.") { Kind = Kind.Segments });
             list.Add(new Opt(Group.Advanced, "precompile", "Precompile", "auto",
                 new string[] { "auto", "off" },
-                new string[] { "Before play, when needed (default)", "Skip" },
+                new string[] { "Before Play, when needed", "Skip" },
                 "Before the game starts, larp translates the game's shaders and makes the pipelines earlier runs used, in a window of its own with a progress bar. It does so only when something changed (a new larp, other settings, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."));
             list.Add(new Opt(Group.Advanced, "log", "Log", "info",
                 new string[] { "info", "warn" },
@@ -394,7 +481,7 @@ namespace Larp
             if (PosFetch.Present(LarpExe()))
                 list.Add(new Opt(Group.Advanced, "posfetch", "RT position fetch", "off",
                     new string[] { "off", "on" },
-                    new string[] { "Off (default)", "On" },
+                    new string[] { "Off", "On" },
                     "Ray tracing reads hit positions from the card's structures: +~3 fps on RTX 50 (preview feature; dev only). Needs the Agility 1.722.0-preview runtime, the 6.10 replacement shaders and Windows Developer Mode.")
                     { Env = "LARP_RT_POSITION_FETCH", Sets = new string[] { null, "1" }, Disabled = PosFetch.DeveloperMode() ? null : "needs Windows Developer Mode" });
             return list.ToArray();
@@ -495,7 +582,7 @@ namespace Larp
         // larp.exe's arguments for a run.
         public static string Arguments(Store s, Opt[] opts)
         {
-            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + " --execute -- -skipToIIS";
+            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + " --execute" + (Value(s, opts, "intro") == "play" ? "" : " -- -skipToIIS");
         }
 
         // The variables of a run: the folders, the rows that have a variable, then Further switches (which win).
@@ -602,7 +689,7 @@ namespace Larp
             picture.Location = new Point(pad, 38);
             pictureCard.Controls.Add(picture);
             pictureCard.SetBounds(m, gameCard.Bottom + gap, leftW, picture.Bottom + 18);
-            main.Changed += delegate { Push(); };
+            main.Changed += delegate { Push(); main.Fill(); };   // the render sizes follow the resolution
             picture.Changed += delegate { Push(); };
             play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;

@@ -38,12 +38,16 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
 The main window has Play and what players change (resolution, display mode,
-upscaler and its quality, frame generation, frame rate cap, console, the
-picture options); Advanced has the rest (frame generator, DLSS sharpener,
-priority, precompile, log, further switches, the cache, data and Streamline
-folders, the mouse and keyboard bindings, the precompile, shader heap and
-low-end buttons). The settings the F10 menu also has (upscaler, its quality,
-sharpening, frame generation and generator, frame rate cap, texture detail)
+HDR, upscaler and its quality, frame generation, frame rate cap, console,
+first person, the picture options and the game's screen effects); Advanced has
+the rest (HUD placement and scale, intro, movies, button prompts, NVIDIA CVV,
+frame generator, DLSS sharpener, priority, precompile, log, further switches,
+the cache, data and Streamline folders, the mouse and keyboard bindings, the
+precompile, shader heap and low-end buttons). A row is a list (its open list
+tags the default and says a line about each value), segments or a slider; a
+right click puts it back to its default. The settings the F10 menu also has
+(upscaler, its quality, sharpening, exposure, frame generation and generator,
+frame rate cap, texture detail, first person, HUD placement and scale)
 are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
