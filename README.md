@@ -64,7 +64,10 @@ tags the default and says a line about each value), segments or a slider; a
 right click puts it back to its default. The settings the F10 menu also has
 (upscaler, its quality, sharpening, exposure, frame generation and generator,
 frame rate cap, texture detail, first person, HUD placement and scale)
-are written to the game's `settings.ini` and read from it, so the launcher and
+and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
+shadows, the structures' quality and the moving and distant-light shadows
+together; Low also sets `LARP_RT_SUN_FLOOR=0`; a mix made in F10 shows as
+Custom and is left alone) are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
 borderless there (Alt+Enter). `larp-launcher.exe --print-env > file` writes

@@ -128,6 +128,8 @@ namespace Larp
         public string Key, Label, Otherwise, Hint;
         public string[] Values, Names;
         public string Ini;      // its key in the game's settings.ini, which the F10 menu also changes (null: not there)
+        public string[] Inis;   // or several keys of settings.ini that the row sets together (null: not such a row)
+        public string[][] Presets;   // with Inis: the keys' texts for each of Values (a null entry: the keys are left alone)
         public string Env;      // the variable larp reads it from (null: none)
         public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
         public string Disabled; // why the row is greyed out and not used (null: it is not)
@@ -918,12 +920,15 @@ namespace Larp
         readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
         public const int LabelWidth = 124, RowPitch = 32;
-        public event Action<Opt> Changed;
+        readonly Action changed;
 
-        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list)
+        // `changed`: after a row's new value is in the store. Every window's panel writes the game's
+        // settings.ini there (a panel that did not lost its choice to the file's old value: Advanced, 1.2.x).
+        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list, Action changed)
         {
             this.store = store;
             this.help = help;
+            this.changed = changed;
             options = list;
             BackColor = Theme.Surface;
             Width = width;
@@ -975,7 +980,11 @@ namespace Larp
             store.Set(o.Key, o.Values[at]);
             store.Save();
             help.Set(o.Label, o.Hint);
-            if (Changed != null) Changed(o);
+            changed();
         }
+
+        // A row's control, by the row's key: which value it shows, and picking one as the player does.
+        public int Picked(string key) { return picks[key].Picked; }
+        public void Pick(string key, int at) { picks[key].Picked = at; }
     }
 }
