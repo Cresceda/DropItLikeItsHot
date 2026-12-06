@@ -140,8 +140,12 @@ On by default; each switch's `0` turns it off:
 ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
 (50: a stream whose input ran dry waits this long for a refill before it
 restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
-out plays on when the title refills it). The log's "audio switches" line
-says what is in effect.
+out plays on when the title refills it), and `LARP_XMA_CARRY` (an XMA
+frame that runs past the end of its input buffer is read on into the next
+one instead of dropped: a 10 ms click at buffer edges). `LARP_XMA_KEEP_DRY=1`
+(off) holds a voice that ran dry in the middle of a frame until it is
+refilled. The log's "audio switches" line says what is in effect; "XMA
+inputs since the start" counts frames read across and dry spells.
 
 ## Textures and culling (DILIH ports)
 
