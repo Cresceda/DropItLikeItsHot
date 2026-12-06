@@ -1,94 +1,288 @@
-# DILIH (DropItLikeItsHot)
+# larp
 
-**A stable 30 fps in the open world** — RTX 5080, Xbox Series X mode (`-Console series-x`).
+A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from
+files the user supplies.
 
-A build of the VIctory layer for running your own Xbox Series dump of the title on a Windows PC with an NVIDIA
-card. Its aim is to be the most stable public build with the highest frame rate. It runs in Xbox Series S mode
-by default and in Series X mode too; with a better GPU, use Series X for the better picture.
+**This repository contains no game files, code or assets.** You need your own
+copy of the game. It is not affiliated with or endorsed by the game's
+developer or publisher.
 
-What DILIH gives you:
+## Credits
 
-- **Speed:** less CPU time in the copy path and on the submitting thread; large buffers stay on the card.
-- **NVIDIA-tuned renderer:** settings and memory budgets for 8 GB and larger GeForce cards.
-- **Picture fixes:** lighting and reflections stand-ins, the BC7 texture fix, the open-water fix.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
+  contributors is the base of everything here. Licensed GPL-3.0-or-later; so
+  is this fork.
+- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
+  (GPL-2.0-only) was used as a reference for how the same title behaves under
+  another layer. Fixes inspired by it were written anew in VIctory's code.
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and its
+  contributors (GPL-3.0) is the source of the mouse and keyboard support:
+  the bindings, the 1:1 look hook and the map and menu hooks were ported
+  from its v2026.12.04.01 release.
 
-**This repository contains no game files, code or assets.** You need your own copy of the title. It is not
-affiliated with or endorsed by the title's developer or publisher.
+## Building
 
-## What we measured
+Requirements: Windows 10/11 x64, Rust (pinned in `rust-toolchain.toml`), a
+C++17 compiler, and `dxc` (the one `DXC` names, else the newest of the Windows
+Kits, else `dxc` on the path).
 
-| PC | Mode | Where | Frame rate |
-|---|---|---|---|
-| RTX 5080 16 GB | Series X | open world | **stable 30 fps** (33 ms a frame) |
-| RTX A4500 20 GB, 4 cores / 8 threads | Series S | first spawn | about 13 fps (78 ms a frame) |
+```powershell
+cargo build --release -p larp
+target\release\larp.exe run <game dir>\<the title's exe> --execute
+```
 
-On the smaller PC (4 cores / 8 threads, RTX A4500 20 GB), Series S mode, standing at the first spawn, release
-builds, compared with the build DILIH started from:
+## Launcher
 
-| | earlier build | DILIH |
+`scripts\build-launcher.ps1` builds `target\launcher\larp-launcher.exe` (the
+.NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
+in the folder above a `bin` folder holding it. It asks for the game's exe once,
+and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
+with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
+its quality, sharpening, frame generation, texture detail, the cache, data
+and Streamline folders and the mouse and keyboard bindings. A setting left at
+"As set in the game" is not set, so the F10 menu's choice applies. It
+moves the game's window onto the chosen display and makes it borderless
+there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
+logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
+
+## Keyboard and mouse without bindings.ini
+
+From gamingwithhomie/larp (6ad6d8778). When no `bindings.ini` is set
+(`LARP_MNK_BINDINGS`, the launcher's bindings), `LARP_CONTROLS=auto` (the
+default) lets the keyboard press the pad until a pad presses something, and a
+click in the window captures the mouse: Raw Input look on the right stick,
+left button RT, right button LT, middle R3, Mouse4/5 LB/RB, the wheel
+D-pad Left/Right. Focus loss, Alt+Tab, F10 or a pad's press lets it go.
+`LARP_CONTROLS=mnk` always uses keyboard and mouse; `pad` turns it off.
+`controls.ini` (`LARP_CONTROLS_INI`, else the folder above `larp.exe`'s, else
+`larp.exe`'s own) rebinds it, one `action = key` a line: `menu pause view map
+sprint confirm jump reload cancel enter_vehicle interact weapon_wheel cover
+crouch look_behind dpad_up dpad_down dpad_left dpad_right aim_key shoot_key
+move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
+Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
+`invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
+`LARP_WHEEL_SCROLL_INVERT`).
+
+## No vignette
+
+Off by default. `LARP_NO_VIGNETTE=1` (or Vignette: Off in the launcher) leaves out the
+title's vignette, the darkening toward the screen's edges: in the twelve builds of its
+final composite pixel program (`PS_Composite` and its variants) the test of the
+vignette's strength is made to skip the tint, the path the title takes with a strength
+of 0 (`crates/larp-shader/src/emit/by_hash/no_vignette.rs`). Nothing else in the picture
+changes. Only those programs are translated anew; with the switch off no translation or
+cache key changes.
+
+## Sharpening and picture options
+
+All off by default; with them off the picture is as before.
+
+- `LARP_SHARPEN_MODE=nis|cas` (launcher: DLSS sharpener): which pass sharpens DLSS's picture
+  at the `LARP_SHARPENING` strength. `nis` (default) is NVIDIA Image Scaling's sharpen-only
+  pass; `cas` is AMD FidelityFX CAS's (`crates/larp-gpu/src/cas/`, MIT). Under FFX_HDR CAS
+  sharpens a tone mapped proxy of each channel, `x / (1 + x)`, and undoes it after
+  (`crates/larp-gpu/src/sharpen.rs`). FSR keeps its own RCAS.
+- `LARP_LUMASHARPEN=<0..3>` (launcher: Luma sharpen), `LARP_LUMASHARPEN_CLAMP=<limit>`
+  (default 0.035): an unsharp mask on luma (3x3 binomial blur), the change clamped to the
+  limit and added to each channel alike.
+- `LARP_VIBRANCE=<-1..1>` (launcher: Vibrance), `LARP_VIBRANCE_BALANCE=r,g,b` (default
+  1,1,1): saturation raised more in dull colours than in vivid ones, the luma kept; greys
+  stay grey; below 0 it takes colour away.
+
+Luma sharpen and vibrance run in one pass of ours right after the title's final composite
+(`PS_Composite` and its variants, the programs `LARP_NO_VIGNETTE` changes), on the tone
+mapped picture and before the HUD is drawn (`crates/larp-gpu/src/postfx.rs`).
+
+## DLSS Ray Reconstruction
+
+Off by default. `LARP_UPSCALER=dlss-rr` (or Upscaler: dlss-rr in the F10
+menu, or the launcher) makes DLSS Ray Reconstruction do the upscaling in
+place of DLSS Super Resolution, through the driver's NGX like DLSS itself.
+It needs `nvngx_dlssd.dll` in the DLSS model folder (`LARP_DLSS_PATH`; the
+launcher's `dlss` folder) and the title's camera hook. Its guides come from
+the title's G-buffer (diffuse albedo, normals with roughness, specular
+albedo), decoded by a small compute pass of ours. Where they or the camera
+are missing (menus, loading, the first frames) DLSS Super Resolution stands
+in; the F10 menu's upscaler line says why. `LARP_DLSS_RR_PRESET`: `default`
+(the default), `d`, `e` or `f`.
+
+Ray reconstruction is given what the title hands its upscaler: the lit scene
+after the title's own denoisers. Leaving those out is a separate opt-in, by
+the shader hashes `LARP_SKIP_PIPELINES` takes (comma-separated; each skips
+always, not only under ray reconstruction, and a skipped pass leaves its
+output as it was, so a group may freeze or smear its effect):
+
+| Group | Pass | Hash |
 |---|---|---|
-| Frame time | 85 ms | 78 ms |
-| Submitting thread, preparing | 64 ms | 58 ms |
-| Copied back from the card each frame | 21 MB | 0.6 MB |
+| reflections | `CS_SpatialFilterAlpha` | `0b922bb75dab88ed` |
+| reflections | `CS_VarianceFilterAlpha` | `5964b734c70b91eb` |
+| reflections | `CS_TemporalResolve2_Opaque` | `71883e40620a567a` |
+| reflections | `CS_TemporalResolve1_Alpha` | `34992f2b65a789a5` |
+| reflections | `CS_TemporalResolve2_Water` | `9a33a94e28209a2f` |
+| shadows | `CS_DenoiseShadowMaskLDSPacked` | `0ea6fac38d096770` |
+| diffuse | `CS_Primary_SpatialFilter` | `27eda70a9b51b1b7` |
+| diffuse | `CS_IrradianceCache_SpatialFilter` | `24da8a76ee9d2bda` |
+| diffuse | `CS_ScreenProbes_TemporalResolve` | `34fb51b8a0312e82` |
+| diffuse | `CS_ScreenProbes_RadianceSpatialFilter` | `8cb27ccf2d50c606` |
+| diffuse | `CS_ScreenProbes_ResponsivenessSpatialFilter` | `51b2cf55e244b3f5` |
+| history | `CS_Disocclusion` | `488b12f581b37bfc` |
+| history | `CS_UpdateHistory` | `6fad2980c2774c90` |
 
-Of the public builds we have run, DILIH is the fastest. We have not measured every public build, and numbers
-on other hardware will differ: the CPU matters as much as the card (the submitting thread prepares every frame).
+The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
 
-## Install and run
+## Audio at low frame rates
 
-You need Windows 10 or 11, an NVIDIA RTX card with a recent driver, 32 GB of RAM, [Rust](https://rustup.rs) and
-the Visual Studio C++ Build Tools (with the Windows SDK).
+The XMA decoder keeps the title's audio rings full when every core is busy
+(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
+On by default; each switch's `0` turns it off:
+`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
+"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
+ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
+(50: a stream whose input ran dry waits this long for a refill before it
+restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
+out plays on when the title refills it). The log's "audio switches" line
+says what is in effect.
 
-1. Build once, from inside this folder:
-   ```powershell
-   cargo build --release --bin DILIH
-   ```
-2. Start the game (or double-click `Play-DILIH.cmd` and drop the game's exe on it the first time):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\play-3070.ps1 -Game "C:\path\to\game_scarlett_master.exe"
-   ```
+## Textures and culling (DILIH ports)
 
-The window title shows `COMPILING SHADERS (n left)` while shaders are being prepared and `WARMED UP` when they
-are done. The first start is the slowest; the picture can have black or missing parts until it says `WARMED UP`.
-Logs are written to `runs\`.
+Two of DropItLikeItsHot's picture fixes, for black textures and objects
+flickering in and out. On by default; each switch's `0` turns it off:
+`LARP_FILLED_LEVELS` (a placed texture whose read found pages of its finer
+levels not there, which read as zeros and show black, is shown from the
+first level whose bytes were all there; its slots are made again when that
+level changes, and its memory is looked at every 8 frames and read again
+once more levels are there) and `LARP_CULL_FIRST` (the title's culling chain
+on the card, its depth pyramid, count resets and culls, known by program
+name, always waits for its pipelines, also where the title's watchdog is not
+fed, and `LARP_SKIP_PIPELINES` never skips it: a cull dropped leaves the
+indirect draws with another frame's counts). The log says each switch's
+state; "a read found levels without bytes" lines (at powers of two) count
+what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
+quad sample mask variants (the title's method 0x470), with no switch.
 
-## Options
+## Ray-tracing build flags
 
-Add these to the start command.
+Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's
+acceleration structures with `PREFER_FAST_TRACE` in place of the title's
+`PREFER_FAST_BUILD`; `ALLOW_UPDATE`, `ALLOW_COMPACTION` and `MINIMIZE_MEMORY`
+stay as the title asked, and the prebuild sizes the title is told take the same flags.
 
-| Option | What it does |
+| `LARP_RT_FAST_TRACE` | Builds that get `PREFER_FAST_TRACE` |
 |---|---|
-| `-Console series-x` | Runs the title as an Xbox Series X: better picture, more work for the card. The default is Series S. The optimisations work in both; on a higher-end GPU choose Series X. |
-| `-ProbeRays` | Lights the scene with the title's own light probes instead of the estimate. Brighter, more natural shade and nights; costs a few milliseconds a frame on the card. |
-| `-MipDrop 0` | Full texture detail. The default (`1`) drops the top level of large textures to fit 8 GB cards; use `0` with 12 GB or more. |
-| `-RayTracing` | The title's own ray tracing. Best light, much slower. |
-| `-Prewarm` | Translates all shaders before the first start instead of while playing. |
-| `-AutoA 200` | Presses A through the start screens for that many seconds. |
+| `0` (default) | none: the title's flags |
+| `1` | top levels, and bottom levels built without `ALLOW_UPDATE` (never refitted) |
+| `2` | every build, updates included |
 
-## What DILIH changes
+The mode is logged once; the RT report line of a diagnostics build
+(`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
+counts the builds it changed a frame.
 
-Code:
-- Copy-back limit (`VICTORY_GPU_BACK_MAX_KB`): large buffers the title's shaders write stay on the card.
-- Title writes handled beside the write guards (`VICTORY_COPY_BESIDE`, `VICTORY_STORE_BESIDE`): fewer write faults.
-- The lighting stand-in, reflections stand-in (`VICTORY_AMBIENT_SPECULAR`) and BC7 rotation fix.
-- Window title with the shader state.
-- More switches that are off unless set: `VICTORY_TILED`, `VICTORY_ASK_QUIET`, `VICTORY_VIEW_KNOWN`,
-  `VICTORY_ARM_SPAN`, `VICTORY_AMBIENT_ONCE`, `VICTORY_AMBIENT_LEFTOVER`.
+## Profiling (DILIH port)
 
-Launcher defaults (`scripts\play-3070.ps1`):
-- `VICTORY_REFRESH_ONCE=0`: with 1, stretched meshes and corrupted posters.
-- The water's two tiled light programs are left out (`5dc3b25986622949`, `6f225b641c5b0708`): on NVIDIA cards
-  they leave dark tiles and black foam on open water. The water is a little darker and bluer without them.
-- `VICTORY_COPY_BESIDE=1`, `VICTORY_STORE_BESIDE=1`, `VICTORY_GPU_BACK_MAX_KB=1024`, `VICTORY_AMBIENT_SPECULAR=1`.
+`LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
+of the process for `LARP_CPU_SAMPLE_SECONDS` (60) from second
+`LARP_CPU_SAMPLE_FROM` (120) on, and writes `cpu-sample\cpu-sample-<time>.txt`
+in `LARP_CACHE_DIR` (or `LARP_CPU_SAMPLE_OUT=<file>`); the log's
+"LARP_CPU_SAMPLE: written to" line names it. `cargo xtask cpu-report <file or
+run folder>` makes it a report: functions of every thread together, then by
+thread group (larp's threads by name, the title's by where they began), and
+the time by larp subsystem (`larp_gpu::host` and so on). larp's functions
+are named from its `.pdb` (`--exe` for a copy of the build); the title's code
+is listed by image and offset only, and nothing of it is read. The doc of
+`crates/larp-gpu/src/cpusample.rs` has the details and the file's format.
 
-## Known limits
+## Pipelines the host card refuses
 
-- About 1,100 pipelines are rebuilt at every start: loading them from disk can give wrong colour grading on
-  NVIDIA cards. On a slow CPU this takes several minutes.
-- With the default lighting estimate, deep shade and nights are darker than they should be. `-ProbeRays` is the
-  fix for now.
-- A first start with an empty shader cache has not been timed on this build.
+A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
+another card's takes: the log's "host pipeline: refused" line. Seen on a
+player's NVIDIA laptop GPU for three 1024-thread compute programs
+(`CS_CalcRasterClassificationListCounts` `eae3498e6553afa8`,
+`CS_CalcRTClassificationListCounts` `67353810417f6c19`,
+`CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
+takes; minutes later the laptop's device hung.
 
-## Licence
+- At the start the log's "host GPU" line names the card, its driver
+  version (NVIDIA's as its tools show it) and whether it has the device
+  features the translations use; a card without one of them also gets an
+  error line naming it.
+- A refused compute pipeline is made once more from the program's
+  conservative translation: the same code without its `WaveSize` pin where
+  every wave of the card has that size anyway (NVIDIA: 32). The log says it
+  loudly, with the program's name, whether that one is taken or not.
+- A dispatch of a program still without a pipeline is dropped. From the
+  first such drop on, every indirect draw and dispatch has its records
+  bounded on the card before they are read (a pass of ours per execution),
+  so arguments or counts that program would have written cannot run the card
+  until the display driver resets.
+- `LARP_D3D12_DRED` (device-removed data: breadcrumbs and page faults in the
+  removal report, at some cost): `1` on, `0` off; unset, it is on for the one
+  start after a run whose device was removed without it (the mark is
+  `dred-next-start` in the pipeline cache folder).
+- `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the listed
+  compute programs' pipelines are taken as refused, without asking the
+  driver; `:all` refuses the conservative retry too.
+- `larp translate --conservative` translates as the retry does
+  (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
 
-DILIH is free software under GPL-3.0-or-later: see `LICENSE` and `CREDITS.md`.
+## Shadow tile balance cap
+
+`LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
+1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
+frame on an RTX 2080 Ti). Off by default: with it, run LA2 showed the sun
+shadow in 16 x 16 tile staircases that grew over the run (shorts, railings).
+
+## Older cards (GeForce GTX 10)
+
+At the start the log's `host GPU` line has the card's features and a warning follows for each
+one it lacks. A GTX 1080 Ti (Pascal) lacks mesh shaders
+(every mesh draw is dropped: most of the world is not drawn yet), ray tracing tier 1.1 (ray
+tracing is off), barycentrics and a pixel program's stencil reference output (programs that
+need them are not run), GPU upload heaps and DLSS (FSR upscales instead, also where DLSS was
+asked for). Not tested on such a card. `LARP_PRETEND_GPU=pascal` hides those features of a
+newer card, and holds its memory budget to 10,496 MB, to try the same paths on it.
+
+## Tester package
+
+`scripts\package-testers.ps1` makes the package for testers in CNF's release
+layout (`bin\larp.exe` and its runtime, `configure.cmd`, `series-x.cmd`,
+`series-s.cmd`, `options.ini`), with the launcher, `README.txt`
+(`package\README.txt`: what is new compared to CNF's larp, how to start;
+keep its "What is new" list current), `BUILD.txt` (commit, date, what is in
+it), `SOURCE-OFFER.txt` (GPL-3.0 section 6(b): the package holds no source),
+`LICENSE`, `CREDITS.md` and `licenses\` (`package\licenses`: the runtime's
+official licence texts; `SOURCES.txt` names where each came from). It writes
+a folder and its `.zip` outside the repository (default
+`%USERPROFILE%\larp-packages`) and uploads nothing.
+
+```powershell
+$env:LARP_SHADERS_DIR = 'C:/path/to/larp-shaders'
+.\scripts\package-testers.ps1 -Branch larp-dilih [-Commit <rev>]
+```
+
+- The build is a clean checkout of that commit in `-BuildDir` (default
+  `C:\build\larp-dilih`, outside the user profile), removed at the end
+  (`-KeepBuild` leaves it). The script stops if `larp.exe` or the launcher
+  holds a path of this PC's user. The package's own files come from the
+  script's checkout, so any commit can be packaged.
+- `-Shaders include` (default, the owner's decision of 2026-12-05) packs the
+  compiled replacement shaders built from `LARP_SHADERS_DIR`; `exclude`
+  leaves `bin\shader-replace` empty (larp stops at its start without the
+  folder) and the translator's output runs for those programs.
+- `-Runtime` (default `%USERPROFILE%\larp-play\bin`, read only) gives the
+  Agility SDK runtime (`D3D12\`, the version `agility.rs` names), `dlss\`
+  and `fsr\`; `-VcRedist` the Visual C++ runtime (default: the installed
+  Visual Studio's newest x64 redistributable). When either changes version,
+  fetch the matching licence into `package\licenses` and update `SOURCES.txt`.
+- `SOURCE-OFFER.txt` names no person (the owner's decision): it asks for
+  the source in the channel or server the package came from. `-Contact`
+  replaces that sentence.
+
+Position fetch stays off and its preview runtime (`D3D12-sm610`,
+`shader-replace-610`) is never packaged; neither are game files, saves,
+caches or logs. The script checks every file against an allowlist before it
+zips.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
