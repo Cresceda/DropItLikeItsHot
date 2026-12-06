@@ -184,6 +184,11 @@ namespace Larp
                 File.WriteAllText(ini, File.ReadAllText(ini).Replace("upscaler = dlss", "upscaler = off"));
                 Settings.Pull(s, opts, ini);
                 Same("F10's change after that", s.Get("upscaler", ""), "off");
+                // The logs button's folder: made if missing; a log file's own folder.
+                string logs = Path.Combine(dir, "logs");
+                Same("logs folder, missing", Settings.LogFolder(logs) + "," + Directory.Exists(logs), logs + ",True");
+                File.WriteAllText(Path.Combine(logs, "larp-1.log"), "");
+                Same("logs folder, of a file", Settings.LogFolder(Path.Combine(logs, "larp-1.log")), logs);
             }
             finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
 

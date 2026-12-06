@@ -587,6 +587,14 @@ namespace Larp
             GameIni.Write(ini, set);
         }
 
+        // The folder to show for a log path: the path's own folder if it is a file, else the path, made if missing.
+        public static string LogFolder(string path)
+        {
+            if (File.Exists(path)) return Path.GetDirectoryName(path);
+            Directory.CreateDirectory(path);
+            return path;
+        }
+
         // larp.exe's arguments for a run.
         public static string Arguments(Store s, Opt[] opts)
         {
@@ -674,11 +682,8 @@ namespace Larp
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
             Theme.Header(this, m, 20, "larp-dilih 1.1", "Runs your own copy of the game. No game files are included.");
-            Button logs = Theme.Button("Logs", ButtonKind.Ghost);
-            logs.SetBounds(m + full - 56, 24, 56, 32);
-            logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
-            advanced.SetBounds(logs.Left - 2 - 96, 24, 96, 32);
+            advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate
             {
                 using (AdvancedForm d = new AdvancedForm(this, store, opts)) d.ShowDialog(this);
@@ -686,6 +691,14 @@ namespace Larp
                 Fill();
             };
             HelpPane help = new HelpPane();
+            // Under Play, where a player looks after a run that went wrong.
+            Button logs = Theme.Button("Open logs folder", false);
+            logs.Click += delegate
+            {
+                try { Process.Start("explorer.exe", "\"" + Settings.LogFolder(Store.LogDir) + "\""); }
+                catch (Exception e) { status.Text = "The logs folder could not be opened: " + e.Message; }
+            };
+            logs.Enter += delegate { help.Set("Open logs folder", "Opens the folder of larp's logs in Explorer: one file a run, the last 8 kept. Send the newest with a bug report."); };
             Section gameCard = new Section("Game");
             gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
             main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main));
@@ -708,7 +721,8 @@ namespace Larp
             status = new Label();
             status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
             status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
-            status.SetBounds(m + 1, pictureCard.Bottom + 6, full, 32);
+            logs.SetBounds(m + full - 150, pictureCard.Bottom + 8, 150, 30);
+            status.SetBounds(m + 1, pictureCard.Bottom + 6, full - 150 - 12, 32);
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, logs });
