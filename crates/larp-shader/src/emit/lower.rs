@@ -2470,10 +2470,10 @@ impl<'a> Lower<'a> {
     /// [`super::wave::buddies`]). Each lane adds its partner's partial sum, read from the
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
-    /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    /// which no `v_add_f16` writes. A host wave of 64 lanes adds those of the lanes that run,
+    /// the others as their identity ([`Self::half_sum_active`]); two host waves of 32 must
+    /// meet, so a thread group that does not fill its waves, a half-wave on its own, is
+    /// refused (half a sum is no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
@@ -2497,8 +2497,9 @@ impl<'a> Lower<'a> {
         if !every {
             if halves {
                 need(self.cur_ir);
+                return Err(WHERE);
             }
-            return Err(WHERE);
+            return Ok(self.half_sum_active(x));
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -2524,6 +2525,69 @@ impl<'a> Lower<'a> {
         let total = self.s.m.bin(c, Bin::And, total, low);
         let first = self.s.m.bin(c, Bin::And, lo, high);
         Ok(self.s.m.bin(c, Bin::Or, first, total))
+    }
+
+    /// [`Self::half_sum`] where not every lane reaches the section, on one host wave of 64
+    /// lanes: the lanes that reach it are the ones the console has in EXEC (the section sets
+    /// EXEC to every lane before its tree), and a lane that is not there contributes its
+    /// identity, +0. The tree is the same, over the same lane numbers. On the console every
+    /// lane adds at every step, so after step k each lane holds the sum of its aligned block
+    /// of 2^(k+1) lanes, also a lane that was not in EXEC; such a lane does not run here. So
+    /// at step k the partner block's sum is read from any lane of that block that runs (all
+    /// of them hold it), and is +0 when none runs (a sum of identities), never from the one
+    /// partner lane alone: that lane may be out while others of its block are in.
+    fn half_sum_active(&mut self, x: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        self.s.flags |= flags::WAVE_OPS;
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (one, k31, k32, z) = (self.s.m.i32(1), self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
+        let mut sum = x;
+        for step in 0..6 {
+            let c = self.cur;
+            let size = 1u32 << step;
+            // the partner block: lanes base..base+size, all in one dword of the ballot
+            let bit = self.s.m.i32(size);
+            let align = self.s.m.i32(!(size - 1));
+            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            let base = self.s.m.bin(c, Bin::And, partner, align);
+            let upper = self.s.m.cmp(c, pred::IUGE, base, k32);
+            let word = self.s.m.select(c, upper, hi, lo);
+            let place = self.s.m.bin(c, Bin::And, base, k31);
+            let block = self.s.m.bin(c, Bin::LShr, word, place);
+            let block = if size == 32 {
+                block
+            } else {
+                let width = self.s.m.i32((1 << size) - 1);
+                self.s.m.bin(c, Bin::And, block, width)
+            };
+            let there = self.s.m.cmp(c, pred::NE, block, z);
+            // FirstbitLo (dx.op 32): the block's first lane that runs; none: read this lane
+            // (one that is here), the read is not used
+            let first = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[block]);
+            let at = self.s.m.bin(c, Bin::Add, base, first);
+            let at = self.s.m.select(c, there, at, lane);
+            let theirs = self.read_lane(sum, at);
+            let theirs = self.s.m.select(c, there, theirs, z);
+            sum = self.add_halves(sum, theirs);
+        }
+        let (high, low) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF));
+        let c = self.cur;
+        // (lane 0 out: read this lane, the read is not used)
+        let lane0 = self.s.m.bin(c, Bin::And, lo, one);
+        let lane0 = self.s.m.cmp(c, pred::NE, lane0, z);
+        let at = self.s.m.select(c, lane0, z, lane);
+        let first = self.read_lane(x, at);
+        // Lane 0 gives the result's high half; a lane 0 that does not run has the identity
+        // there, not whatever its register holds.
+        let first = self.s.m.select(c, lane0, first, z);
+        let first = self.s.m.bin(c, Bin::And, first, high);
+        let sum = self.s.m.bin(c, Bin::And, sum, low);
+        self.s.m.bin(c, Bin::Or, first, sum)
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
