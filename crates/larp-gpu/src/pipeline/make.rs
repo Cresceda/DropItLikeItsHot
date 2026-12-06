@@ -1235,7 +1235,7 @@ fn next() -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: three quarters of the logical
-/// processors the process may run on ([`crate::cpus::usable`]), 2 to
+/// processors the process may run on ([`crate::cpus`]), 2 to
 /// 24. A worker is busy for the whole of a compile (the driver's compiler
 /// runs on the calling thread), and the whole set is
 /// made while the title stands at its menu ([`holding_input`]), where it
@@ -1248,8 +1248,7 @@ fn next() -> Arc<Pending> {
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
 fn worker_count() -> usize {
-    let logical = crate::cpus::usable();
-    let workers = (logical * 3 / 4).clamp(2, 24);
+    let workers = crate::cpus::threads(crate::cpus::Pool::Pipelines);
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }
