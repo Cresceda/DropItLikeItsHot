@@ -12646,7 +12646,17 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
+        // A native ultrawide output (`larp_core::NATIVE_OUTPUT`) is the window's
+        // size whatever the planes' (the 4K UI plane is drawn into it, after
+        // gamingwithhomie/larp 3bde1023c by yyc160); else the largest plane's.
+        let (width, height) = larp_core::NATIVE_OUTPUT
+            .get()
+            .copied()
+            .unwrap_or_else(|| over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3))));
+        if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
+        }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)

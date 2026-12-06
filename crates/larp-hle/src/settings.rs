@@ -147,10 +147,30 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// Whether an output of `w` x `h` is wider than 16:9 (21:9, 32:9): one made
+/// the title's own display mode (`apps/larp` `ultrawide_output`).
+pub fn wider_than_16_9((w, h): (u32, u32)) -> bool {
+    u64::from(w) * 9 > u64::from(h) * 16
+}
+
+/// A `WxH` text of a size wider than 16:9, 720 to 4320 high and at most
+/// 16384 wide (the largest texture side).
+fn wide_size(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.trim().to_ascii_lowercase().split_once('x').map(|(w, h)| (w.trim().parse().ok(), h.trim().parse().ok()))?;
+    let size = (w?, h?);
+    (wider_than_16_9(size) && (720..=4320).contains(&size.1) && size.0 <= 16384).then_some(size)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = std::env::var(var).ok()?;
+    let text = if matches!(s.target, Target::OutputSize { .. }) {
+        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
+    } else {
+        std::env::var(var).ok()?
+    };
     let value = match s.target {
         Target::UpscalerScale => text
             .trim()
@@ -192,8 +212,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the listed sizes, by its text (`2560x1440`), or any size
+        // wider than 16:9 (a monitor's own, made the title's mode).
+        Target::OutputSize { .. } => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value)
+            .or_else(|| wide_size(&text).map(|(w, h)| larp_game::settings::size(w, h))),
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -663,6 +689,24 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::{wide_size, wider_than_16_9};
+
+    #[test]
+    fn only_sizes_wider_than_16_9_go_native() {
+        assert_eq!(wide_size("3440x1440"), Some((3440, 1440)));
+        assert_eq!(wide_size(" 5120X1440 "), Some((5120, 1440)));
+        assert_eq!(wide_size("2560x1080"), Some((2560, 1080)));
+        assert_eq!(wide_size("3840x1600"), Some((3840, 1600)));
+        assert_eq!(wide_size("2560x1440"), None);
+        assert_eq!(wide_size("1920x1200"), None);
+        assert_eq!(wide_size("20000x1440"), None);
+        assert_eq!(wide_size("3440x"), None);
+        assert!(!wider_than_16_9((3840, 2160)) && wider_than_16_9((2560, 1080)));
     }
 }
 

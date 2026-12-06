@@ -146,6 +146,17 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    // An output wider than 16:9 (2560x1080, 3440x1440, 5120x1440, a monitor's
+    // own size) is made the title's own display mode (gamingwithhomie/larp
+    // 8e0097f14, there for 3440x1440 alone); 16:9 sizes go as before.
+    if let Some(res) = larp_hle::settings::output_size()
+        && larp_hle::settings::wider_than_16_9(res)
+    {
+        // SAFETY: the mapped image is live and no title thread has started.
+        unsafe { crate::hooks::ultrawide_output(&hash, image.base(), res)? };
+        let _ = larp_core::NATIVE_OUTPUT.set(res);
+        println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+    }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
