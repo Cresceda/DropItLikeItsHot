@@ -37,9 +37,11 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 .NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
-with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
-its quality, sharpening, frame generation, texture detail, the cache, data
-and Streamline folders and the mouse and keyboard bindings. A setting left at
+(without `-skipToIIS` when its Intro row is on Play, so the game's own intro
+plays) with its settings as `LARP_*` variables: resolution, frame rate,
+upscaler and its quality, sharpening, frame generation, texture detail, HUD
+placement and scale, first person, movies, NVIDIA CVV, the cache, data and
+Streamline folders and the mouse and keyboard bindings. A setting left at
 "As set in the game" is not set, so the F10 menu's choice applies. It
 moves the game's window onto the chosen display and makes it borderless
 there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
@@ -62,6 +64,58 @@ move_up move_down move_left move_right` (a letter, a digit, `Space Shift Ctrl
 Alt Tab Enter Esc Backspace Up Down Left Right CapsLock`), and `sensitivity`,
 `invert_y`, `wheel_invert` (also `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`,
 `LARP_WHEEL_SCROLL_INVERT`).
+
+Mouse buttons bind like keys (after gamingwithhomie d2a79dd64): `Mouse1`/`LMB`,
+`Mouse2`/`RMB`, `Mouse3`/`MMB`, `Mouse4`, `Mouse5`, e.g. `melee = Mouse4`
+(`melee` is another name for `jump`, the pad's X). A bound mouse button does only
+that: Mouse3, Mouse4 and Mouse5 stop pressing R3, LB and RB, and a trigger bound
+to a mouse button (`shoot_key = Mouse4`) frees LMB or RMB from it. `focus`
+(default CapsLock; after greedtv92's c5b085494) presses both sticks at once
+(Focus / Special).
+
+## Ultrawide and other monitor shapes
+
+From the community repository gamingwithhomie/larp (see CREDITS.md). Nothing
+here changes a 16:9 output on a 16:9 monitor.
+
+- A 16:9 output on a monitor of another shape (a borderless window over a 21:9,
+  32:9 or 16:10 monitor) is drawn with black bars instead of stretched, and the
+  F10 menu and corner panels keep their shape. `LARP_STRETCH=1` stretches as before.
+- `LARP_RESOLUTION` (launcher: Resolution) also takes `2560x1080`, `3440x1440`,
+  `5120x1440` or any `WxH` wider than 16:9 (720 to 4320 lines, at most 16384
+  wide; `LARP_NATIVE_OUTPUT` / `LARP_NATIVE_SIZE` win over it). On the retail
+  build (1.0.2.1) such a size becomes the game's own display mode: the world
+  is rendered at that shape, the HUD and menus stay a centered 16:9. Use it with
+  the window borderless on a monitor of that size (launcher: Window). Another
+  build stops at start with "unsupported build for native ultrawide output".
+- `hud_placement` (`centered` | `screen edges`, `LARP_HUD_PLACEMENT`) and
+  `hud_scale` (`50%` to `150%`, `LARP_HUD_SCALE`), live in the F10 menu and in
+  the launcher: with such an output, the radar goes to the screen's left edge
+  and/or is made smaller or larger. Upstream's experimental virtual HUD
+  (`LARP_EXPERIMENTAL_VIRTUAL_HUD`, the whole HUD on a wider stage) is not ported.
+- `LARP_DISPLAY_MODE=borderless` starts the window borderless over its monitor,
+  as Alt+Enter does (for scripts; the launcher's Window row does the same).
+  `fullscreen` is taken as borderless (exclusive full screen shows nothing with
+  this swap chain).
+
+## First person, intro and movies
+
+- `first_person` (F10 menu, F7, `LARP_FIRST_PERSON=on`; game build 1.0.2.1,
+  by Christopher Helmbold): the title's own first-person camera, on foot and
+  driving. Off by default; F7 switches it and saves it, so a stuck first-person
+  view after an update is F7 (or `first_person = off` in `settings.ini`).
+- The launcher's Intro row: Skip (default, `-skipToIIS`) or Play. Without the
+  launcher, `LARP_SKIP_INTRO=1` skips only the intro movie (by niiniiniintje,
+  from VIctory-xmem), and `LARP_SKIP_BINK=1` the movies that play once (logos,
+  intros), `=all` every movie (menu backgrounds then stay dark).
+
+## NVIDIA CPU-visible VRAM
+
+`LARP_CVV=1` (launcher: NVIDIA CVV; by feng): where Windows offers no GPU upload
+heaps (RTX 20; Windows 10 or before 24H2 on RTX 30/40/50), larp maps card memory
+for the processor through NVAPI's CPU-visible video memory, on a discrete NVIDIA
+card whose BAR1 is over 256 MB (Resizable BAR). Off by default; then `nvapi64.dll`
+is not loaded and nothing changes.
 
 ## No vignette
 
