@@ -9,7 +9,9 @@
 //! kind, committed bytes (a walk of `VirtualQuery`, no names asked): the
 //! title's heaps (private at console addresses), the title's pages (mapped
 //! at console addresses), private memory at host addresses (the heaps of the
-//! process, ours with the runtime's and the driver's, `HeapSummary`; write-
+//! process, ours with the runtime's and the driver's, `HeapSummary`, and of
+//! them the layer's own allocations with its blocks of 16 MB and more and
+//! where they were made, `crate::heapcount`; write-
 //! combined, the driver's buffers the CPU writes; the rest, big allocations
 //! of ours, the runtime's and the driver's), mappings at host addresses (the
 //! driver's shader cache and other files, sections). Last, the layer's own
@@ -21,9 +23,9 @@
 const HOST: usize = 1 << 40;
 
 /// The figures of a line, bytes: [`NAMES`]' order.
-pub(crate) type Figures = [u64; 12];
+pub(crate) type Figures = [u64; 13];
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "private",
     "working set",
     "of it private",
@@ -36,6 +38,7 @@ const NAMES: [&str; 12] = [
     "host mappings (driver shader cache, files, sections)",
     "the layer's pools in the PC's memory",
     "on the card",
+    "of the process heaps the layer's own allocations",
 ];
 
 /// Whether the line is written.
@@ -47,7 +50,11 @@ pub(crate) fn on() -> bool {
 /// first) and gets these.
 pub(crate) fn line(last: &mut Figures, cache_views_mb: u64) {
     let now = figures();
-    tracing::info!("memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB", text(&now, last));
+    tracing::info!(
+        "memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB; the layer's own blocks of 16 MB and more: {}",
+        text(&now, last),
+        ours().1
+    );
     *last = now;
 }
 
@@ -64,8 +71,8 @@ fn text(now: &Figures, last: &Figures) -> String {
     };
     let parts: Vec<String> = (0..NAMES.len()).map(part).collect();
     format!(
-        "process: {}, {}, {}; {}; committed: {}, {}, {}, {}, {}, {}; {}, {}",
-        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7], parts[8], parts[9], parts[10], parts[11]
+        "process: {}, {}, {}; {}; committed: {}, {}, {} ({}), {}, {}, {}; {}, {}",
+        parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[12], parts[7], parts[8], parts[9], parts[10], parts[11]
     )
 }
 
@@ -91,7 +98,20 @@ fn figures() -> Figures {
         host_mapped,
         account.total(crate::hostmem::Place::Pc),
         account.total(crate::hostmem::Place::Card),
+        ours().0,
     ]
+}
+
+/// The layer's own allocations alive (bytes) and its big blocks
+/// (`crate::heapcount`); diagnostics builds count them in their own lines.
+#[cfg(not(feature = "diagnostics"))]
+fn ours() -> (u64, String) {
+    (crate::heapcount::live(), crate::heapcount::big_blocks())
+}
+
+#[cfg(feature = "diagnostics")]
+fn ours() -> (u64, String) {
+    (0, "in the diagnostics lines".into())
 }
 
 /// Committed bytes of the address space: title private, title mapped, host
@@ -170,9 +190,9 @@ mod tests {
 
     #[test]
     fn the_line_gives_changes_after_the_first() {
-        let mut now = [0u64; 12];
+        let mut now = [0u64; 13];
         now[0] = 3 << 30;
-        let first = text(&now, &[0; 12]);
+        let first = text(&now, &[0; 13]);
         assert!(first.starts_with("process: private 3072, "), "{first}");
         let mut later = now;
         later[0] += 100 << 20;
