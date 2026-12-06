@@ -344,6 +344,16 @@ state; "a read found levels without bytes" lines (at powers of two) count
 what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
 quad sample mask variants (the title's method 0x470), with no switch.
 
+## BCPack on AVX2 (DILIH port)
+
+DirectStorage's BCPack textures are unpacked with the lanes on AVX2 where
+the CPU has it (found at run time; the build still runs on CPUs without
+AVX2, which take the scalar lanes). The output is the scalar lanes' byte for
+byte (tests on every layout, valid and damaged streams). The log's
+"dstorage: BCPack lanes AVX2" (or "scalar") line says which run;
+`LARP_BCPACK_SCALAR=1` (read once) forces the scalar lanes, for an A/B. The
+"unpack" ms on the "dstorage time per request" line is what it speeds up.
+
 ## Ray-tracing build flags
 
 Off by default (dev, for measuring). `LARP_RT_FAST_TRACE` builds the host's

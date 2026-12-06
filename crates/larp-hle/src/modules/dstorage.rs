@@ -1170,8 +1170,10 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables larp ships with.
+/// The tables larp ships with; logs once which lanes decode
+/// (`LARP_BCPACK_SCALAR=1` forces the scalar ones).
 fn load_bcpack_tables() -> Result<Tables, String> {
+    tracing::info!("dstorage: BCPack lanes {}", bcpack::lanes_in_use());
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
