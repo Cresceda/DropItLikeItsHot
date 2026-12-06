@@ -41,6 +41,13 @@ pub(crate) fn on() -> bool {
     mode() != 0
 }
 
+/// Whether a piece of `len` bytes goes as a dispatch: `LARP_COPY_SCATTER_MAX`
+/// bytes at most (default: any), larger ones by the copy engine.
+pub(crate) fn takes(len: u64) -> bool {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    len <= *MAX.get_or_init(|| std::env::var("LARP_COPY_SCATTER_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX))
+}
+
 /// Whether the copy queue is a compute queue (`LARP_COPY_SCATTER=1`).
 pub(crate) fn compute_copy_queue() -> bool {
     mode() == 1
@@ -50,23 +57,24 @@ pub(crate) fn compute_copy_queue() -> bool {
 /// leave the same bytes: `(copy, at, len)`, each byte from the last copy
 /// that writes it, sorted by `at`. Copies of no bytes give none.
 pub(crate) fn paint(spans: &[(u64, u64)]) -> Vec<(usize, u64, u64)> {
-    let end = |i: usize| spans[i].0 + spans[i].1;
-    let mut order: Vec<usize> = (0..spans.len()).filter(|&i| spans[i].1 > 0).collect();
-    order.sort_unstable_by_key(|&i| (spans[i].0, i));
-    let mut out = Vec::with_capacity(order.len());
+    // (start, end, copy), sorted by where they go.
+    let mut items: Vec<(u64, u64, usize)> =
+        spans.iter().enumerate().filter(|(_, s)| s.1 > 0).map(|(i, s)| (s.0, s.0 + s.1, i)).collect();
+    items.sort_unstable();
+    let mut out = Vec::with_capacity(items.len());
+    let mut covered: Vec<(u64, u64)> = Vec::new();
     let mut s = 0;
-    while s < order.len() {
-        let mut reach = end(order[s]);
+    while s < items.len() {
+        let mut reach = items[s].1;
         let mut e = s + 1;
-        while e < order.len() && spans[order[e]].0 < reach {
-            reach = reach.max(end(order[e]));
+        while e < items.len() && items[e].0 < reach {
+            reach = reach.max(items[e].1);
             e += 1;
         }
         if e - s == 1 {
-            let i = order[s];
-            out.push((i, spans[i].0, spans[i].1));
+            out.push((items[s].2, items[s].0, items[s].1 - items[s].0));
         } else {
-            paint_cluster(&mut order[s..e], spans, &mut out);
+            paint_cluster(&mut items[s..e], &mut covered, &mut out);
         }
         s = e;
     }
@@ -74,42 +82,31 @@ pub(crate) fn paint(spans: &[(u64, u64)]) -> Vec<(usize, u64, u64)> {
 }
 
 /// [`paint`] of copies that overlap one another: the latest first, each
-/// giving what the later ones left of it.
-fn paint_cluster(cluster: &mut [usize], spans: &[(u64, u64)], out: &mut Vec<(usize, u64, u64)>) {
-    cluster.sort_unstable_by(|a, b| b.cmp(a));
+/// giving what the later ones left of it. `covered`: room for the bytes
+/// later copies write, `[start, end)` sorted and apart.
+/// shortcut: a cluster of k copies costs O(k^2) moves in `covered`; the
+/// heap's sends have clusters of a few, upgrade to a tree if one grows large.
+fn paint_cluster(cluster: &mut [(u64, u64, usize)], covered: &mut Vec<(u64, u64)>, out: &mut Vec<(usize, u64, u64)>) {
+    cluster.sort_unstable_by_key(|x| std::cmp::Reverse(x.2));
     let first = out.len();
-    // Bytes written by later copies: `[start, end)`, apart and not touching.
-    let mut covered: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-    let mut over: Vec<(u64, u64)> = Vec::new();
-    for &i in cluster.iter() {
-        let (a, b) = (spans[i].0, spans[i].0 + spans[i].1);
-        let lo = covered.range(..=a).next_back().filter(|(_, e)| **e > a).map_or(a, |(s, _)| *s);
-        over.clear();
-        over.extend(covered.range(lo..b).map(|(s, e)| (*s, *e)));
+    covered.clear();
+    for &(a, b, i) in cluster.iter() {
+        let lo = covered.partition_point(|c| c.1 <= a);
+        let mut hi = lo;
         let mut at = a;
-        for &(s, e) in &over {
+        while hi < covered.len() && covered[hi].0 < b {
+            let (s, e) = covered[hi];
             if s > at {
                 out.push((i, at, s - at));
             }
             at = at.max(e);
+            hi += 1;
         }
         if at < b {
             out.push((i, at, b - at));
         }
-        let (mut ns, mut ne) = (over.first().map_or(a, |o| o.0.min(a)), over.last().map_or(b, |o| o.1.max(b)));
-        for (s, _) in &over {
-            covered.remove(s);
-        }
-        if let Some((&s, &e)) = covered.range(..ns).next_back()
-            && e == ns
-        {
-            covered.remove(&s);
-            ns = s;
-        }
-        if let Some(e) = covered.remove(&ne) {
-            ne = e;
-        }
-        covered.insert(ns, ne);
+        let joined = if lo < hi { (covered[lo].0.min(a), covered[hi - 1].1.max(b)) } else { (a, b) };
+        covered.splice(lo..hi, [joined]);
     }
     out[first..].sort_unstable_by_key(|p| p.1);
 }
@@ -232,18 +229,39 @@ const TABLE_BYTES: u64 = 1 << 20;
 /// The most bytes a group copies (the shader's uint4 path takes 4 x 1 KB).
 const CHUNK: u64 = 4096;
 
-/// Since the last line: dispatches, pieces, bytes.
-static COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Since the last line: dispatches, pieces, bytes; then the heap's copies
+/// (made apart) of up to 256 bytes, 1 KB, 4 KB, more, and their bytes.
+static COUNTS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// A heap copy made apart of `len` bytes, for the line's sizes.
+pub(crate) fn sized(len: u64) {
+    let b = match len {
+        0..=256 => 0,
+        257..=1024 => 1,
+        1025..=4096 => 2,
+        _ => 3,
+    };
+    COUNTS[3 + 2 * b].fetch_add(1, Ordering::Relaxed);
+    COUNTS[4 + 2 * b].fetch_add(len, Ordering::Relaxed);
+}
 
 /// The line of [`COUNTS`] per frame, with `LARP_SUBMIT_TIMES`.
 pub(crate) fn line(frames: f64) {
     let c = COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if on() {
         tracing::info!(
-            "copy scatter a frame (LARP_COPY_SCATTER): {:.1} dispatches of {:.0} pieces ({:.2} MB)",
+            "copy scatter a frame (LARP_COPY_SCATTER): {:.1} dispatches of {:.0} pieces ({:.2} MB); the heap's copies made apart              up to 256 bytes {:.0} ({:.2} MB), 1 KB {:.0} ({:.2}), 4 KB {:.0} ({:.2}), more {:.0} ({:.2})",
             c[0],
             c[1],
-            c[2] / 1e6
+            c[2] / 1e6,
+            c[3],
+            c[4] / 1e6,
+            c[5],
+            c[6] / 1e6,
+            c[7],
+            c[8] / 1e6,
+            c[9],
+            c[10] / 1e6,
         );
     }
 }

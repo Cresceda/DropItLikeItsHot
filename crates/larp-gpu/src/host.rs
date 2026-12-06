@@ -6505,7 +6505,8 @@ impl Host {
                     for (i, at, len) in scatter::paint(&spans) {
                         let q = &queued[i];
                         let offset = q.offset + (at - q.at);
-                        if (at | offset | len) % 4 == 0 {
+                        scatter::sized(len);
+                        if (at | offset | len) % 4 == 0 && scatter::takes(len) {
                             scattered.push((&q.buffer, offset, at, len));
                         } else {
                             copies.push(CopyRef { class: CopyClass::Heap, to: buffer, from: &q.buffer, offset, at, len });
