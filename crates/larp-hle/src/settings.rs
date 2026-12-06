@@ -641,9 +641,8 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at
-/// least: at Low they left 16 x 16 tile staircases on people and surfaces that grew over a
-/// run (players' report; LA2..SB2, 2026-12-05); Medium (SB4) and High (SB3) did not.
+/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at least
+/// (owner); the title's own value is Low. The blocky-tile bug is not this setting's (ISSUES.md).
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const RT_SUN_SHADOWS_MIN: f64 = 1.0;
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {

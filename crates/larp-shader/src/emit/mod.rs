@@ -263,7 +263,7 @@ pub fn mad64_carry_dwords() -> bool {
 /// `LARP_BVH_FENCES`: in the console's ray-tracing structure builder (the programs that read a
 /// spilled user-data table, `crate::spill::is_spilled`), a device memory fence before each
 /// buffer or global atomic, so the node writes before it are seen by other groups first. On by
-/// default on AMD cards ([`amd_default`]; VIctory-Belobug-AMD 72e748ea, Darner
+/// default on AMD cards ([`amd_default`]; Belobug's AMD fork 72e748ea, Darner
 /// `builder_fences`, homie amd-test 63a8adf4b).
 pub fn bvh_fences() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();

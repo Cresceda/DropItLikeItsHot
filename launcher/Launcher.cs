@@ -25,8 +25,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace Larp
 {
@@ -439,7 +439,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih";
+            Text = "larp-dilih 1.1";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -678,6 +678,22 @@ namespace Larp
                 : "Shader heap: not set (code " + code + ").";
         }
 
+        // Once per PC, at the first Play: larp's NVIDIA profile (the larger shader heap) is set without asking
+        // where it can be; where it needs administrator rights the player is asked once (a 3090 without it lost
+        // its device, 2026-12-06). Nothing on other cards (exit 3).
+        void HeapOnce()
+        {
+            if (store.Get("heap_checked", "") == "1") return;
+            string larp = Settings.LarpExe();
+            if (larp == null) return;
+            int code = RunNvprofile(larp, false);
+            if (code == 2 && MessageBox.Show(this, "larp works best on NVIDIA cards with its driver profile (a larger shader heap). " +
+                    "Setting it needs administrator rights once; Windows will ask. Set it now?",
+                    "Shader heap", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                code = RunNvprofile(larp, true);
+            if (code == 0 || code == 3 || code == 2) { store.Set("heap_checked", "1"); store.Save(); }
+        }
+
         static int RunNvprofile(string larp, bool elevated)
         {
             try
@@ -757,6 +773,7 @@ namespace Larp
         void Play()
         {
             if (game != null || precompiling != null) return;
+            HeapOnce();
             if (store.Get("precompile", "auto") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
             else Launch();
         }

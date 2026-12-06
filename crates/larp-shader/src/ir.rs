@@ -248,7 +248,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// mask it is; otherwise its halves come back as two scalars. A lane that holds other
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
-/// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
+/// to the lanes on the way ([`site_pairs`]; ported from commit 077f9da, Bruno
 /// Magalhães).
 fn unspill(
     list: &mut [gfx10::Instruction],
@@ -1332,7 +1332,7 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
 /// Where the lanes that stay go when block `b` ends in an early-out: `s_cbranch_execz` to a
 /// block that only ends the program, or `s_cbranch_execnz` whose other way is a far jump to
 /// such a block (a program too long for the branch to reach its end). The branch is then
-/// left out and the code goes on there. The far jump form is ported from our VIctory commit
+/// left out and the code goes on there. The far jump form is ported from commit
 /// 077f9da (Bruno Magalhães).
 fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
@@ -1749,7 +1749,7 @@ fn single_source(copy: &std::collections::HashMap<Value, Value>, phi: &Phi) -> O
 /// Adds to `copy` the scalar phis that pass one value through (a join of branches none of
 /// which changed it, one after the other, as the console's compiler leaves them): such a phi
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
-/// added, for a phi may pass through the ones before it. Ported from our VIctory commit 077f9da
+/// added, for a phi may pass through the ones before it. Ported from commit 077f9da
 /// (Bruno Magalhães).
 fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Value>) {
     let mut added = true;
@@ -1800,7 +1800,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 }
 
 /// In [`Reg`] order, which is also index order. Ported from slatefield's
-/// sparse register-set walk in VIctory/Darner: most blocks use only a
+/// sparse register-set walk in Darner: most blocks use only a
 /// handful of the 513 possible registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     let (mut word, mut bits) = (0, set[0]);

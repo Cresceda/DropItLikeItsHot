@@ -135,7 +135,7 @@ pub struct Run {
     pub profile_blocks: usize,
     pub pipelines: Vec<Pipe>,
     pub families: Vec<Pipe>,
-    /// Switch name -> value: meta.json env (VICTORY_* folded into DILIH_*),
+    /// Switch name -> value: meta.json env,
     /// launcher, launcher args, console.
     pub settings: BTreeMap<String, String>,
     /// What the launcher script at the run's commit sets (`?`: only with some
@@ -385,10 +385,10 @@ pub fn load(dir: &Path, from_secs: f64) -> anyhow::Result<Run> {
     }
     read_meta(&mut run);
     if let Ok(out) = fs::read_to_string(dir.join("stdout.txt")) {
-        // first line: `dilih        7fce6783` (or `victory ...` before the rename)
+        // first line: `dilih        7fce6783`
         if let Some(first) = out.lines().next() {
             let mut w = first.split_whitespace();
-            if let (Some("dilih" | "victory"), Some(c)) = (w.next(), w.next()) {
+            if let (Some("dilih"), Some(c)) = (w.next(), w.next()) {
                 run.build_commit = c.to_string();
             }
         }
@@ -570,7 +570,7 @@ fn collect_line(
         }
         return;
     }
-    if l.msg.contains("DILIH_") || l.msg.contains("VICTORY_") {
+    if l.msg.contains("DILIH_") {
         for (k, v) in parse::switch_mentions(l.msg) {
             run.log_switches.entry(k).or_insert(v);
         }
@@ -579,7 +579,7 @@ fn collect_line(
         return;
     }
     let target = parse::short_target(l.target);
-    let msg = parse::norm_switch_names(l.msg);
+    let msg = l.msg;
     if target.ends_with("psoprof") {
         let m = msg.trim_start();
         if m.starts_with("pipeline #") {
@@ -630,7 +630,7 @@ fn read_meta(run: &mut Run) {
     };
     if let Some(Value::Obj(env)) = meta.get("env") {
         for (k, v) in env {
-            let k = parse::norm_switch_names(k).into_owned();
+            let k = k.to_string();
             if matches!(
                 k.as_str(),
                 "DILIH_DATA_DIR" | "DILIH_PRESS_FILE" | "DILIH_GAME_DIR"
@@ -728,7 +728,7 @@ pub mod tests {
         fs::write(
             dir.join("meta.json"),
             format!(
-                r#"{{"commit": "abc1234", "env": {{"VICTORY_FRAME_LOG": "1"{extra_env}}}, "launcher": "scripts/dilih.ps1", "launcher_settings": 100, "launcher_args": "-ColourFirst -RayTracing", "ended_by": "stopped: measured", "wall_seconds": 150.0}}"#
+                r#"{{"commit": "abc1234", "env": {{"DILIH_FRAME_LOG": "1"{extra_env}}}, "launcher": "scripts/dilih.ps1", "launcher_settings": 100, "launcher_args": "-ColourFirst -RayTracing", "ended_by": "stopped: measured", "wall_seconds": 150.0}}"#
             ),
         )
         .unwrap();

@@ -1,10 +1,18 @@
 larp-dilih: CNF's larp (release build) for GTA VI, Xbox Series files, with DropItLikeItsHot's changes.
 BUILD.txt says which commit this is. You need your own copy of the game; nothing of it is in here.
 
-What is new compared to CNF's larp
-- The larp launcher (larp-launcher.exe): a window with the settings, in place of editing options.ini.
-- Built from CNF's newer larp source (2026-12-05), so it can be ahead of CNF's last release.
-Everything else is CNF's larp: same in-game menus (F9, F10), same folders, same scripts.
+New here? Read HOW-TO-PLAY.txt first.
+
+What is new compared to CNF's larp (larp-dilih 1.1)
+- Ray-traced sun shadows Medium at least (the game's own value is Low).
+- Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
+  AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
+- Memory: the NVIDIA driver's shader cache no longer fills RAM.
+- Shaders prepared before play (launcher button + automatic step), a pipeline cache, no compile freezes.
+- DirectStorage: decoded data kept in a bounded disk cache across runs.
+- The larp launcher: vignette off by default, CAS / luma sharpen / vibrance (off by default), low-end
+  auto-scaling, keyboard and mouse (controls.ini), audio stutter fix.
+Same in-game menus as CNF's larp (F9, F10), same folders, same scripts.
 
 Start, with the launcher
 1. larp-launcher.exe   asks once for the game's exe (game_scarlett_master.exe in the game's folder).

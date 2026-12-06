@@ -7,7 +7,7 @@
 //! does), so the GPU side's copies are taken again as after a real write.
 //!
 //! Ported from DropItLikeItsHot's `DILIH_DSTORAGE_SAME` (36749795e), itself
-//! from readmet3xt-lab/foxhound's `VICTORY_DSTORAGE_SAME` (0433dc9, ad49c2d,
+//! from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (0433dc9, ad49c2d,
 //! d406463; GPL-3.0). There 77-96 % of the requests while the camera turned
 //! were such repeats (AO232/AO236/AO237), but with it on (AO256) the one
 //! lock every request takes and the hashing of the destination after every
