@@ -83,6 +83,19 @@ output as it was, so a group may freeze or smear its effect):
 
 The hashes are DropItLikeItsHot's (its `rrdenoise` list), seen on its runs.
 
+## Audio at low frame rates
+
+The XMA decoder keeps the title's audio rings full when every core is busy
+(DropItLikeItsHot's fix for the crackling at 15-30 fps, ported).
+On by default; each switch's `0` turns it off:
+`LARP_AUDIO_PRIORITY` (the decoding thread runs time critical in the
+"Pro Audio" class), `LARP_AUDIO_BUFFER_MS` (60: PCM decoded ahead of each
+ring, refilled at once when the title reads; up to 500), `LARP_XMA_HOLD_MS`
+(50: a stream whose input ran dry waits this long for a refill before it
+restarts cold; up to 1000) and `LARP_XMA_REFILL` (a voice whose input ran
+out plays on when the title refills it). The log's "audio switches" line
+says what is in effect.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
