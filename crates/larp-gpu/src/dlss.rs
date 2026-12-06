@@ -126,12 +126,16 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
 /// is ready, else FSR where it is, else the title's own; one asked that is
-/// not ready leaves the title's own ([`status`] says why).
+/// not ready is the default's choice ([`status`] says why), so DLSS asked on
+/// an AMD or Intel card is FSR.
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
-        u if ready(u) => u,
-        _ => OWN,
+    pick(ASKED_UPSCALER.load(Relaxed), ready)
+}
+
+fn pick(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
+    match asked {
+        u if u != DEFAULT && ready(u) => u,
+        _ => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
     }
 }
 
@@ -662,6 +666,7 @@ fn preset_name(preset: u32) -> String {
 pub fn prepare() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
+    crate::vendor::nvidia_only()?;
     let (module, core) = load_core()?;
     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
@@ -1700,6 +1705,24 @@ mod tests {
         let [reverse, declared] = LAYOUTS;
         assert_eq!((reverse.set_pointer, reverse.set_d3d12, reverse.set_i32), (0, 1, 3));
         assert_eq!((declared.set_pointer, declared.set_d3d12, declared.set_i32), (7, 6, 4));
+    }
+
+    #[test]
+    fn an_upscaler_not_there_falls_back_to_fsr() {
+        // An AMD or Intel card: no NGX, FSR's runtime there.
+        let fsr_only = |u: u32| u == FSR || u == OWN;
+        for asked in [DEFAULT, DLSS, DLSS_RR, FSR] {
+            assert_eq!(pick(asked, fsr_only), FSR);
+        }
+        assert_eq!(pick(OWN, fsr_only), OWN);
+        // NVIDIA: DLSS by default, RR only when asked, RR without its model is DLSS.
+        let all = |_: u32| true;
+        assert_eq!(pick(DEFAULT, all), DLSS);
+        assert_eq!(pick(DLSS_RR, all), DLSS_RR);
+        assert_eq!(pick(FSR, all), FSR);
+        assert_eq!(pick(DLSS_RR, |u: u32| u != DLSS_RR), DLSS);
+        // Neither: the title's own.
+        assert_eq!(pick(DLSS, |u: u32| u == OWN), OWN);
     }
 
     #[test]

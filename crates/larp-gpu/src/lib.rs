@@ -91,6 +91,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod streamline;
+pub mod vendor;
 pub mod regions;
 pub mod resource;
 pub mod root;

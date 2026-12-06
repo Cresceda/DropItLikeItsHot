@@ -48,3 +48,10 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
   - `LARP_MOVREL_WATERFALL` in `src/resource.rs` (de329bf, `DARNER_MOVREL_WATERFALL`);
   - `LARP_TILE_BALANCE_CAP`, on unless `0` (de329bf, `DARNER_SHADER_LOOP_LIMIT_OF`'s default for
     `CS_ShadowTileBalanceRTCost`).
+- Vendor support (`docs/vendor-support.md`; `crates/larp-gpu/src/vendor.rs` is ours). From gamingwithhomie/larp's
+  `amd-test` branch (GPL-3.0): `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (ca64b8f7f by ambrosia-works, after
+  cool_fox 6becc5fc2 and 1e316adbe); by gamingwithhomie: `LARP_BVH_FENCES` and `LARP_FSR_VERSION` (63a8adf4b, the fences after
+  VIctory-Belobug-AMD 72e748ea and Darner's `builder_fences`), `LARP_FSR_AUTO_EXPOSURE` and `LARP_FSR_PRE_EXPOSURE`
+  (e576f3f25, after lobomfz/VIctory-xmem PR #442), the 1,000,000-view heap with `LARP_VIEW_HEAP=uncapped` (88f695029,
+  after iceboerg00/larp-amd 45cc4f60); here the shader switches are on by default for AMD cards only. `LARP_MAD64_CARRY_DWORDS` is
+  ported from DropItLikeItsHot (79c0c93f9, `DILIH_MAD64_CARRY_DWORDS`).
