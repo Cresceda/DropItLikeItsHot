@@ -108,6 +108,10 @@ pipeline cache, readback and GPU CPU-overhead fixes; DualSense/DualShock 4 HID, 
 prompts, b8c34eb5a). Hand-ported parts, credited in their commits:
 - the AMD breakable-glass prepass skip and `LARP_LEAVE_OUT`, HDR10 output (`LARP_HDR`, `crates/larp-gpu/src/hdr.rs`,
   ported there from Darner) and live exposure (`LARP_EXPOSURE`): gamingwithhomie, dfb445b01;
+- HDR fixes (GPL-3.0): the HDR10 scene plane as the present's base, Mathi5 (gamingwithhomie/larp 0271a2a76, #1146);
+  premultiplied HUD over PQ and PQ-aware frame generation, ZerefDragnee1l (gamingwithhomie/larp 2e9e9fd87);
+  `pq_encode`/`pq_word`, their ST 2084 tests and the HDR display pick, after Darner's `host/hdr.rs`
+  (d416116ad, 0c5888c9d from Broadside-RT, 45faf75ff #129 by trustno1-coder);
 - the DirectStorage and preload tuning switches (`LARP_DSTORAGE_STAGING_MB`, `LARP_DSTORAGE_WORKERS`,
   `LARP_PRELOAD_THREADS`): gamingwithhomie, 6ad6d8778.
 - full keyboard and mouse without `bindings.ini` (`LARP_CONTROLS`, the Raw Input mouse look and `controls.ini`,
