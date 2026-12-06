@@ -30,3 +30,7 @@ vcruntime\ - bin\msvcp140.dll, bin\vcruntime140.dll, bin\vcruntime140_1.dll
 
 d3d12ma\, nis\ - compiled into bin\larp.exe
   D3D12 Memory Allocator (AMD, MIT) and NVIDIA Image Scaling (NVIDIA, MIT), from larp's source.
+
+sdl\ - bin\SDL3.dll
+  Simple DirectMedia Layer 3.4.22 (zlib licence), from the official release SDL3-3.4.22-win32-x64.zip:
+  https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22 (LICENSE.txt from that archive).
