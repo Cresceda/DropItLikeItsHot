@@ -162,7 +162,23 @@ pub(crate) fn at_device(device: &ID3D12Device) {
         desc.DedicatedVideoMemory >> 20,
         plan(desc.VendorId, wave >= 64),
     );
+    // The features the translations use (`hostcaps`): a card without one refuses every
+    // pipeline whose program uses it. The narrowest wave goes to the translator.
+    let caps = crate::hostcaps::Caps::of(device);
+    larp_shader::emit::set_host_min_wave(caps.waves.0);
+    let missing = caps.missing();
+    let line = if missing.is_empty() {
+        format!("{line}; has every device feature the translations use")
+    } else {
+        format!("{line}; lacks {}", missing.join(", "))
+    };
     tracing::info!("host GPU: {line}");
+    if !missing.is_empty() {
+        tracing::error!(
+            ?missing,
+            "host card: lacks what the translated programs use; every pipeline whose program uses it is refused              (a newer driver may add it)"
+        );
+    }
     let _ = LINE.set(line);
 }
 

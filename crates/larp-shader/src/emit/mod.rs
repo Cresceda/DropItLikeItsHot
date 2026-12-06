@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -448,6 +448,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
     }
     translate_built(&c, &native, &p)
+}
+
+/// [`translate`] as the retry after the host refused the program's pipeline: the same
+/// translation, bindings and all, without the `WaveSize` pin where every host wave has that
+/// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
+/// bytes as [`translate`]'s where nothing is left out.
+pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
+    conservatively(|| translate(container))
+}
+
+/// Runs `f` (translations on this thread) as [`translate_conservative`] translates.
+pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
+    lower::with_unpinned(f)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the

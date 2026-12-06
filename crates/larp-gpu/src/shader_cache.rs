@@ -82,6 +82,9 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::join_edges()),
             u8::from(larp_shader::emit::mad64_carry_dwords()),
         ]);
+        // And whether its waves are all of one size, where the conservative translation
+        // leaves the wave-size pin out (`host_shader_conservative`).
+        hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -112,6 +115,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The conservative translation (`larp_shader::emit::translate_conservative`), for the retry
+/// after the host refused a compute program's pipeline: an entry of its own.
+pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_conservative(c).map_err(|e| e.to_string());
+    translation(container, "shader-conservative.dxil", translate)
 }
 
 fn translation(

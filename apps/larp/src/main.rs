@@ -91,6 +91,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Translate as the layer's retry after a host refusal does
+        /// (`larp_shader::emit::translate_conservative`; with
+        /// `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` for the host's waves).
+        #[arg(long)]
+        conservative: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -173,13 +178,14 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            conservative,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs, conservative)
         }
         Command::Run {
             exe,
