@@ -12859,6 +12859,14 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    pub(crate) fn is_amd(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
     /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native
     /// Windows (`VendorId == 0x10de` and `!on_wine()`), via `IDXGIAdapter::CheckInterfaceSupport`.
     pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
