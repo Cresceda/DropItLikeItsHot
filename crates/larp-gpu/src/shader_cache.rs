@@ -72,8 +72,16 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), and the switches whose default is the host's
+        // vendor (`LARP_LOOP_EXIT` and the other AMD switches): their names
+        // in `SWITCHES` below see only what the environment says.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::bvh_fences()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::mad64_carry_dwords()),
+        ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

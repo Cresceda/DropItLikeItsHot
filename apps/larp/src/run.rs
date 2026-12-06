@@ -171,6 +171,10 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    // The host card and what the layer does on it (`larp_gpu::vendor`); the upscaler's checks make the device anyway.
+    if let Some(line) = larp_hle::vendor::line() {
+        println!("gpu            {line}");
+    }
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());

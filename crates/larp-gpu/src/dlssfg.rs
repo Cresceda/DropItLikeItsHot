@@ -206,8 +206,9 @@ fn most_now(generator: Generator, offered: u32) -> u32 {
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
-        1 => Generator::Dlss,
+        1 if crate::vendor::vendor() == crate::vendor::NVIDIA => Generator::Dlss,
         2 => Generator::Fsr,
+        // DLSS asked on another card (AMD, Intel), where it is not there: FSR's
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
