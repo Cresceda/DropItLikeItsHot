@@ -83,12 +83,22 @@ fn load_config() -> &'static Binds {
                     .map(|r| r.join("controls.ini")),
                 exe.parent().map(|p| p.join("controls.ini")),
             ];
+            let mut tried: Vec<String> = Vec::new();
+            let mut found = false;
             for path in candidates.into_iter().flatten() {
+                tried.push(path.display().to_string());
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     tracing::info!(path = %path.display(), "loaded custom controls.ini");
                     custom = binds::parse_ini(&text);
+                    found = true;
                     break;
                 }
+            }
+            if !found {
+                tracing::warn!(
+                    searched = %tried.join("; "),
+                    "no controls.ini found (default keybinds in use); put one in larp.exe's folder or the folder above it, or set LARP_CONTROLS_INI to its full path"
+                );
             }
         }
         let env = |name: &str| {
