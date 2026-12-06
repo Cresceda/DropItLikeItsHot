@@ -224,6 +224,55 @@ fn bindings(custom: &HashMap<String, String>) -> Bindings {
     }
 }
 
+/// The keys and mouse buttons `controls.ini` (or the defaults) bind to each pad
+/// control, first choice first: what the key-cap prompts show
+/// (`larp_game::prompts::use_bound_keys`, after gamingwithhomie/larp's `bound_keys`).
+/// The right stick's directions are the mouse and are left out, so their prompts
+/// keep the stick's picture.
+pub(super) fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    bound_keys_of(load_config())
+}
+
+fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let claimed = |vk: u8| cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vk == vk;
+    // The keys bound to `bit`, then the mouse button that presses it while unbound.
+    let keys = |bit: u32, mouse: Option<u8>| {
+        let mut found: Vec<u8> = Vec::new();
+        for &(vk, bound) in &cfg.buttons {
+            if bound == bit && !found.contains(&vk) {
+                found.push(vk);
+            }
+        }
+        found.extend(mouse.filter(|&vk| !claimed(vk)));
+        found
+    };
+    // A trigger: the mouse button that presses it while it is bound to a key, first.
+    let trigger = |vk: u8, mouse: u8| if mouse_bit(vk).is_some() { vec![vk] } else { vec![mouse, vk] };
+    vec![
+        (C::Menu, keys(MENU, None)),
+        (C::View, keys(VIEW, None)),
+        (C::A, keys(A, None)),
+        (C::B, keys(B, None)),
+        (C::X, keys(X, None)),
+        (C::Y, keys(Y, None)),
+        (C::Up, keys(UP, None)),
+        (C::Down, keys(DOWN, None)),
+        (C::Left, keys(LEFT, None)),
+        (C::Right, keys(RIGHT, None)),
+        (C::LeftShoulder, keys(LEFT_SHOULDER, Some(0x05))),
+        (C::RightShoulder, keys(RIGHT_SHOULDER, Some(0x06))),
+        (C::LeftStick, keys(LEFT_STICK, None)),
+        (C::RightStick, keys(RIGHT_STICK, Some(0x04))),
+        (C::LeftTrigger, trigger(cfg.left_trigger_vk, 0x02)),
+        (C::RightTrigger, trigger(cfg.right_trigger_vk, 0x01)),
+        (C::LeftStickUp, vec![cfg.move_up]),
+        (C::LeftStickDown, vec![cfg.move_down]),
+        (C::LeftStickLeft, vec![cfg.move_left]),
+        (C::LeftStickRight, vec![cfg.move_right]),
+    ]
+}
+
 /// The mouse button bit of a virtual key, `None` for a keyboard key.
 fn mouse_bit(vk: u8) -> Option<u32> {
     match vk {
@@ -507,6 +556,22 @@ mod tests {
 
     fn key(vk: u8) -> KeyState {
         KeyState { scan_code: 0, code_point: 0, virtual_key: vk, dead_key: false }
+    }
+
+    #[test]
+    fn prompts_show_the_bound_keys() {
+        use larp_core::pad::PadControl as C;
+        let of = |b: &Bindings, c: C| bound_keys_of(b).into_iter().find(|(k, _)| *k == c).map(|(_, v)| v);
+        let b = bindings(&HashMap::new());
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x01, b'X']));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09, 0x05]));
+        assert_eq!(of(&b, C::X), Some(vec![0x20]));
+        let b = bindings(&parse_ini("melee = Mouse4
+shoot_key = Mouse5
+"));
+        assert_eq!(of(&b, C::X), Some(vec![0x05]));
+        assert_eq!(of(&b, C::LeftShoulder), Some(vec![0x09]));
+        assert_eq!(of(&b, C::RightTrigger), Some(vec![0x06]));
     }
 
     #[test]

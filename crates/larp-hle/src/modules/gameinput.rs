@@ -45,6 +45,14 @@ mod script;
 mod sdl;
 mod stats;
 
+/// The keys the key-cap prompts show for each pad control: `controls.ini`'s (or
+/// its defaults), unless pads only (`LARP_CONTROLS=pad`) or Darner's
+/// `bindings.ini` (`LARP_MNK_BINDINGS`) has the keyboard; `None` then.
+pub fn prompt_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let ours = mouse::controls_mode() != mouse::ControlsMode::Pad && std::env::var_os("LARP_MNK_BINDINGS").is_none();
+    ours.then(mouse::bound_keys)
+}
+
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
