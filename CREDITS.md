@@ -36,3 +36,12 @@ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off
 - Keeping the XMA rings full (`LARP_AUDIO_PRIORITY`, `LARP_AUDIO_BUFFER_MS`, `LARP_XMA_HOLD_MS`, `LARP_XMA_REFILL`:
   `crates/larp-hle/src/modules/audio.rs`) is ours, ported from DropItLikeItsHot's crackle fix (commit a5bf04829,
   defaults from caa712a1b; `dilih-hle` `modules/audio.rs`), fitted to larp's two locks per context.
+
+From the community repository gamingwithhomie/larp (GPL-3.0, the public mirror of larp with community PRs):
+- PR #432 by Bruno Magalhães (brunofgmag), "Shaders: the tiled shadow programs translate exactly on 32-lane hosts"
+  (commit 4f98d8ec0, itself ported from his VIctory commit 077f9da): the six `CS_ShadowRenderTiledCascades*` /
+  `MiscAlphaPPPC` programs moved from `Rule::LanePairs` to `STRIPPED_GONE`, and in `crates/larp-shader/src/ir.rs` the
+  far-jump early-out, scalar phis followed by `without_skips(deep)` and parked pairs in reused lanes (`unspill`), with
+  their tests (`ir/tests.rs`). Its `LOOPS_OPEN` list is left out: this translator has no stall guard to open.
+- PR #452 by ZerefDragnee1l, "skip 191ecaed66eea3b1 replacement on NVIDIA 616.x" (commit 3df749625): the NVIDIA driver
+  version query (`Host::nvidia_driver_version`) and the skip in `shader_replace::apply`, narrowed to 616.x.
