@@ -38,6 +38,60 @@ namespace Larp
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint message, IntPtr wparam, IntPtr lparam);
     }
 
+    // What the PC has, for the low-RAM / small-card warning and the Low-end preset.
+    static class Machine
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        class MemoryStatus { public uint Length = 64, Load; public ulong Total, Avail, PageTotal, PageAvail, VirtualTotal, VirtualAvail, Extended; }
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MemoryStatus m);
+
+        // Installed RAM as Windows counts it, in GB (0: not told).
+        public static double RamGB()
+        {
+            MemoryStatus m = new MemoryStatus();
+            return GlobalMemoryStatusEx(m) ? m.Total / 1073741824.0 : 0;
+        }
+
+        // The card with the most memory of its own: its name and GB, from its driver's registry key (null: none found).
+        public static string Card(out double gb)
+        {
+            gb = 0;
+            string name = null;
+            try
+            {
+                using (Microsoft.Win32.RegistryKey cls = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                    foreach (string sub in cls == null ? new string[0] : cls.GetSubKeyNames())
+                    {
+                        Microsoft.Win32.RegistryKey k;
+                        try { k = cls.OpenSubKey(sub); } catch (System.Security.SecurityException) { continue; }
+                        if (k == null) continue;
+                        using (k)
+                        {
+                            object q = k.GetValue("HardwareInformation.qwMemorySize"), d = k.GetValue("HardwareInformation.MemorySize");
+                            double bytes = q is long ? (long)q : d is int ? (uint)(int)d : d is byte[] && ((byte[])d).Length >= 4 ? BitConverter.ToUInt32((byte[])d, 0) : 0;
+                            if (bytes / 1073741824.0 > gb) { gb = bytes / 1073741824.0; name = (k.GetValue("DriverDesc") ?? "").ToString(); }
+                        }
+                    }
+            }
+            catch (Exception) { }
+            return name;
+        }
+
+        // A plain warning when the PC has less than larp needs to run well ("" when it has enough). Measured on the
+        // pans at Jason's house (feat/larp-lowend): larp itself holds some 12 GB of RAM; the card's use is near 8 GB at
+        // 1440p with full textures.
+        public static string Warning()
+        {
+            double ram = RamGB(), vram;
+            string card = Card(out vram);
+            List<string> low = new List<string>();
+            if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
+            if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
+            if (low.Count == 0) return "";
+            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Press Low-end for lighter settings, and close other programs (browsers too) while you play.";
+        }
+    }
+
     static class Settings
     {
         // "From the F10 menu": the variable is not set, so the choice saved by the game's own menu (F10, kept in
@@ -103,6 +157,22 @@ namespace Larp
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (LARP_LOG). The last 8 logs are kept."),
             };
+        }
+
+        // The Low-end preset: DLSS (RTX cards) or FSR at Performance, textures a level down, 30 fps, no frame
+        // generation. Returns what it set, for the status line.
+        public static string LowEnd(Store s)
+        {
+            double vram;
+            string card = Machine.Card(out vram) ?? "";
+            string upscaler = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr";
+            s.Set("upscaler", upscaler);
+            s.Set("upscaler_mode", "0.5");
+            s.Set("textures", "1");
+            s.Set("fps", "30");
+            s.Set("framegen", "off");
+            s.Save();
+            return "Low-end settings: " + (upscaler == "dlss" ? "DLSS" : "FSR") + " Performance, textures 1 level down, 30 fps, no frame generation.";
         }
 
         // larp.exe beside this program, or in a bin folder beside it (null: none).
@@ -210,6 +280,8 @@ namespace Larp
             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
             Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
             heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
+            Button lowEnd = Theme.Button("Low-end", ButtonKind.Ghost);
+            lowEnd.SetBounds(heap.Left - 2 - 80, 24, 80, 32);
             Section folders = new Section("Folders");
             gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
@@ -250,8 +322,10 @@ namespace Larp
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
             heap.Click += delegate { ShaderHeap(); };
+            lowEnd.Click += delegate { status.Text = Settings.LowEnd(store); panel.Fill(); };
+            lowEnd.Enter += delegate { panel.Help.Set("Low-end", "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."); };
             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, logs });
+            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, lowEnd, logs });
             ClientSize = new Size(full + 2 * m, y + 44 + 18);
             AcceptButton = play;
             ActiveControl = play;
@@ -269,6 +343,7 @@ namespace Larp
             {
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
+                if (status.Text.Length == 0) status.Text = Machine.Warning();
             };
         }
 
