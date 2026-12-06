@@ -76,7 +76,8 @@ if ($Exe) {
     Write-Host "Packaging $larp (not built here: make sure it is commit $commit)" -ForegroundColor Yellow
 } else {
     if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target\package' }
-    # No path of this PC in the program (the compiler writes source paths into it for its messages).
+    # No path of this PC in the program's messages (the compiler writes source paths into it); larp-core's
+    # repository root (env!("CARGO_MANIFEST_DIR"), policy.rs) still holds the build folder: warned below.
     $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=."
     Push-Location $repo
     $ErrorActionPreference = 'Continue'   # (cargo writes its progress to the error stream)
@@ -84,6 +85,10 @@ if ($Exe) {
     finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'larp did not build' }
     $larp = Join-Path $TargetDir 'release\larp.exe'
+}
+
+if ([IO.File]::ReadAllText($larp, [Text.Encoding]::GetEncoding(28591)).Contains($env:USERPROFILE)) {
+    Write-Warning "larp.exe holds $env:USERPROFILE (larp-core's CARGO_MANIFEST_DIR): build from a folder outside it to keep it out"
 }
 
 $name = "larp-dilih-$commit"
@@ -179,6 +184,8 @@ if ($Shaders -eq 'exclude' -and ($rel -like 'bin\shader-replace\*')) { throw 're
 
 $zip = "$dir.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
+# Entry names with '/', as zip has them (.NET Framework writes '' unless told).
+[AppContext]::SetSwitch('Switch.System.IO.Compression.ZipFile.UseBackslash', $false)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 # CreateFromDirectory keeps the empty bin\shader-replace of an exclude package (larp stops without it).
 [IO.Compression.ZipFile]::CreateFromDirectory($dir, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
