@@ -25,7 +25,7 @@
 //! - `LARP_MOVREL_WATERFALL`: waterfall loops over an M0 register index
 //!   (`v_movrels`/`v_movreld`) proven like a descriptor's and run once for every lane
 //!   (Darner de329bf, `DARNER_MOVREL_WATERFALL`). In `resource.rs`.
-//! - `LARP_TILE_BALANCE_CAP` (off unless `1`): `CS_ShadowTileBalanceRTCost`'s loops stop
+//! - `LARP_TILE_BALANCE_CAP` (off unless `1`, or a number of rounds): `CS_ShadowTileBalanceRTCost`'s loops stop
 //!   after 1,024 rounds instead of the compute stage's 4,096 (Darner de329bf,
 //!   `DARNER_SHADER_LOOP_LIMIT_OF`'s default). Off by default: on here (LA2, 2026-12-05) the
 //!   sun shadow showed 16 x 16 tile staircases that grew over the run.
@@ -76,12 +76,23 @@ fn barrier_uav_on() -> bool {
 /// replayed frame took 0.88 ms less, picture unchanged (cafe, 2026-12-02).
 const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
 
-/// The loop limit of the program `hash` of its own (`LARP_TILE_BALANCE_CAP`, off unless `1`:
-/// with it, tiles were left without their ray-traced shadow work, as 16 x 16 staircases).
+/// The loop limit of the program `hash` of its own (`LARP_TILE_BALANCE_CAP`, [`cap_rounds`];
+/// `1`: tiles were left without their ray-traced shadow work, as 16 x 16 staircases).
 pub(super) fn own_loop_limit(hash: u64) -> Option<u32> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("LARP_TILE_BALANCE_CAP").is_some_and(|v| v == "1"));
-    (on && hash == TILE_BALANCE).then_some(1024)
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| cap_rounds(std::env::var("LARP_TILE_BALANCE_CAP").ok().as_deref()));
+    limit.filter(|_| hash == TILE_BALANCE)
+}
+
+/// `LARP_TILE_BALANCE_CAP`'s rounds: unset or `0` none (the compute stage's 4,096); `1`
+/// cafe's 1,024; another number that many (above 4,096 to test whether the stage's own
+/// limit cuts the walk short: its range grows over a run).
+fn cap_rounds(value: Option<&str>) -> Option<u32> {
+    match value?.trim().parse::<u32>().ok()? {
+        0 => None,
+        1 => Some(1024),
+        n => Some(n),
+    }
 }
 
 /// The zero test a legacy product keeps ([`Lower::legacy_mul_lever`]).
@@ -562,5 +573,14 @@ mod tests {
     fn off_or_no_writes_leaves_it_to_the_old_rule() {
         let p = build(&[S_BARRIER, S_ENDPGM]);
         assert!(uav_fences(&p, false, &HashSet::new()).is_none());
+    }
+
+    #[test]
+    fn the_tile_balance_cap_reads_rounds() {
+        assert_eq!(cap_rounds(None), None);
+        assert_eq!(cap_rounds(Some("0")), None);
+        assert_eq!(cap_rounds(Some("1")), Some(1024));
+        assert_eq!(cap_rounds(Some("65536")), Some(65536));
+        assert_eq!(cap_rounds(Some("x")), None);
     }
 }
