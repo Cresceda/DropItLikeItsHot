@@ -7,8 +7,10 @@
 //! - `LARP_BFE_NATIVE`: `v_bfe_*`/`s_bfe_*` as DXIL `Ibfe`/`Ubfe`. Exact.
 //! - `LARP_COLOUR_GUARD`: a pixel program's float colour export with NaN made 0 and a
 //!   magnitude past 64512 (the largest 10-bit float) held to it. Changes the picture
-//!   where a program exports a NaN or an overflow.
-//! - `LARP_BARRIER_UAV`: a group barrier fences UAVs only where a UAV write reaches it.
+//!   where a program exports a NaN or an overflow, and is wrong for a 32-bit float target
+//!   (the translation does not know the format) that holds values past 64512 or NaN marks.
+//! - `LARP_BARRIER_UAV`: a group barrier fences UAVs only where a device memory access (a
+//!   write, or a read another thread may overwrite after the barrier) reaches it.
 //!
 //! From Darner (cafe's commits; GPL-3.0; CREDITS.md):
 //!
@@ -216,37 +218,34 @@ impl Lower<'_> {
 /// `LARP_BARRIER_UAV=1`: the `s_barrier`s of a program that writes UAVs (`writes`) that
 /// keep the UAV fence, as `(block, instruction)`; `None`: every one (the switch off, or no
 /// UAV writes: the old rule decides). On the console `s_barrier` follows the waits that
-/// make earlier memory writes visible, so every barrier of a writing program got the fence
-/// (a stall on device memory). One that no UAV write reaches without a fenced barrier
-/// between (a groupshared reduction ahead of the one output store) orders nothing in
-/// device memory. Barriers of `no_barrier` blocks are not emitted and clear nothing.
+/// make earlier memory accesses complete, so every barrier of a writing program got the
+/// fence (a stall on device memory). One that no device memory access reaches without a
+/// fenced barrier between (a groupshared reduction after the loads) orders nothing in device
+/// memory. A read counts as much as a write: without the fence a load still in flight at the
+/// barrier may return what another thread stores after it (a scan that reads `buf[i - s]`,
+/// meets, then writes `buf[i]`); the waits a device memory barrier puts before the
+/// console's `s_barrier` rule that out.
+/// Barriers of `no_barrier` blocks are not emitted and clear nothing.
 pub(super) fn uav_fences(p: &Program, writes: bool, no_barrier: &HashSet<usize>) -> Option<HashSet<(usize, usize)>> {
     (barrier_uav_on() && writes).then(|| needed(p, |b, _| !no_barrier.contains(&b)))
 }
 
-/// Whether `inst` can write or atomically change device memory.
-fn is_uav_write(inst: &Inst) -> bool {
-    let n = inst.name();
-    match inst.fields {
-        Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } => n.contains("store") || n.contains("atomic"),
-        Fields::Flat { .. } => {
-            (n.starts_with("global_") && !n.starts_with("global_load_"))
-                || (n.starts_with("flat_") && (n.contains("store") || n.contains("atomic")))
-        }
-        _ => false,
-    }
+/// Whether `inst` reads, writes or atomically changes device memory (any buffer, image,
+/// scalar or global/flat memory instruction; samples too: an image may be a UAV's memory).
+fn touches_memory(inst: &Inst) -> bool {
+    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } | Fields::Flat { .. })
 }
 
-/// The emitted barriers that a UAV write reaches along some path without an emitted
-/// barrier between.
+/// The emitted barriers that a device memory access reaches along some path without an
+/// emitted barrier between.
 fn needed(p: &Program, emitted: impl Fn(usize, usize) -> bool) -> HashSet<(usize, usize)> {
     let barrier = |b: usize, i: usize, inst: &Inst| {
         matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" && emitted(b, i)
     };
-    // Whether a block ends with a write not fenced since.
+    // Whether a block ends with an access not fenced since.
     let walk = |b: usize, mut dirty: bool, mut at: Option<&mut HashSet<(usize, usize)>>| {
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            if is_uav_write(inst) {
+            if touches_memory(inst) {
                 dirty = true;
             } else if barrier(b, i, inst) {
                 if dirty && let Some(set) = at.as_deref_mut() {
@@ -385,6 +384,21 @@ mod tests {
         }
     }
 
+    /// The skip leaves out only a select whose test is false: two operands are zeros by
+    /// their magnitude bits only where neither is a constant the skip takes.
+    #[test]
+    fn the_minmax_skip_changes_no_result() {
+        let values = [0.0f32, -0.0, f32::from_bits(1), f32::from_bits(0x8000_0001), 1.0, -1.0, f32::INFINITY, f32::NAN, -f32::NAN];
+        for a in values {
+            for b in values {
+                let zeros = (a.to_bits() | b.to_bits()) & 0x7FFF_FFFF == 0;
+                for (ka, kb) in [(Some(a), None), (None, Some(b)), (Some(a), Some(b))] {
+                    assert!(!(never_both_zero(ka, kb) && zeros), "{a} {b}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_colour_export_is_held_to_what_every_float_target_keeps() {
         let colour = |x: f32| f32::from_bits(guarded_bits(x.to_bits()));
@@ -408,6 +422,8 @@ mod tests {
     const S_ENDPGM: u32 = 0xBF81_0000;
     // `buffer_store_dword v0, off, s[0:3], 0`
     const STORE: [u32; 2] = [0xE070_0000, 0x8000_0000];
+    // `buffer_load_dword v0, off, s[0:3], 0`
+    const LOAD: [u32; 2] = [0xE030_0000, 0x8000_0000];
 
     fn build(words: &[u32]) -> Program {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -438,6 +454,23 @@ mod tests {
         assert!(!set.contains(&at[0]));
         assert!(set.contains(&at[1]));
         assert!(!set.contains(&at[2]));
+    }
+
+    /// A scan in device memory: read `buf[i - s]`, meet, write `buf[i]`. Without the fence the
+    /// read may still be in flight when another thread's write lands.
+    #[test]
+    fn a_read_another_thread_overwrites_keeps_its_fence() {
+        let mut w = LOAD.to_vec();
+        w.push(S_BARRIER);
+        w.extend(STORE);
+        w.extend([S_BARRIER, S_BARRIER, S_ENDPGM]);
+        let p = build(&w);
+        let at = barriers(&p);
+        let set = needed(&p, |_, _| true);
+        assert_eq!(at.len(), 3);
+        assert!(set.contains(&at[0]), "the read before the write");
+        assert!(set.contains(&at[1]));
+        assert!(!set.contains(&at[2]), "nothing in between");
     }
 
     #[test]
