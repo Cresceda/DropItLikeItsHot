@@ -648,6 +648,13 @@ fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     if key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
         return Some(RT_SUN_SHADOWS_MIN);
     }
+    // Soft shadows left at "default" run at Low: above it the soft-shadow pass leaves 16 x 16 blocky
+    // tiles on lit floors, walls and people (a player's fix, 2026-12-06; ISSUES.md). A value the
+    // player picks (settings.ini, F10) is kept.
+    const SOFT_SHADOWS_DEFAULT: f64 = 0.0;
+    if key == "shadow_soft_shadows" && written.is_none() && title > SOFT_SHADOWS_DEFAULT {
+        return Some(SOFT_SHADOWS_DEFAULT);
+    }
     written
 }
 
@@ -663,6 +670,13 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
         assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+    }
+
+    #[test]
+    fn soft_shadows_default_to_low_but_a_chosen_value_stays() {
+        assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0)); // the title's High -> Low
+        assert_eq!(floor("shadow_soft_shadows", None, 0.0), None);
+        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // the player's High stays
     }
 }
 
