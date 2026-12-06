@@ -98,7 +98,7 @@ fn plan(vendor: u32, native_wave64: bool) -> String {
     }];
     said.push(if native_wave64 { "console wave64 compute at wave64" } else { "console wave64 compute in 32-lane forms" });
     if vendor == AMD {
-        said.push("AMD shader switches on unless 0 (LARP_LOOP_EXIT, LARP_JOIN_EDGES, LARP_MAD64_CARRY_DWORDS, LARP_BVH_FENCES)");
+        said.push("AMD shader switches on unless 0 (LARP_LOOP_EXIT, LARP_JOIN_EDGES, LARP_MAD64_CARRY_DWORDS, LARP_I64_COMPARE_DWORDS, LARP_BVH_FENCES)");
     }
     said.join("; ")
 }
