@@ -138,9 +138,17 @@ impl PadState {
     }
 }
 
-/// A pad of the host's (not the script, not the keyboard) has pressed
-/// something since the start.
+/// A pad of the host's (not the script, not the keyboard) is the device in use: set when one
+/// presses something new ([`taken_by_pad`]), cleared when the keyboard or a mouse button is used
+/// (`mouse::handle_window_message`). Before 1.1 it was set once for the whole run, so a pad's
+/// first touch (or a drifting stick, or a virtual pad) left the mouse and keyboard dead.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A read takes control for the pad: a button or trigger newly down (`down` against what was down
+/// before), or a stick pushed past half way (a resting stick's drift stays well below that).
+fn taken_by_pad(before: u32, down: u32, pad: &PadState) -> bool {
+    down & !before != 0 || [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > 0.5)
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -175,6 +183,7 @@ impl Packets {
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
         // gives the delay below this read.
+        let before = self.down[slot];
         if down != self.down[slot] {
             tracing::debug!(
                 "input edge: host slot {slot} buttons {:#06x} -> {:#06x}, triggers down (left, right) {:?} -> {:?}, \
@@ -186,7 +195,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
+        if !HOST_PAD_USED.load(Ordering::Relaxed) && taken_by_pad(before, down, pad) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
@@ -1596,4 +1605,21 @@ mod host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod taken_tests {
+    use super::{PadState, taken_by_pad};
+
+    #[test]
+    fn a_pad_takes_control_on_a_new_press_or_a_full_push_only() {
+        let rest = PadState::default();
+        assert!(!taken_by_pad(0, 0, &rest));
+        assert!(taken_by_pad(0, 0x1000, &rest)); // A newly down
+        assert!(!taken_by_pad(0x1000, 0x1000, &rest)); // still held: no new press
+        let drift = PadState { right_x: 0.3, ..PadState::default() };
+        assert!(!taken_by_pad(0, 0, &drift)); // a drifting stick does not take the mouse away
+        let push = PadState { left_y: -0.8, ..PadState::default() };
+        assert!(taken_by_pad(0, 0, &push));
+    }
 }

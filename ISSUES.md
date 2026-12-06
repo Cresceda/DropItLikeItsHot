@@ -71,6 +71,9 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
 ## Fixed
 
 ### 1.1
+- **Mouse and keyboard stopped working** for the rest of a session once any controller registered input
+  (a plugged-in pad, a drifting stick, Steam Input or DS4Windows virtual pads). Now the last device used
+  wins: a key or mouse button gives control back to keyboard and mouse; a pad takes it with a real press.
 - **PlayStation controllers not seen.** `SDL3.dll` is now in the package; DualShock 4 and DualSense work.
 - **NVIDIA shader heap not set for launcher users.** The first Play sets it (one admin prompt).
 
