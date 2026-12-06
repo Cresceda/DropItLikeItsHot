@@ -116,3 +116,5 @@ From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each 
 - iws322112: replacement shaders built for both view heap sizes, the wide (2,097,152-view) variants in
   `heap-2097152/` and the larger heap only when every replacement has one (9c0d435c6; Rust and build side only,
   the HLSL is local); gamingwithhomie: no DXIL validator pin (c36328d1a).
+- feng: opt-in NVAPI CPU-visible VRAM (`LARP_CVV=1`, F10 "NVAPI CPU-Visible VRAM (CVV)", off by default;
+  `crates/larp-gpu/src/nvapi.rs`) for NVIDIA cards with a large BAR where D3D12 has no GPU upload heaps (54064444f).

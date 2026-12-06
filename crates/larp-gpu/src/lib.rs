@@ -84,6 +84,7 @@ mod halves;
 pub mod hdr;
 mod host;
 mod hostcaps;
+pub mod nvapi;
 mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
