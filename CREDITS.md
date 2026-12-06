@@ -7,7 +7,7 @@ Changes made at import: the `xtask` policy check and hook, `LARP_SHADERS_DIR` in
 
 Not in the repository: `shaders/replace/*.hlsl|.views|.interface|.hlsli` are larp's translations
 of the title's own shader programs, which `docs/asset-policy.md` keeps out. The build reads
-them from `LARP_SHADERS_DIR` (on the owner's PC: `C:/Users/parke/larp-shaders`).
+them from `LARP_SHADERS_DIR` (on the owner's PC: `C:/path/to/larp-shaders`).
 
 Third-party code shipped by larp:
 - D3D12 Memory Allocator (AMD, MIT): `crates/larp-gpu/d3d12ma/` (`LICENSE.txt`, `NOTICES.txt`).
@@ -15,6 +15,8 @@ Third-party code shipped by larp:
 - AMD FidelityFX CAS 1.20190610 (AMD, MIT): `crates/larp-gpu/src/cas/ffx_a.h`, `ffx_cas.h` (`cas/LICENSE.txt`),
   from GPUOpen-Effects/FidelityFX-CAS, unchanged but for `ffx_a.h`'s CPU-only half float tables, cut out (marked there).
 - `xtask/` (asset-policy check, git hook) is ours, from DropItLikeItsHot.
+- `package/configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin/configure.ps1`, `bin/launch.ps1` are CNF's, verbatim
+  from larp's release package (the tester package, `scripts/package-testers.ps1`, ships them as larp's does).
 - `launcher/` and `scripts/build-launcher.ps1` (the larp launcher) are ours, from DropItLikeItsHot's DILIH launcher
   (`launcher/Launcher.cs`, `scripts/build-launcher.ps1`): its theme, controls, options rows and `launcher.ini` taken
   over, its settings remade for larp's `LARP_*` variables.
