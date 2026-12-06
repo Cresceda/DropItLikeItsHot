@@ -1,6 +1,6 @@
 # larp-dilih: known issues
 
-Current version: **1.1**.
+Current version: **1.2**. Changes: `CHANGELOG.md`.
 
 What players have reported with Larp-dilih, what we know about each, and what to do. Newest first.
 To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, or `logs\play.log`),
@@ -73,6 +73,13 @@ To report a problem, send the newest log (`%LOCALAPPDATA%\larp-launcher\logs\`, 
   unsigned and starts another program. The source is public; build it yourself if you prefer.
 
 ## Fixed
+
+### 1.2
+- **Audio crackle and stalls after 30-40 minutes:** memory no longer grows over a session (texture-view
+  shapes keyed on the game's unused padding filled a table until RAM ran out). 45-minute test: memory flat.
+- NVIDIA driver shader cache trimmed all session; audio clicks at buffer edges; phone call voices; a drifting
+  stick no longer takes keyboard and mouse away; GPU device-removed fixes from other forks; launcher
+  shader-heap step asked once.
 
 ### 1.1
 - **Mouse and keyboard stopped working** for the rest of a session once any controller registered input

@@ -1,4 +1,4 @@
-larp-dilih 1.1 - how to play
+larp-dilih 1.2 - how to play
 ================================
 
 You need your own copy of the game (the Xbox Series files, with game_scarlett_master.exe).

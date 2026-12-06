@@ -123,7 +123,7 @@ Copy-Item (Join-Path $here 'package\*') $dir -Recurse
 foreach ($d in 'D3D12', 'dlss', 'fsr', 'shader-replace') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
 Copy-Item $larp $bin
 Copy-Item $launcher $dir
-foreach ($f in 'LICENSE', 'CREDITS.md') { Copy-Item (Join-Path $BuildDir $f) $dir }
+foreach ($f in 'LICENSE', 'CREDITS.md', 'CHANGELOG.md') { Copy-Item (Join-Path $BuildDir $f) $dir }
 Copy-Item (Join-Path $Runtime 'D3D12\D3D12Core.dll'), (Join-Path $Runtime 'D3D12\d3d12SDKLayers.dll') (Join-Path $bin 'D3D12')
 Copy-Item (Join-Path $Runtime 'dlss\nvngx_dlss*.dll') (Join-Path $bin 'dlss')
 Copy-Item (Join-Path $Runtime 'fsr\amd_fidelityfx_*_dx12.dll') (Join-Path $bin 'fsr')
@@ -218,7 +218,7 @@ function Get-Version([string]$file) { (Get-Item (Join-Path $bin $file)).VersionI
 
 # Every file against the allowlist: no game data, no preview runtime, no cache, save or log.
 $allowed = @(
-    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
+    '^(README\.txt|HOW-TO-PLAY\.txt|BUILD\.txt|SOURCE-OFFER\.txt|LICENSE|CREDITS\.md|CHANGELOG\.md|options\.ini|configure\.cmd|series-[sx]\.cmd|larp-launcher\.exe)$'
     '^bin\\(larp\.exe|launch\.ps1|configure\.ps1|msvcp140\.dll|vcruntime140(_1)?\.dll|SDL3\.dll)$'
     '^bin\\D3D12\\(D3D12Core|d3d12SDKLayers)\.dll$'
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'

@@ -3,7 +3,7 @@ BUILD.txt says which commit this is. You need your own copy of the game; nothing
 
 New here? Read HOW-TO-PLAY.txt first.
 
-What is new compared to CNF's larp (larp-dilih 1.1)
+What is new compared to CNF's larp (larp-dilih 1.2; full list in CHANGELOG.md)
 - Ray-traced sun shadows Medium at least (the game's own value is Low).
 - Fixes: a GPU hang ("gun shop" crash), black flickering textures and trees, cascade shadow staircases,
   AMD / Intel fixes with an FSR fallback, safer behaviour on GeForce GTX 10 cards.
