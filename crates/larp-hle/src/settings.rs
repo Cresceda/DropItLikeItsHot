@@ -718,6 +718,8 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
             if let Some(f) = ON_OUTPUT.get() {
                 f(run.0, run.1);
             }
+            // The window's picture keeps the output's size when the UI plane is larger.
+            larp_gpu::set_present_size(run.0, run.1);
         }
         match *run {
             (0, _) | (_, 0) => {}

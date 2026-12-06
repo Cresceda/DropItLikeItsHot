@@ -111,3 +111,5 @@ From gamingwithhomie/larp, second port batch (branch `port/homie-fixes-2`; each 
   `modules/audio.rs` (fitted to the XMA rings fix above), `ApuHeapGetState`, the coprocessor table's spare entries.
 - susu (860776819): the pipeline bar says "Loading cached pipelines" when the batch comes from the driver's cache
   (01fc8c85c; English only here, larp-dilih has no locales).
+- yyc160: the window's picture keeps the run's output size when the UI plane is larger
+  (3bde1023c, `crates/larp-gpu/src/output_mode.rs`).
