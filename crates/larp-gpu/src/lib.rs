@@ -81,6 +81,8 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+// cnf-extras (GPL-3.0-or-later): thread roles for `LARP_HEAP_AHEAD`'s counts.
+mod hoststall;
 mod fillclose;
 mod formatviews;
 mod halves;

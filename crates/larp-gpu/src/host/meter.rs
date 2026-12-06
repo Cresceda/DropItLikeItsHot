@@ -393,6 +393,7 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            crate::heaps::ahead_report(); // `LARP_HEAP_AHEAD`
             crate::posfetch::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();

@@ -244,9 +244,46 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// The layer's end-of-run summary lines ([`on_exit`]; cnf-extras).
+static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `f` to the end-of-run summaries ([`exit_summaries`]); callers add
+/// theirs once.
+pub(crate) fn on_exit(f: fn()) {
+    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+}
+
+/// Every end-of-run summary ([`on_exit`]), once a run; later calls do
+/// nothing. Each under `catch_unwind`.
+pub(crate) fn exit_summaries() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, Relaxed) {
+        return;
+    }
+    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fns {
+        let _ = std::panic::catch_unwind(f);
+    }
+}
+
+/// At the C runtime's exit: registered at the first frame, after the
+/// loader's own exit function (which ends every other thread), so it runs
+/// before that one, with every thread still there.
+extern "C" fn at_crt_exit() {
+    let _ = std::panic::catch_unwind(exit_summaries);
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    static EXIT: std::sync::Once = std::sync::Once::new();
+    EXIT.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a function of ours with the C runtime.
+        unsafe { atexit(at_crt_exit) };
+    });
     if after_s() == 0 {
         return;
     }
