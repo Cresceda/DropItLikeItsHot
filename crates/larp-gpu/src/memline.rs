@@ -50,8 +50,9 @@ pub(crate) fn on() -> bool {
 /// first) and gets these.
 pub(crate) fn line(last: &mut Figures, cache_views_mb: u64) {
     let now = figures();
+    let [entries, room, region_full, shape_none, shapes, regions] = crate::descriptor::table_figures();
     tracing::info!(
-        "memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB; the layer's own blocks of 16 MB and more: {}",
+        "memory, last minute (MB, change since the line before): {}; driver shader cache views {cache_views_mb} MB; the layer's own blocks of 16 MB and more: {}; the views' table: {entries} entries (room for {room}), views of placed memory made entries since the start: {region_full} with no number for their 4 GiB region, {shape_none} with no shape number; {shapes} shapes, {regions} regions at or above 1 TiB",
         text(&now, last),
         ours().1
     );
