@@ -261,7 +261,7 @@ namespace Larp
                     "Fullscreen borderless: once the window is on its display, the launcher gives it the Alt+Enter that larp answers by making it a borderless window over that display. Alt+Enter in the game switches back and forth at any time."),
                 new Opt("upscaler", "Upscaler", false, Menu,
                     new string[] { Menu, "dlss", "dlss-rr", "fsr", "off" },
-                    new string[] { MenuName, "NVIDIA DLSS", "AMD FSR", "Off (the game's own)" },
+                    new string[] { MenuName, "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off (the game's own)" },
                     "What upscales the picture (LARP_UPSCALER): NVIDIA DLSS (RTX cards; nvngx_dlss.dll in the dlss folder beside larp.exe), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1; the fsr folder beside larp.exe), or the game's own, which renders at two thirds of the output size. dlss-rr: DLSS Ray Reconstruction (nvngx_dlssd.dll in the dlss folder). larp's default: DLSS where the card has it, else FSR. On AMD and Intel cards the DLSS choices give FSR."),
                 new Opt("upscaler_mode", "Upscaler quality", false, Menu,
                     new string[] { Menu, "0.6666667", "0.58", "0.5", "0.3333333" },
