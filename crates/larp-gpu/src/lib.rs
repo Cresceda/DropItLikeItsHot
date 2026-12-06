@@ -212,3 +212,5 @@ pub use watch::{
 pub(crate) fn switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| v.trim() != "0")
 }
+
+pub mod hud_layout;
