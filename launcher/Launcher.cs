@@ -315,6 +315,18 @@ namespace Larp
                     new string[] { Menu, "0", "1", "2" },
                     new string[] { MenuName, "Full", "1 level down (less card memory)", "2 levels down" },
                     "The levels below the game's choice every streamed texture is asked for (LARP_TEXTURE_DETAIL): for a card whose memory fills."),
+                new Opt("hdr", "HDR", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off, SDR (default)", "HDR10 (Windows HDR on)" },
+                    "HDR10 output (LARP_HDR=1): with Windows' HDR on for the display, the game renders HDR and larp presents it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: LARP_HDR_PAPER_WHITE (80 to 500 nits, 150) in the extra box; the peak: LARP_HDR_MAX_NITS."),
+                new Opt("exposure", "Exposure", false, Menu,
+                    new string[] { Menu, "-1.0", "-0.5", "0.0", "+0.5", "+1.0" },
+                    new string[] { MenuName, "-1.0 EV (darker)", "-0.5 EV", "0.0 EV (larp's default)", "+0.5 EV", "+1.0 EV (brighter)" },
+                    "The finished picture's brightness, in EV (LARP_EXPOSURE, -2.0 to +2.0; also live in the F10 menu, in quarter steps)."),
+                new Opt("prompts", "Button prompts", false, "auto",
+                    new string[] { "auto", "xbox", "playstation", "keys" },
+                    new string[] { "PlayStation with a DualSense/DS4, else Xbox (default)", "Xbox", "PlayStation", "Keyboard key caps" },
+                    "The button pictures in the game's prompts (LARP_PROMPTS), set at the start: Keyboard key caps show the keys and mouse buttons controls.ini binds (its defaults without one)."),
                 new Opt("vignette", "Vignette", false, "off",
                     new string[] { "on", "off" },
                     new string[] { "On (the game's)", "Off (default)" },
@@ -440,6 +452,11 @@ namespace Larp
                 env["LARP_FRAME_GENERATION"] = parts[1];
             }
             if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
+            if (s.Get("hdr", "off") == "on") env["LARP_HDR"] = "1";
+            v = s.Get("exposure", Menu);
+            if (v != Menu) env["LARP_EXPOSURE"] = v;
+            v = s.Get("prompts", "auto");
+            if (v != "auto") env["LARP_PROMPTS"] = v;
             v = s.Get("hud_placement", Menu);
             if (v != Menu) env["LARP_HUD_PLACEMENT"] = v;
             v = s.Get("hud_scale", Menu);
