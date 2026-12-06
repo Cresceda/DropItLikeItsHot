@@ -5610,7 +5610,7 @@ impl<'a> Lower<'a> {
         };
         let input = |v: Value| {
             p.inputs.iter().find(|i| i.1 == v).and_then(|i| match i.0 {
-                Reg::V(c @ 0..=2) => u8::try_from(c).ok(),
+                Reg::V(c @ 0..=2) => Some(c),
                 _ => None,
             })
         };

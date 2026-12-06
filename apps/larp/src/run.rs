@@ -132,18 +132,12 @@ pub fn run(
             Some("playstation" | "ps" | "dualsense") => true,
             _ => larp_hle::modules::gameinput::playstation_pad_present(),
         };
-        if want_ps {
-            if let Some(b) = build {
-                match unsafe {
-                    larp_game::prompts::hook::install(
-                        &image,
-                        b.key_prompts,
-                        larp_game::prompts::Style::PlayStation,
-                    )
-                } {
-                    Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
-                    Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
-                }
+        if want_ps && let Some(b) = build {
+            match unsafe {
+                larp_game::prompts::hook::install(&image, b.key_prompts, larp_game::prompts::Style::PlayStation)
+            } {
+                Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
+                Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
             }
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();

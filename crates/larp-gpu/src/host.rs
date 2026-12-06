@@ -382,7 +382,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 }
             } else {
                 let cluster = &mut items[start..end];
-                cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                cluster.sort_unstable_by_key(|c| std::cmp::Reverse(c.3));
                 cluster_spans.0.clear();
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
