@@ -34,22 +34,6 @@ fn asked_on(value: &str) -> bool {
     value.trim() == "1"
 }
 
-#[cfg(test)]
-mod tests {
-    use super::asked_on;
-
-    #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
-        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
-            assert!(asked_on(v), "{v:?} asks for HDR");
-        }
-        for v in ["", "0", " 0 ", "10", "on"] {
-            assert!(!asked_on(v), "{v:?} does not");
-        }
-    }
-}
-
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
@@ -149,6 +133,22 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asked_on;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v), "{v:?} asks for HDR");
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v), "{v:?} does not");
         }
     }
 }

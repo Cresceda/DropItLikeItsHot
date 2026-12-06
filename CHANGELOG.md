@@ -1,5 +1,19 @@
 # larp-dilih changelog
 
+## 1.3 (unreleased)
+
+### From gamingwithhomie/larp v1.2.0
+- **Shader translation fixes** (the first start recompiles the shader cache once): the shadow and raster
+  tile classifiers read and write their tile tables as integers; local-light tiled shadows
+  (`CS_ShadowRenderTiledMiscCB`) run as lane pairs on NVIDIA, which removed the 16 x 16 "staircase" blocks
+  upstream (not yet tested here); integer image loads, permlane/bitwise typing, descriptor joins after a
+  per-lane skip, heap-picked buffer atomics, RayQuery skips procedural primitives.
+- **Faster shader translation**, same output.
+- The swap chain is made again when the game's window is destroyed; the queue answers suspend/resume (no
+  warning on exit); DualSense triggers are released on connect and disconnect; `LARP_HDR`, `LARP_TRAINER`
+  and `LARP_PRELOAD` are read with spaces trimmed.
+- Opt-in, off by default: `LARP_TEXTURE_AT_CACHE=1`, `LARP_COPY_MEMO=1`.
+
 ## 1.2 (2026-12-06)
 
 ### Fixed

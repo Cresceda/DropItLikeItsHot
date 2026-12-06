@@ -212,3 +212,16 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
   (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
   party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.
+
+- From gamingwithhomie/larp v1.2.0 (GPL-3.0-or-later; release 2026-12-06, `main` 05e5f00aa), one commit here per
+  upstream commit, each naming it: translator fixes by owsware (R32_UINT shadow and raster classifier tables,
+  1903165d2, ca5137864, b7a19c6c7, eae4837ec), c4k3ss (CS_ShadowRenderTiledMiscCB as lane pairs, a813d7904),
+  viceframe (textureLoad.i32 for integer views, permlane/bitwise typing, 0a53b798e, 8f45a5cdb), Kal0s-design
+  (descriptor joins after a per-lane skip, heap-picked buffer atomics, 0d2f75b8c, 214411c55, 0eeeb0867,
+  431c053b4, 4e4e0051e), Arno (structure mark for light-record heap slots, d6fd4bfcd, layer half), Logan
+  (RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 7e0a7f086); bit-exact faster translation by SteamEngineAmur (5ed69ae7a,
+  17f7c2f20, 5da094267, 2c7209f45, 841b6702d) and ExzoTikStyle (`emit/lower/perm.rs`, efc9db1f5, b4c4d5921);
+  ZOT (swap chain remade for a destroyed window, 95df3387d), smacket (queue suspend/resume, e428eb9bd),
+  notaxeltv (DualSense trigger release, 0152f1528), Bud-Open (`LARP_TEXTURE_AT_CACHE`, 1b3a83d58;
+  `LARP_COPY_MEMO`, 8ea289721), Kal0s-design (switches read trimmed, 39f2d1ae7, 4078af669, 56aa6ab56).
+  `emit/lower/valu.rs` is lower.rs's vector ALU part moved out unchanged (ours), for the file size limit.

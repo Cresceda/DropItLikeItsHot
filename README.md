@@ -416,6 +416,13 @@ counts the builds it changed a frame.
   not faster yet.
 - `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
   0.3-0.6 ms less card idle, a few more long frames).
+- `LARP_TEXTURE_AT_CACHE=1` (off; from gamingwithhomie/larp v1.2.0, #1279): each recording thread keeps up to
+  16,384 placed-texture lookups so repeated draws skip the shared table's lock (about 1 MiB a thread at most).
+  Upstream measured it on Linux only; not measured here.
+- `LARP_COPY_MEMO=1` (off; from gamingwithhomie/larp v1.2.0, #1291): each command list remembers its last 64
+  shadow-copy lookups while it binds, cleared at list close or reset, a new stage sequence or a new frame. It is
+  a descriptor-path lookup cache and does not touch `LARP_COPY_SCATTER`'s copies; the two can be on together.
+  Not measured here.
 
 ## Profiling (DILIH port)
 

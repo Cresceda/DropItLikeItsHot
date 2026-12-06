@@ -2689,6 +2689,7 @@ impl<T> CopyMemo<T> {
         ((h >> 58) as usize) % LIST_MEMO_SLOTS
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_insert_with(
         &mut self,
         list: usize,
