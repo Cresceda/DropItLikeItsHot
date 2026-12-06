@@ -307,6 +307,10 @@ namespace Larp
                     new string[] { "on", "off" },
                     new string[] { "On (the game's)", "Off" },
                     "The full-screen texture the game blends over the picture (LARP_NO_SCREEN_OVERLAY=1 leaves it out)."),
+                new Opt("flare", "Lens flare", false, "on",
+                    new string[] { "on", "off" },
+                    new string[] { "On (the game's)", "Off" },
+                    "The game's lens flares: the ghosts and halos of bright light and the star streaks of bright points (LARP_NO_LENS_FLARE=1 leaves them out)."),
                 new Opt("dof", "Depth of field", false, "on",
                     new string[] { "on", "off" },
                     new string[] { "On (the game's)", "Off" },
@@ -418,6 +422,7 @@ namespace Larp
             if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
             if (s.Get("gradient", "on") == "off") env["LARP_NO_SCREEN_GRADIENT"] = "1";
             if (s.Get("overlay", "on") == "off") env["LARP_NO_SCREEN_OVERLAY"] = "1";
+            if (s.Get("flare", "on") == "off") env["LARP_NO_LENS_FLARE"] = "1";
             if (s.Get("dof", "on") == "off") env["LARP_NO_DOF"] = "1";
             if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
             if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";

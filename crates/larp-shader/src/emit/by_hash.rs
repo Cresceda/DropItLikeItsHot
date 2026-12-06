@@ -69,13 +69,27 @@ const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
 /// [`NO_VIGNETTE`].
 const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
 
-/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`] and [`NO_SCREEN_GRADIENT_DM`]) for a
-/// program's GFX10 code as stored, on this host, in the table's order: a program may have
-/// several, each a stretch of its own.
+/// `LARP_NO_LENS_FLARE=1`: entries of [`CODE`]'s kind that leave out the title's lens flares
+/// (the ghosts and halos, and the star streaks of bright points); see the file. Off, as
+/// [`NO_VIGNETTE`].
+const NO_LENS_FLARE: &[Code] = include!("by_hash/no_lens_flare.rs");
+
+fn no_lens_flare() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_NO_LENS_FLARE").is_some_and(|v| v == "1"))
+}
+
+/// The rules of [`CODE`] (and, switched on, [`NO_VIGNETTE`], [`NO_SCREEN_GRADIENT_DM`] and
+/// [`NO_LENS_FLARE`]) for a program's GFX10 code as stored, on this host, in the table's order: a
+/// program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     let asked = super::postfx::asked();
-    let opt_in = [(asked.vignette, NO_VIGNETTE), (asked.gradient, NO_SCREEN_GRADIENT_DM)];
+    let opt_in = [
+        (asked.vignette, NO_VIGNETTE),
+        (asked.gradient, NO_SCREEN_GRADIENT_DM),
+        (no_lens_flare(), NO_LENS_FLARE),
+    ];
     CODE.iter()
         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
         .filter(|r| r.every_host || super::host_uses_wave32())
@@ -87,10 +101,15 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        apply(code, rule);
+    }
+}
+
+/// `code` with `rule`'s stretch replaced: its words, then `s_nop` up to its end.
+fn apply(code: &mut [u8], rule: &Code) {
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -677,5 +696,39 @@ mod tests {
         assert_eq!(decode(0x0E0C_2106).text(false), "v_mul_legacy_f32 v6, v6, v16");
         let first = &NO_SCREEN_GRADIENT_DM[0];
         assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
+    }
+
+    /// Each [`NO_LENS_FLARE`] entry turns one constant load (the ghosts' two counts, or a glare
+    /// element's direction mask) into a move of 0, then `s_nop`, in seventeen programs of their
+    /// own; on the title's own loads, as `replace_code` writes it.
+    #[test]
+    fn no_lens_flare_loads_zero() {
+        let texts = |words: &[u32], rule: Option<&Code>| -> Vec<String> {
+            let mut code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+            if let Some(r) = rule {
+                let at = Code { len: code.len(), fnv: code_key(&code), from: 0, to: r.to - r.from, ..*r };
+                apply(&mut code, &at);
+            }
+            crate::gfx10::decode(&code).expect("decodes").iter().map(|i| i.text(false)).collect()
+        };
+        let programs: std::collections::BTreeSet<(usize, u64)> = NO_LENS_FLARE.iter().map(|c| (c.len, c.fnv)).collect();
+        assert_eq!((NO_LENS_FLARE.len(), programs.len()), (17, 17));
+        for r in NO_LENS_FLARE {
+            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (8, 1, 0));
+            assert!(r.to <= r.len);
+            assert!(!CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
+            let t = texts(r.words, None);
+            assert!(t[0].starts_with("s_mov_b") && t[0].ends_with(", 0"), "{}", t[0]);
+        }
+        // A glare pass's direction mask and the ghosts' counts, as the title loads them.
+        let glare = [0xF420_02CA, 0xFA00_051C];
+        assert_eq!(texts(&glare, None)[0], "s_buffer_load_dword s11, s[20:23], 0x00051c");
+        let pass = NO_LENS_FLARE.iter().find(|r| r.from == 0x30).expect("a glare pass");
+        let t = texts(&glare, Some(pass));
+        assert_eq!((t[0].as_str(), t.len()), ("s_mov_b32 s11, 0", 3));
+        assert!(t[1].starts_with("s_nop"));
+        let ghosts = [0xF424_0C12, 0xFA00_04A8];
+        assert_eq!(texts(&ghosts, None)[0], "s_buffer_load_dwordx2 s[48:49], s[36:39], 0x0004a8");
+        assert_eq!(texts(&ghosts, Some(&NO_LENS_FLARE[0]))[0], "s_mov_b64 s[48:49], 0");
     }
 }

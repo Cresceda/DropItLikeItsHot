@@ -75,10 +75,10 @@ edge colour (the constants from 0x220, also in `PS_LateComposite`) always skips 
 the picture changes. Only those programs are translated anew; with the switch off no
 translation or cache key changes.
 
-## Screen gradient, screen overlay, depth of field
+## Screen gradient, screen overlay, lens flare, depth of field
 
-All off by default (the launcher's Screen gradient, Screen overlay and Depth of field rows,
-On = the game's look). Each patches the title's programs before translation, only where a
+All off by default (the launcher's Screen gradient, Screen overlay, Lens flare and Depth of
+field rows, On = the game's look). Each patches the title's programs before translation, only where a
 program has exactly the shape looked for (`crates/larp-shader/src/emit/postfx.rs`, ported
 from Darner PR #483). Only the programs a switch changes are translated anew, once; with the
 switches off no translation or cache key changes.
@@ -87,10 +87,12 @@ switches off no translation or cache key changes.
 | --- | --- |
 | `LARP_NO_SCREEN_GRADIENT=1` | The dark screen edges: the composite multiplies the scene by colour gradients down and across the screen (the timecycle's `postfx_grad_*`, darkest at night); its six multiplies become multiplies by 1, in the composite and in the local-exposure grid's copy (`CS_ComputeLuminanceBilateralGrid`); the six displacement-map builds of the composite, which the ported finder does not match, by hash (`by_hash/no_screen_gradient_dm.rs`) |
 | `LARP_NO_SCREEN_OVERLAY=1` | The full-screen texture the composite blends over the picture (constants from 0x480): the blend is always skipped, as with a weight of 0 |
+| `LARP_NO_LENS_FLARE=1` | Lens flares: `PS_CalculateGhosts` (the ghosts and halos of bright light) loads its two element counts as 0, and the 16 star-streak passes (`PS_GlareBlurPass_0..7`, `PS_MaskedGlareBlurPass_0..7`) load their direction masks as 0: the game's own path with no elements, black. Ours, by hash (`by_hash/no_lens_flare.rs`), not Darner's |
 | `LARP_NO_DOF=1` | Depth of field: each circle-of-confusion clamp (`v_med3_f32 coc, x, -23 or 0, 23`) becomes `coc = 0`, so everything is in focus |
 
 Darner's two executable patches (no aim/speed vignette, no lens flare) are not ported: they
-come from ZiZc3's VI-Patch, which carries no licence.
+come from ZiZc3's VI-Patch, which carries no licence. `LARP_NO_LENS_FLARE` is our own, made
+in the shaders instead; there is no aim/speed vignette switch.
 
 ## Sharpening and picture options
 

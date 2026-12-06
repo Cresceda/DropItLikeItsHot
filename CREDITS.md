@@ -39,6 +39,9 @@ Third-party code shipped by larp:
   screen gradient after the idea of ZiZc3's VI-Patch "No Dark Edges" (github.com/ZiZc3/VI-Patch; no code or bytes
   of it are here). The PR's executable patches (`vi_patch.rs`: no aim vignette, no lens flare) are not ported:
   they are VI-Patch's, which has no licence. The launcher rows are ours.
+- `LARP_NO_LENS_FLARE` (`crates/larp-shader/src/emit/by_hash/no_lens_flare.rs`, its switch in `by_hash.rs` and the
+  launcher's Lens flare row) is ours, made for larp-dilih from the title's own programs; no VI-Patch or Darner code
+  or bytes.
 - `LARP_SHARPEN_MODE=cas` (the CAS path of `crates/larp-gpu/src/sharpen.rs`), `LARP_LUMASHARPEN` and `LARP_VIBRANCE`
   (`crates/larp-gpu/src/postfx.rs`) and their launcher rows are ours, made for larp-dilih; luma sharpening and
   vibrance are written from the published algorithms, with no ReShade or SweetFX source.
