@@ -1,6 +1,7 @@
-// The larp launcher: one window for what is set before the game starts, then it starts
-// `larp.exe run "<game.exe>" --execute -- -skipToIIS` with those settings as LARP_* variables and
-// writes larp's output to a log file. The look and most of the code are DILIH's launcher's
+// The larp launcher: a window with Play and the settings players change (the rest under Advanced). Play starts
+// `larp.exe run "<game.exe>" --execute -- -skipToIIS` and writes larp's output to a log file. A setting the
+// game's F10 menu also has is kept in the game's settings.ini, which both change (GameIni); the others are
+// given as LARP_* variables (Settings.Options says which row goes where). The look and most of the code are DILIH's launcher's
 // (DropItLikeItsHot, launcher\Launcher.cs; Ui.cs here); the settings are larp's own
 // (crates\larp-game\src\settings.rs, crates\larp-core\src\config.rs and the variables the layer reads).
 //
@@ -88,7 +89,7 @@ namespace Larp
             if (ram > 0 && ram < 20) low.Add(string.Format("{0:0} GB of RAM", ram));
             if (card != null && vram > 0 && vram < 10) low.Add(string.Format("a {0:0} GB card", vram));
             if (low.Count == 0) return "";
-            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Press Low-end for lighter settings, and close other programs (browsers too) while you play.";
+            return "This PC has " + string.Join(" and ", low.ToArray()) + ": less than larp needs to run smoothly. Low-end (under Advanced) sets lighter settings; close other programs (browsers too) while you play.";
         }
     }
 
@@ -122,9 +123,9 @@ namespace Larp
             {
                 pick("upscaler", card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr");
                 // Under 10 GB: Performance; 10 to 19 GB: Balanced; 20 GB and more: Quality.
-                pick("upscaler_mode", small ? "0.5" : vram >= 19.5 ? "0.6666667" : "0.58");
+                pick("upscaler_mode", small ? "performance" : vram >= 19.5 ? "quality" : "balanced");
             }
-            if (small) pick("textures", "1");
+            if (small) pick("textures", "1 level down");
             // Frame generation only for a game that already renders a steady 30 (eca53c52e): off.
             pick("framegen", "off");
             // 60 needs the memory and the threads for it (DILIH: 30 GB of RAM and 12 threads); else a steady 30.
@@ -227,13 +228,75 @@ namespace Larp
             catch (Exception) { return false; }
         }
     }
+
+    // The game's settings.ini in its data folder: the file larp reads at every start and its F10 menu changes
+    // (crates\larp-hle\src\settings\file.rs: `key = value` lines, `;` or `#` comments, [section] headers).
+    // The launcher's rows with an Ini key are read from it and written to it, so a change made in the game
+    // shows here and one made here can be changed again in the game.
+    static class GameIni
+    {
+        // A line's key and value, or null if it is not a `key = value` line.
+        static string[] Entry(string line)
+        {
+            string t = line.Trim();
+            int eq = t.IndexOf('=');
+            if (eq <= 0 || t[0] == ';' || t[0] == '#' || t[0] == '[') return null;
+            string v = t.Substring(eq + 1);
+            int c = v.IndexOfAny(new char[] { ';', '#' });
+            return new string[] { t.Substring(0, eq).Trim(), (c < 0 ? v : v.Substring(0, c)).Trim() };
+        }
+
+        public static Dictionary<string, string> Read(string file)
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            try
+            {
+                foreach (string line in File.ReadAllLines(file))
+                {
+                    string[] e = Entry(line);
+                    if (e != null) d[e[0]] = e[1];
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return d;
+        }
+
+        // Each of `set` in place of its key's last line (a key the file lacks: under [picture]); every other
+        // line stays. Nothing is written when nothing changes.
+        public static void Write(string file, Dictionary<string, string> set)
+        {
+            try
+            {
+                List<string> lines = File.Exists(file) ? new List<string>(File.ReadAllLines(file)) : new List<string>();
+                bool changed = false;
+                foreach (KeyValuePair<string, string> p in set)
+                {
+                    string key = p.Key;
+                    int at = lines.FindLastIndex(l => { string[] e = Entry(l); return e != null && e[0] == key; });
+                    if (at >= 0 && Entry(lines[at])[1] == p.Value) continue;
+                    if (at >= 0) lines[at] = key + " = " + p.Value;
+                    else
+                    {
+                        int head = lines.FindIndex(l => l.Trim() == "[picture]");
+                        if (head < 0) { lines.Add("[picture]"); head = lines.Count - 1; }
+                        lines.Insert(head + 1, key + " = " + p.Value);
+                    }
+                    changed = true;
+                }
+                if (!changed) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                File.WriteAllLines(file, lines.ToArray(), new UTF8Encoding(false));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
     static class Settings
     {
-        // "From the F10 menu": the variable is not set, so the choice saved by the game's own menu (F10, kept in
-        // the data folder) applies; a variable set here wins over that menu at every start.
-        const string Menu = "menu";
-        const string MenuName = "As set in the game (F10 menu)";
-
+        // Every row. A new one is one entry here: its group says where it is shown, Ini or Env where larp
+        // reads it (launcher\tests check both against larp's source).
         public static Opt[] Options()
         {
             List<string> screens = new List<string>(), screenNames = new List<string>();
@@ -244,86 +307,106 @@ namespace Larp
                 screens.Add(all[n].DeviceName);
                 screenNames.Add(string.Format("{0}: {1}x{2} at {3},{4}{5}", n + 1, b.Width, b.Height, b.X, b.Y, all[n].Primary ? " (main)" : ""));
             }
-            List<Opt> list = new List<Opt>(new Opt[] {
-                new Opt("console", "Console", false, "series-x",
-                    new string[] { "series-x", "series-s" },
-                    new string[] { "Xbox Series X (default)", "Xbox Series S (lighter)" },
-                    "The console the game is told it runs on (larp run --console): its device type and memory. Series S sets the game's lighter settings and a smaller budget for streamed textures."),
-                new Opt("resolution", "Resolution", false, "2560x1440",
-                    new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720" },
-                    new string[] { "2560x1440 (default)", "1920x1080", "1664x936", "1280x720" },
-                    "The game's output size (LARP_RESOLUTION): its window, its back buffers and the targets sized from them. The game takes it once, at its start, so it is set here and not in the F10 menu."),
-                new Opt("display", "Display", false, Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
-                    "The monitor or TV the game is shown on. Once the game's window appears, it is moved there. Choose a resolution of that display's size for a sharp picture (1920x1080 for a 1080p TV)."),
-                new Opt("window", "Window", false, "borderless",
-                    new string[] { "borderless", "window" },
-                    new string[] { "Fullscreen borderless (default)", "With a caption" },
-                    "Fullscreen borderless: once the window is on its display, the launcher gives it the Alt+Enter that larp answers by making it a borderless window over that display. Alt+Enter in the game switches back and forth at any time."),
-                new Opt("upscaler", "Upscaler", false, Menu,
-                    new string[] { Menu, "dlss", "dlss-rr", "fsr", "off" },
-                    new string[] { MenuName, "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off (the game's own)" },
-                    "What upscales the picture (LARP_UPSCALER): NVIDIA DLSS (RTX cards; nvngx_dlss.dll in the dlss folder beside larp.exe), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1; the fsr folder beside larp.exe), or the game's own, which renders at two thirds of the output size. dlss-rr: DLSS Ray Reconstruction (nvngx_dlssd.dll in the dlss folder). larp's default: DLSS where the card has it, else FSR. On AMD and Intel cards the DLSS choices give FSR."),
-                new Opt("upscaler_mode", "Upscaler quality", false, Menu,
-                    new string[] { Menu, "0.6666667", "0.58", "0.5", "0.3333333" },
-                    new string[] { MenuName, "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra performance (33%)" },
-                    "The render size while DLSS or FSR upscales, each side as a part of the output's (LARP_UPSCALER_SCALE). A smaller scene is less work for the card; where the processor is the limit it changes nothing. larp's default: Performance."),
-                new Opt("sharpening", "Sharpening", false, Menu,
-                    new string[] { Menu, "off", "0.3", "0.5", "0.8" },
-                    new string[] { MenuName, "Off", "Light (0.3)", "Medium (0.5)", "Strong (0.8)" },
-                    "Sharpening of the upscaled picture (LARP_SHARPENING): FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (the next row), none with the game's own upscaler."),
-                new Opt("sharpen_mode", "DLSS sharpener", false, "nis",
-                    new string[] { "nis", "cas" },
-                    new string[] { "NVIDIA Image Scaling (default)", "AMD FidelityFX CAS" },
-                    "Which sharpener runs on DLSS's picture at the Sharpening row's strength (LARP_SHARPEN_MODE). Off while Sharpening is Off; FSR always uses its own."),
-                new Opt("lumasharpen", "Luma sharpen", false, "off",
-                    new string[] { "off", "0.4", "0.65", "1.0" },
-                    new string[] { "Off (default)", "Light (0.4)", "Medium (0.65)", "Strong (1.0)" },
-                    "Sharpening of the finished picture's brightness after the game's colour grading, before the HUD (LARP_LUMASHARPEN; its limit LARP_LUMASHARPEN_CLAMP, 0.035). Works with any upscaler."),
-                new Opt("vibrance", "Vibrance", false, "off",
-                    new string[] { "off", "0.15", "0.3", "0.5", "-0.3" },
-                    new string[] { "Off (default)", "Light (0.15)", "Medium (0.3)", "Strong (0.5)", "Less colour (-0.3)" },
-                    "More colour in dull colours than in vivid ones, after the game's colour grading, before the HUD (LARP_VIBRANCE). Greys stay grey."),
-                new Opt("framegen", "Frame generation", false, Menu,
-                    new string[] { Menu, "off", "dlss-2x", "dlss-3x", "dlss-4x", "fsr-2x" },
-                    new string[] { MenuName, "Off", "DLSS, 2x (RTX 40 and 50)", "DLSS, 3x (RTX 50)", "DLSS, 4x (RTX 50)", "AMD FSR, 2x (any card)" },
-                    "Pictures generated between the game's frames (LARP_FRAME_GENERATION, LARP_FRAME_GENERATOR): smoother, not more responsive. Needs DLSS or FSR upscaling. DLSS frame generation goes through NVIDIA Streamline (the Streamline folder above, or a streamline folder beside larp.exe). On AMD and Intel cards the DLSS choices give FSR's."),
-                new Opt("fps", "Frame rate", false, "60",
-                    new string[] { "30", "40", "60" },
-                    new string[] { "30 fps (the game's own)", "40 fps", "60 fps (default)" },
-                    "The frames a second the game aims for (LARP_FRAME_RATE): its frame interval and the least step of its game clock."),
-                new Opt("textures", "Texture detail", false, Menu,
-                    new string[] { Menu, "0", "1", "2" },
-                    new string[] { MenuName, "Full", "1 level down (less card memory)", "2 levels down" },
-                    "The levels below the game's choice every streamed texture is asked for (LARP_TEXTURE_DETAIL): for a card whose memory fills."),
-                new Opt("vignette", "Vignette", false, "off",
-                    new string[] { "on", "off" },
-                    new string[] { "On (the game's)", "Off (default)" },
-                    "The game's darkening toward the screen's edges (LARP_NO_VIGNETTE=1 turns it off). Nothing else in the picture changes."),
-                new Opt("priority", "Process priority", false, "normal",
-                    new string[] { "normal", "above", "high" },
-                    new string[] { "Normal", "Above normal", "High" },
-                    "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."),
-                new Opt("precompile", "Precompile shaders", false, "auto",
-                    new string[] { "auto", "off" },
-                    new string[] { "Before play, when needed (default)", "Skip" },
-                    "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
-                new Opt("log", "Log", false, "info",
-                    new string[] { "info", "warn" },
-                    new string[] { "Full (for bug reports)", "Warnings only" },
-                    "What a run writes to its log file (LARP_LOG). The last 8 logs are kept."),
-            });
+            double vram;
+            // 3x and 4x are the RTX 50 cards': said in the list on any other card (they can still be chosen).
+            string rtx50 = (Machine.Card(out vram) ?? "").IndexOf("RTX 50", StringComparison.OrdinalIgnoreCase) >= 0 ? "" : " (needs an RTX 50 card)";
+            const string f10 = " Also in the game's F10 menu: a change made there shows here.";
+            List<Opt> list = new List<Opt>();
+
+            // ---- the main window: Game ----
+            list.Add(new Opt(Group.Main, "resolution", "Resolution", "2560x1440",
+                new string[] { "2560x1440", "1920x1080", "1664x936", "1280x720" },
+                new string[] { "2560x1440 (default)", "1920x1080", "1664x936", "1280x720" },
+                "The game's output size: its window and everything sized from it. The game takes it once, at its start, so it is set here and not in the F10 menu.") { Env = "LARP_RESOLUTION" });
+            list.Add(new Opt(Group.Main, "window", "Display mode", "borderless",
+                new string[] { "borderless", "window" },
+                new string[] { "Borderless fullscreen (default)", "Windowed" },
+                "Borderless fullscreen: about 3 seconds after the game's window appears the launcher gives it Alt+Enter, which makes it a borderless window over its display. Alt+Enter in the game switches back and forth at any time. larp has no exclusive fullscreen."));
+            // Only with a second display: once the game's window appears, it is moved there.
+            if (all.Length > 1)
+                list.Add(new Opt(Group.Main, "display", "Display", Screen.PrimaryScreen.DeviceName, screens.ToArray(), screenNames.ToArray(),
+                    "The monitor or TV the game is shown on. Once the game's window appears, it is moved there. Choose a resolution of that display's size for a sharp picture (1920x1080 for a 1080p TV)."));
+            list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
+                new string[] { "dlss", "dlss-rr", "fsr", "off" },
+                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "Off (the game's own)" },
+                "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10) { Ini = "upscaler" });
+            list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
+                new string[] { "dlaa", "quality", "balanced", "performance", "ultra performance" },
+                new string[] { "DLAA (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%, default)", "Ultra performance (33%)" },
+                "The render size while DLSS or FSR upscales, each side as a part of the output's. A smaller scene is less work for the card; where the processor is the limit it changes nothing. DLAA renders at the full size: the sharpest and the heaviest." + f10) { Ini = "upscaler_mode" });
+            list.Add(new Opt(Group.Main, "framegen", "Frame generation", "off",
+                new string[] { "off", "2x", "3x", "4x" },
+                new string[] { "Off (default)", "2x", "3x" + rtx50, "4x" + rtx50 },
+                "Pictures generated between the game's frames: smoother, not more responsive. Needs DLSS or FSR upscaling. 2x: RTX 40 and 50 cards with DLSS, any card with FSR. 3x and 4x: RTX 50 cards only. Which one generates them is in Advanced." + f10) { Ini = "frame_generation" });
+            list.Add(new Opt(Group.Main, "fps", "Frame rate cap", "60",
+                new string[] { "30", "40", "60" },
+                new string[] { "30 fps (the game's own)", "40 fps", "60 fps (default)" },
+                "The frames a second the game aims for: its frame interval and the least step of its game clock." + f10) { Ini = "frame_rate" });
+            list.Add(new Opt(Group.Main, "console", "Console", "series-x",
+                new string[] { "series-x", "series-s" },
+                new string[] { "Xbox Series X (default)", "Xbox Series S (lighter)" },
+                "The console the game is told it runs on. Series S sets the game's lighter settings and a smaller budget for streamed textures."));
+
+            // ---- the main window: Picture ----
+            list.Add(new Opt(Group.Picture, "vignette", "Vignette", "off",
+                new string[] { "on", "off" },
+                new string[] { "On (the game's)", "Off (default)" },
+                "The game's darkening toward the screen's edges. Nothing else in the picture changes.") { Env = "LARP_NO_VIGNETTE", Sets = new string[] { null, "1" } });
+            list.Add(new Opt(Group.Picture, "sharpening", "Sharpening", "off",
+                new string[] { "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1" },
+                new string[] { "Off (default)", "0.1", "0.2", "0.3 (light)", "0.4", "0.5 (medium)", "0.6", "0.7", "0.8 (strong)", "0.9", "1.0" },
+                "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's or AMD CAS's under DLSS (DLSS sharpener, in Advanced), none with the game's own upscaler." + f10) { Ini = "upscaler_sharpening" });
+            list.Add(new Opt(Group.Picture, "lumasharpen", "Luma sharpen", "0",
+                new string[] { "0", "0.4", "0.65", "1.0" },
+                new string[] { "Off (default)", "Light (0.4)", "Medium (0.65)", "Strong (1.0)" },
+                "Sharpening of the finished picture's brightness after the game's colour grading, before the HUD. Works with any upscaler.") { Env = "LARP_LUMASHARPEN" });
+            list.Add(new Opt(Group.Picture, "vibrance", "Vibrance", "0",
+                new string[] { "0", "0.15", "0.3", "0.5", "-0.3" },
+                new string[] { "Off (default)", "Light (0.15)", "Medium (0.3)", "Strong (0.5)", "Less colour (-0.3)" },
+                "More colour in dull colours than in vivid ones, after the game's colour grading, before the HUD. Greys stay grey.") { Env = "LARP_VIBRANCE" });
+            list.Add(new Opt(Group.Picture, "textures", "Texture detail", "full",
+                new string[] { "full", "1 level down", "2 levels down" },
+                new string[] { "Full (default)", "1 level down (less card memory)", "2 levels down" },
+                "Streamed textures one or two levels coarser than the game asks for: for a card whose memory fills." + f10) { Ini = "texture_detail" });
+
+            // ---- the Advanced window ----
+            list.Add(new Opt(Group.Advanced, "framegen_by", "Frame generator", "default",
+                new string[] { "default", "dlss", "fsr" },
+                new string[] { "Automatic (DLSS where the card has it, else FSR)", "NVIDIA DLSS (RTX 40 and 50)", "AMD FSR (any card, 2x)" },
+                "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10) { Ini = "frame_generator" });
+            list.Add(new Opt(Group.Advanced, "sharpen_mode", "DLSS sharpener", "nis",
+                new string[] { "nis", "cas" },
+                new string[] { "NVIDIA Image Scaling (default)", "AMD FidelityFX CAS" },
+                "Which sharpener runs on DLSS's picture at the Sharpening row's strength. FSR always uses its own.") { Env = "LARP_SHARPEN_MODE" });
+            list.Add(new Opt(Group.Advanced, "priority", "Process priority", "normal",
+                new string[] { "normal", "above", "high" },
+                new string[] { "Normal", "Above normal", "High" },
+                "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."));
+            list.Add(new Opt(Group.Advanced, "precompile", "Precompile", "auto",
+                new string[] { "auto", "off" },
+                new string[] { "Before play, when needed (default)", "Skip" },
+                "Before the game starts, larp translates the game's shaders and makes the pipelines earlier runs used, in a window of its own with a progress bar. It does so only when something changed (a new larp, other settings, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."));
+            list.Add(new Opt(Group.Advanced, "log", "Log", "info",
+                new string[] { "info", "warn" },
+                new string[] { "Full (for bug reports)", "Warnings only" },
+                "What a run writes to its log file. The last 8 logs are kept.") { Env = "LARP_LOG", Sets = new string[] { null, "warn" } });
             // Only where larp would find the preview runtime and the 6.10 shaders (never in the tester package).
             if (PosFetch.Present(LarpExe()))
-            {
-                Opt fetch = new Opt("posfetch", "RT position fetch", false, "off",
+                list.Add(new Opt(Group.Advanced, "posfetch", "RT position fetch", "off",
                     new string[] { "off", "on" },
                     new string[] { "Off (default)", "On" },
-                    "Ray tracing reads hit positions from the card's structures (LARP_RT_POSITION_FETCH=1): +~3 fps on RTX 50 (preview feature; dev only). Needs the Agility 1.722.0-preview runtime, the 6.10 replacement shaders and Windows Developer Mode.");
-                fetch.Tip = "+~3 fps on RTX 50 (preview feature; dev only)";
-                if (!PosFetch.DeveloperMode()) fetch.Disabled = "needs Windows Developer Mode";
-                list.Insert(list.FindIndex(o => o.Key == "vignette") + 1, fetch);
-            }
+                    "Ray tracing reads hit positions from the card's structures: +~3 fps on RTX 50 (preview feature; dev only). Needs the Agility 1.722.0-preview runtime, the 6.10 replacement shaders and Windows Developer Mode.")
+                    { Env = "LARP_RT_POSITION_FETCH", Sets = new string[] { null, "1" }, Disabled = PosFetch.DeveloperMode() ? null : "needs Windows Developer Mode" });
             return list.ToArray();
+        }
+
+        public static Opt[] In(Opt[] opts, Group group) { return Array.FindAll(opts, o => o.Group == group); }
+
+        // The value of the row `key` (null: this PC has no such row).
+        public static string Value(Store s, Opt[] opts, string key)
+        {
+            Opt o = Array.Find(opts, x => x.Key == key);
+            return o == null ? null : o.Of(s);
         }
 
         // The Low-end preset: DLSS (RTX cards) or FSR at Performance, textures a level down, 30 fps, no frame
@@ -334,8 +417,8 @@ namespace Larp
             string card = Machine.Card(out vram) ?? "";
             string upscaler = card.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ? "dlss" : "fsr";
             s.Set("upscaler", upscaler);
-            s.Set("upscaler_mode", "0.5");
-            s.Set("textures", "1");
+            s.Set("upscaler_mode", "performance");
+            s.Set("textures", "1 level down");
             s.Set("fps", "30");
             s.Set("framegen", "off");
             s.Save();
@@ -366,7 +449,57 @@ namespace Larp
             return dir.Length > 0 && Directory.Exists(dir) ? dir : otherwise;
         }
 
-        public static Dictionary<string, string> Environment_(Store s, string larp)
+        // The game's settings.ini: in its title's folder (its title id) of the data folder.
+        // shortcut: the title id is written here, not read from the game's MicrosoftGame.config; read it when larp-dilih runs a second game.
+        public static string IniFile(Store s, string larp)
+        {
+            return Path.Combine(Path.Combine(Folder(s, "data_dir", Path.Combine(Root(larp), "data")), "7952987A"), "settings.ini");
+        }
+
+        // settings.ini's values into the rows that have a key there (what the F10 menu saved). A value the
+        // row's list does not have ("default", a number typed by hand) leaves the row as it is.
+        // shortcut: such a value is replaced by the row's at the next Play; list it in the row to keep it.
+        public static void Pull(Store s, Opt[] opts, string ini)
+        {
+            Dictionary<string, string> file = GameIni.Read(ini);
+            // Once, after a launcher that gave these rows as variables (which fixed them in the F10 menu, so
+            // the file never had them): what was chosen there stays, spelled as settings.ini spells it.
+            bool first = s.Get("synced", "") != "1";
+            if (first)
+            {
+                string[] old = { "upscaler_mode", "0.6666667", "quality", "upscaler_mode", "0.58", "balanced", "upscaler_mode", "0.5", "performance",
+                    "upscaler_mode", "0.3333333", "ultra performance", "textures", "0", "full", "textures", "1", "1 level down", "textures", "2", "2 levels down",
+                    "framegen", "dlss-2x", "2x", "framegen", "dlss-3x", "3x", "framegen", "dlss-4x", "4x", "framegen", "fsr-2x", "2x" };
+                if (s.Get("framegen", "").IndexOf('-') > 0) s.Set("framegen_by", s.Get("framegen", "").Split('-')[0]);
+                for (int n = 0; n < old.Length; n += 3)
+                    if (s.Get(old[n], "") == old[n + 1]) s.Set(old[n], old[n + 2]);
+                s.Set("synced", "1");
+            }
+            foreach (Opt o in opts)
+            {
+                string v;
+                if (o.Ini == null || !file.TryGetValue(o.Ini, out v) || Array.IndexOf(o.Values, v) < 0) continue;
+                if (first && Array.IndexOf(o.Values, s.Get(o.Key, "")) >= 0) continue;
+                s.Set(o.Key, v);
+            }
+        }
+
+        // The rows that have a key in settings.ini, written there.
+        public static void Push(Store s, Opt[] opts, string ini)
+        {
+            Dictionary<string, string> set = new Dictionary<string, string>();
+            foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
+            GameIni.Write(ini, set);
+        }
+
+        // larp.exe's arguments for a run.
+        public static string Arguments(Store s, Opt[] opts)
+        {
+            return "run \"" + s.Get("game_exe", "") + "\" --console " + Value(s, opts, "console") + " --execute -- -skipToIIS";
+        }
+
+        // The variables of a run: the folders, the rows that have a variable, then Further switches (which win).
+        public static Dictionary<string, string> Environment_(Store s, Opt[] opts, string larp)
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string root = Root(larp), bin = Path.GetDirectoryName(larp);
@@ -379,33 +512,13 @@ namespace Larp
             if (streamline.Length > 0) env["LARP_STREAMLINE_DIR"] = streamline;
             string bindings = s.Get("bindings", "");
             if (bindings.Length > 0 && File.Exists(bindings)) env["LARP_MNK_BINDINGS"] = bindings;
-            env["LARP_RESOLUTION"] = s.Get("resolution", "2560x1440");
-            env["LARP_FRAME_RATE"] = s.Get("fps", "60");
-            string v = s.Get("upscaler", Menu);
-            if (v != Menu) env["LARP_UPSCALER"] = v;
-            v = s.Get("upscaler_mode", Menu);
-            if (v != Menu) env["LARP_UPSCALER_SCALE"] = v;
-            v = s.Get("sharpening", Menu);
-            if (v != Menu) env["LARP_SHARPENING"] = v;
-            if (s.Get("sharpen_mode", "nis") == "cas") env["LARP_SHARPEN_MODE"] = "cas";
-            v = s.Get("lumasharpen", "off");
-            if (v != "off") env["LARP_LUMASHARPEN"] = v;
-            v = s.Get("vibrance", "off");
-            if (v != "off") env["LARP_VIBRANCE"] = v;
-            v = s.Get("textures", Menu);
-            if (v != Menu) env["LARP_TEXTURE_DETAIL"] = v;
-            v = s.Get("framegen", Menu);
-            if (v == "off") env["LARP_FRAME_GENERATION"] = "off";
-            else if (v != Menu)
+            foreach (Opt o in opts)
             {
-                // "dlss-3x": the generator, then the count.
-                string[] parts = v.Split('-');
-                env["LARP_FRAME_GENERATOR"] = parts[0];
-                env["LARP_FRAME_GENERATION"] = parts[1];
+                if (o.Env == null || o.Disabled != null) continue;
+                string v = o.Of(s);
+                if (o.Sets != null) v = o.Sets[Array.IndexOf(o.Values, v)];
+                if (v != null) env[o.Env] = v;
             }
-            if (s.Get("vignette", "off") == "off") env["LARP_NO_VIGNETTE"] = "1";
-            if (s.Get("posfetch", "off") == "on" && PosFetch.Present(larp) && PosFetch.DeveloperMode()) env["LARP_RT_POSITION_FETCH"] = "1";
-            if (s.Get("log", "info") == "warn") env["LARP_LOG"] = "warn";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
@@ -417,16 +530,33 @@ namespace Larp
             }
             return env;
         }
+
+        // What Play would do, as text (larp-launcher.exe --print-env): nothing is started or written.
+        public static string Describe(Store s, Opt[] opts, string larp)
+        {
+            Pull(s, opts, IniFile(s, larp));
+            StringBuilder b = new StringBuilder();
+            b.AppendLine("> \"" + larp + "\" " + Arguments(s, opts));
+            List<string> lines = new List<string>();
+            foreach (KeyValuePair<string, string> p in Environment_(s, opts, larp)) lines.Add(p.Key + "=" + p.Value);
+            lines.Sort(StringComparer.Ordinal);
+            foreach (string l in lines) b.AppendLine(l);
+            b.AppendLine("# " + IniFile(s, larp));
+            foreach (Opt o in opts) if (o.Ini != null) b.AppendLine(o.Ini + " = " + o.Of(s));
+            b.AppendLine("# the launcher's own");
+            foreach (Opt o in opts) if (o.Ini == null && o.Env == null) b.AppendLine(o.Key + " = " + o.Of(s));
+            return b.ToString();
+        }
     }
 
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
-        readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, cacheBox, dataBox, streamlineBox, bindingsBox, extraBox;
+        readonly Opt[] opts = Settings.Options();
+        readonly TextBox gameBox;
         readonly Label status;
-        readonly Button play;
-        readonly OptionsPanel panel;
+        readonly Button play, advanced;
+        readonly OptionsPanel main, picture;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
 
         Process game;
@@ -445,96 +575,78 @@ namespace Larp
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
+            Pull();
+            string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih 1.1", "Runs your own copy of the game. No game files are included.");
             Button logs = Theme.Button("Logs", ButtonKind.Ghost);
             logs.SetBounds(m + full - 56, 24, 56, 32);
             logs.Click += delegate { Directory.CreateDirectory(Store.LogDir); Process.Start("explorer.exe", "\"" + Store.LogDir + "\""); };
-            Button shortcut = Theme.Button("Desktop shortcut", ButtonKind.Ghost);
-            shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
-            Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
-            heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
-            Button lowEnd = Theme.Button("Low-end", ButtonKind.Ghost);
-            lowEnd.SetBounds(heap.Left - 2 - 80, 24, 80, 32);
-            Button precompile = Theme.Button("Precompile shaders", ButtonKind.Ghost);
-            precompile.SetBounds(lowEnd.Left - 2 - 140, 24, 140, 32);
-            precompile.Click += delegate { Precompile(false, null); };
-            Section folders = new Section("Folders");
-            gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
-            cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
-            dataBox = PathRow(folders, "Data folder", pad, 38 + 68, w, delegate { PickFolder("data_dir", "The folder of the game's saves and settings (the F10 menu's too). Cancel to go back to the default."); });
-            streamlineBox = PathRow(folders, "Streamline folder", pad, 38 + 102, w, PickStreamline);
-            bindingsBox = PathRow(folders, "Mouse and keys", pad, 38 + 136, w, PickBindings);
-            folders.SetBounds(m, top, leftW, 38 + 136 + 28 + 18);
-            Section rows = new Section("Settings");
-            panel = new OptionsPanel(store, w, Settings.Options());
-            panel.Location = new Point(pad, 38);
-            int y = 38 + panel.Height + (OptionsPanel.RowPitch - 28);
-            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
-            extraLabel.Location = new Point(pad, y + 5);
-            FieldBox extraField = new FieldBox(true);
-            extraBox = extraField.Box;
-            extraBox.ScrollBars = ScrollBars.Vertical;
-            extraBox.Font = Theme.Mono;
-            extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
-            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Help.Set("Further switches", "One NAME=value a line, for example REFLEX=boost (LARP_ is put in front). They override the lists above."); };
-            extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
-            rows.SetBounds(m, folders.Bottom + gap, leftW, y + 50 + 18);
-            panel.Help.Place(m + leftW + gap, top, helpW, rows.Bottom - top);
-            y = rows.Bottom + 14;
+            advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
+            advanced.SetBounds(logs.Left - 2 - 96, 24, 96, 32);
+            advanced.Click += delegate
+            {
+                using (AdvancedForm d = new AdvancedForm(this, store, opts)) d.ShowDialog(this);
+                Pull();   // the data folder may be another one now
+                Fill();
+            };
+            HelpPane help = new HelpPane();
+            Section gameCard = new Section("Game");
+            gameBox = PathRow(gameCard, "Game", pad, 38, w, PickGame);
+            main = new OptionsPanel(store, help, w, Settings.In(opts, Group.Main));
+            main.Location = new Point(pad, 38 + 34);
+            gameCard.Controls.Add(main);
+            gameCard.SetBounds(m, top, leftW, main.Bottom + 18);
+            Section pictureCard = new Section("Picture");
+            picture = new OptionsPanel(store, help, w, Settings.In(opts, Group.Picture));
+            picture.Location = new Point(pad, 38);
+            pictureCard.Controls.Add(picture);
+            pictureCard.SetBounds(m, gameCard.Bottom + gap, leftW, picture.Bottom + 18);
+            main.Changed += delegate { Push(); };
+            picture.Changed += delegate { Push(); };
             play = Theme.Button("Play", true);
             ((FlatButton)play).PlayMark = true;
-            play.SetBounds(m + full - 180, y, 180, 44);
+            play.Font = Theme.Head;
+            play.SetBounds(m + leftW + gap, pictureCard.Bottom - 56, helpW, 56);
             play.Click += delegate { Play(); };
-            Button quit = Theme.Button("Close", ButtonKind.Ghost);
-            quit.SetBounds(play.Left - 8 - 72, y + 6, 72, 32);
-            quit.Click += delegate { Close(); };
+            help.Place(m + leftW + gap, top, helpW, play.Top - gap - top);
             status = new Label();
             status.Font = Theme.Small; status.ForeColor = Theme.Accent; status.UseMnemonic = false;
             status.TextAlign = ContentAlignment.MiddleLeft; status.AutoEllipsis = true;
-            status.SetBounds(m + 1, y, quit.Left - 12 - m, 44);
+            status.SetBounds(m + 1, pictureCard.Bottom + 6, full, 32);
             ToolTip whole = new ToolTip();
             status.TextChanged += delegate { whole.SetToolTip(status, status.Text); };
-            shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
-            heap.Click += delegate { ShaderHeap(); };
-            lowEnd.Click += delegate { status.Text = Settings.LowEnd(store); panel.Fill(); };
-            lowEnd.Enter += delegate { panel.Help.Set("Low-end", "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."); };
-            heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, lowEnd, precompile, logs });
-            ClientSize = new Size(full + 2 * m, y + 44 + 18);
-            // Taller than the screen holds (a 1080p screen with its taskbar): the window scrolls.
-            int room = Screen.PrimaryScreen.WorkingArea.Height - (Height - ClientSize.Height);
-            if (ClientSize.Height > room)
-            {
-                AutoScroll = true;
-                ClientSize = new Size(ClientSize.Width + SystemInformation.VerticalScrollBarWidth, room);
-            }
+            Controls.AddRange(new Control[] { gameCard, pictureCard, help, status, play, advanced, logs });
+            ClientSize = new Size(full + 2 * m, status.Bottom + 8);
             AcceptButton = play;
             ActiveControl = play;
             watch.Interval = 250;
             watch.Tick += delegate { Watch(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                store.Set("extra", extraBox.Text.Replace("\r", ""));
                 store.Save();
                 // larp writes to this launcher's pipe: the launcher stays (hidden) until the game ends.
                 if (game != null) { e.Cancel = true; quitting = true; Hide(); }
             };
-            ShowPaths();
+            ShowGame();
             Shown += delegate
             {
                 if (Settings.LarpExe() == null) status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it).";
                 else if (!File.Exists(store.Get("game_exe", ""))) PickGame();
-                string set = Recommended.ApplyIfNew(store);
-                if (set != null) panel.Fill();
                 string warning = Machine.Warning();
                 if (status.Text.Length == 0) status.Text = set != null && warning.Length > 0 ? set + " " + warning : set ?? warning;
             };
         }
 
-        TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
+        // The game's settings.ini, read into the rows / written from them (nothing without larp.exe).
+        void Pull() { string larp = Settings.LarpExe(); if (larp != null) Settings.Pull(store, opts, Settings.IniFile(store, larp)); }
+        void Push() { string larp = Settings.LarpExe(); if (larp != null) Settings.Push(store, opts, Settings.IniFile(store, larp)); }
+        void Fill() { main.Fill(); picture.Fill(); }
+
+        // While larp runs (the game or a precompile) nothing is changed here: the game's F10 menu owns settings.ini.
+        void Busy(bool on) { play.Enabled = advanced.Enabled = main.Enabled = picture.Enabled = !on; }
+
+        public static TextBox PathRow(Control host, string label, int x, int y, int w, Action pick)
         {
             Label l = Theme.Label(label, Theme.Body, Theme.Text);
             l.Location = new Point(x, y + 5);
@@ -548,17 +660,10 @@ namespace Larp
             return field.Box;
         }
 
-        void ShowPaths()
+        void ShowGame()
         {
-            string larp = Settings.LarpExe();
-            string root = larp != null ? Settings.Root(larp) : here;
             string exe = store.Get("game_exe", "");
             gameBox.Text = exe.Length > 0 ? exe : "(not set)";
-            cacheBox.Text = Settings.Folder(store, "cache_dir", "(default: " + Path.Combine(root, "cache") + ")");
-            dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
-            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
-            string bindings = store.Get("bindings", "");
-            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(not set: a pad only)";
         }
 
         // The game's executable itself (larp is given the file: game.exe or game_scarlett_master.exe).
@@ -573,96 +678,14 @@ namespace Larp
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 store.Set("game_exe", d.FileName);
                 store.Save();
-                ShowPaths();
+                ShowGame();
             }
         }
 
-        // Cancel: back to the default.
-        void PickFolder(string key, string about)
-        {
-            using (FolderBrowserDialog d = new FolderBrowserDialog())
-            {
-                d.Description = about;
-                d.ShowNewFolderButton = true;
-                store.Set(key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
-                store.Save();
-                ShowPaths();
-            }
-        }
-
-        // The folder of sl.interposer.dll: the folder given, or below it (an SDK's bin\x64).
-        static string InterposerFolder(string folder, int depth)
-        {
-            try
-            {
-                if (File.Exists(Path.Combine(folder, "sl.interposer.dll"))) return folder;
-                if (depth == 0) return null;
-                foreach (string sub in Directory.GetDirectories(folder))
-                {
-                    string name = Path.GetFileName(sub).ToLowerInvariant();
-                    if (name == "development" || name == "arm64" || name == "x86") continue;   // unsigned or other builds
-                    string found = InterposerFolder(sub, depth - 1);
-                    if (found != null) return found;
-                }
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            return null;
-        }
-
-        // Cancel: larp's own place (a streamline folder beside larp.exe).
-        void PickStreamline()
-        {
-            using (FolderBrowserDialog d = new FolderBrowserDialog())
-            {
-                d.Description = "The folder of NVIDIA's Streamline SDK (its bin\\x64 holds sl.interposer.dll), for DLSS frame generation. Cancel for larp's default: a streamline folder beside larp.exe.";
-                d.ShowNewFolderButton = false;
-                string found = "";
-                if (d.ShowDialog(this) == DialogResult.OK)
-                {
-                    found = InterposerFolder(d.SelectedPath, 3);
-                    if (found == null)
-                    {
-                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        return;
-                    }
-                }
-                store.Set("streamline_dir", found);
-                store.Save();
-                ShowPaths();
-            }
-        }
-
-        // larp's bindings.ini (keys and mouse as a pad; mouse sensitivity and inverted Y are lines of it). Cancel: none.
-        void PickBindings()
-        {
-            using (OpenFileDialog d = new OpenFileDialog())
-            {
-                d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: a pad only.";
-                d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
-                store.Set("bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
-                store.Save();
-                ShowPaths();
-            }
-        }
-
-        bool MakeShortcut()
-        {
-            try
-            {
-                string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "larp.lnk");
-                IShellLinkW link = (IShellLinkW)new ShellLinkObject();
-                link.SetPath(Application.ExecutablePath);
-                link.SetWorkingDirectory(here);
-                link.SetDescription("larp launcher");
-                ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Save(path, false);
-                return true;
-            }
-            catch (Exception) { return false; }
-        }
+        public void LowEnd() { status.Text = Settings.LowEnd(store); Push(); Fill(); }
 
         // `larp nvprofile`: exit 0 set, 1 failed, 2 needs administrator rights, 3 nothing to do here.
-        void ShaderHeap()
+        public void ShaderHeap()
         {
             string larp = Settings.LarpExe();
             if (larp == null) { status.Text = "larp.exe is not beside this launcher."; return; }
@@ -706,21 +729,34 @@ namespace Larp
             catch (System.ComponentModel.Win32Exception) { return -1; }
         }
 
+        // larp.exe with `arguments` and a run's variables: only those, none taken over from the session this
+        // was started in.
+        static ProcessStartInfo Start(string larp, string arguments, Dictionary<string, string> env)
+        {
+            ProcessStartInfo i = new ProcessStartInfo(larp, arguments);
+            i.UseShellExecute = false;
+            i.WorkingDirectory = Settings.Root(larp);
+            List<string> inherited = new List<string>();
+            foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
+                if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
+            foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
+            foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
+            return i;
+        }
+
         // ---- precompiling ----
 
         Process precompiling;
 
         // `larp precompile` with the game's switches, in a console window of its own (its progress bar); then
         // `then` (null: nothing). With `ifNeeded` it returns at once when nothing changed since the last one.
-        void Precompile(bool ifNeeded, Action then)
+        public void Precompile(bool ifNeeded, Action then)
         {
             if (game != null || precompiling != null) return;
-            store.Set("extra", extraBox.Text.Replace("\r", ""));
-            store.Save();
             string larp = Settings.LarpExe();
             if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
             string exe = store.Get("game_exe", "");
-            Dictionary<string, string> env = Settings.Environment_(store, larp);
+            Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             StringBuilder args = new StringBuilder("precompile");
             if (ifNeeded) args.Append(" --if-needed");
             // The game's own shaders: read here and translated, nothing of them leaves this PC.
@@ -733,16 +769,8 @@ namespace Larp
             try
             {
                 Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
-                ProcessStartInfo i = new ProcessStartInfo(larp, args.ToString());
-                i.UseShellExecute = false; i.CreateNoWindow = false;
-                i.WorkingDirectory = Settings.Root(larp);
-                List<string> inherited = new List<string>();
-                foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
-                    if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
-                foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
-                foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
                 Process p2 = new Process();
-                p2.StartInfo = i;
+                p2.StartInfo = Start(larp, args.ToString(), env);
                 p2.EnableRaisingEvents = true;
                 p2.Exited += delegate
                 {
@@ -751,14 +779,14 @@ namespace Larp
                         int code = p2.ExitCode;
                         p2.Dispose();
                         precompiling = null;
-                        play.Enabled = true;
+                        Busy(false);
                         status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
                         if (then != null) then();
                     });
                 };
                 p2.Start();
                 precompiling = p2;
-                play.Enabled = false;
+                Busy(true);
                 status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
             }
             catch (Exception e)
@@ -774,26 +802,23 @@ namespace Larp
         {
             if (game != null || precompiling != null) return;
             HeapOnce();
-            if (store.Get("precompile", "auto") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
+            if (Settings.Value(store, opts, "precompile") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
             else Launch();
         }
 
         void Launch()
         {
             if (game != null) return;
-            store.Set("extra", extraBox.Text.Replace("\r", ""));
-            store.Save();
             string larp = Settings.LarpExe();
             if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
-            string exe = store.Get("game_exe", "");
-            if (!File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (!File.Exists(exe)) return; }
-            Dictionary<string, string> env = Settings.Environment_(store, larp);
-            string console = store.Get("console", "series-x");
+            if (!File.Exists(store.Get("game_exe", ""))) { PickGame(); if (!File.Exists(store.Get("game_exe", ""))) return; }
+            Dictionary<string, string> env = Settings.Environment_(store, opts, larp);
             try
             {
                 Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
                 Directory.CreateDirectory(env["LARP_DATA_DIR"]);
                 Directory.CreateDirectory(Store.LogDir);
+                Push();
                 // The last 8 logs are kept.
                 string[] old = Directory.GetFiles(Store.LogDir, "larp-*.log");
                 Array.Sort(old, StringComparer.Ordinal);
@@ -801,24 +826,17 @@ namespace Larp
                 logPath = Path.Combine(Store.LogDir, "larp-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
                 log = new StreamWriter(logPath, false, new UTF8Encoding(false));
                 log.AutoFlush = true;
-                string arguments = "run \"" + exe + "\" --console " + console + " --execute -- -skipToIIS";
+                string arguments = Settings.Arguments(store, opts);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                log.WriteLine("# launcher " + Application.ProductVersion + "; display=" + store.Get("display", "") + " " + store.Get("window", "borderless") + "; " + string.Join(" ", parts.ToArray()));
+                log.WriteLine("# launcher " + Application.ProductVersion + "; display=" + Settings.Value(store, opts, "display") + " " + Settings.Value(store, opts, "window") + "; " + string.Join(" ", parts.ToArray()));
                 log.WriteLine("> larp.exe " + arguments);
                 Process p2 = new Process();
-                ProcessStartInfo i = new ProcessStartInfo(larp, arguments);
-                i.UseShellExecute = false; i.CreateNoWindow = true;
+                ProcessStartInfo i = Start(larp, arguments, env);
+                i.CreateNoWindow = true;
                 i.RedirectStandardOutput = true; i.RedirectStandardError = true;
                 i.StandardOutputEncoding = Encoding.UTF8; i.StandardErrorEncoding = Encoding.UTF8;
-                i.WorkingDirectory = Settings.Root(larp);
-                // Only these switches: none taken over from the session this was started in.
-                List<string> inherited = new List<string>();
-                foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
-                    if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
-                foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
-                foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
                 p2.StartInfo = i;
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
@@ -833,13 +851,13 @@ namespace Larp
                 game = p2;
                 try
                 {
-                    string pr = store.Get("priority", "normal");
+                    string pr = Settings.Value(store, opts, "priority");
                     game.PriorityClass = pr == "high" ? ProcessPriorityClass.High : pr == "above" ? ProcessPriorityClass.AboveNormal : ProcessPriorityClass.Normal;
                 }
                 catch (Exception) { }
                 window = IntPtr.Zero;
                 placed = 0;
-                play.Enabled = false;
+                Busy(true);
                 status.Text = "larp-dilih is starting (the first start compiles shaders, about 15-20 minutes). Log: " + logPath;
                 watch.Start();
             }
@@ -856,7 +874,11 @@ namespace Larp
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
             window = IntPtr.Zero;
             if (quitting) { Application.Exit(); return; }
-            play.Enabled = true;
+            // What the F10 menu changed in this run shows in the rows.
+            Pull();
+            store.Save();
+            Fill();
+            Busy(false);
             status.Text = text;
             WindowState = FormWindowState.Normal;
             Activate();
@@ -910,7 +932,7 @@ namespace Larp
             {
                 placed = 1;
                 Screen target = null;
-                foreach (Screen s in Screen.AllScreens) if (s.DeviceName == store.Get("display", Screen.PrimaryScreen.DeviceName)) target = s;
+                foreach (Screen s in Screen.AllScreens) if (s.DeviceName == Settings.Value(store, opts, "display")) target = s;
                 if (target != null && Screen.FromHandle(window).DeviceName != target.DeviceName)
                 {
                     Native.ShowWindow(window, 9);   // SW_RESTORE
@@ -922,8 +944,162 @@ namespace Larp
             {
                 placed = 2;
                 // WM_SYSKEYDOWN, VK_RETURN, with the Alt bit (29) and Enter's scan code.
-                if (store.Get("window", "borderless") == "borderless")
+                if (Settings.Value(store, opts, "window") == "borderless")
                     Native.PostMessage(window, 0x0104, (IntPtr)0x0D, (IntPtr)(1 | (0x1C << 16) | (1 << 29)));
+            }
+        }
+    }
+
+    // What few players change, in a window of its own: the rows of Group.Advanced, Further switches, the
+    // folders, and the buttons for what Play otherwise does by itself.
+    class AdvancedForm : ScaledForm
+    {
+        readonly Store store;
+        readonly TextBox cacheBox, dataBox, streamlineBox, bindingsBox, extraBox;
+
+        public AdvancedForm(MainForm main, Store store, Opt[] opts)
+        {
+            this.store = store;
+            Text = "Advanced";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, top = 20;
+            HelpPane help = new HelpPane();
+            Section rows = new Section("Advanced");
+            OptionsPanel panel = new OptionsPanel(store, help, w, Settings.In(opts, Group.Advanced));
+            panel.Location = new Point(pad, 38);
+            int y = panel.Bottom + (OptionsPanel.RowPitch - 28);
+            Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
+            extraLabel.Location = new Point(pad, y + 5);
+            FieldBox extraField = new FieldBox(true);
+            extraBox = extraField.Box;
+            extraBox.ScrollBars = ScrollBars.Vertical;
+            extraBox.Font = Theme.Mono;
+            extraField.SetBounds(pad + OptionsPanel.LabelWidth, y, w - OptionsPanel.LabelWidth, 50);
+            extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
+            extraBox.Enter += delegate { help.Set("Further switches", "One NAME=value a line, for example REFLEX=boost (LARP_ is put in front). They override the lists. A setting given here is fixed for the run: the F10 menu cannot change it."); };
+            rows.Controls.AddRange(new Control[] { panel, extraLabel, extraField });
+            rows.SetBounds(m, top, leftW, y + 50 + 18);
+            Section folders = new Section("Folders");
+            cacheBox = MainForm.PathRow(folders, "Cache folder", pad, 38, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
+            dataBox = MainForm.PathRow(folders, "Data folder", pad, 38 + 34, w, delegate { PickFolder("data_dir", "The folder of the game's saves and settings (the F10 menu's too). Cancel to go back to the default."); });
+            streamlineBox = MainForm.PathRow(folders, "Streamline folder", pad, 38 + 68, w, PickStreamline);
+            bindingsBox = MainForm.PathRow(folders, "Mouse and keys", pad, 38 + 102, w, PickBindings);
+            folders.SetBounds(m, rows.Bottom + gap, leftW, 38 + 102 + 28 + 18);
+            help.Place(m + leftW + gap, top, helpW, folders.Bottom - top);
+            y = folders.Bottom + 14;
+            int x = m;
+            // Each closes this window and is done by the main one, whose status line says how it went.
+            Controls.Add(Do(help, ref x, y, 150, "Precompile shaders", delegate { main.Precompile(false, null); },
+                "Translates the game's shaders and makes the pipelines now, in a console window with a progress bar. Play does this by itself when something changed."));
+            Controls.Add(Do(help, ref x, y, 104, "Shader heap", main.ShaderHeap,
+                "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile, which needs administrator rights once. The first Play does this; here it can be done again."));
+            Controls.Add(Do(help, ref x, y, 84, "Low-end", main.LowEnd,
+                "For a PC with 16 GB of RAM, a card with 8 GB or a 6-core processor: sets DLSS (RTX cards) or FSR at Performance, textures one level down, 30 fps and no frame generation. Each can be changed again in the lists."));
+            Button close = Theme.Button("Close", false);
+            close.SetBounds(m + leftW + gap + helpW - 84, y, 84, 32);
+            close.Click += delegate { Close(); };
+            Controls.AddRange(new Control[] { rows, folders, help, close });
+            ClientSize = new Size(leftW + gap + helpW + 2 * m, y + 32 + 18);
+            CancelButton = close;
+            ActiveControl = close;
+            FormClosing += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
+            ShowPaths();
+        }
+
+        // A button at x (moved on past it): its text in the help card while the mouse or the keyboard is on it.
+        Button Do(HelpPane help, ref int x, int y, int width, string text, Action act, string about)
+        {
+            Button b = Theme.Button(text, false);
+            b.SetBounds(x, y, width, 32);
+            x += width + 8;
+            EventHandler say = delegate { help.Set(text, about); };
+            b.MouseEnter += say;
+            b.Enter += say;
+            b.Click += delegate { Close(); act(); };
+            return b;
+        }
+
+        void ShowPaths()
+        {
+            string larp = Settings.LarpExe();
+            string root = larp != null ? Settings.Root(larp) : Path.GetDirectoryName(Application.ExecutablePath);
+            cacheBox.Text = Settings.Folder(store, "cache_dir", "(default: " + Path.Combine(root, "cache") + ")");
+            dataBox.Text = Settings.Folder(store, "data_dir", "(default: " + Path.Combine(root, "data") + ")");
+            streamlineBox.Text = Settings.Folder(store, "streamline_dir", "(default: streamline beside larp.exe)");
+            string bindings = store.Get("bindings", "");
+            bindingsBox.Text = bindings.Length > 0 && File.Exists(bindings) ? bindings : "(not set: a pad only)";
+        }
+
+        // Cancel: back to the default.
+        void PickFolder(string key, string about)
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.Description = about;
+                d.ShowNewFolderButton = true;
+                store.Set(key, d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : "");
+                store.Save();
+                ShowPaths();
+            }
+        }
+
+        // The folder of sl.interposer.dll: the folder given, or below it (an SDK's bin\x64).
+        static string InterposerFolder(string folder, int depth)
+        {
+            try
+            {
+                if (File.Exists(Path.Combine(folder, "sl.interposer.dll"))) return folder;
+                if (depth == 0) return null;
+                foreach (string sub in Directory.GetDirectories(folder))
+                {
+                    string name = Path.GetFileName(sub).ToLowerInvariant();
+                    if (name == "development" || name == "arm64" || name == "x86") continue;   // unsigned or other builds
+                    string found = InterposerFolder(sub, depth - 1);
+                    if (found != null) return found;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return null;
+        }
+
+        // Cancel: larp's own place (a streamline folder beside larp.exe).
+        void PickStreamline()
+        {
+            using (FolderBrowserDialog d = new FolderBrowserDialog())
+            {
+                d.Description = "The folder of NVIDIA's Streamline SDK (its bin\\x64 holds sl.interposer.dll), for DLSS frame generation through Streamline. Cancel for larp's default: a streamline folder beside larp.exe.";
+                d.ShowNewFolderButton = false;
+                string found = "";
+                if (d.ShowDialog(this) == DialogResult.OK)
+                {
+                    found = InterposerFolder(d.SelectedPath, 3);
+                    if (found == null)
+                    {
+                        MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "larp-dilih", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+                store.Set("streamline_dir", found);
+                store.Save();
+                ShowPaths();
+            }
+        }
+
+        // larp's bindings.ini (keys and mouse as a pad; mouse sensitivity and inverted Y are lines of it). Cancel: none.
+        void PickBindings()
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "larp's mouse and keyboard bindings (bindings.ini). Cancel: a pad only.";
+                d.Filter = "Bindings (*.ini)|*.ini|All files (*.*)|*.*";
+                store.Set("bindings", d.ShowDialog(this) == DialogResult.OK ? d.FileName : "");
+                store.Save();
+                ShowPaths();
             }
         }
     }
@@ -931,8 +1107,21 @@ namespace Larp
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            // What Play would start, for a look and for the tests: `larp-launcher.exe --print-env > file`
+            // (a window program: its text shows only where the output is redirected).
+            if (args.Length > 0 && args[0] == "--print-env")
+            {
+                string larp = Settings.LarpExe();
+                if (larp == null)
+                {
+                    Console.WriteLine("# larp.exe is not beside this launcher: as if it were in bin\\ beside it");
+                    larp = Path.Combine(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "bin"), "larp.exe");
+                }
+                Console.Write(Settings.Describe(Store.Load(), Settings.Options(), larp));
+                return;
+            }
             Native.SetProcessDPIAware();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

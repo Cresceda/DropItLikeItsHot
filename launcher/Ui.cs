@@ -13,35 +13,11 @@ using System.Windows.Forms;
 
 namespace Larp
 {
-    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLinkObject { }
-
-    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("000214F9-0000-0000-C000-000000000046")]
-    interface IShellLinkW
-    {
-        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int max, IntPtr data, uint flags);
-        void GetIDList(out IntPtr list);
-        void SetIDList(IntPtr list);
-        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int max);
-        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
-        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder dir, int max);
-        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string dir);
-        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int max);
-        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
-        void GetHotkey(out short key);
-        void SetHotkey(short key);
-        void GetShowCmd(out int cmd);
-        void SetShowCmd(int cmd);
-        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int max, out int index);
-        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
-        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
-        void Resolve(IntPtr window, uint flags);
-        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string file);
-    }
-
-    // launcher.ini (%LOCALAPPDATA%arp-launcher): key=value lines; in a value a line break is written as \n, a backslash as two.
+    // launcher.ini (%LOCALAPPDATA%\larp-launcher; LARP_LAUNCHER_DIR puts it elsewhere, for tests): key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp-launcher");
+        public static readonly string Dir = Environment.GetEnvironmentVariable("LARP_LAUNCHER_DIR")
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp-launcher");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         // The keys this launcher set since it last read or wrote the file, and the file's time then. When another
@@ -138,16 +114,30 @@ namespace Larp
         }
     }
 
+    // Where a row is shown: the main window's two cards, or the Advanced window.
+    enum Group { Main, Picture, Advanced }
+
+    // One row: a setting and the values its list offers. Ini or Env says where larp reads it; a row with
+    // neither is used by the launcher itself (console, window, display, priority, precompile).
     class Opt
     {
+        public Group Group;
         public string Key, Label, Otherwise, Hint;
         public string[] Values, Names;
-        public bool Live;   // takes effect at once, in a running game
-        public string Tip;      // a tooltip on the row (null: none)
-        public string Disabled; // why the row is greyed out (null: it is not)
-        public Opt(string key, string label, bool live, string otherwise, string[] values, string[] names, string hint)
+        public string Ini;      // its key in the game's settings.ini, which the F10 menu also changes (null: not there)
+        public string Env;      // the variable larp reads it from (null: none)
+        public string[] Sets;   // the variable's text for each of Values (null: the value itself; a null entry: not set)
+        public string Disabled; // why the row is greyed out and not used (null: it is not)
+        public Opt(Group group, string key, string label, string otherwise, string[] values, string[] names, string hint)
         {
-            Key = key; Label = label; Live = live; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
+            Group = group; Key = key; Label = label; Otherwise = otherwise; Values = values; Names = names; Hint = hint;
+        }
+
+        // The row's value: the stored one if the list has it, else the default. What the list shows and what
+        // a run gets both come from here.
+        public string Of(Store s)
+        {
+            return Array.IndexOf(Values, s.Get(Key, Otherwise)) < 0 ? Otherwise : s.Get(Key, Otherwise);
         }
     }
 
@@ -178,11 +168,10 @@ namespace Larp
         public static void Fit(Form f)
         {
             float k = Dpi / 96f;
-            if (Math.Abs(k - 1f) < 0.01f) return;
             Point at = f.Location;
             Size before = f.ClientSize;
-            f.Scale(new SizeF(k, k));
-            f.Location = at;
+            if (Math.Abs(k - 1f) < 0.01f) k = 1f;
+            else { f.Scale(new SizeF(k, k)); f.Location = at; }
             // Windows keeps a window within the screen: what does not fit is reached by scrolling.
             Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
             Rectangle work = Screen.FromPoint(at).WorkingArea;
@@ -641,6 +630,7 @@ namespace Larp
             scroll.Layout += delegate { Wrap(); };
             Controls.Add(heading);
             Controls.Add(scroll);
+            Set("Settings", "Select a setting to read what it does.");
         }
 
         // In pixels of the 96-DPI layout, before the form is scaled.
@@ -683,28 +673,6 @@ namespace Larp
         }
     }
 
-    // A few words in a rounded tag.
-    class Pill : Control
-    {
-        readonly Color ink;
-
-        public Pill(string text, Color ink)
-        {
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            this.ink = ink;
-            Text = text; Font = Theme.Small; TabStop = false;
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Color behind = Theme.Behind(Parent);
-            e.Graphics.Clear(behind);
-            Theme.FillRound(e.Graphics, new Rectangle(0, 0, Width - 1, Height - 1), Height / 2, Theme.Mix(behind, ink, 0.16), Color.Empty);
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ink,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        }
-    }
-
     // The rows of options: a label and a list each.
     class OptionsPanel : Panel
     {
@@ -712,15 +680,15 @@ namespace Larp
         readonly Opt[] options;
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         bool filling;
-        // The card with the text of the setting in hand: placed by the window, beside the rows.
-        public readonly HelpPane Help = new HelpPane();
+        readonly HelpPane help;   // the card with the text of the setting in hand: the window's
         readonly ToolTip tips = new ToolTip();
         public const int LabelWidth = 124, RowPitch = 32;
         public event Action<Opt> Changed;
 
-        public OptionsPanel(Store store, int width, Opt[] list)
+        public OptionsPanel(Store store, HelpPane help, int width, Opt[] list)
         {
             this.store = store;
+            this.help = help;
             options = list;
             BackColor = Theme.Surface;
             Width = width;
@@ -736,17 +704,14 @@ namespace Larp
                 c.Items.AddRange(o.Names);
                 c.Tag = o;
                 c.SelectedIndexChanged += OnPick;
-                c.Enter += delegate(object sender, EventArgs e) { Opt t = (Opt)((ComboBox)sender).Tag; Help.Set(t.Label, t.Hint); };
+                c.Enter += delegate(object sender, EventArgs e) { Opt t = (Opt)((ComboBox)sender).Tag; help.Set(t.Label, t.Hint); };
                 // A greyed-out list shows no tooltip of its own: the label carries it.
-                string tip = o.Disabled ?? o.Tip;
-                if (tip != null) { tips.SetToolTip(l, tip); tips.SetToolTip(c, tip); }
-                if (o.Disabled != null) c.Enabled = false;
+                if (o.Disabled != null) { tips.SetToolTip(l, o.Disabled); c.Enabled = false; }
                 Controls.Add(c);
                 boxes[o.Key] = c;
                 y += RowPitch;
             }
             Height = y - (RowPitch - 28);
-            Help.Set("Settings", "Select a setting to read what it does.");
             Fill();
         }
 
@@ -756,9 +721,7 @@ namespace Larp
             filling = true;
             foreach (Opt o in options)
             {
-                ComboBox c = boxes[o.Key];
-                int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
-                c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
+                boxes[o.Key].SelectedIndex = Array.IndexOf(o.Values, o.Of(store));
             }
             filling = false;
         }
@@ -771,7 +734,7 @@ namespace Larp
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
             store.Save();
-            Help.Set(o.Label, o.Hint);
+            help.Set(o.Label, o.Hint);
             if (Changed != null) Changed(o);
         }
     }

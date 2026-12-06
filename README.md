@@ -37,12 +37,20 @@ target\release\larp.exe run <game dir>\<the title's exe> --execute
 .NET Framework compiler every Windows 10/11 has). Put it beside `larp.exe`, or
 in the folder above a `bin` folder holding it. It asks for the game's exe once,
 and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
-with its settings as `LARP_*` variables: resolution, frame rate, upscaler and
-its quality, sharpening, frame generation, texture detail, the cache, data
-and Streamline folders and the mouse and keyboard bindings. A setting left at
-"As set in the game" is not set, so the F10 menu's choice applies. It
-moves the game's window onto the chosen display and makes it borderless
-there (Alt+Enter). Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
+The main window has Play and what players change (resolution, display mode,
+upscaler and its quality, frame generation, frame rate cap, console, the
+picture options); Advanced has the rest (frame generator, DLSS sharpener,
+priority, precompile, log, further switches, the cache, data and Streamline
+folders, the mouse and keyboard bindings, the precompile, shader heap and
+low-end buttons). The settings the F10 menu also has (upscaler, its quality,
+sharpening, frame generation and generator, frame rate cap, texture detail)
+are written to the game's `settings.ini` and read from it, so the launcher and
+the F10 menu show and change the same values; the others are given as `LARP_*`
+variables. It moves the game's window onto the chosen display and makes it
+borderless there (Alt+Enter). `larp-launcher.exe --print-env > file` writes
+what Play would start (arguments, variables, settings.ini values) and starts
+nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
+Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
 
 ## Keyboard and mouse without bindings.ini

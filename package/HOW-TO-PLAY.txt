@@ -24,7 +24,7 @@ First start
 4. Before the first Play the launcher prepares the game's shaders ("Precompile shaders").
    This takes a while the first time (several minutes, longer on fewer CPU cores) and shows a
    progress bar. It only redoes work after an update or a settings change. You can also run it
-   any time with the "Precompile shaders" button.
+   any time with the "Precompile shaders" button under Advanced.
 5. The game starts. The first load into the world is the slowest; later starts are much faster.
 
 Controls
@@ -37,8 +37,8 @@ Controls
 Good to know
 - Ray-traced sun shadows are Medium at least (the game's own value is Low).
 - Blocky square patches on lit floors, walls or people: see ISSUES.md (known bug, workarounds there).
-- Picture options in the launcher (all off by default): DLSS sharpener (NIS or CAS), luma sharpen,
-  vibrance, vignette.
+- Picture options in the launcher (all off by default): sharpening, luma sharpen, vibrance,
+  vignette; the DLSS sharpener (NIS or CAS) is under Advanced.
 - Your saves and settings are in data\ beside the launcher; shader caches are in cache\.
 
 Updating to a newer version
