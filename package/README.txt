@@ -31,10 +31,13 @@ To update: unpack the new package into a new folder and move data\ (and cache\, 
 Needs Windows 10/11 x64 and a current graphics driver; DLSS needs an NVIDIA RTX card. Resizable BAR on in
 the BIOS is recommended.
 
-Files
+Files and licences
 - bin\larp.exe, larp-launcher.exe: GPL-3.0-or-later (LICENSE; CREDITS.md names the projects it comes from).
-  It contains D3D12 Memory Allocator (AMD, MIT) and NVIDIA Image Scaling (NVIDIA, MIT): licenses\d3d12ma, licenses\nis.
+  The source is not in the package: SOURCE-OFFER.txt says how to get it.
+  larp.exe contains D3D12 Memory Allocator (AMD, MIT) and NVIDIA Image Scaling (NVIDIA, MIT): licenses\d3d12ma, nis.
 - bin\shader-replace\: compiled replacement shaders (when this package has them; BUILD.txt says).
-- bin\D3D12\D3D12Core.dll: Microsoft DirectX 12 Agility SDK runtime (licenses\D3D12).
+- bin\D3D12\: Microsoft DirectX 12 Agility SDK runtime (licenses\D3D12).
 - bin\dlss\: NVIDIA DLSS (licenses\dlss). bin\fsr\: AMD FidelityFX (licenses\fsr).
 - bin\msvcp140.dll, vcruntime140*.dll: Microsoft Visual C++ runtime (licenses\vcruntime).
+The Microsoft, NVIDIA and AMD files are not covered by the GPL: by using them you accept their own licence
+terms, in licenses\ (licenses\SOURCES.txt says where each comes from).
