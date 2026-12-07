@@ -108,6 +108,7 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod f16native;
 mod interphigh;
 mod lower;
 mod made;
