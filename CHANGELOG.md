@@ -48,10 +48,13 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   `LARP_SHADER_SAVE` to those shaders (community patch via nullpaste.org/rAgI_uV_eEkj). The shader cache is
   translated again for those two programs.
 ## 1.2.3 (unreleased)
-- From the cnf-extras public package (GPL-3.0-or-later), **all off by default** (each `=1` to try, `report` to
+- **Small buffer copies from standing heaps, on by default** (cnf-extras `LARP_COPY_SLABS` + `LARP_ONE_MAKER`, with
+  our slab fix: stock kept ahead of bursts, one thread makes each new copy): on the retest at the 1.2.3 defaults
+  34.7 fps and 7.4 long frames a minute against 32.7 and 13.8 without (two runs each, memory level). `=0` turns
+  either off.
+- From the cnf-extras public package (GPL-3.0-or-later), **the rest off by default** (each `=1` to try, `report` to
   count only): `LARP_HEAP_AHEAD` (the 128 MiB heaps larp places small buffers in made ahead on a worker thread
-  instead of mid-frame; its gain on our 5-minute tests was inside run-to-run spread), `LARP_COPY_SLABS` and `LARP_ONE_MAKER` (small buffer copies from standing heaps; on our test more long frames
-  and a 868 ms frame, so off), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
+  instead of mid-frame; its gain on our 5-minute tests was inside run-to-run spread), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
   on our test), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
   `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
   `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard

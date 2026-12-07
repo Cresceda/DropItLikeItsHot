@@ -113,15 +113,16 @@ fn pieces_per_heap(i: usize) -> u64 {
 
 // ------------------------------------------------------------ switches
 
-/// `LARP_COPY_SLABS`: 0 off, 1 report, 2 verify, 3 live (`1`).
+/// `LARP_COPY_SLABS`: 0 off (`0`), 1 report, 2 verify, 3 live (`1`, the default since 1.2.3: PERF-CX2 slabs
+/// 34.8 / 34.5 fps, 8.2 / 6.6 long frames a minute vs base 33.9 / 31.5, 18.0 / 9.6; memory level).
 pub(crate) fn mode() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
     *M.get_or_init(|| {
         let m = match std::env::var("LARP_COPY_SLABS").as_deref().map(str::trim) {
             Ok("report") => 1,
             Ok("verify") => 2,
-            Ok("1") => 3,
-            _ => 0,
+            Ok("0" | "off") => 0,
+            _ => 3,
         };
         if m != 0 {
             tracing::info!(
@@ -159,14 +160,14 @@ fn bound() -> u64 {
     })
 }
 
-/// `LARP_ONE_MAKER`: 0 off, 1 report, 2 live (`1`).
+/// `LARP_ONE_MAKER`: 0 off (`0`), 1 report, 2 live (`1`, the default since 1.2.3, with `LARP_COPY_SLABS`).
 pub(crate) fn one_maker_mode() -> u8 {
     static M: OnceLock<u8> = OnceLock::new();
     *M.get_or_init(|| {
         let m = match std::env::var("LARP_ONE_MAKER").as_deref().map(str::trim) {
             Ok("report") => 1,
-            Ok("1") => 2,
-            _ => 0,
+            Ok("0" | "off") => 0,
+            _ => 2,
         };
         if m != 0 {
             tracing::info!(
