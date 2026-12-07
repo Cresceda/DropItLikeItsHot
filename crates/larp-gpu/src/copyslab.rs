@@ -328,6 +328,12 @@ struct Slabs {
     card_making: [AtomicBool; CLASSES],
     /// The card's target refused the last heap asked (`cardmem::may_grow`).
     card_refused: AtomicBool,
+    /// Per class, card kinds then PC kinds: asks in the current window of
+    /// [`BURST_WINDOW_NS`], and the decaying peak of asks in one window (the
+    /// low-water mark follows it, [`low_water`]); the window's start.
+    win: [AtomicU64; 2 * CLASSES],
+    peak: [AtomicU64; 2 * CLASSES],
+    win_start: AtomicU64,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Slabs {}
@@ -363,6 +369,9 @@ fn slabs() -> Option<&'static Slabs> {
             card_low_since: [const { AtomicU64::new(0) }; CLASSES],
             card_making: [const { AtomicBool::new(false) }; CLASSES],
             card_refused: AtomicBool::new(false),
+            win: [const { AtomicU64::new(0) }; 2 * CLASSES],
+            peak: [const { AtomicU64::new(0) }; 2 * CLASSES],
+            win_start: AtomicU64::new(0),
         };
         let spawned = std::thread::Builder::new().name("larp-copy-slabs".into()).spawn(worker);
         if let Err(e) = spawned {
@@ -479,11 +488,13 @@ fn zero(p: &Piece, bytes: u64) {
 
 fn worker() {
     crate::hoststall::set_role(crate::hoststall::C_SLAB_WORKER);
-    // Below the frame's threads.
+    // Above the frame's threads: a low stock is answered within the
+    // must-be-zero's 250 ms even while they saturate the processor (the
+    // worker mostly waits; it runs for heap makes and zeroing).
     // SAFETY: a plain call on our own thread.
     unsafe {
         use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     // The slabs are made by `slabs()` on another thread; wait for them.
     let s = loop {
@@ -523,6 +534,9 @@ fn worker() {
             }
             *woken = false;
         }
+        roll_windows(s);
+        // The card kinds first (their misses are the must-be-zero).
+        card_turn(s);
         for i in 0..CLASSES {
             // Zero what was given back.
             let dirty = std::mem::take(&mut s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).dirty);
@@ -550,11 +564,10 @@ fn worker() {
                 let c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
                 (c.free.len() + c.dirty.len()) as u64
             };
-            if stock < pieces_per_heap(i) / 4 + 1 {
+            if stock < pc_low_water(s, i) {
                 make_heap(s, i);
             }
         }
-        card_turn(s);
     }
 }
 
@@ -565,8 +578,9 @@ fn worker() {
 /// stock. Other classes: about [`CARD_HEAP_OTHER`], at least 4 pieces.
 const CARD_HEAP_TARGET: u64 = 16 << 20;
 const CARD_HEAP_OTHER: u64 = 2 << 20;
-/// Asks before a class other than 64 KiB gets a heap.
-const CARD_RARE_ASKS: u64 = 16;
+/// Asks before a class other than 64 KiB gets a heap: its first (each class
+/// is stocked to its low-water mark at first use; its heaps are 2 MiB).
+const CARD_RARE_ASKS: u64 = 1;
 /// The worker makes at most this many heaps of a class in one turn.
 const CARD_HEAPS_A_TURN: usize = 4;
 /// A low stock the worker has not answered in this long, then run dry on a
@@ -575,6 +589,62 @@ const CARD_LATE_NS: u64 = 250_000_000;
 
 fn card_pieces_per_heap(i: usize) -> u64 {
     if i == 0 { CARD_HEAP_TARGET / class_bytes(0) } else { (CARD_HEAP_OTHER / class_bytes(i)).max(4) }
+}
+
+/// The window the bursts of asks are counted in: the worker must answer a
+/// low stock within it (the must-be-zero's 250 ms).
+const BURST_WINDOW_NS: u64 = CARD_LATE_NS;
+/// A class's stock is kept at least at this many windows of its peak burst
+/// (PERF-CX-slabs: 279 card copies committed in one 5 s window at the load,
+/// before world-in, with the 64 KiB class's two start heaps out).
+const BURST_WINDOWS: u64 = 2;
+/// The low-water mark is at most this many heaps (bounds the card memory a
+/// burst can hold in stock).
+const LOW_WATER_HEAPS: u64 = 4;
+
+/// The stock under which a class gets another heap (and that a refill fills
+/// to): its base mark plus a margin of a quarter heap, raised to
+/// [`BURST_WINDOWS`] of the class's peak asks in one window when bursts
+/// (the load) ask for more; at most [`LOW_WATER_HEAPS`] heaps.
+fn low_water(per_heap: u64, base: u64, peak: u64) -> u64 {
+    (base + per_heap / 4).max(peak.saturating_mul(BURST_WINDOWS)).min(per_heap * LOW_WATER_HEAPS)
+}
+
+/// A peak after one window: the window's asks if more, else an eighth
+/// lower (a burst raises the mark at once; it falls back over ~2 s).
+fn decayed(peak: u64, window: u64) -> u64 {
+    window.max(peak - peak / 8)
+}
+
+/// Card class `i`'s low-water mark ([`low_water`], base half a heap).
+fn card_low_water(s: &Slabs, i: usize) -> u64 {
+    let per = card_pieces_per_heap(i);
+    low_water(per, per / 2, s.peak[i].load(Relaxed))
+}
+
+/// PC class `i`'s low-water mark ([`low_water`], base a quarter heap and one).
+fn pc_low_water(s: &Slabs, i: usize) -> u64 {
+    let per = pieces_per_heap(i);
+    low_water(per, per / 4 + 1, s.peak[CLASSES + i].load(Relaxed))
+}
+
+/// An ask of class slot `k` (card kinds `i`, PC kinds `CLASSES + i`).
+fn asked(s: &Slabs, k: usize) {
+    s.win[k].fetch_add(1, Relaxed);
+}
+
+/// The worker, each turn: a window that ended folds into the peaks.
+fn roll_windows(s: &Slabs) {
+    let now = now_ns();
+    let start = s.win_start.load(Relaxed);
+    if now.saturating_sub(start) < BURST_WINDOW_NS {
+        return;
+    }
+    s.win_start.store(now, Relaxed);
+    for k in 0..2 * CLASSES {
+        let w = s.win[k].swap(0, Relaxed);
+        s.peak[k].store(decayed(s.peak[k].load(Relaxed), w), Relaxed);
+    }
 }
 
 fn now_ns() -> u64 {
@@ -630,7 +700,7 @@ fn card_turn(s: &Slabs) {
         }
         for _ in 0..CARD_HEAPS_A_TURN {
             let stock = s.card_classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64;
-            if stock >= card_pieces_per_heap(i) / 2 {
+            if stock >= card_low_water(s, i) {
                 break;
             }
             s.card_making[i].store(true, Relaxed);
@@ -735,6 +805,7 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
     let s = slabs()?;
     s.card_wanted[i].store(true, Relaxed);
     s.card_asks[i].fetch_add(1, Relaxed);
+    asked(s, i);
     let frame = crate::hoststall::frame_thread();
     let ahead = crate::hoststall::ahead_worker();
     let piece = loop {
@@ -801,7 +872,7 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
     if piece.fresh {
         add(C::CardServedFresh, 1);
     }
-    if s.card_classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64 <= card_pieces_per_heap(i) / 2 {
+    if s.card_classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64 <= card_low_water(s, i) {
         card_low(s, i);
     }
     Some(Slab { piece: Some(piece), class: i, card: false, on_card: true, compare: AtomicBool::new(false) })
@@ -972,6 +1043,7 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
         return None;
     }
     let s = slabs()?;
+    asked(s, CLASSES + i);
     let bytes = class_bytes(i);
     let piece = loop {
         let (p, here) = {
@@ -1030,7 +1102,7 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
     }
     add(C::Served, 1);
     // Stock under a quarter of a heap: the worker makes more.
-    if s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64 <= pieces_per_heap(i) / 4 {
+    if s.classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.len() as u64 <= pc_low_water(s, i) {
         nudge(s);
     }
     Some(Slab { piece: Some(piece), class: i, card, on_card: false, compare: AtomicBool::new(m == 2 && n.is_multiple_of(16)) })
@@ -1536,5 +1608,39 @@ fn at_exit() {
     line("summary at exit, the whole run", &c, frames, &by, WAIT_LONGEST[1].load(Relaxed), mm);
     if mode() != 0 {
         card_line("summary at exit, the whole run", 1, frames, CARD_FRAME_MADE_MAX[1].load(Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod refill_tests {
+    use super::*;
+
+    #[test]
+    fn low_water_is_base_and_margin_without_bursts() {
+        // 64 KiB card class: 256 pieces a heap, base half a heap.
+        assert_eq!(low_water(256, 128, 0), 128 + 64);
+        // A small burst below the mark changes nothing.
+        assert_eq!(low_water(256, 128, 50), 192);
+    }
+
+    #[test]
+    fn a_burst_raises_the_mark_to_two_windows_capped() {
+        assert_eq!(low_water(256, 128, 300), 600);
+        assert_eq!(low_water(256, 128, 10_000), 256 * LOW_WATER_HEAPS);
+        // PC class of 64 KiB: 64 pieces a heap, base a quarter and one.
+        assert_eq!(low_water(64, 17, 0), 33);
+        assert_eq!(low_water(64, 17, 40), 80);
+    }
+
+    #[test]
+    fn a_peak_rises_at_once_and_falls_slowly() {
+        assert_eq!(decayed(0, 279), 279);
+        assert_eq!(decayed(279, 0), 279 - 279 / 8);
+        let mut p = 279;
+        for _ in 0..8 {
+            p = decayed(p, 0);
+        }
+        assert!(p < 279 / 2 && p > 0);
+        assert_eq!(decayed(7, 0), 7);
     }
 }
