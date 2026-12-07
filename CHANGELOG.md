@@ -102,6 +102,8 @@ it changes speed or behaviour:
   constant and buffer slots are made null once a second and the card gets the memory back (larpcity/larp PR #905
   by Lakanya, as TrinityForever15's larp-rdna2 carries it with its type-safety fix). Measured before the port:
   video memory in use creeps 6-11 MB a minute over 40-minute runs, levelling in steps, in 1.2 to 1.2.3 alike.
+  present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
+  pipelines' progress), should a card refuse the draw.
 
 
 ## 1.2.3 (2026-12-07)

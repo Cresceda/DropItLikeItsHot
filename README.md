@@ -82,6 +82,7 @@ F10 opens the settings menu over the game; F9 shows the performance panel. Both 
 look (graphite, cut corners, ember accent) with Chakra Petch, Inter and JetBrains Mono, which `bin\fonts` holds
 (`scripts\get-runtime.ps1` puts them beside a checkout's `larp.exe`; `LARP_FONTS_DIR` names another folder;
 without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the output's size.
+`LARP_OVERLAY=0` draws no panel at all: no menu (F10 does nothing), no F9 panel, no pipelines' progress.
 
 - Pages: Display, Upscaling, Ray tracing, Detail (the game's own detail settings), Frame generation, Controller,
   Performance overlay, About. A row's RESTART mark: taken at the next start; UNTESTED: the game reads it, its
