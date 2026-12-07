@@ -142,7 +142,8 @@ pub fn input(held: u32, anything: bool) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
+    // LARP_OVERLAY=0: no menu is drawn, so none opens (an unseen one would take the input).
+    if pressed & TOGGLE != 0 && overlay::enabled() {
         if s.menu.open {
             close(s);
         } else {

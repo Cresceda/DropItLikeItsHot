@@ -129,7 +129,24 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether panels are drawn at all: `LARP_OVERLAY=0` (or `off`) draws none
+/// (no menu, no F9 panel, no pipelines' progress), a way out should a
+/// panel's draw fail on a card. Read once.
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OVERLAY").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        if !on {
+            println!("overlay        off (LARP_OVERLAY=0): no settings menu, performance panel or pipelines' progress is drawn");
+        }
+        on
+    })
+}
+
 fn put(place: Place, content: Content) {
+    if !enabled() {
+        return;
+    }
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, content));

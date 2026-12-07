@@ -17,7 +17,8 @@
   (`ds_lightbar`) in settings.ini and F10, taken at the next start; `LARP_PROMPTS`, `LARP_DS_TRIGGERS` and
   `LARP_DS_LIGHTBAR` still win.
 - The panels are laid over the picture by a small blend draw, recorded only while one shows; with none shown a
-  present still reads one flag and nothing else.
+  present still reads one flag and nothing else. `LARP_OVERLAY=0` draws no panel at all (no F10 menu, F9 panel or
+  pipelines' progress), should a card refuse the draw.
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
