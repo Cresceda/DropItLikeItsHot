@@ -2940,7 +2940,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), triangles, swap) in &job.decodes {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
+                    let constants = [triangles, u32::from(swap), bias as u32, decode_limit(job, g)];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -2958,7 +2958,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
+                    let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize())];
                     l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, base + at);
@@ -3734,7 +3734,7 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint limit; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -3742,9 +3742,10 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
+    if (limit != 0u && (tri >> 21) >= blocks) return uint3(0u, 0u, 0u);
     uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint at = first + 4u * words;
@@ -3752,7 +3753,9 @@ uint3 corners(uint t, uint first, uint words) {
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (limit != 0u && (v.x >= limit || v.y >= limit || v.z >= limit)) return uint3(0u, 0u, 0u);
+    return v;
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -3761,11 +3764,31 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    uint3 a = corners(2u * p, first, words, blocks);
+    uint3 b = corners(2u * p + 1u, first, words, blocks);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
+
+/// `LARP_RT_SANITIZE=1` (off by default; larpcity/larp #2004 by egemego): [`DECODE`] gives a
+/// degenerate triangle for a block or vertex index past its geometry's, and [`POSITIONS`] a
+/// quiet NaN (an inactive triangle) for a NaN, infinite or past-1e10 coordinate, so a
+/// streamed mesh caught mid-write cannot hand the builder what may hang the card.
+fn rt_sanitize() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RT_SANITIZE"))
+}
+
+/// [`DECODE`]'s `limit` for geometry `g` of `job`: 0 (no checks) unless [`rt_sanitize`], else
+/// its vertex count (`u32::MAX` where it names none: only the block check).
+fn decode_limit(job: &Job, g: usize) -> u32 {
+    if !rt_sanitize() {
+        return 0;
+    }
+    // SAFETY: a triangles geometry (a decode is made for those alone).
+    let count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+    if count == 0 { u32::MAX } else { count }
+}
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
 const HEADER: u64 = 32;
@@ -3793,7 +3816,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// p = (a, b, c) * scale + offset per component. The mode orders p's components as x, y, z:
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
-cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint sanitize; };
 ByteAddressBuffer vb : register(t0);
 RWByteAddressBuffer outb : register(u0);
 [numthreads(64, 1, 1)]
@@ -3807,7 +3830,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    // NaN, infinity or a coordinate past 1e10: the quiet NaN of an inactive triangle.
+    uint3 m = u & 0x7FFFFFFFu;
+    if (sanitize != 0u && (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u)) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 ";
 
@@ -4987,6 +5016,38 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::fast_trace_flags;
+
+    /// `LARP_RT_SANITIZE`'s guards (larpcity/larp #2004) are in the decode and positions
+    /// passes, which still compile.
+    #[test]
+    fn decode_and_positions_guard_and_compile() {
+        use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
+        assert!(DECODE.contains("(tri >> 21) >= blocks"));
+        assert!(DECODE.contains("v.x >= limit"));
+        assert!(POSITIONS.contains("0x7FC00000u"));
+        for (name, src) in [("DECODE", DECODE), ("POSITIONS", POSITIONS)] {
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: a static source; the out pointers are ours.
+            let compiled = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                )
+            };
+            assert!(compiled.is_ok(), "{name} does not compile");
+            assert!(code.is_some(), "{name}");
+        }
+    }
 
     // ALLOW_UPDATE 0x1, ALLOW_COMPACTION 0x2, PREFER_FAST_TRACE 0x4, PREFER_FAST_BUILD 0x8,
     // MINIMIZE_MEMORY 0x10, PERFORM_UPDATE 0x20

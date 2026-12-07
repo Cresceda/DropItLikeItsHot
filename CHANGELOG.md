@@ -34,6 +34,9 @@ it changes speed or behaviour:
   with #2136's floor by 4ledmt): with no `--stream-budget` (options.ini `stream_budget = default`), a card with
   under 10 GB of its own memory streams within a third of it (of the process's budget there if smaller), at least
   1536 MB, instead of the console's budget.
+- **Ray tracing: damaged streamed meshes cannot reach the structure builder** (`LARP_RT_SANITIZE=1`, off by default;
+  larpcity/larp #2004 by egemego): a triangle whose block or vertex index lies past its mesh's becomes empty, and a
+  vertex at NaN, infinity or past 1e10 makes its triangle inactive, instead of what may hang the card (a TDR).
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
