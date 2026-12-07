@@ -699,7 +699,8 @@ fn idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
 /// `LARP_MEMORY_SAVER` (GIMZZY's larp fork v3.0.0, from StarRock; GPL-3.0):
 /// loose shadows let go after 5 s idle instead of 10 (3 instead of 5 with
 /// under 4 GB free). `on`/`1`: always; `auto`: with 32 GB of installed RAM
-/// or less; unset, `off`, `0`: never (as before).
+/// or less; `off`, `0`: never; unset: on (the default since 1.2.3, with `LARP_WC_KEEP`: PERF-GC-memory 33.0 fps,
+/// 4.2 long frames a minute against base 31.4 and 15.5-20.6).
 fn memory_saver() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -713,7 +714,8 @@ fn memory_saver() -> bool {
                 } != 0;
                 told && kib > 0 && kib <= 32 << 20
             }
-            _ => false,
+            Ok(_) => false,
+            Err(_) => true,
         };
         if on {
             tracing::info!("memory saver (LARP_MEMORY_SAVER): idle copies in the PC's memory let go sooner");

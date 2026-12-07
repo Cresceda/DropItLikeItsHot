@@ -192,7 +192,8 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
 fn keep_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_WC_KEEP").is_ok_and(|v| v.trim() == "1");
+        // On by default since 1.2.3 (PERF-GC-memory, with LARP_MEMORY_SAVER); `0`/`off` turns it off.
+        let on = !std::env::var("LARP_WC_KEEP").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
         if on {
             tracing::info!(
                 budget_mb = keep_budget() >> 20,

@@ -57,8 +57,7 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   either off.
 - From the cnf-extras public package (GPL-3.0-or-later), **the rest off by default** (each `=1` to try, `report` to
   count only): `LARP_HEAP_AHEAD` (the 128 MiB heaps larp places small buffers in made ahead on a worker thread
-  instead of mid-frame; its gain on our 5-minute tests was inside run-to-run spread), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
-  on our test), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
+  instead of mid-frame; smoother on the 1.2.3 retest, but its memory grew 100-120 MB a minute), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
   `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
   `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard
   on the game's 16-bit record-set overflow, from DILIH).
@@ -66,11 +65,16 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   priority boost stays on and title threads flush denormal floats (GIMZZY's `LARP_RECORD_SIDE=1` priority part,
   `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`, now on by default). Two 5-minute pans each: frames over 50 ms
   20.6 and 15.5 a minute before, 0.4 and 2.6 after; worst frame 222/131 ms before, 51/56 ms after. `=0` turns each off.
+- **Also on by default now** (owner: "set all our winners as default"; one 5-minute pan each, `0`/`off` turns each
+  off): `LARP_BUFFER_AHEAD` (cnf-extras; buffer copies made ahead of the draw: 6.0 long frames a minute and p99 41.2 ms
+  against 13.8 and 43.1 without, memory level) and GIMZZY's `LARP_WC_KEEP` (the title's write-combined heap keeps a
+  freed allocation's pages, up to 64 MB) with `LARP_MEMORY_SAVER` (idle copies in the PC's memory let go after 5 s
+  instead of 10): 33.0 fps and 4.2 long frames a minute against 31.4 and 15.5-20.6.
 - **CPU, memory and audio switches ported from GIMZZY's larp fork v3.0.0** (README, "Threads and memory"); besides
   the thread set above, each off unless set: `LARP_RECORD_SIDE_PARTS=reserve` (cores kept for the render side on
   hybrid CPUs), `LARP_BULK_CORES` (pipeline and storage workers on E-cores), `LARP_FIRST_DRAW`
-  (pipelines created in play made at once), `LARP_WC_KEEP` and `LARP_HEAPL_KEEP` (the title's heaps keep pages
-  instead of committing and mapping them again every frame), `LARP_MEMORY_SAVER`, `LARP_AUDIO_DEVICE_MS`,
+  (pipelines created in play made at once), `LARP_HEAPL_KEEP` (the title's small-block heap keeps its pages),
+  `LARP_AUDIO_DEVICE_MS`,
   `LARP_NVPROFILE=report|0`.
 
 ## 1.2.2 (2026-12-06)
