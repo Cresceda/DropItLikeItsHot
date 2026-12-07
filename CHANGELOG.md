@@ -14,8 +14,8 @@
   is the Upscaler quality row's. A `dlss-rr` chosen before (launcher or F10) shows as DLSS with Ray Reconstruction on.
 - **Skodar frame generator** (by Skodar, after Darner's Streamline driver): DLSS frame generation through NVIDIA
   Streamline, whose own swap chain shows and paces the frames, with Streamline's Reflex. Chosen with Frame generator:
-  Skodar in the launcher (or `frame_generator = skodar`, `LARP_FRAME_GENERATOR=skodar`). Needs NVIDIA's Streamline
-  files in a `streamline` folder beside larp.exe (or `LARP_SKODAR_PATH`); without them the game runs as before.
+  Skodar in the launcher (or `frame_generator = skodar`, `LARP_FRAME_GENERATOR=skodar`). The package now ships
+  NVIDIA's Streamline 2.14.16 files (bin\streamline, signed by NVIDIA; licences in licenses\streamline).
   Skodar's second build: DLSS frame generation now gets the game's real camera (its matrices and how it moved) and the
   picture without the interface, and resets on the first frame with a camera: fewer torn edges while the camera moves.
 From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after gamingwithhomie's v1.2.0:
