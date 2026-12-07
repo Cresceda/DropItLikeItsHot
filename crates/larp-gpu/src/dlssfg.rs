@@ -575,7 +575,22 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Our copies of the last frames' inputs: one, or with [`input_ring`] up to
+/// [`RING`], none of them written while a list that reads it is to run.
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+const RING: usize = 4;
+
+/// `LARP_FG_INPUT_RING=1` (testing): a frame's depth and motion vectors are
+/// copied into a pair no list still to run names (up to [`RING`] pairs), not
+/// over the pair the last frame's generation may not have read yet.
+fn input_ring() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_INPUT_RING").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "frame generation: input copies in a ring (LARP_FG_INPUT_RING)");
+        on
+    })
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -651,8 +666,15 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    slot.retain(|c| c.made_for == [depth_key, vectors_key]);
+    // Only the slot's share left: no list or frame names the pair.
+    let ring = input_ring();
+    if let Some(copies) = slot.iter().find(|c| !ring || Arc::strong_count(c) == 1) {
         return Some(copies.clone());
+    }
+    if slot.len() >= RING {
+        // shortcut: all pairs in use, the oldest is written over (as 1.2.2 always did).
+        return slot.first().cloned();
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -672,7 +694,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    slot.push(made.clone());
     Some(made)
 }
 
@@ -688,6 +710,21 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            let layouts = |t: This| crate::resource::host_copy(t).map(|c| (c.layouts(), list.layout_now(&c)));
+            // SAFETY: an open host list.
+            let kind = unsafe { list.list.GetType() };
+            tracing::info!(
+                list_type = kind.0,
+                depth = ?layouts(d.depth),
+                motion_vectors = ?layouts(d.vectors),
+                "frame generation: the frame's inputs are copied on a list of this type (0 direct, 2 compute), from \
+                 these host layouts (as submitted; now) (said once)"
+            );
+        }
+    }
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1443,6 +1480,47 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
+/// Whether NGX's DLSS-G is given its motion vector scale and jitter in the
+/// units Streamline gives them (`LARP_FG_NGX_UNITS=1`; testing, off by
+/// default for now) rather than as 1.2.2 did.
+fn ngx_units() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_NGX_UNITS").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "DLSS frame generation (NGX): motion vector scale and jitter in Streamline's units (LARP_FG_NGX_UNITS)");
+        on
+    })
+}
+
+/// `DLSSG.MvecScale` and `DLSSG.JitterOffset` from the upscaler dispatch's
+/// motion vector scale (FidelityFX's: to pixels of the vectors' texture),
+/// the part of that texture used, the jitter (render pixels) and the render
+/// size. `streamline_units`: as [`streamline_frame`] and Darner give them
+/// (Streamline hands both to the same NGX feature unchanged): the scale
+/// normalised (a screen is 1 wide), the jitter in pixels. Else as 1.2.2:
+/// the pixel scale, which makes every vector hundreds of times too long,
+/// and the jitter in clip space.
+fn mvec_and_jitter(scale: [f32; 2], vectors_size: [u32; 2], jitter: [f32; 2], render: [u32; 2], streamline_units: bool) -> ([f32; 2], [f32; 2]) {
+    let scale = scale.map(|v| if v == 0.0 { 1.0 } else { v });
+    if streamline_units {
+        ([scale[0] / vectors_size[0].max(1) as f32, scale[1] / vectors_size[1].max(1) as f32], jitter)
+    } else {
+        (scale, [2.0 * jitter[0] / render[0].max(1) as f32, -2.0 * jitter[1] / render[1].max(1) as f32])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_gets_normalised_vectors_and_pixel_jitter() {
+    // The title's vectors are in UV space, scaled to render pixels.
+    let (scale, jitter) = mvec_and_jitter([1712.0, -960.0], [1712, 960], [0.25, -0.5], [1712, 960], true);
+    assert_eq!((scale, jitter), ([1.0, -1.0], [0.25, -0.5]));
+    // Vectors at the output size are normalised by it; no scale means 1.
+    assert_eq!(mvec_and_jitter([0.0, 2560.0], [2560, 1440], [0.0; 2], [1712, 960], true).0, [1.0 / 2560.0, 2560.0 / 1440.0]);
+    // 1.2.2's units.
+    assert_eq!(mvec_and_jitter([1712.0, 960.0], [1712, 960], [856.0, 480.0], [1712, 960], false), ([1712.0, 960.0], [1.0, -1.0]));
+}
+
 /// Evaluates NGX's generated frame `index` (from 1 to the count: with more
 /// than one, multi frame generation) on `list`; the result code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -1453,8 +1531,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let (mvec_scale, jitter) = mvec_and_jitter(inputs.vectors_scale, inputs.vectors_size, inputs.jitter, inputs.render, ngx_units());
     let matrix = |m: &[[f32; 4]; 4]| m.as_ptr().cast_mut().cast::<c_void>();
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
@@ -1474,12 +1551,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", matrix(&identity));
     map.set_pointer(c"DLSSG.ClipToPrevClip", matrix(&e.clip_to_earlier));
     map.set_pointer(c"DLSSG.PrevClipToClip", matrix(&e.earlier_to_clip));
-    // The upscaler's jitter is in render pixels; in clip space as the title
-    // gives it to its shaders: twice it, with y down, over the size.
-    map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-    map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    map.set_f32(c"DLSSG.JitterOffsetX", jitter[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", jitter[1]);
+    map.set_f32(c"DLSSG.MvecScaleX", mvec_scale[0]);
+    map.set_f32(c"DLSSG.MvecScaleY", mvec_scale[1]);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -1545,7 +1620,7 @@ fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
