@@ -227,3 +227,8 @@ differs (noted in each commit): aptenstudio (3782be1c2, the exact wave32 rules f
 reflection programs), hederbrian (d241fd198), smacket (658645a97), Pavan Rikhi (1e2ebf448, `larp-core`
 `switch.rs`), eyyun (56e8ad001, 419f724ad), vanya890 (c8cbcec70, bc426bfc8), Zeref / ZerefDragnee1l (e108d2478,
 a9a94f505), ExzoTikStyle (ff772f36e, 297d8852c), P2xe1 (0b83a2186, 4e27c791e).
+
+A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
+rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,
+`LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules
+for eleven tiled shadow programs are left out: larp-dilih translates those in the stripped form (ef6f8cf13).
