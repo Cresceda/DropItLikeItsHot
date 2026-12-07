@@ -16,6 +16,8 @@
   Streamline, whose own swap chain shows and paces the frames, with Streamline's Reflex. Chosen with Frame generator:
   Skodar in the launcher (or `frame_generator = skodar`, `LARP_FRAME_GENERATOR=skodar`). The package now ships
   NVIDIA's Streamline 2.14.16 files (bin\streamline, signed by NVIDIA; licences in licenses\streamline).
+  **Skodar is the Automatic frame generator on RTX 40/50 cards** (its picture is clean where the layer's own DLSS
+  frame generation tore edges); other cards keep DLSS or FSR. `LARP_SKODAR_AUTO=0` keeps the layer's own.
   Skodar's second build: DLSS frame generation now gets the game's real camera (its matrices and how it moved) and the
   picture without the interface, and resets on the first frame with a camera: fewer torn edges while the camera moves.
 From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after gamingwithhomie's v1.2.0:

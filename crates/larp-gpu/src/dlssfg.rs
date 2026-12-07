@@ -354,6 +354,12 @@ pub(crate) fn skodar_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == 5
 }
 
+/// No generator was chosen ("Automatic"), and frames are to be generated:
+/// where [`crate::skodar::init`] may choose Skodar by itself.
+pub(crate) fn automatic_with_frames() -> bool {
+    ASKED_GENERATOR.load(Relaxed) == 0 && asked() > 0
+}
+
 /// The swap chain's back buffers with Skodar.
 const SKODAR_BUFFERS: u32 = 3;
 
