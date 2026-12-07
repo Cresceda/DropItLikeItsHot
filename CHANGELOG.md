@@ -1,6 +1,13 @@
 # larp-dilih changelog
 
 ## 1.2.3 (not released yet)
+- **Audio crackle fixes** (player report: crackling with gunfire and a yelling crowd, and after a crash's slow motion
+  until a restart): the XMA decoder no longer writes about 1 KiB past the title's small overlap buffers into the
+  title's own audio memory at every seam between a voice's buffers (only a 16-byte marker now; larpcity 29ba7abf8);
+  its writes to the context words the title also writes are atomic, so a title's "input valid" can no longer be
+  undone; and Opus voices decode on the title's audio thread without a 46 KB allocation per packet or a new decoder
+  per voice (the process heap's lock and fragmentation stalled the mixer). The "audio, last minute" line now also
+  gives the time spent on the title's audio threads (Opus packets, reverb blocks).
 - **Blocky (8 x 4 / 16 x 16) and jagged shadows fixed** (community patch; larpcity/larp's exact wave32 rules):
   the deferred lighting pass and the ray-traced lamp-shadow trace pass are translated exactly, and the lamp-shadow
   replacement shaders no longer race on their tile word. Soft shadows High and lamp shadows Low now draw clean.

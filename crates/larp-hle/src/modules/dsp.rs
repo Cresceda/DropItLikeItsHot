@@ -41,6 +41,14 @@ const CONVOLUTION: u32 = 1;
 const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
+/// Impulse response partitions of the convolutions active now, for the audio minute line: each
+/// costs its share of every reverb block, computed on the title's mixer thread.
+static PARTITIONS: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn partitions() -> u32 {
+    PARTITIONS.load(Ordering::Relaxed)
+}
+
 pub struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
@@ -190,6 +198,10 @@ pub mod conv {
                 work: vec![(0.0, 0.0); N],
                 acc: vec![(0.0, 0.0); BLOCK],
             })
+        }
+
+        pub fn partitions(&self) -> usize {
+            self.partitions
         }
 
         /// One block: `output` is the convolution's newest 1024 samples,
@@ -351,6 +363,14 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
+    let partitions = conv.as_ref().map_or(0, |c| c.partitions() as u32);
+    PARTITIONS.fetch_add(partitions, Ordering::Relaxed);
+    {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(kind, options, frames, channels, partitions, "audio DSP stream activated (the first 32 are logged)");
+        }
+    }
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -381,6 +401,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
+    let partitions = stream.submit.lock().unwrap_or_else(|e| e.into_inner()).conv.as_ref().map_or(0, |c| c.partitions());
+    PARTITIONS.fetch_sub(partitions as u32, Ordering::Relaxed);
     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
     S_OK
 }
@@ -398,6 +420,7 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command; shared, as
     // other threads poll its status.
     let (stream, command) = unsafe { (&*stream, &*command) };
+    let at = std::time::Instant::now();
     let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
     let next = submit.last.wrapping_add(1);
     submit.last = next;
@@ -423,6 +446,7 @@ pub extern "system" fn XDspSubmitCommand(
     // Release: the output and the result are seen before the ticket is.
     stream.status.completed.store(next, Ordering::Release);
     drop(submit);
+    super::audio::count::DSP.add(at);
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
@@ -544,5 +568,51 @@ mod tests {
         assert_eq!(status.result.load(Ordering::Acquire), S_OK);
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Two partitions of complex response (delays, so the expected output is known): the
+    /// newest block delayed 3 samples within itself, plus the block before at half. The title's scale
+    /// (2/N on half a spectrum) puts it out at twice that.
+    #[test]
+    fn a_partitioned_response_delays_and_sums() {
+        let n = 2 * conv::BLOCK;
+        let delay = |at: usize, gain: f64| {
+            (0..conv::BLOCK).flat_map(move |k| {
+                let a = -2.0 * std::f64::consts::PI * (k * at) as f64 / n as f64;
+                [(a.cos() * gain) as f32, (a.sin() * gain) as f32]
+            })
+        };
+        let ir: Vec<f32> = delay(conv::BLOCK + 3, 1.0).chain(delay(conv::BLOCK, 0.5)).collect();
+        let mut c = conv::Convolver::new(&ir).unwrap();
+        let blocks: Vec<[f32; conv::BLOCK]> =
+            (0..3).map(|j| std::array::from_fn(|i| ((i + j * conv::BLOCK) as f32 * 0.003).sin())).collect();
+        let mut out = vec![0f32; conv::BLOCK];
+        for j in 0..3 {
+            c.process(&blocks[j], [1.0, 1.0], &mut out);
+            let x = |at: isize| -> f32 {
+                let g = at + (j * conv::BLOCK) as isize;
+                if g < 0 { 0.0 } else { blocks[g as usize / conv::BLOCK][g as usize % conv::BLOCK] }
+            };
+            for i in 0..conv::BLOCK {
+                let own = if i >= 3 { x(i as isize - 3) } else { 0.0 };
+                let want = 2.0 * (own + 0.5 * x(i as isize - conv::BLOCK as isize));
+                assert!((out[i] - want).abs() < 2e-3, "block {j} sample {i}: {} against {want}", out[i]);
+            }
+        }
+    }
+
+    /// Timing only (`--ignored --nocapture`, release): one block of a 100-partition response.
+    #[test]
+    #[ignore]
+    fn time_a_long_convolution() {
+        let ir: Vec<f32> = (0..100 * 2 * conv::BLOCK).map(|i| ((i * 7919) % 1000) as f32 / 1e4).collect();
+        let mut c = conv::Convolver::new(&ir).unwrap();
+        let input: [f32; conv::BLOCK] = std::array::from_fn(|i| (i as f32 * 0.01).sin());
+        let mut output = vec![0f32; conv::BLOCK];
+        let at = std::time::Instant::now();
+        for _ in 0..200 {
+            c.process(&input, [1.0, 1.0], &mut output);
+        }
+        println!("100 partitions: {} us a block", at.elapsed().as_micros() / 200);
     }
 }
