@@ -21,7 +21,8 @@
 #   -Runtime <folder>
 #                   laid out as CNF's bin\ (default %USERPROFILE%\larp-play\bin, read only): D3D12\ (Agility SDK,
 #                   the version agility.rs names), dlss\, fsr\, streamline\ (NVIDIA Streamline SDK 2.14: sl.*.dll and
-#                   nvngx_dlssg.dll, for the Skodar frame generator)
+#                   nvngx_dlssg.dll, for the Skodar frame generator), fonts\ (the overlay's three fonts, as
+#                   scripts\get-runtime.ps1 puts them there: checked against the same SHA-256)
 #   -VcRedist <folder>
 #                   the Visual C++ runtime (default: the newest x64 Microsoft.VC*.CRT of the installed Visual Studio)
 #   -Contact <text> how to ask for the source, in SOURCE-OFFER.txt (default: in the channel or server the
@@ -121,7 +122,19 @@ Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
 $bin = Join-Path $dir 'bin'
 New-Item -ItemType Directory $dir | Out-Null
 Copy-Item (Join-Path $here 'package\*') $dir -Recurse
-foreach ($d in 'D3D12', 'dlss', 'fsr', 'streamline', 'shader-replace') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
+foreach ($d in 'D3D12', 'dlss', 'fsr', 'streamline', 'shader-replace', 'fonts') { New-Item -ItemType Directory -Force (Join-Path $bin $d) | Out-Null }
+# The overlay's fonts (SIL OFL 1.1; licenses\fonts): the official files get-runtime.ps1 pins, by the same SHA-256.
+$fontSha = [ordered]@{
+    'ChakraPetch-SemiBold.ttf' = '45264DE3204DDBD5FB3E14A2402ACD5C630D16650AE5FC221D2C52DA46A6734B'
+    'InterVariable.ttf'        = '29160A80FF49DDCAB2C97711247E08B1FAB27A484A329CE8B813D820DC559031'
+    'JetBrainsMono-Bold.ttf'   = '5590990C82E097397517F275F430AF4546E1C45CFF408BDE4255DAD142479DCB'
+}
+foreach ($f in $fontSha.Keys) {
+    $src = Join-Path $Runtime "fonts\$f"
+    if (-not (Test-Path $src)) { throw "no $f in $Runtime\fonts (scripts\get-runtime.ps1 -Target $Runtime fetches it)" }
+    if ((Get-FileHash $src -Algorithm SHA256).Hash -ne $fontSha[$f]) { throw "$src is not the official file (SHA-256 differs)" }
+    Copy-Item $src (Join-Path $bin 'fonts')
+}
 Copy-Item $larp $bin
 Copy-Item $launcher $dir
 foreach ($f in 'LICENSE', 'CREDITS.md', 'CHANGELOG.md') { Copy-Item (Join-Path $BuildDir $f) $dir }
@@ -145,7 +158,7 @@ Copy-Item (Join-Path $Runtime 'SDL3.dll') $bin
 
 # Licences: the runtime's come with package\licenses; ours (compiled into larp.exe) from the checkout.
 $lic = Join-Path $dir 'licenses'
-foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl', 'streamline') {
+foreach ($part in 'D3D12', 'dlss', 'fsr', 'vcruntime', 'sdl', 'streamline', 'fonts', 'fontdue') {
     if (-not (Get-ChildItem -File (Join-Path $lic $part) -ErrorAction SilentlyContinue)) { throw "no licence text in package\licenses\$part" }
 }
 New-Item -ItemType Directory -Force (Join-Path $lic 'd3d12ma'), (Join-Path $lic 'nis') | Out-Null
@@ -235,6 +248,7 @@ $allowed = @(
     '^bin\\dlss\\nvngx_dlss[dg]?\.dll$'
     '^bin\\streamline\\(sl\.(interposer|common|dlss_g|reflex|pcl)|nvngx_dlssg)\.dll$'
     '^bin\\fsr\\amd_fidelityfx_(loader|upscaler|framegeneration)_dx12\.dll$'
+    '^bin\\fonts\\(ChakraPetch-SemiBold|InterVariable|JetBrainsMono-Bold)\.ttf$'
     '^bin\\shader-replace\\[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
     '^licenses\\SOURCES\.txt$'
     '^licenses\\[^\\]+\\[^\\.]+(\.(txt|md|rtf|pdf|html?))?$'

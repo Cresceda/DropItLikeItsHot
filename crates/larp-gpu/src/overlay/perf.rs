@@ -1,5 +1,7 @@
-//! The performance panel, in the output's top left corner
-//! ([`super::show_in_corner`]): the title's frame rate and frame time over
+//! The performance panel ([`super::show_in_corner`]), in the output's top
+//! left corner unless its settings move it ([`ask_position`], [`ask_size`],
+//! [`ask_layout`], [`ask_background`]: the settings file's and the F10
+//! menu's Performance overlay page, taken at once): the title's frame rate and frame time over
 //! the last second (with the rate frame generation presents at, while it
 //! runs, in brackets after the title's) and a graph of the last frames'
 //! times, the same pair
@@ -34,6 +36,75 @@ fn toggles() -> u32 {
     let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
+}
+
+/// The panel's settings, packed in one word: its position (0 top left, 1 top
+/// centre, 2 top right, 3 bottom left, 4 bottom centre, 5 bottom right), its
+/// size in percent (75 to 200) from bit 8, compact from bit 24 (the frame
+/// rate and time alone), solid from bit 25 (else see-through).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Style(u32);
+
+const DEFAULT_STYLE: u32 = 100 << 8;
+static STYLE: AtomicU32 = AtomicU32::new(DEFAULT_STYLE);
+
+impl Default for Style {
+    fn default() -> Style {
+        Style(DEFAULT_STYLE)
+    }
+}
+
+impl Style {
+    pub(crate) fn word(self) -> u32 {
+        self.0
+    }
+
+    pub(crate) fn position(self) -> u32 {
+        (self.0 & 0xFF).min(5)
+    }
+
+    /// The panel's scale over its standard one.
+    pub(crate) fn size(self) -> f32 {
+        ((self.0 >> 8) & 0xFFFF).clamp(75, 200) as f32 / 100.0
+    }
+
+    pub(crate) fn compact(self) -> bool {
+        self.0 & 1 << 24 != 0
+    }
+
+    /// The graphite's opacity: see-through (72%, the look's) or solid.
+    pub(crate) fn opacity(self) -> f32 {
+        if self.0 & 1 << 25 != 0 { 1.0 } else { 0.72 }
+    }
+}
+
+pub(crate) fn style() -> Style {
+    Style(STYLE.load(Ordering::Relaxed))
+}
+
+fn set_style(keep: u32, put: u32) {
+    let _ = STYLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w & keep | put));
+}
+
+/// Where the panel goes: 0 top left (its default), 1 top centre, 2 top
+/// right, 3 bottom left, 4 bottom centre, 5 bottom right.
+pub fn ask_position(position: u32) {
+    set_style(!0xFF, position.min(5));
+}
+
+/// The panel's size in percent of its standard one, 75 to 200 (100 its default).
+pub fn ask_size(percent: u32) {
+    set_style(!(0xFFFF << 8), percent.clamp(75, 200) << 8);
+}
+
+/// Compact: the frame rate and time alone; else everything (its default).
+pub fn ask_layout(compact: bool) {
+    set_style(!(1 << 24), u32::from(compact) << 24);
+}
+
+/// Solid graphite behind the panel; else see-through (its default).
+pub fn ask_background(solid: bool) {
+    set_style(!(1 << 25), u32::from(solid) << 25);
 }
 
 /// Shows the panel if it is hidden, hides it if it shows.
@@ -88,6 +159,8 @@ mod sampler {
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
+    /// The compact layout's width: the head row alone.
+    const COMPACT_COLUMNS: u16 = 20;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -180,16 +253,16 @@ mod sampler {
     }
 
     /// A span that ends at the panel's right edge.
-    fn right(text: impl Into<String>, tone: Tone) -> Span {
+    fn right(columns: u16, text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(text.chars().count() as u16), text, tone)
+        span(columns.saturating_sub(text.chars().count() as u16), text, tone)
     }
 
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
             band: Band::Plain,
-            spans: vec![span(0, label, Tone::Dim), right(value, tone)],
+            spans: vec![span(0, label, Tone::Dim), right(COLUMNS, value, tone)],
         }
     }
 
@@ -282,7 +355,7 @@ mod sampler {
             // The remainder's name in the panel's dim tone: its colour is
             // dimmer, as its bar's place is.
             let tone = if c == UNNAMED { Tone::Dim } else { Tone::Rgb(c) };
-            let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
+            let spans = vec![span(0, name, tone), right(COLUMNS, size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
         }
@@ -308,6 +381,8 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let compact = super::style().compact();
+            let columns = if compact { COMPACT_COLUMNS } else { COLUMNS };
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -320,12 +395,15 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                head.push(right(columns, format!("{:.1} ms", sum / n as f32), Tone::Value));
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if compact {
+                return Panel { columns, rows };
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -337,7 +415,7 @@ mod sampler {
                 .times
                 .iter()
                 .map(|&ms| {
-                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Value };
+                    let tone = if ms > 1.5 * median { Tone::Fixed } else { Tone::Rgb(super::super::EMBER) };
                     ((ms / top * 255.0).clamp(0.0, 255.0) as u8, tone)
                 })
                 .collect();
@@ -394,5 +472,34 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_style_word_keeps_each_setting_apart() {
+        assert_eq!(Style::default().position(), 0);
+        assert_eq!(Style::default().size(), 1.0);
+        assert!(!Style::default().compact());
+        assert_eq!(Style::default().opacity(), 0.72);
+        ask_position(5);
+        ask_size(150);
+        ask_layout(true);
+        ask_background(true);
+        let s = style();
+        assert_eq!((s.position(), s.size(), s.compact(), s.opacity()), (5, 1.5, true, 1.0));
+        ask_size(500);
+        ask_position(9);
+        assert_eq!((style().size(), style().position()), (2.0, 5));
+        ask_size(10);
+        assert_eq!(style().size(), 0.75);
+        ask_position(0);
+        ask_size(100);
+        ask_layout(false);
+        ask_background(false);
+        assert_eq!(style(), Style::default());
     }
 }

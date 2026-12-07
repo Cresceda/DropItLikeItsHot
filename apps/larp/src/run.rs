@@ -128,15 +128,18 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The settings file before the hooks that read it (the prompts and the DualSense read theirs at the start).
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     // Button prompts (after gamingwithhomie/larp dfb445b01): PlayStation symbols (Cross / Circle /
     // Square / Triangle / L1-R2 / Touchpad) or PC keyboard key caps.
     //   LARP_PROMPTS=auto (default): PlayStation symbols if a DualSense/DS4 pad is connected
     //   LARP_PROMPTS=playstation|ps|dualsense: PlayStation symbols
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: keyboard key caps
     //   LARP_PROMPTS=xbox: the stock Xbox prompts
+    // Unset: settings.ini's button_prompts (the F10 menu's Controller page).
     {
         use larp_game::prompts::Style;
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+        let prompts_env = std::env::var("LARP_PROMPTS").ok().or_else(|| larp_hle::settings::chosen("button_prompts").map(str::to_owned));
         let style = match prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
@@ -167,8 +170,6 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     // An output wider than 16:9 (2560x1080, 3440x1440, 5120x1440, a monitor's
     // own size) is made the title's own display mode (gamingwithhomie/larp
     // 8e0097f14, there for 3440x1440 alone); 16:9 sizes go as before.

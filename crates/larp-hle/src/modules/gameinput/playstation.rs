@@ -109,11 +109,16 @@ pub(super) mod title_presets {
 /// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble.
 /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
 /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
-/// `LARP_DS_TRIGGERS=0` (or `off`): never. Unset: on when a DualSense is connected at the start (owner 2026-12-07:
-/// "flip the switches on if the user is using a ps controller").
+/// `LARP_DS_TRIGGERS=0` (or `off`): never. Unset: the settings file's `ds_triggers` (the F10 menu's Controller
+/// page), else on when a DualSense is connected at the start (owner 2026-12-07: "flip the switches on if the user
+/// is using a ps controller").
 pub(super) fn enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| triggers_on(std::env::var("LARP_DS_TRIGGERS").ok().as_deref(), dualsense_at_start()));
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let given = std::env::var("LARP_DS_TRIGGERS")
+            .ok()
+            .or_else(|| crate::settings::chosen("ds_triggers").map(|t| if t == "on" { "1" } else { "0" }.to_owned()));
+        triggers_on(given.as_deref(), dualsense_at_start())
+    });
     *ENABLED
 }
 
@@ -159,10 +164,13 @@ fn trigger_mode_override() -> Option<&'static str> {
 }
 
 /// DualSense lightbar via `LARP_DS_LIGHTBAR` (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`; `off` or `0`:
-/// left as the pad has it). Unset: the title's PlayStation magenta when a DualSense is connected at the start.
+/// left as the pad has it). Unset: the settings file's `ds_lightbar`, else the title's PlayStation magenta when a
+/// DualSense is connected at the start.
 pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
-    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> =
-        std::sync::LazyLock::new(|| lightbar_for(std::env::var("LARP_DS_LIGHTBAR").ok().as_deref(), dualsense_at_start()));
+    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
+        let given = std::env::var("LARP_DS_LIGHTBAR").ok().or_else(|| crate::settings::chosen("ds_lightbar").map(str::to_owned));
+        lightbar_for(given.as_deref(), dualsense_at_start())
+    });
     *LIGHTBAR
 }
 
