@@ -256,8 +256,11 @@ fn ours(target: Target, value: Option<f64>) {
     match target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
+            Some(1.0) => Mode::On,
             Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            // Off unless asked: on, the driver held the update thread so
+            // long the card stood idle 1.3 ms more a frame (PERF-GF-*).
+            _ => Mode::Off,
         }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
