@@ -1209,6 +1209,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list(this) else {
         return;
     };
+    crate::cardzones::copies(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1274,6 +1275,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    crate::cardzones::copies(list);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1620,6 +1622,7 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        crate::cardzones::copies(list);
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -1687,6 +1690,7 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    crate::cardzones::copies(list);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1738,6 +1742,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    crate::cardzones::copies(list);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),

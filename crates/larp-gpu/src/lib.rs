@@ -81,6 +81,7 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+mod gpuprof;
 // cnf-extras (GPL-3.0-or-later): `LARP_COPY_SLABS=report|verify|1`,
 // `LARP_ONE_MAKER=report|1` (small host copies from standing heaps; one maker
 // per new copy), `LARP_BUFFER_AHEAD=report|1` (buffer host copies made by a

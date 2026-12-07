@@ -2511,6 +2511,29 @@ impl State {
         }
     }
 
+    /// The bound targets for the GPU profiler's names (`crate::cardzones::drawn`):
+    /// the first texture's size (the depth texture's with no colour target),
+    /// then the colour targets' and the depth target's formats as DXGI numbers,
+    /// as `1707x960 f10,f28 d40`.
+    fn targets_text(&self) -> String {
+        // SAFETY: live host textures.
+        let desc = |t: usize| crate::resource::host_resource(t as crate::object::This).map(|r| unsafe { r.GetDesc() });
+        let colour: Vec<_> = self.targets.iter().filter_map(|&t| desc(t)).collect();
+        let depth = if self.depth != 0 { desc(self.depth) } else { None };
+        let Some(first) = colour.first().or(depth.as_ref()) else {
+            return "no target".to_owned();
+        };
+        let mut text = format!("{}x{}", first.Width, first.Height);
+        if !colour.is_empty() {
+            text += " f";
+            text += &colour.iter().map(|d| d.Format.0.to_string()).collect::<Vec<_>>().join(",f");
+        }
+        if let Some(d) = depth {
+            text += &format!(" d{}", d.Format.0);
+        }
+        text
+    }
+
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
@@ -2966,7 +2989,11 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if crate::cardzones::prof() && !compute {
+            // The profiler: a stretch per pipeline and set of targets.
+            let key = p.pso.as_raw() as u64 ^ self.targets_key.rotate_left(29);
+            crate::cardzones::mark(list, key, || crate::cardzones::drawn(key, p, || self.targets_text()));
+        } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -3946,6 +3973,7 @@ impl State {
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        crate::cardzones::dispatched(list, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
