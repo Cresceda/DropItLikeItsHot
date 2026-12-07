@@ -1690,6 +1690,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
+                    // Fading voices decode to denormal floats otherwise (`LARP_DENORMALS=flush`).
+                    super::placement::console_float_mode();
                     let priority =
                         if tuning().priority { raise_for_audio() } else { "normal (LARP_AUDIO_PRIORITY=0)" };
                     tracing::info!(priority, "XMA decoder thread started");
