@@ -1722,6 +1722,13 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// [`kept_bytes`] for the memory watch (`crate::memwatch`): `None` while
+/// another thread holds the handles' lock, so it never waits.
+pub(crate) fn kept_bytes_now() -> Option<u64> {
+    let g = MIPS.try_lock().ok()?;
+    Some(g.as_ref().map_or(0, |m| m.store.kept_bytes))
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {

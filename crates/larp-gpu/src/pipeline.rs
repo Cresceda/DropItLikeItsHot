@@ -943,6 +943,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::created_total;
 pub mod precompile;
 
 /// Has the blobs' writer append to the lists of the title's creations

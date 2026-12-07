@@ -1,5 +1,14 @@
 # larp-dilih changelog
 
+## 1.2.4 (not released yet)
+
+- **Memory watch** (on by default, `LARP_MEM_WATCH=0` off): a thread looks at the card's memory, RAM, commit and the
+  layer's pools once a minute; every 10 minutes an info line with the 30-minute slope and the three categories that
+  grew most; a warning past `LARP_MEM_WATCH_WARN_MB_MIN` (20) MB/min over 30 minutes or a category +1 GB; at
+  `LARP_MEM_TRIM_PCT` (90) of the card's budget the layer's budget is held at the use, so kept mip textures and empty
+  texture heaps go; still over 95% after a trim, or the commit over 92%, a 15 s "Memory running low - save and restart
+  soon" notice. A summary line at exit and in every crash report. Nothing is added to the frame.
+
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
 empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,
