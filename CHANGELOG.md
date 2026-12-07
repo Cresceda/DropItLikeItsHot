@@ -37,6 +37,9 @@ it changes speed or behaviour:
 - **Ray tracing: damaged streamed meshes cannot reach the structure builder** (`LARP_RT_SANITIZE=1`, off by default;
   larpcity/larp #2004 by egemego): a triangle whose block or vertex index lies past its mesh's becomes empty, and a
   vertex at NaN, infinity or past 1e10 makes its triangle inactive, instead of what may hang the card (a TDR).
+- **D3D12 rule fixes in recorded lists** (larpcity/larp #2010 by egemego, in part): a copy of a texture onto itself
+  (two of the title's resources on one host texture) is skipped, a depth clear that clears nothing is not sent, and
+  query result ranges are bounds-checked without overflow.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
