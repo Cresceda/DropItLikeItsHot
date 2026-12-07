@@ -187,7 +187,22 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
+    let mut source = "--stream-budget";
+    if asked == 0 && larp_core::switch::on("LARP_STREAM_AUTO") {
+        let (process, physical) = card_memory();
+        asked = auto_stream_budget(process, physical);
+        source = "LARP_STREAM_AUTO";
+        if asked != 0 {
+            tracing::info!(
+                process_mb = process >> 20,
+                card_mb = physical >> 20,
+                budget_mb = asked >> 20,
+                "streamed memory: LARP_STREAM_AUTO asks a third of the card's memory, at least {} MB",
+                AUTO_LEAST >> 20
+            );
+        }
+    }
     if asked == 0 {
         return;
     }
@@ -198,7 +213,7 @@ fn lower_budget() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for (--stream-budget) is not below the title's, which stays"
+            "streamed memory: the budget asked for ({source}) is not below the title's, which stays"
         );
         return;
     }
@@ -218,12 +233,44 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({source}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
         mb(1)
     );
+}
+
+/// The least [`auto_stream_budget`] asks for: below it a card shared with other programs
+/// starves the title's streaming (larpcity/larp #2136, issue #2015).
+const AUTO_LEAST: u64 = 1536 << 20;
+
+/// `LARP_STREAM_AUTO=1` (off by default; larpcity/larp #1122 by skid, with #2136's floor by
+/// 4ledmt), where the launch asks no budget: on a card under 10 GiB (`physical`, its own
+/// memory), a third of the smaller of it and the process's budget on it (`process`), at least
+/// [`AUTO_LEAST`]; else none (0: the title's stands). Leaves the rest of the card to the
+/// title's other memory and the layer's own heaps.
+fn auto_stream_budget(process: u64, physical: u64) -> u64 {
+    if physical == 0 || physical >= 10 << 30 || process == 0 {
+        return 0;
+    }
+    ((process.min(physical) / 3) & !0xFFFF).max(AUTO_LEAST)
+}
+
+/// The process's budget on the card's own memory and the card's own memory, in bytes (0
+/// where not known).
+fn card_memory() -> (u64, u64) {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    let Some(host) = crate::host::host() else { return (0, 0) };
+    let process = host.video_memory().map_or(0, |[budget, ..]| budget);
+    // SAFETY: plain queries.
+    let physical = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    };
+    (process, physical)
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1071,6 +1118,21 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_auto_budget_is_a_third_of_a_small_card_at_least_1536_mb() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(auto_stream_budget(8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(7 << 30, 8 << 30), ((7 << 30) / 3) & !0xFFFF);
+        // A 6 GB card, or one whose budget other programs took: the floor.
+        assert_eq!(auto_stream_budget(4 << 30, 6 << 30), 1536 * MIB);
+        assert_eq!(auto_stream_budget(4 << 30, 8 << 30), 1536 * MIB);
+        // Large cards, and nothing known: the title's own.
+        assert_eq!(auto_stream_budget(16 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(4 << 30, 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 8 << 30), 0);
+        assert_eq!(auto_stream_budget(8 << 30, 0), 0);
+    }
 
     #[test]
     fn settling_resting_entries_reuses_capacity_while_reads_remain_in_flight() {

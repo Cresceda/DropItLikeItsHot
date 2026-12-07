@@ -270,4 +270,6 @@ its author:
   `v_mov_b32`/`v_cndmask_b32` and `v_cvt_rpi_i32_f32` paths; switch in `emit/levers.rs`).
 - #2073 by RussianSanta12 (after #1017 by Doffi4), in part: `LARP_TEX_BLOCK_MB` (`crates/larp-gpu/src/texheap.rs`
   `block_for`), `LARP_ALIAS_RESIDENCY` (`poolheap.rs` `high_residency`).
+- #2136 by 4ledmt and #1122 (merged upstream) by skid: `LARP_STREAM_AUTO` (`crates/larp-gpu/src/pager.rs`
+  `auto_stream_budget`, `card_memory`).
 
