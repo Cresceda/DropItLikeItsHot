@@ -669,20 +669,51 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    idle_ms_for(avail_phys, memory_saver())
+}
+
+fn idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    // Memory Saver lets go sooner.
+    let normal_ms: u64 = if saver { 5_000 } else { 10_000 };
+    let moderate_ms: u64 = if saver { 3_000 } else { 5_000 };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
+}
+
+/// `LARP_MEMORY_SAVER` (GIMZZY's larp fork v3.0.0, from StarRock; GPL-3.0):
+/// loose shadows let go after 5 s idle instead of 10 (3 instead of 5 with
+/// under 4 GB free). `on`/`1`: always; `auto`: with 32 GB of installed RAM
+/// or less; unset, `off`, `0`: never (as before).
+fn memory_saver() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_MEMORY_SAVER").as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            Ok(v) if v == "on" || v == "1" => true,
+            Ok(v) if v == "auto" => {
+                let mut kib = 0u64;
+                // SAFETY: the call writes one u64 to our local.
+                let told = unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kib)
+                } != 0;
+                told && kib > 0 && kib <= 32 << 20
+            }
+            _ => false,
+        };
+        if on {
+            tracing::info!("memory saver (LARP_MEMORY_SAVER): idle copies in the PC's memory let go sooner");
+        }
+        on
+    })
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -14010,5 +14041,19 @@ mod keep_tests {
         large.push(1);
         large.reuse();
         assert_eq!(large.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod memory_saver_tests {
+    use super::idle_ms_for;
+
+    #[test]
+    fn the_saver_halves_the_idle_time_but_not_the_low_ram_floor() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!([idle_ms_for(Some(16 * GIB), false), idle_ms_for(Some(16 * GIB), true)], [10_000, 5_000]);
+        assert_eq!([idle_ms_for(Some(3 * GIB), false), idle_ms_for(Some(3 * GIB), true)], [5_000, 3_000]);
+        assert_eq!([idle_ms_for(Some(GIB), false), idle_ms_for(Some(GIB), true)], [2_000, 2_000]);
+        assert_eq!(idle_ms_for(None, true), 5_000);
     }
 }
