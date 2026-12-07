@@ -260,4 +260,6 @@ From larpcity/larp's open pull requests (github.com/larpcity/larp, GPL-3.0-or-la
 its author:
 - #2120 by scratchyone: `LARP_VRS` (`crates/larp-gpu/src/vrs.rs` and its list slots).
 - #2112 by scratchyone: `LARP_BATCH_TRANSITIONS` (`crates/larp-gpu/src/barriers.rs` `title_transitions`).
+- #1925 by MoonYueya (after #481 by ZerefDragnee1l): `LARP_WARM_ROOT_SKIP` (`pipeline/blobs.rs`
+  `pass_over_if_on_disk`, `pipeline/host.rs` `serialize_root_signature`).
 

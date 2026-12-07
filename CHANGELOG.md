@@ -10,6 +10,9 @@ it changes speed or behaviour:
 - **Fewer barrier calls** (`LARP_BATCH_TRANSITIONS=1`, off by default; larpcity/larp #2112 by scratchyone): the
   title's legacy texture transitions of one call go to the card in one `Barrier` call (a new one only where a texture
   is named again). Same barriers, fewer calls; the picture is unchanged.
+- **Faster warm start** (`LARP_WARM_ROOT_SKIP=1`, off by default; larpcity/larp #1925 by MoonYueya, after #481 by
+  ZerefDragnee1l): at a start after the first, a pipeline whose blob is already on disk is passed over before its root
+  signature is made, not after (some 85,000 root signatures fewer at a warm start). Nothing else changes.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
