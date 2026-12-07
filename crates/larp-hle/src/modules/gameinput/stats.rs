@@ -711,7 +711,8 @@ mod tests {
             failed(Some(0), false);
             failed(Some(0), true);
             timestamp();
-            changed(0, 900, 100, &active_pad);
+            changed(0, 900, 100);
+            host_pads(&std::array::from_fn(|i| (i == 0).then_some(active_pad)), 100);
             pad_reading(0, 900, 50, 900, true);
             presented();
             report();
@@ -751,7 +752,8 @@ mod tests {
             failed(Some(0), false);
             timestamp();
             let change_at = now().saturating_sub(1_000);
-            changed(0, 1, change_at, &active_pad);
+            changed(0, 1, change_at);
+            host_pads(&std::array::from_fn(|i| (i == 0).then_some(active_pad)), change_at);
             pad_reading(0, 1, change_at, 1, true);
             presented();
             presented();
