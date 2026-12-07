@@ -254,7 +254,8 @@ From DelusionFix v1.6.0 (github.com/DelusionalWizard/DelusionFix, GPL-3.0, by De
 `port/delusionfix-160`), each in a commit of its own, fitted to larp-dilih and off by default here:
 `LARP_BYPASS_GAME_TAA` (`crates/larp-hle/src/settings.rs` `bypass_taa`, `crates/larp-gpu/src/dlss.rs`
 `external_active`; DelusionFix carries it from CNF's larp source of 2026-12-07, `external_active` from larp 1.1.11
-by gamingwithhomie).
+by gamingwithhomie); `LARP_EVEN_PACING` (`crates/larp-gpu/src/frame.rs` `even_pacing`, `even_begin`; from VIda-LARP
+by Zelbrad, via larp-frontier and CNF's source).
 
 A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
 rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,

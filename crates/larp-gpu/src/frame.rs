@@ -34,6 +34,29 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Under `LARP_EVEN_PACING`: when the last frame began ([`even_begin`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1` (off by default), read once: a blocking origin wait
+/// ends one interval after the last frame began instead of at once after a
+/// late frame (no catching up in a burst). From VIda-LARP (Zelbrad), via
+/// larp-frontier, CNF's larp source of 2026-12-07 and DelusionFix v1.6.0.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
+}
+
+/// Under `LARP_EVEN_PACING`: when a frame due at `target` that begins `now`
+/// counts as begun: its target where the sleep only overshot it (under
+/// 2 ms), so the cadence holds; `now` after a missed start, which begins a
+/// new cadence.
+fn even_begin(target: Instant, now: Instant) -> Instant {
+    if now.saturating_duration_since(target) < Duration::from_millis(2) { target } else { now }
+}
+
+fn last_begin() -> std::sync::MutexGuard<'static, Option<Instant>> {
+    LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -65,6 +88,7 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
+    *last_begin() = None;
     S_OK
 }
 
@@ -135,18 +159,27 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let interval = clock_interval();
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
+    });
+    // `LARP_EVEN_PACING`: a blocking origin wait ends one interval after the
+    // last frame began (at once where that is past), not at the clock's tick.
+    let target = (origin && limit >= interval && even_pacing()).then(|| {
+        let target = last_begin().map_or_else(Instant::now, |begun| begun + interval);
+        wait = target.saturating_duration_since(Instant::now());
+        target
     });
     // A blocking wait for an event that has happened since the last wait
     // for it ended (a frame took longer than a tick) ends at once, on the
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
+    if target.is_none()
+        && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -159,6 +192,9 @@ pub(crate) extern "system" fn wait(
     } else {
         std::thread::sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if let Some(target) = target {
+            *last_begin() = Some(even_begin(target, Instant::now()));
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -209,4 +245,15 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+#[test]
+fn even_pacing_keeps_the_cadence_through_overshoot_only() {
+    let target = Instant::now();
+    let late = |ms| target + Duration::from_micros(ms);
+    assert_eq!(even_begin(target, target), target);
+    assert_eq!(even_begin(target, late(1_500)), target); // timer overshoot: same cadence
+    assert_eq!(even_begin(target, late(2_000)), late(2_000)); // a missed start: a new one
+    assert_eq!(even_begin(late(1_000), target), late(1_000)); // woken early: still the target
 }
