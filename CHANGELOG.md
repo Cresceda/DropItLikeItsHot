@@ -15,6 +15,8 @@ it changes speed or behaviour:
   signature is made, not after (some 85,000 root signatures fewer at a warm start). Nothing else changes.
 - **Start-up fix: the Agility SDK check no longer trusts a damaged DLL's header** (larpcity/larp #2133 by
   amazedturnip): a section whose end wraps past 4 GB is read as no match instead of an overflow.
+- **Shader cache fix: a temporary file left by a crashed run no longer fails a translation** (larpcity/larp #2161
+  by amazedturnip): the write steps over a stale `.tmp-*` name to the next one.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected

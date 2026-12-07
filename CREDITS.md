@@ -263,4 +263,5 @@ its author:
 - #1925 by MoonYueya (after #481 by ZerefDragnee1l): `LARP_WARM_ROOT_SKIP` (`pipeline/blobs.rs`
   `pass_over_if_on_disk`, `pipeline/host.rs` `serialize_root_signature`).
 - #2133 by amazedturnip: checked arithmetic in `apps/larp/src/agility.rs` `exported_sdk_version` (and its tests).
+- #2161 by amazedturnip: `crates/larp-pipeline/src/cache.rs` `create_tmp`.
 
