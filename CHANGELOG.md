@@ -1,5 +1,13 @@
 # larp-dilih changelog
 
+## 1.2.3 (not released yet)
+- **CPU, memory and audio switches ported from GIMZZY's larp fork v3.0.0**, each off unless set (README, "Threads
+  and memory"): `LARP_RECORD_SIDE` (render/recording threads' priority and cores), `LARP_PRIORITY_BOOST=keep`,
+  `LARP_DENORMALS=flush`, `LARP_BULK_CORES` (pipeline and storage workers on E-cores), `LARP_FIRST_DRAW`
+  (pipelines created in play made at once), `LARP_WC_KEEP` and `LARP_HEAPL_KEEP` (the title's heaps keep pages
+  instead of committing and mapping them again every frame), `LARP_MEMORY_SAVER`, `LARP_AUDIO_DEVICE_MS`,
+  `LARP_NVPROFILE=report|0`.
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
