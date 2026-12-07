@@ -12851,6 +12851,16 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The title destroyed the window the swap chain shows in (a white screen
+        // from then on): a new swap chain, on the window it has now (DelusionFix
+        // 1.5.0, by way of CNF's larp source of 2026-12-07).
+        // SAFETY: a plain query of a handle, valid or not.
+        if presenter.as_ref().is_some_and(|p| unsafe { !IsWindow(Some(p.hwnd)).as_bool() }) {
+            tracing::warn!("swap chain: its window was destroyed, made again");
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
