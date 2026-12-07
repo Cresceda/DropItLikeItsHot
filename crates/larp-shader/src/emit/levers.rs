@@ -39,6 +39,10 @@
 //!   VCCZ/EXECZ/SCC/LDS_DIRECT or an interpolation attribute, makes no wave-uniform value
 //!   unless what it reads is; `v_div_fmas` none at all. DPP row and bank write masks test the
 //!   console lane (0..63), so the upper half of a split wave64 reads row-mask bits 2..3.
+//! - `LARP_ISA_EXACT` (#2095 by egemego): `abs`/`neg` on `v_mov_b32` and `v_cndmask_b32` are
+//!   sign-bit moves on the bits (a host `fabs`/`fneg` may flush a denormal or quiet a
+//!   signalling NaN), and `v_cvt_rpi_i32_f32` floors the exact `x + 0.5` (an f32 add first
+//!   rounds 0.49999997 up to 1.0 and moves odd integers in [2^23, 2^24) by one).
 
 use std::collections::HashSet;
 
@@ -54,6 +58,11 @@ macro_rules! once {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| switch($name))
     }};
+}
+
+/// `LARP_ISA_EXACT=1`: see the module comment (larpcity/larp #2095).
+pub(super) fn isa_exact() -> bool {
+    once!("LARP_ISA_EXACT")
 }
 
 /// `LARP_W32_DST_READS=1`: see the module comment (larpcity/larp #2096).

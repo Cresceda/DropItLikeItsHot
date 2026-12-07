@@ -266,4 +266,6 @@ its author:
 - #2161 by amazedturnip: `crates/larp-pipeline/src/cache.rs` `create_tmp`.
 - #2096 by egemego: `LARP_W32_DST_READS` (`crates/larp-shader/src/emit/lower.rs` `lane_uniform_with`, the DPP
   write masks; switch in `emit/levers.rs`).
+- #2095 by egemego (in part): `LARP_ISA_EXACT` (`crates/larp-shader/src/emit/lower.rs` `src_bits`, the
+  `v_mov_b32`/`v_cndmask_b32` and `v_cvt_rpi_i32_f32` paths; switch in `emit/levers.rs`).
 

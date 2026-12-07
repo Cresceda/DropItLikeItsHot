@@ -22,6 +22,10 @@ it changes speed or behaviour:
   destination is no longer taken as the same in every lane, and DPP row write masks test the console lane, so the
   upper half of a split 64-lane wave uses its own rows. Changes the picture only where the old translation was
   wrong; the shader cache is translated again with it on.
+- **Exact sign moves and rounding in translated shaders** (`LARP_ISA_EXACT=1`, off by default; larpcity/larp #2095
+  by egemego): `abs`/`neg` on plain moves and selects keep denormals and NaN bits, and round-to-nearest conversions
+  no longer round 0.49999997 up to 1. Changes the picture only where those values occur; the shader cache is
+  translated again with it on.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
