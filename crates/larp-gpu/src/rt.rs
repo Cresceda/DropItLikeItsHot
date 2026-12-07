@@ -217,6 +217,12 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host ray tracing is set up (`crate::barriers`' scoped copy
+/// waits take its stages then).
+pub(crate) fn active() -> bool {
+    made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
