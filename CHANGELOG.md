@@ -1,5 +1,11 @@
 # larp-dilih changelog
 
+## 1.2.3 (not released yet)
+- **Skodar frame generator** (by Skodar, after Darner's Streamline driver): DLSS frame generation through NVIDIA
+  Streamline, whose own swap chain shows and paces the frames, with Streamline's Reflex. Chosen with Frame generator:
+  Skodar in the launcher (or `frame_generator = skodar`, `LARP_FRAME_GENERATOR=skodar`). Needs NVIDIA's Streamline
+  files in a `streamline` folder beside larp.exe (or `LARP_SKODAR_PATH`); without them the game runs as before.
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
