@@ -259,9 +259,14 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        for chunk in split(&lists[..first], split_most()) {
-            let (taken, order) = crate::list::detach(chunk);
-            host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // (`LARP_SEND_AS_PREPARED`: in groups, each once prepared and checked
+        // closed against the rest; else `LARP_SUBMIT_SPLIT`'s parts.)
+        let to = crate::queues::for_kind(queue(this).kind);
+        if !crate::host::sendprep::execute(host, &lists[..first], to, this as usize) {
+            for chunk in split(&lists[..first], split_most()) {
+                let (taken, order) = crate::list::detach(chunk);
+                host.execute_late(taken, order, to, [0; 2]);
+            }
         }
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
@@ -814,6 +819,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    crate::host::sendprep::title_signal(this as usize);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
