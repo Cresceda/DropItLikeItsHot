@@ -268,4 +268,6 @@ its author:
   write masks; switch in `emit/levers.rs`).
 - #2095 by egemego (in part): `LARP_ISA_EXACT` (`crates/larp-shader/src/emit/lower.rs` `src_bits`, the
   `v_mov_b32`/`v_cndmask_b32` and `v_cvt_rpi_i32_f32` paths; switch in `emit/levers.rs`).
+- #2073 by RussianSanta12 (after #1017 by Doffi4), in part: `LARP_TEX_BLOCK_MB` (`crates/larp-gpu/src/texheap.rs`
+  `block_for`), `LARP_ALIAS_RESIDENCY` (`poolheap.rs` `high_residency`).
 

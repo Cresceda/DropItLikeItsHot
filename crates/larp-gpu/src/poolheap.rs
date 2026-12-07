@@ -395,6 +395,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        if alias_residency_high() {
+            high_residency(host, &heap);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -477,4 +480,26 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// `LARP_ALIAS_RESIDENCY=high` (off by default; larpcity/larp #2073): the alias pool's heaps
+/// (targets and pass-lifetime buffers, used every frame) get the system's high residency
+/// priority, so that under the card's budget it moves other memory out first.
+fn alias_residency_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ALIAS_RESIDENCY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"))
+    })
+}
+
+fn high_residency(host: &crate::host::Host, heap: &ID3D12Heap) {
+    use windows::core::Interface;
+    if let Ok(device) = host.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device1>()
+        && let Ok(pageable) = heap.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH];
+        // SAFETY: one live heap and its priority.
+        let _ = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
 }
