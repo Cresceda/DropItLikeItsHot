@@ -259,4 +259,5 @@ From larpcity/larp's open pull requests (github.com/larpcity/larp, GPL-3.0-or-la
 `port/upstream-prs-124`, for 1.2.4): read from each PR's diff and ported by hand, one commit per PR naming it and
 its author:
 - #2120 by scratchyone: `LARP_VRS` (`crates/larp-gpu/src/vrs.rs` and its list slots).
+- #2112 by scratchyone: `LARP_BATCH_TRANSITIONS` (`crates/larp-gpu/src/barriers.rs` `title_transitions`).
 

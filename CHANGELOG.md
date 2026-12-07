@@ -7,6 +7,9 @@ it changes speed or behaviour:
   shading rates and rate image go to cards with D3D12 VRS Tier 2 (the rate image is cut down to 16 x 16 tiles on
   NVIDIA, keeping the finest rate of each block). Less pixel work where the title asks for it; the picture is then the
   console's coarser shading there.
+- **Fewer barrier calls** (`LARP_BATCH_TRANSITIONS=1`, off by default; larpcity/larp #2112 by scratchyone): the
+  title's legacy texture transitions of one call go to the card in one `Barrier` call (a new one only where a texture
+  is named again). Same barriers, fewer calls; the picture is unchanged.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected

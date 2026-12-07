@@ -1093,6 +1093,108 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
     title_groups(list, 1, std::ptr::from_ref(&group).cast());
 }
 
+/// A legacy transition of the title's ([`title_transition`]'s arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// `LARP_BATCH_TRANSITIONS=1` (off by default; larpcity/larp #2112): the
+/// legacy transitions of one title call go to the host in as few `Barrier`
+/// calls as [`transition_runs`] allows, not one call each.
+pub(crate) fn batch_transitions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_BATCH_TRANSITIONS"))
+}
+
+/// The legacy transitions `transitions` of one title call, in order, each as
+/// [`title_transition`] records it; with [`batch_transitions`] in as few
+/// `Barrier` calls as [`transition_runs`] allows.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !batch_transitions() {
+        for t in transitions {
+            title_transition(list, t.resource, t.subresource, t.before, t.after);
+        }
+        return;
+    }
+    RECORDS.with_borrow_mut(|records| {
+        for run in transition_runs(transitions) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
+}
+
+/// `transitions` cut, in order, into runs that each name a texture at most
+/// once and hold at most [`MOST_RECORDS`]: the entries of one `Barrier`
+/// call are not ordered among themselves, so a texture named again (A to B,
+/// then B to C) starts a new call, behind the one before.
+fn transition_runs(transitions: &[Transition]) -> impl Iterator<Item = &[Transition]> {
+    let mut rest = transitions;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = 1;
+        while end < rest.len()
+            && end < MOST_RECORDS as usize
+            && !rest[..end].iter().any(|t| t.resource == rest[end].resource)
+        {
+            end += 1;
+        }
+        let (run, tail) = rest.split_at(end);
+        rest = tail;
+        Some(run)
+    })
+}
+
+#[cfg(test)]
+mod transition_run_tests {
+    use super::*;
+
+    fn t(resource: usize) -> Transition {
+        Transition { resource, subresource: u32::MAX, before: 0, after: 0x80 }
+    }
+
+    #[test]
+    fn distinct_textures_go_in_one_call() {
+        let all = [t(1), t(2), t(3)];
+        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        assert_eq!(runs, vec![&all[..]]);
+    }
+
+    #[test]
+    fn a_texture_named_again_starts_a_new_call() {
+        let all = [t(1), t(2), t(1), t(3), t(2), t(2)];
+        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
+        assert_eq!(runs, vec![&all[..2], &all[2..5], &all[5..]]);
+        assert!(transition_runs(&[]).next().is_none());
+    }
+
+    #[test]
+    fn a_call_holds_at_most_most_records() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
+        let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+}
+
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
