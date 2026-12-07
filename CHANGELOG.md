@@ -40,6 +40,9 @@ it changes speed or behaviour:
 - **D3D12 rule fixes in recorded lists** (larpcity/larp #2010 by egemego, in part): a copy of a texture onto itself
   (two of the title's resources on one host texture) is skipped, a depth clear that clears nothing is not sent, and
   query result ranges are bounds-checked without overflow.
+- **A WM_CLOSE from another program ends the game cleanly** (larpcity/larp #2035 by egemego): `taskkill` without
+  `/F` or a tool that closes the main window now suspends and ends the title as the close button does, instead of
+  destroying the window while the title keeps presenting to it.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected

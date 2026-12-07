@@ -275,4 +275,5 @@ its author:
 - #2004 by egemego: `LARP_RT_SANITIZE` (`crates/larp-gpu/src/rt.rs` `DECODE`/`POSITIONS` guards, `decode_limit`).
 - #2010 by egemego, in part: self-copy and zero-flag depth clear guards, `resolve_range_fits`
   (`crates/larp-gpu/src/list.rs`).
+- #2035 by egemego: `crates/larp-hle/src/modules/lifecycle.rs` `close_request`.
 
