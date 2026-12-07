@@ -1,6 +1,9 @@
 # larp-dilih changelog
 
 ## 1.2.3 (not released yet)
+- **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
+  at the start (the triggers carry the game's effects; the lightbar is the PlayStation version's magenta).
+  `LARP_DS_TRIGGERS=0` / `LARP_DS_LIGHTBAR=off` turn them off; `LARP_DS_LIGHTBAR` takes any colour.
 - **Audio crackle fixes** (player report: crackling with gunfire and a yelling crowd, and after a crash's slow motion
   until a restart): the XMA decoder no longer writes about 1 KiB past the title's small overlap buffers into the
   title's own audio memory at every seam between a voice's buffers (only a 16-byte marker now; larpcity 29ba7abf8);
