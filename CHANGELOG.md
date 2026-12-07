@@ -6,6 +6,9 @@
   lost the hair shadows), and soft shadows always run at Low (above Low they leave blocky tiles). The F10
   menu no longer offers those values; the launcher's Ray tracing Low keeps lamp shadows at Medium.
   `LARP_RT_SUN_FLOOR` is gone.
+- **Launcher: Ray Reconstruction is a row of its own** under the Upscaler (Off / On, with NVIDIA DLSS), with an
+  **RR model** row (Default, D, E, F: NVIDIA's Ray Reconstruction models, `LARP_DLSS_RR_PRESET`). The render size
+  is the Upscaler quality row's. A `dlss-rr` chosen before (launcher or F10) shows as DLSS with Ray Reconstruction on.
 
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added

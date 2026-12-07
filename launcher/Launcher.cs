@@ -363,10 +363,23 @@ namespace Larp
                 new string[] { "Off (SDR)", "HDR10" },
                 "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
-                new string[] { "dlss", "dlss-rr", "fsr", "dittosr", "off" },
-                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "DittoSR", "Off" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10)
-                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "RTX cards. Also cleans up the ray tracing.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
+                new string[] { "dlss", "fsr", "dittosr", "off" },
+                new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Off" },
+                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards DLSS gives FSR. Ray Reconstruction is the row below." + f10)
+                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
+            // Owner 2026-12-06: Ray Reconstruction a row of its own under DLSS, with its model. settings.ini keeps
+            // one key for both (upscaler = dlss-rr): Pull and Push turn it into these two rows and back.
+            list.Add(new Opt(Group.Main, "rr", "Ray Reconstruction", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "With NVIDIA DLSS only: DLSS Ray Reconstruction denoises the ray tracing as it upscales, for cleaner reflections, shadows and bounce light, at about 2 ms more card time a frame (RTX 5080). Its render size is the Upscaler quality row's. With another upscaler, or on an AMD or Intel card, it does nothing." + f10)
+                { Notes = new string[] { "Plain DLSS.", "Cleaner ray tracing, a little slower. RTX cards." } });
+            list.Add(new Opt(Group.Main, "rr_model", "RR model", "default",
+                new string[] { "default", "d", "e", "f" },
+                new string[] { "Default", "D", "E", "F" },
+                "Which of NVIDIA's Ray Reconstruction models runs, when Ray Reconstruction is on. Default lets the driver choose. D, E and F are NVIDIA's other models, not yet compared in larp: try one if fire, smoke or water looks smeared.")
+                { Env = "LARP_DLSS_RR_PRESET", Sets = new string[] { null, "d", "e", "f" },
+                  Notes = new string[] { "The driver's choice.", "NVIDIA's model D.", "NVIDIA's model E.", "NVIDIA's model F." } });
             list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
                 new string[] { "dlaa", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
                 "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
@@ -607,6 +620,14 @@ namespace Larp
                     if (s.Get(old[n], "") == old[n + 1]) s.Set(old[n], old[n + 2]);
                 s.Set("synced", "1");
             }
+            // Ray Reconstruction (a row of its own since 1.2.3): a store's or the file's dlss-rr is DLSS with it on.
+            if (s.Get("upscaler", "") == "dlss-rr") { s.Set("upscaler", "dlss"); s.Set("rr", "on"); }
+            string upscaler;
+            if (file.TryGetValue("upscaler", out upscaler) && (upscaler == "dlss-rr" || upscaler == "dlss"))
+            {
+                s.Set("rr", upscaler == "dlss-rr" ? "on" : "off");
+                file["upscaler"] = "dlss";
+            }
             foreach (Opt o in opts)
             {
                 string v;
@@ -628,6 +649,7 @@ namespace Larp
         {
             Dictionary<string, string> set = new Dictionary<string, string>();
             foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
+            if (set.ContainsKey("upscaler") && set["upscaler"] == "dlss" && Value(s, opts, "rr") == "on") set["upscaler"] = "dlss-rr";
             // A row over several keys: each key's text for the row's value. "default" is not written for a key
             // the file does not hold; custom writes nothing.
             Dictionary<string, string> file = GameIni.Read(ini);
