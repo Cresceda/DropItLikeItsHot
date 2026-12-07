@@ -416,6 +416,16 @@ struct Order {
 
 static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
 
+/// The last list serial given ([`Order`]), for `super::keptsweep`.
+pub(super) fn order_serial() -> u64 {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
+}
+
+/// Whether every list live at serial `stamp` or before has ended.
+pub(super) fn order_passed(stamp: u64) -> bool {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).live.first().is_none_or(|&oldest| oldest > stamp)
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).

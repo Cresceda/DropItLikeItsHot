@@ -197,6 +197,9 @@ the fork's commit and keeps its author:
   the card has room (b776ea1bf; `crates/larp-gpu/d3d12ma/` changes marked `larp:`, `cardmem.rs`, `texheap.rs`).
 - tomasoft/larp, by Tom Stefanou: 64-bit integer compares dword by dword (1c7f13e89, after
   Victory-Nvidia-optimized), here `LARP_I64_COMPARE_DWORDS`, on by default on AMD cards.
+- larpcity/larp pull request #905 (open), by Lakanya, as TrinityForever15/larp-rdna2 carries it (9132ea6d1 port,
+  75e58a00f type-safety fix, 69fcca0fd opt-in; by TrinityForever15): `LARP_KEPT_SWEEP`, stale view-heap slots let
+  go of released buffers (`crates/larp-gpu/src/descriptor/keptsweep.rs`, `HostHeap::sweep_stale_kept`).
 - TrinityForever15/larp-rdna2, by TrinityForever15: no global barrier from a texture access to COMMON
   (56861f089, `Global::global_takes`).
 - java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
@@ -312,3 +315,10 @@ its author:
   `finish_upload` (and its tests).
 - #553 by dot-mike: `LARP_TINT_FIX` (`apps/larp/src/tintfix.rs`; its empty-slot test made exact with `vpabsb`).
 
+
+For 1.2.4 (branch `next/1.2.4`):
+- hawttawtyprincess's larp fork (GPL-3.0), commit a1ee1819a: the dynamic weather fix (`crates/larp-hle/src/weatherfix.rs`,
+  `apps/larp/src/hooks.rs` `weather_fix`), itself a port of ZiZc3's VI-Patch weather fix (story flag mapping by ZiZc3,
+  TaPiOn- and idarius) and lowbit's ps5-gta6-weather (GPL-3.0). Adapted: only the weather pieces are taken.
+- Bad3r/larp (branch `linux-support`), commit 631cbf0f1 (from larp-linux 9a1a24e): the back-buffer pool size and the
+  removed unused-space break (`apps/larp/src/hooks.rs`, `crates/larp-game/src/hooks.rs` `backbuffer_pool`).

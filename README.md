@@ -474,6 +474,9 @@ fastest setup that still looked right in the tests (N12-sb-lo).
   are taken out at start and at each minute for the whole session). `LARP_DRIVER_CACHE_PRESSURE_MB=<MB>`
   (default `0`, off since 1.2.2; 1.2 used 3072): under that much available RAM the views are taken out again
   at each look.
+- `LARP_KEPT_SWEEP=1` (off; 1.2.4): once a second, view-heap slots the title never wrote again after it released
+  their buffer let go of it, so the card gets that memory back (larpcity/larp PR #905 by Lakanya, via
+  TrinityForever15's larp-rdna2). Only constant and buffer slots; it cost about 3.5 fps on an RX 6650 XT there.
 - `LARP_LIST_KEEP_KB=<KiB>` (default 64): what each host list's containers keep across a reset (256 before 1.2).
 - `LARP_MEMORY_LINE=1`: the "memory, last minute" line (off by default since 1.2.2; on in 1.2) (process memory by kind, the layer's own heap and its
   blocks of 16 MB and more, the views' table and shapes).

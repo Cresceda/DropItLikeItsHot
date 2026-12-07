@@ -1,6 +1,13 @@
 # larp-dilih changelog
 
 ## 1.2.4 (not released yet)
+- **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
+  seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
+  of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
+- **Dynamic weather fix, on by default:** seasons, rain, storms and hurricanes follow story progress again instead of
+  staying sunny, and expired weather holds and stale free-roam weather pins are cleared (F10 Display page,
+  `LARP_WEATHER_FIX=0` turns it off; hawttawtyprincess's port of ZiZc3's VI-Patch weather fix with TaPiOn- and
+  idarius's story flags, and lowbit's ps5-gta6-weather, GPL-3.0). Build 1.0.2.1 only.
 - **The F10 menu and the F9 panel in larp-dilih's own look** ("DILIH Heat"): see-through graphite panels with cut
   corners, the ember accent and the drop mark, text in Chakra Petch, Inter and JetBrains Mono (SIL OFL 1.1, in
   `bin\fonts`), drawn at the output's size so it is sharp at 1080p, 1440p and 4K. The menu has pages by topic
@@ -90,6 +97,11 @@ it changes speed or behaviour:
   a whole frame interval after it, not at once to catch up; from VIda-LARP by Zelbrad), `LARP_KEPT_MAX_MB=<MB>|auto`
   (a cap on the streamed textures kept for reuse after the title let them go; `auto` is DelusionFix's default, a
   24th of the card's memory target within 128-512 MB; unset, they are only trimmed to the card's budget as before).
+- **`LARP_KEPT_SWEEP=1` (off by default): stale buffer slots let go of their video memory.** A view-heap slot the
+  title never writes again after releasing its buffer kept that buffer alive for the run; with the switch on, such
+  constant and buffer slots are made null once a second and the card gets the memory back (larpcity/larp PR #905
+  by Lakanya, as TrinityForever15's larp-rdna2 carries it with its type-safety fix). Measured before the port:
+  video memory in use creeps 6-11 MB a minute over 40-minute runs, levelling in steps, in 1.2 to 1.2.3 alike.
 
 
 ## 1.2.3 (2026-12-07)
