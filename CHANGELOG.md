@@ -43,6 +43,9 @@ it changes speed or behaviour:
 - **A WM_CLOSE from another program ends the game cleanly** (larpcity/larp #2035 by egemego): `taskkill` without
   `/F` or a tool that closes the main window now suspends and ends the title as the close button does, instead of
   destroying the window while the title keeps presenting to it.
+- **DLSS: the render size without the grid's padding** (`LARP_DLSS_CROP_PADDING=1`, off by default; larpcity/larp
+  #2111 by scratchyone): where rounding the render size up to 16 pixels left lines past the output's aspect (as
+  1920x1088 for 4K Performance), DLSS is given only the lines the title draws. At 1440p Quality nothing changes.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
