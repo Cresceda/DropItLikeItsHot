@@ -104,7 +104,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES`
 /// set and not 0).
-pub(crate) fn times() -> bool {
+pub fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
@@ -477,24 +477,61 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// The queue's clock when the title made the call this submission was
+    /// sent from (its `ExecuteCommandLists` or present, [`title_called`];
+    /// 0: not on a title's call), for the part of `clock` before it.
+    called: u64,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (clock, called) = match host.queue_calibration(queue) {
+            Some((card, ours, hz, ours_hz)) => (card, card_at(CALLED.get(), card, ours, hz, ours_hz)),
+            None => (0, 0),
+        };
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            called,
         }
+    }
+}
+
+/// The card's clock at the processor's `then` (0: none), from a reading
+/// of both clocks together (`card` at `ours`, in `hz` and `ours_hz`).
+fn card_at(then: u64, card: u64, ours: u64, hz: u64, ours_hz: u64) -> u64 {
+    if then == 0 || ours_hz == 0 || then > ours {
+        return 0;
+    }
+    let back = u128::from(ours - then) * u128::from(hz) / u128::from(ours_hz);
+    card.saturating_sub(u64::try_from(back).unwrap_or(u64::MAX))
+}
+
+thread_local! {
+    /// The processor's clock when this thread's last title call that sends
+    /// began ([`title_called`]; 0: none).
+    static CALLED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The title's `ExecuteCommandLists` or present begins on this thread: what
+/// it sends is told apart by whether the card stood idle before the call
+/// or while the layer prepared it ([`Gaps`]).
+pub(crate) fn title_called() {
+    if times() {
+        let mut now = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut now) };
+        CALLED.set(now as u64);
     }
 }
 
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, called: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -735,6 +772,11 @@ struct Gaps {
     /// Before a submission's first list, until the submission was sent:
     /// the queue had nothing to run.
     unsent: Sum,
+    /// Of `unsent`, where the title's call it was sent from is known: the
+    /// part before the call (the title had not asked yet) and the part
+    /// from the call to the send (the layer preparing it).
+    unsent_title: Sum,
+    unsent_layer: Sum,
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
@@ -792,6 +834,11 @@ fn between(queue: usize, late: u64) -> Gaps {
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
+                if s.sent.called != 0 {
+                    let call = s.sent.called.clamp(spans.reach, cut);
+                    gaps.unsent_title.add(call - spans.reach);
+                    gaps.unsent_layer.add(cut - call);
+                }
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
@@ -869,6 +916,8 @@ pub(crate) fn report() {
         gap(gaps.all, format!("{BETWEEN}{tag}"));
         gap(gaps.inside, format!("{BETWEEN}: lists of one submission{tag}"));
         gap(gaps.unsent, format!("{BETWEEN}: a submission not yet sent{tag}"));
+        gap(gaps.unsent_title, format!("{BETWEEN}: a submission not yet sent, before the title's call{tag}"));
+        gap(gaps.unsent_layer, format!("{BETWEEN}: a submission not yet sent, the title's call made (the layer preparing it){tag}"));
         gap(gaps.sent, format!("{BETWEEN}: a submission sent and not begun{tag}"));
         for (behind, s) in gaps.sent_behind.into_iter().enumerate() {
             if s.stretches > 0 {

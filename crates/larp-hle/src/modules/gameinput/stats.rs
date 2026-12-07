@@ -462,7 +462,7 @@ pub(super) fn report() {
         }
     }
     let empty_calls = s.get_state_empty.count;
-    tracing::debug!(
+    let line = format!(
         "input over {frames} frames: reading calls{devices}{}; GetCurrentTimestamp {}; gamepad readings \
          handed out: age {} ms, readings behind the newest {}, since the poll thread last read the host {} ms \
          (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \
@@ -494,4 +494,11 @@ pub(super) fn report() {
         s.pickup_to_first.ms(),
         s.pickup_to_second.ms(),
     );
+    // With the card's time summed, beside it in a release build: the
+    // pad-to-present times say what the frame's depth costs in latency.
+    if larp_gpu::cardzones::times() {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
+    }
 }
