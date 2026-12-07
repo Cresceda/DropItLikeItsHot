@@ -18,6 +18,20 @@
   `LARP_DS_LIGHTBAR` still win.
 - The panels are laid over the picture by a small blend draw, recorded only while one shows; with none shown a
   present still reads one flag and nothing else.
+- **Fixed on NVIDIA: blocky shadows and dark skin after a restart.** NVIDIA's driver numbers static samplers in
+  the order they are first made, and a pipeline loaded from the disk cache in a later run kept the old numbers,
+  so it sampled through the wrong samplers. The title's 25 samplers are now made first, in one fixed order
+  (larpcity/larp #1858 by Oztürk Yunus). The pipeline cache is made again once on the first start.
+- **Swap chain made again when the title destroys its window** (a white screen from then on before;
+  DelusionFix 1.5.0, by way of CNF's larp source of 2026-12-07).
+- From CNF's larp source of 2026-12-07 (GPL-3.0-or-later), **all off by default**, for A/B tests:
+  `LARP_SEND_AS_PREPARED=1` (the title's lists of one submission go to the card in groups, each as soon as it is
+  prepared, only where the groups are independent; `report` only counts; `LARP_SEND_AS_PREPARED_PARTS=2..8`,
+  default 3; by MackarelGhost's cnf-extras), `LARP_SCOPED_COPY_BARRIER=1` (the waits around buffer copies on the
+  card no longer drain render target and depth work) and `LARP_BARRIER_DEDUP=1` (a title barrier call's
+  repeated global barriers recorded once; both DelusionFix 1.5.2), `LARP_TILE_ALLOC_PATCH=1` (32-lane cards: a
+  console program's two-step tile-list allocation done per lane, so the two halves of a 64-lane wave no longer
+  take each other's tiles; turning it on translates the affected programs again).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
