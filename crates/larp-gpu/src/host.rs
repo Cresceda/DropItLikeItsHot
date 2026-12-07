@@ -9705,7 +9705,13 @@ impl Host {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            // `LARP_CARD_WAIT` (`cardwait`): timed; with `1` a removed device
+                            // ends the wait, and the removal check below ends the run.
+                            if cardwait::mode() == 0 {
+                                WaitForSingleObject(self.event, INFINITE);
+                            } else {
+                                let _ = cardwait::wait(self.event, "a synchronous submission");
+                            }
                         }
                         stood(started);
                         working(true);
@@ -12272,9 +12278,12 @@ fn wait_card(event: HANDLE, what: &'static str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        if cardwait::mode() == 0 {
+            // SAFETY: an event of ours.
+            unsafe { WaitForSingleObject(event, INFINITE) };
+        } else if cardwait::wait(event, what) == cardwait::Ended::Removed {
+            fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
     }
 }
 
@@ -13989,6 +13998,8 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+/// `LARP_CARD_WAIT` (timed card waits, a bound; GIMZZY's larp fork v3.0.0).
+mod cardwait;
 /// The frame meter's methods ([`Meter`]).
 mod meter;
 /// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
