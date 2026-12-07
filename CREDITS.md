@@ -277,4 +277,6 @@ its author:
   (`crates/larp-gpu/src/list.rs`).
 - #2035 by egemego: `crates/larp-hle/src/modules/lifecycle.rs` `close_request`.
 - #2111 by scratchyone: `LARP_DLSS_CROP_PADDING` (`crates/larp-gpu/src/dlss.rs` `crop_grid_padding`).
+- #1774 by AntoanBG3: `crates/larp-gpu/src/copyback/readbacks.rs` `compare_seqlocked`, `begin_land`/`finish_land`/
+  `finish_upload` (and its tests).
 

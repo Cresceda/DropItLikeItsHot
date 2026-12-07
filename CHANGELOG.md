@@ -46,6 +46,9 @@ it changes speed or behaviour:
 - **DLSS: the render size without the grid's padding** (`LARP_DLSS_CROP_PADDING=1`, off by default; larpcity/larp
   #2111 by scratchyone): where rounding the render size up to 16 pixels left lines past the output's aspect (as
   1920x1088 for 4K Performance), DLSS is given only the lines the title draws. At 1440p Quality nothing changes.
+- **Readback race fix** (larpcity/larp #1774 by AntoanBG3): a GPU readback landing while the layer checked a title
+  buffer for CPU writes could be taken as a CPU write and sent back up over the newly landed data; the check is now
+  a proper sequence lock (the comparison only counts if no landing or upload ran meanwhile).
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
