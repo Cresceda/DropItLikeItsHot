@@ -32,6 +32,11 @@
 //!
 //! A line every 30 s. Must be zero: site calls finding the free list empty,
 //! listed regions at 480 or more.
+//!
+//! Measured on larp-dilih 1.2.2 (PERF-GC-memory, 6 Dec): every site call
+//! found the free list empty and no empty page, and the release never ran
+//! from the site: the title's map fallback released the pages instead. The
+//! keep does nothing useful here as it stands; keep the switch off.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 

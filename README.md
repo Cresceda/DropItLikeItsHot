@@ -469,16 +469,21 @@ From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). Each is off unless set.
   DirectStorage workers run on the E-cores (`after_warm`: once the menu's pipeline warm is over). Nothing on CPUs
   without E-cores.
 - `LARP_FIRST_DRAW=verify` (or `1`): a pipeline the game creates in play is made at once and kept, so its first
-  draw finds it made instead of being skipped while it is made.
+  draw finds it made instead of being skipped while it is made. Measured with a warm cache (PERF-GC-firstdraw): no
+  draws were skipped either way, and the kept pipelines cost about 3.7 GB more process memory. For cold caches only.
 - `LARP_WC_KEEP=1`: the title's write-combined heap keeps a freed allocation's pages committed (up to
   `LARP_WC_KEEP_MB`, 64) so the next allocation there needs no `VirtualAlloc`.
 - `LARP_HEAPL_KEEP=1`: the title's small-block heap ("heap L") keeps its empty 64 KiB pages mapped instead of
   unmapping them every frame (about 1,800 maps and unmaps a second); the title's release runs only at
-  `LARP_HEAPL_KEEP_REGIONS` (256) listed regions or `LARP_HEAPL_KEEP_MB` (64) of empty pages.
+  `LARP_HEAPL_KEEP_REGIONS` (256) listed regions or `LARP_HEAPL_KEEP_MB` (64) of empty pages. Measured on
+  larp-dilih (PERF-GC-memory): no effect yet. The title's free list of heap-L pages was empty at every frame, so the
+  title's own fallback (a map that finds no free page runs the release) did the release instead of the once-a-frame
+  call. Leave it off.
 - `LARP_MEMORY_SAVER=on|auto`: idle copies in the PC's memory are let go after 5 s instead of 10 (`auto`: with
   32 GB of RAM or less).
 - `LARP_AUDIO_DEVICE_MS=<ms>` (at most 200): a shared-mode WASAPI stream the game asks with a shorter buffer is
-  asked this long (fewer crackles when a frame runs late; adds up to that much latency).
+  asked this long (fewer crackles when a frame runs late; adds up to that much latency). In a test run the hook went
+  in but the game's stream was never seen asking a shorter shared-mode buffer, so nothing changed.
 - `LARP_NVPROFILE=report|0`: the NVIDIA driver profile step at start only reads and says what it would write
   (`report`), or is skipped (`0`). Unset or `1`: as before.
 
