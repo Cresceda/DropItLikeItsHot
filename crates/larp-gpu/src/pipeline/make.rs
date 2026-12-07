@@ -920,8 +920,36 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if first_draw()
+        && crate::cpus::WARM_OVER.load(Ordering::Relaxed)
+        && p.made.get().is_none()
+        && !p.shaders.is_empty()
+        && super::skipped_shader(&p.shaders).is_none()
+    {
+        // Kept when made, as a used one is, so its first draw finds it.
+        p.used.store(true, Ordering::Relaxed);
+        start(&p, REQUESTED);
+    } else {
+        queue(&p);
+    }
     p
+}
+
+/// `LARP_FIRST_DRAW=verify` (or `1`; from GIMZZY's larp fork v3.0.0, off
+/// unless set): a pipeline the title creates in play (after the menu's warm)
+/// is asked for at once, ahead of the queue, and kept when made, so its
+/// first draw finds it made instead of being skipped (`LARP_COMPILE_ASYNC`)
+/// or waiting while it is made. GIMZZY's urgent threads and report counts
+/// are not ported: here the workers already take asked-for ones first.
+fn first_draw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FIRST_DRAW").is_ok_and(|v| matches!(v.trim(), "verify" | "1"));
+        if on {
+            tracing::info!("pipelines: creations in play are made at once and kept (LARP_FIRST_DRAW)");
+        }
+        on
+    })
 }
 
 /// Queues every pipeline the list of earlier runs names
