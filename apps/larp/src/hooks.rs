@@ -2200,6 +2200,91 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Trampoline to the title's `CWeather::Update`, mapped image base, and the
+/// build's verified weather table (`larp_game::hooks::WeatherFix`).
+static WEATHER_FIX_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static WEATHER_FIX_BASE: AtomicUsize = AtomicUsize::new(0);
+static WEATHER_FIX_TABLE: std::sync::OnceLock<&'static larp_game::hooks::WeatherFix> = std::sync::OnceLock::new();
+
+/// At the entry of `CWeather::Update`, on the title's main update thread:
+/// applies story-driven season selection and clears expired holds / stale pins.
+extern "C" fn weather_fix_tick() {
+    let Some(&table) = WEATHER_FIX_TABLE.get() else {
+        return;
+    };
+    let base = WEATHER_FIX_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `table` matches the mapped image at `base`, and we are on the
+    // title's main weather update thread.
+    unsafe { larp_hle::weatherfix::tick(base, table) };
+}
+
+/// Preserves caller registers, flags, and XMM0..5 around [`weather_fix_tick`],
+/// then jumps straight into the original `CWeather::Update`.
+#[unsafe(naked)]
+extern "C" fn weather_fix_update() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {tick}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        tick = sym weather_fix_tick,
+        original = sym WEATHER_FIX_UPDATE,
+    )
+}
+
+/// Detours `CWeather::Update` in the image at `base`, if it is a build we have
+/// verified weather offsets for (`larp_game::hooks::WeatherFix`): fixes stuck
+/// sunny weather so seasons follow story progress and clears expired holds and
+/// stale free-roam pins (`larp_hle::weatherfix`). Call before the title runs.
+pub fn weather_fix(blake3_hex: &str, base: usize) {
+    let Some(w) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.weather_fix.as_ref()) else {
+        tracing::warn!("hook: none for this build (weather fix): stuck weather is not patched");
+        return;
+    };
+    let _ = WEATHER_FIX_TABLE.set(w);
+    WEATHER_FIX_BASE.store(base, Ordering::Release);
+    let f = &w.update;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the trampoline preserves all caller-saved registers and flags.
+    match unsafe {
+        larp_loader::detour(base + f.rva, f.entry, f.rip_relative, weather_fix_update as *const () as usize, &WEATHER_FIX_UPDATE)
+    } {
+        Ok(()) => tracing::info!("hook: weather fix active at title+{:#x} (story-driven seasons + stale lock cleanup)", f.rva),
+        Err(e) => tracing::warn!("hook: weather fix at title+{:#x} not placed: {e}", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

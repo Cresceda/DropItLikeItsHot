@@ -60,6 +60,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Story-driven season cycle and stale weather lock fix
+    /// (`larp_hle::weatherfix`): 0 off, 1 on (default on).
+    WeatherFix,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -85,6 +88,7 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::NvapiCvv => Some("off"),
+            Target::WeatherFix => Some("on"),
         }
     }
 
@@ -104,7 +108,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv => false,
+            | Target::NvapiCvv
+            | Target::WeatherFix => false,
         }
     }
 }
@@ -434,6 +439,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Dynamic weather fix",
+        about: "Fixes stuck sunny weather so seasons, rain, storms, and hurricanes follow story progress, and clears stale weather locks. Build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",

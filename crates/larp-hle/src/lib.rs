@@ -43,6 +43,7 @@ pub mod settings;
 /// `LARP_FEED_ON_STALL=report|1` (cnf-extras): the title's watchdog fed while a wait of ours is open.
 pub mod stallfeed;
 pub mod vehicle;
+pub mod weatherfix;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

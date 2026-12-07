@@ -1315,6 +1315,9 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// Story-driven season cycle and stale weather lock/hold fix
+    /// (`larp_hle::weatherfix`, `apps/larp` `hooks.rs` `weather_fix`).
+    pub weather_fix: Option<WeatherFix>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2029,6 +2032,26 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    weather_fix: Some(WeatherFix {
+        // CWeather::Update: push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        set_season_cycle: 0x237_0890,
+        mutex: 0xAB4_5E60,
+        mutex_lock: 0x000_4B40,
+        mutex_unlock: 0x4D9_DAB0,
+        day_offset: 0xAB4_6140,
+        target: 0xAB4_61B0,
+        hold_until: 0xAB4_61C8,
+        pinned: 0xAB4_61CC,
+        weather_paused: 0xAB4_61D0,
+        forced_weather: 0xAB4_61E8,
+        sets: 0xAB4_6538,
+        set_count: 0xAB4_6540,
+        active: 0xAB4_6548,
+        clock: 0xAB5_CDC0,
+        flag_count: 0x9DF_7A28,
+        flag_table: 0x9DF_7A30,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2050,6 +2073,46 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Story-driven season cycle and stale weather lock/hold fix (`larp_hle::weatherfix`,
+/// `apps/larp` `hooks.rs` `weather_fix`).
+///
+/// Ported from ZiZc3's VI-Patch Weather fix (github.com/ZiZc3/VI-Patch, story flag mapping
+/// by ZiZc3, TaPiOn- and idarius) and lowbit's ps5-gta6-weather (github.com/lowbit/ps5-gta6-weather,
+/// GPL-3.0, expired timed-hold and stale free-roam pin release).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherFix {
+    /// `CWeather::Update()`, called once per game tick on the main update thread.
+    pub update: Function,
+    /// `SetWeatherSeasonCycleByHash(set_hash: u32, cycle_hash: u32)`.
+    pub set_season_cycle: usize,
+    /// Reentrant weather mutex and its lock/unlock helpers.
+    pub mutex: usize,
+    pub mutex_lock: usize,
+    pub mutex_unlock: usize,
+    /// `i32` day offset (+ `f32` fraction at `+4`), zeroed on season switch.
+    pub day_offset: usize,
+    /// `i32` weather type a scripted transition heads for (`-1` when none).
+    pub target: usize,
+    /// `i32` end time (game seconds since 1970) of a timed weather hold (`0` when none).
+    pub hold_until: usize,
+    /// `i32` weather type pinned by a script (`-1` when none).
+    pub pinned: usize,
+    /// `u8` non-zero while weather progression is paused.
+    pub weather_paused: usize,
+    /// `i32` forced weather override type (`-1` when none).
+    pub forced_weather: usize,
+    /// `*const SetEntry` array (stride `0x18`), `u16` set count, and `[u32; 2]` active set/cycle.
+    pub sets: usize,
+    pub set_count: usize,
+    pub active: usize,
+    /// In-game clock (`[i32; 8]`: weekday, day, month 0..11, year, hour, minute, second, ms).
+    pub clock: usize,
+    /// Story progress flag open-addressed hash table: `u32` power-of-2 slot count and
+    /// `*const FlagEntry` pointer (stride 12 bytes: `hash`, `value`, `extra`).
+    pub flag_count: usize,
+    pub flag_table: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
