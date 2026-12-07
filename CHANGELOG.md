@@ -1,10 +1,12 @@
 # larp-dilih changelog
 
 ## 1.2.3 (unreleased)
-- **Fewer long frames: heaps made ahead (on by default).** The 128 MiB heaps larp places small buffers in are now
-  made ahead on a worker thread, instead of on the thread that needs one mid-frame. On a 5-minute pan test: long frames (over 50 ms) 21.7 a minute instead of 31.6-37.7, worst frame 79 ms
-  instead of 373 ms, 27.2 fps instead of 24.4-26.6. `LARP_HEAP_AHEAD=0` turns it off; `LARP_HEAP_AHEAD=report`
-  only counts. From the cnf-extras public package (GPL-3.0-or-later).
+- **Heaps made ahead (on by default).** The 128 MiB heaps larp places small buffers in are now made ahead on a
+  worker thread, instead of on the thread that needs one mid-frame (those makes took 15-110 ms each). On our
+  5-minute pan tests: long frames (over 50 ms) 21.7 a minute, worst frame 79 ms, 27.2 fps; the same build without
+  it gave 19.4-37.7 long frames a minute, worst 73-373 ms, 26.6-30.0 fps, so the gain is inside run-to-run
+  spread. `LARP_HEAP_AHEAD=0` turns it off; `LARP_HEAP_AHEAD=report` only counts. From the cnf-extras public
+  package (GPL-3.0-or-later).
 - Also from the cnf-extras package, **off by default** (each `=1` to try, `report` to count only):
   `LARP_COPY_SLABS` and `LARP_ONE_MAKER` (small buffer copies from standing heaps; on our test more long frames
   and a 868 ms frame, so off), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
