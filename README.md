@@ -450,6 +450,17 @@ fastest setup that still looked right in the tests (N12-sb-lo).
   not faster yet.
 - `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
   0.3-0.6 ms less card idle, a few more long frames).
+- `LARP_SEND_AS_PREPARED=1|report` (off): as `LARP_SUBMIT_SPLIT`, but cut only where the earlier groups are
+  closed against the later ones (no later step writes what an earlier list reads, or reads what it writes), in
+  up to `LARP_SEND_AS_PREPARED_PARTS` groups (2-8, default 3) by weight; `report` plans and times the cuts
+  without changing anything. A line every 5 s; its `must be zero` counters must stay 0. Takes the place of
+  `LARP_SUBMIT_SPLIT` when on.
+- `LARP_SCOPED_COPY_BARRIER=1` (off): the waits before and after buffer copies on the card name the buffer
+  stages (shading, copy, index input, indirect arguments, UAV clears, ray tracing) instead of everything, so
+  render target and depth work is not drained. Texture copies keep the full wait.
+- `LARP_BARRIER_DEDUP=1` (off): repeated global barriers of one title barrier call recorded once.
+- `LARP_DENORMALS=flush` (off): title threads and the XMA decoder run with denormal floats flushed to zero
+  (MXCSR FTZ and DAZ), as on the console.
 
 ## Profiling (DILIH port)
 
@@ -499,6 +510,10 @@ takes; minutes later the laptop's device hung.
   (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
 
 ## Shadow tile balance cap
+
+`LARP_TILE_ALLOC_PATCH=1` (off; 32-lane cards): a console compute program's two tile-list allocations
+(`buffer_atomic_add` at offsets 0 and 32 of one buffer) are rewritten so each lane takes its own slot, as
+the 64-lane console wave did in one step.
 
 `LARP_TILE_BALANCE_CAP=1` stops `CS_ShadowTileBalanceRTCost`'s loops after
 1,024 rounds instead of 4,096 (Darner's default; cafe measured 0.88 ms less a
