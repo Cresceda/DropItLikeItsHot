@@ -99,6 +99,7 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+mod raytiles; // the sort of the volumetric ray tiles (CS_SortRayTiles)
 pub mod query;
 pub mod queue;
 mod queues;
