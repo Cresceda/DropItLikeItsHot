@@ -108,6 +108,7 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+mod interphigh;
 mod lower;
 mod made;
 mod own_bits;
@@ -126,6 +127,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave};
 pub use rect::rect_list_gs;
+pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
@@ -667,6 +669,10 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
+    // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
+    if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
+        interphigh::scan(by_hash::hash(c), native.stage, p);
+    }
     ir::with_gone(by_hash::stripped_gone(c), || {
         ir::with_loops_open(by_hash::loops_open(c), || match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
