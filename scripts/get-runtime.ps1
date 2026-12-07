@@ -13,9 +13,13 @@
 #   dlss\nvngx_dlss{,d,g}.dll
 #       NVIDIA DLSS SDK 310.9.16 (lib/Windows_x86_64/rel): DLSS, ray reconstruction, frame generation. NVIDIA
 #       cards only. larp loads it from LARP_DLSS_PATH.
+#   fonts\ChakraPetch-SemiBold.ttf, fonts\InterVariable.ttf, fonts\JetBrainsMono-Bold.ttf
+#       The overlay's fonts (F10 menu, F9 panel; SIL OFL 1.1): Chakra Petch and Inter from Google Fonts'
+#       repository, JetBrains Mono from its own (v2.304). Without them the overlay uses Windows' Segoe UI and
+#       Consolas.
 #
 # The same sources as package\licenses\SOURCES.txt. Downloads are kept in -Cache and not fetched again.
-# FSR's and DLSS's files are pinned by SHA-256 and must be signed by AMD / NVIDIA.
+# FSR's and DLSS's files are pinned by SHA-256 and must be signed by AMD / NVIDIA; the fonts are pinned by SHA-256.
 #
 # The replacement shaders are not part of it: they are compiled by the build, from LARP_SHADERS_DIR
 # (README, Building). The script ends with a warning when target\shader-replace holds none.
@@ -168,6 +172,26 @@ Install-Pinned 'DLSS' 'https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/l
     'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
 } $dlssDir 'NVIDIA Corporation'
 }
+
+# --- the overlay's fonts (SIL OFL 1.1; not signed: pinned by SHA-256) ------------------------------------------
+$fontsDir = Join-Path $Target 'fonts'
+New-Item -ItemType Directory -Force $fontsDir, (Join-Path $Cache 'fonts') | Out-Null
+$fonts = [ordered]@{
+    'ChakraPetch-SemiBold.ttf' = @('https://raw.githubusercontent.com/google/fonts/4febb7aee8aa924ee197e5d6e47365ea4bbb1426/ofl/chakrapetch/ChakraPetch-SemiBold.ttf', '45264DE3204DDBD5FB3E14A2402ACD5C630D16650AE5FC221D2C52DA46A6734B')
+    'InterVariable.ttf'        = @('https://raw.githubusercontent.com/google/fonts/dbfdcd6cf817c18d0ea706577a40d9c490f2d821/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf', '29160A80FF49DDCAB2C97711247E08B1FAB27A484A329CE8B813D820DC559031')
+    'JetBrainsMono-Bold.ttf'   = @('https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/JetBrainsMono-Bold.ttf', '5590990C82E097397517F275F430AF4546E1C45CFF408BDE4255DAD142479DCB')
+}
+foreach ($f in $fonts.Keys) {
+    $p = Join-Path $fontsDir $f
+    $url, $sha = $fonts[$f]
+    if ($Force -or -not (Test-Path $p) -or (Get-FileHash $p -Algorithm SHA256).Hash -ne $sha) {
+        $cached = Get-Download $url "fonts\$f"
+        if ((Get-FileHash $cached -Algorithm SHA256).Hash -ne $sha) { Remove-Item $cached; throw "$url is not the pinned file (SHA-256 differs): removed from the cache" }
+        Copy-Item -Force $cached $p
+    }
+    if ((Get-FileHash $p -Algorithm SHA256).Hash -ne $sha) { throw "$p is not the pinned file" }
+}
+Write-Host "fonts     $fontsDir (pinned)"
 
 # --- what larp.exe will find ------------------------------------------------
 $exe = Join-Path $Target 'larp.exe'

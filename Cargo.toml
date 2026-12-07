@@ -41,6 +41,8 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Font rasterising for the overlay's menu and panels (MIT OR Apache-2.0 OR Zlib; licence texts in package/licenses/fontdue).
+fontdue = { version = "0.9.5", default-features = false, features = ["simd"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

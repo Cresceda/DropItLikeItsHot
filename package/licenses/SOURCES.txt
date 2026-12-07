@@ -41,3 +41,20 @@ streamline\ - bin\streamline\sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl
   LICENSE.txt is the SDK's license.txt (MIT); 3rd-party-licenses.md and reflex.license.txt are the SDK's own files.
   nvngx_dlssg.dll is NVIDIA DLSS frame generation, under the NVIDIA RTX SDKs License (dlss\LICENSE.txt).
   Every file is signed by NVIDIA Corporation (checked by package-testers.ps1).
+
+fonts\ - bin\fonts\ChakraPetch-SemiBold.ttf, InterVariable.ttf, JetBrainsMono-Bold.ttf (the F10 menu and F9 panel)
+  SIL Open Font License 1.1, each font's OFL.txt from the same tree as the font, fetched 2026-12-07:
+  Chakra Petch SemiBold, Google Fonts' repository at 4febb7aee8aa924ee197e5d6e47365ea4bbb1426:
+  https://github.com/google/fonts/tree/4febb7aee8aa924ee197e5d6e47365ea4bbb1426/ofl/chakrapetch (ChakraPetch-OFL.txt)
+  Inter (variable, "Inter[opsz,wght].ttf" there, renamed InterVariable.ttf), Google Fonts' repository at
+  dbfdcd6cf817c18d0ea706577a40d9c490f2d821:
+  https://github.com/google/fonts/tree/dbfdcd6cf817c18d0ea706577a40d9c490f2d821/ofl/inter (Inter-OFL.txt)
+  JetBrains Mono Bold 2.304, JetBrains' repository at tag v2.304 (fonts/ttf/; JetBrainsMono-OFL.txt is its OFL.txt):
+  https://github.com/JetBrains/JetBrainsMono/tree/v2.304
+  The fonts are unmodified; their SHA-256 are pinned in scripts\get-runtime.ps1 and checked by package-testers.ps1.
+
+fontdue\ - compiled into bin\larp.exe (the overlay's font rasteriser)
+  fontdue 0.9.5 (MIT OR Apache-2.0 OR Zlib; used under MIT) with its own notices for the code it took from libm
+  (fontdue-libm-port-LICENSE.txt, MIT) and xi-unicode (xi-unicode-LICENSE.txt, Apache-2.0); ttf-parser 0.25.1
+  (MIT OR Apache-2.0; used under MIT), core_maths 0.1.1 (MIT) and libm 0.2.16 (MIT): the licence files of those
+  crates as published on crates.io.

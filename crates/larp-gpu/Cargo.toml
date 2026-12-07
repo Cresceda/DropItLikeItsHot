@@ -14,6 +14,7 @@ tracing.workspace = true
 larp-tracy.workspace = true
 larp-core.workspace = true
 anyhow.workspace = true
+fontdue.workspace = true
 larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true
