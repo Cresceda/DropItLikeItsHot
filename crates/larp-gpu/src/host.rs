@@ -1975,6 +1975,8 @@ fn create() -> windows::core::Result<Host> {
         // The default card, or a discrete one where the default cannot run
         // the host or is integrated (`LARP_D3D12_ADAPTER` names another).
         let device = host_device()?;
+        // Before anything else has a static sampler (`crate::pipeline::samplers`).
+        crate::pipeline::samplers::prime(&device);
         // The card's maker and wave size, before Streamline and any translation.
         crate::vendor::at_device(&device);
         crate::posfetch::after_device(&device);
