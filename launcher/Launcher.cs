@@ -467,6 +467,14 @@ namespace Larp
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 new string[] { "50%", "75%", "100%", "125%", "150%" },
                 "With a 21:9 or 32:9 resolution: the radar's size, anchored at the bottom left. Nothing changes at a 16:9 resolution." + f10) { Ini = "hud_scale", Kind = Kind.Segments });
+            list.Add(new Opt(Group.Advanced, "perf_position", "Performance panel", "top left",
+                new string[] { "top left", "top centre", "top right", "bottom left", "bottom centre", "bottom right" },
+                new string[] { "Top left", "Top centre", "Top right", "Bottom left", "Bottom centre", "Bottom right" },
+                "Where the performance panel (F9 in the game) sits on the picture. Its layout and background are in the F10 menu's Performance overlay page." + f10) { Ini = "perf_position" });
+            list.Add(new Opt(Group.Advanced, "perf_size", "Panel size", "100%",
+                new string[] { "75%", "100%", "125%", "150%", "175%", "200%" },
+                new string[] { "75%", "100%", "125%", "150%", "175%", "200%" },
+                "The performance panel's size; its text is drawn at that size, sharp at every one." + f10) { Ini = "perf_size", Kind = Kind.Segments });
             list.Add(new Opt(Group.Advanced, "intro", "Intro", "skip",
                 new string[] { "skip", "play" },
                 new string[] { "Skip, straight to the menu", "Play" },
@@ -683,6 +691,9 @@ namespace Larp
             string root = Root(larp), bin = Path.GetDirectoryName(larp);
             env["LARP_CACHE_DIR"] = Folder(s, "cache_dir", Path.Combine(root, "cache"));
             env["LARP_DATA_DIR"] = Folder(s, "data_dir", Path.Combine(root, "data"));
+            // The F10 menu's About page: this version, and its "open the log folder".
+            env["LARP_VERSION"] = Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
+            env["LARP_LOG_DIR"] = Store.LogDir;
             // NVIDIA's and AMD's runtime files, never shipped in the repository: in dlss\ and fsr\ beside larp.exe.
             if (Directory.Exists(Path.Combine(bin, "dlss"))) env["LARP_DLSS_PATH"] = Path.Combine(bin, "dlss");
             if (Directory.Exists(Path.Combine(bin, "fsr"))) env["LARP_FSR_PATH"] = Path.Combine(bin, "fsr");
