@@ -1,6 +1,10 @@
 # larp-dilih changelog
 
-## 1.2.3 (not released yet)
+## 1.2.3 (2026-12-07)
+**Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
+empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,
+**frames over 50 ms 3.6 a minute vs 10.3 (-65%)**, p99 39.9 ms vs 47.4, worst 59 ms vs 71, card busy 22.9 ms vs 24.7.
+
 - **Pink / white blobs guard:** no NaN or infinity reaches DLSS any more (jitter, motion-vector scale, pre-exposure,
   frame time); one bad value there spreads through the upscaler's history as pink or bright blobs (ZerefDragnee1l
   3c88d8940, 1fd05bbf0).
@@ -53,7 +57,6 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   lit picture and in lamp shadows (RT local shadows above Low). `LARP_SHADER_SAVE_ONLY=<hash>,...` limits
   `LARP_SHADER_SAVE` to those shaders (community patch via nullpaste.org/rAgI_uV_eEkj). The shader cache is
   translated again for those two programs.
-## 1.2.3 (unreleased)
 - **Small buffer copies from standing heaps, on by default** (cnf-extras `LARP_COPY_SLABS` + `LARP_ONE_MAKER`, with
   our slab fix: stock kept ahead of bursts, one thread makes each new copy): on the retest at the 1.2.3 defaults
   34.7 fps and 7.4 long frames a minute against 32.7 and 13.8 without (two runs each, memory level). `=0` turns
