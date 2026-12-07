@@ -137,7 +137,7 @@ pub(super) fn when(when: When) -> String {
     match when {
         When::Now => "Takes effect at once.".into(),
         When::Reset => "Takes effect at once: the title makes its renderer's resources again.".into(),
-        When::Start(why) => format!("Takes effect at the next start ({why})."),
+        When::Start(why) | When::Restart(why) => format!("Takes effect at the next start ({why})."),
     }
 }
 
@@ -177,4 +177,42 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_new_keys_round_trip_through_the_file() {
+        let mut file = File::parse(&default_text());
+        let has = |f: &File, key: &str| f.entries().find(|e| e.key == key).map(|e| e.value.to_owned());
+        for key in ["perf_position", "perf_size", "perf_layout", "perf_background", "button_prompts", "ds_triggers", "ds_lightbar"] {
+            assert_eq!(has(&file, key).as_deref(), Some("default"), "{key} in the default file");
+        }
+        let set = [
+            ("perf_position", "bottom right"),
+            ("perf_size", "150%"),
+            ("perf_layout", "compact"),
+            ("perf_background", "solid"),
+            ("button_prompts", "playstation"),
+            ("ds_triggers", "off"),
+            ("ds_lightbar", "amber"),
+        ];
+        for (key, value) in set {
+            file.set(key, value, Page::Picture);
+        }
+        let again = File::parse(&file.text());
+        for (key, value) in set {
+            assert_eq!(has(&again, key).as_deref(), Some(value));
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let pick = super::super::parse(s, value).expect("a value of the option").expect("not default");
+            assert_eq!(s.choices[pick].text, value);
+        }
+        // Comments and the other keys stay; a file of an older layer without the keys gets them in [picture].
+        assert!(again.text().contains("; The compatibility layer's settings"));
+        let mut old = File::parse("[picture]\nframe_rate = 60\n\n[untested]\nwater_quality = high\n");
+        old.set("perf_size", "200%", Page::Picture);
+        assert_eq!(old.text(), "[picture]\nframe_rate = 60\nperf_size = 200%\n\n[untested]\nwater_quality = high\n");
+    }
 }

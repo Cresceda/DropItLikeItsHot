@@ -56,14 +56,20 @@ pub fn paper_white() -> f32 {
 }
 
 /// SMPTE ST 2084's constants, written as the standard writes them.
+#[cfg(test)]
 const PQ_M1: f64 = 2610.0 / 16384.0;
+#[cfg(test)]
 const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+#[cfg(test)]
 const PQ_C1: f64 = 3424.0 / 4096.0;
+#[cfg(test)]
 const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+#[cfg(test)]
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
 /// Linear BT.709 to linear BT.2020 (rows applied to a column r, g, b); the
 /// planes shader carries the same seven digits.
+#[cfg(test)]
 const P709_TO_P2020: [[f64; 3]; 3] = [
     [0.6274039, 0.3292830, 0.0433131],
     [0.0690973, 0.9195404, 0.0113623],
@@ -71,6 +77,7 @@ const P709_TO_P2020: [[f64; 3]; 3] = [
 ];
 
 /// SMPTE ST 2084 inverse EOTF: nits (0 to 10000) to the 0 to 1 PQ signal.
+#[cfg(test)]
 pub(crate) fn pq_encode(nits: f64) -> f64 {
     let y = if nits.is_finite() { nits.clamp(0.0, 10000.0) / 10000.0 } else { 0.0 };
     let p = y.powf(PQ_M1);
@@ -80,6 +87,8 @@ pub(crate) fn pq_encode(nits: f64) -> f64 {
 /// An SDR colour (8-bit, gamma 2.2, BT.709) as an R10G10B10A2 word on an
 /// HDR10 output: BT.2020 in PQ, its white at `white` nits. Our F10/F3
 /// panels written as plain 10-bit codes showed white at 10,000 nits.
+/// The overlay's blend shader (`overlay::blend`) does the same on the card; this is its reference.
+#[cfg(test)]
 pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     let lin = [r, g, b].map(|c| (f64::from(c) / 255.0).powf(2.2));
     let code = |row: &[f64; 3]| {

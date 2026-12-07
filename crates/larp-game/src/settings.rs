@@ -64,6 +64,37 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// The performance panel (`larp_gpu::overlay::perf`): where it goes,
+    /// its size, what it shows and its background. Its choices' values
+    /// are the panel's own numbers.
+    Perf(Perf),
+    /// The pads (`larp_hle` gameinput, `apps/larp` prompts): read once at
+    /// the start, by the text of the choice.
+    Pad(PadPart),
+}
+
+/// A setting of the performance panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perf {
+    /// 0 top left to 5 bottom right.
+    Position,
+    /// In percent.
+    Size,
+    /// 0 full, 1 compact.
+    Layout,
+    /// 0 see-through, 1 solid.
+    Background,
+}
+
+/// A setting of the pads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadPart {
+    /// The title's button pictures (`LARP_PROMPTS`).
+    Prompts,
+    /// A DualSense's adaptive triggers (`LARP_DS_TRIGGERS`).
+    Triggers,
+    /// A DualSense's lightbar (`LARP_DS_LIGHTBAR`).
+    Lightbar,
 }
 
 impl Target {
@@ -85,6 +116,13 @@ impl Target {
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             Target::NvapiCvv => Some("off"),
+            Target::Perf(Perf::Position) => Some("top left"),
+            Target::Perf(Perf::Size) => Some("100%"),
+            Target::Perf(Perf::Layout) => Some("full"),
+            Target::Perf(Perf::Background) => Some("see-through"),
+            Target::Pad(PadPart::Prompts) => Some("PlayStation with a DualSense or DS4, else Xbox"),
+            Target::Pad(PadPart::Triggers) => Some("on with a DualSense at the start"),
+            Target::Pad(PadPart::Lightbar) => Some("magenta with a DualSense at the start"),
         }
     }
 
@@ -104,7 +142,9 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv => false,
+            | Target::NvapiCvv
+            | Target::Perf(_)
+            | Target::Pad(_) => false,
         }
     }
 }
@@ -145,6 +185,56 @@ pub enum When {
     /// runs once. An option declared so is given at the launch alone
     /// ([`Setting::at_launch`]).
     Start(&'static str),
+    /// At the next start, for the reason given, as [`When::Start`]; but in
+    /// the file and the menu (marked RESTART there): what reads it at the
+    /// start reads the file's value.
+    Restart(&'static str),
+}
+
+/// A page of the menu: the options of one topic ([`Setting::topic`]). The
+/// file keeps its sections ([`Page`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Topic {
+    Display,
+    Upscaling,
+    RayTracing,
+    /// The title's own detail settings that belong to no other topic.
+    Detail,
+    FrameGeneration,
+    Controller,
+    PerfOverlay,
+}
+
+/// The topics in the menu's order.
+pub const TOPICS: [Topic; 7] =
+    [Topic::Display, Topic::Upscaling, Topic::RayTracing, Topic::Detail, Topic::FrameGeneration, Topic::Controller, Topic::PerfOverlay];
+
+impl Topic {
+    /// The page's name in the menu's rail and title.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Topic::Display => "Display",
+            Topic::Upscaling => "Upscaling",
+            Topic::RayTracing => "Ray tracing",
+            Topic::Detail => "Detail",
+            Topic::FrameGeneration => "Frame generation",
+            Topic::Controller => "Controller",
+            Topic::PerfOverlay => "Performance overlay",
+        }
+    }
+
+    /// The line beside the page's title.
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Topic::Display => "Output, frame pacing and the picture",
+            Topic::Upscaling => "DLSS, Ray Reconstruction, FSR",
+            Topic::RayTracing => "Settings that break shadows are not offered",
+            Topic::Detail => "The game's own detail settings, most untested here",
+            Topic::FrameGeneration => "Extra frames in between (not counted as game fps)",
+            Topic::Controller => "Pads, prompts, DualSense",
+            Topic::PerfOverlay => "Move and size the panel (F9 shows it)",
+        }
+    }
 }
 
 /// The page of the menu and the section of the file.
@@ -185,6 +275,26 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// The menu page the option is on.
+    pub fn topic(&self) -> Topic {
+        match self.target {
+            Target::Perf(_) => return Topic::PerfOverlay,
+            Target::Pad(_) => return Topic::Controller,
+            _ => {}
+        }
+        match self.key {
+            "resolution" | "frame_rate" | "sync_interval" | "desired_fps" | "exposure" | "gamma" | "hud_placement" | "hud_scale"
+            | "first_person" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" => Topic::Display,
+            "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" | "sharpen_intensity" | "texture_detail" => {
+                Topic::Upscaling
+            }
+            "rt_directional_shadows" | "rt_local_shadows" | "rt_lod_light_shadows" | "rt_dynamic_shadows" | "shadow_soft_shadows"
+            | "bvh_quality" => Topic::RayTracing,
+            "frame_generation" | "frame_generator" | "reflex" => Topic::FrameGeneration,
+            _ => Topic::Detail,
+        }
+    }
+
     /// Whether the option is given at the launch alone, by its environment
     /// variable: one the title takes only at its start ([`When::Start`]).
     /// It is in neither the file nor the menu, where a choice would do
@@ -436,6 +546,83 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_CVV"),
     },
     Setting {
+        key: "button_prompts",
+        page: Page::Picture,
+        label: "Button prompts",
+        about: "The button pictures in the game's prompts: auto shows PlayStation symbols when a DualSense or DualShock 4 is connected at the start, else Xbox's; keys shows the keyboard keys controls.ini binds.",
+        target: Target::Pad(PadPart::Prompts),
+        choices: &[c("auto", 0.0), c("xbox", 1.0), c("playstation", 2.0), c("keys", 3.0)],
+        when: When::Restart("the title loads its button pictures once, at start"),
+        env: Some("LARP_PROMPTS"),
+    },
+    Setting {
+        key: "ds_triggers",
+        page: Page::Picture,
+        label: "Adaptive triggers",
+        about: "A DualSense's adaptive triggers carry the game's effects (the PlayStation version's resistance and trigger rumble). By default on when a DualSense is connected at the start.",
+        target: Target::Pad(PadPart::Triggers),
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_TRIGGERS"),
+    },
+    Setting {
+        key: "ds_lightbar",
+        page: Page::Picture,
+        label: "Lightbar",
+        about: "A DualSense's lightbar colour: the PlayStation version's magenta by default when a DualSense is connected at the start; off leaves it as the pad has it. LARP_DS_LIGHTBAR also takes any #RRGGBB.",
+        target: Target::Pad(PadPart::Lightbar),
+        choices: &[c("magenta", 0.0), c("red", 1.0), c("amber", 2.0), c("white", 3.0), c("off", 4.0)],
+        when: When::Restart("read once, when the pads are first opened"),
+        env: Some("LARP_DS_LIGHTBAR"),
+    },
+    Setting {
+        key: "perf_position",
+        page: Page::Picture,
+        label: "Position",
+        about: "Where the performance panel (F9) sits on the picture. It moves at once.",
+        target: Target::Perf(Perf::Position),
+        choices: &[
+            c("top left", 0.0),
+            c("top centre", 1.0),
+            c("top right", 2.0),
+            c("bottom left", 3.0),
+            c("bottom centre", 4.0),
+            c("bottom right", 5.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_size",
+        page: Page::Picture,
+        label: "Size",
+        about: "The performance panel's size: its text is drawn at that size, sharp at every one.",
+        target: Target::Perf(Perf::Size),
+        choices: &[c("75%", 75.0), c("100%", 100.0), c("125%", 125.0), c("150%", 150.0), c("175%", 175.0), c("200%", 200.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_layout",
+        page: Page::Picture,
+        label: "Layout",
+        about: "Full: frame rate, the frames' graph, lows, the card, memory and pipelines. Compact: the frame rate and frame time alone.",
+        target: Target::Perf(Perf::Layout),
+        choices: &[c("full", 0.0), c("compact", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "perf_background",
+        page: Page::Picture,
+        label: "Background",
+        about: "See-through lets the game show behind the performance panel; solid hides it.",
+        target: Target::Perf(Perf::Background),
+        choices: &[c("see-through", 0.0), c("solid", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -614,3 +801,49 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_are_unique_and_every_menu_option_is_on_a_topic_page() {
+        let mut keys: Vec<&str> = SETTINGS.iter().map(|s| s.key).collect();
+        keys.sort_unstable();
+        let n = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "a key twice");
+        for s in SETTINGS.iter().filter(|s| !s.at_launch()) {
+            assert!(TOPICS.contains(&s.topic()), "{}", s.key);
+        }
+        // Every topic page has options.
+        for t in TOPICS {
+            assert!(SETTINGS.iter().any(|s| !s.at_launch() && s.topic() == t), "{} is empty", t.name());
+        }
+    }
+
+    #[test]
+    fn options_land_on_the_pages_of_their_topic() {
+        let topic = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap().topic();
+        assert_eq!(topic("frame_rate"), Topic::Display);
+        assert_eq!(topic("upscaler"), Topic::Upscaling);
+        assert_eq!(topic("texture_detail"), Topic::Upscaling);
+        assert_eq!(topic("rt_directional_shadows"), Topic::RayTracing);
+        assert_eq!(topic("shadow_soft_shadows"), Topic::RayTracing);
+        assert_eq!(topic("bvh_quality"), Topic::RayTracing);
+        assert_eq!(topic("water_quality"), Topic::Detail);
+        assert_eq!(topic("reflex"), Topic::FrameGeneration);
+        assert_eq!(topic("ds_triggers"), Topic::Controller);
+        assert_eq!(topic("button_prompts"), Topic::Controller);
+        for key in ["perf_position", "perf_size", "perf_layout", "perf_background"] {
+            assert_eq!(topic(key), Topic::PerfOverlay);
+        }
+    }
+
+    #[test]
+    fn restart_options_are_in_the_file_and_the_menu() {
+        let s = SETTINGS.iter().find(|s| s.key == "button_prompts").unwrap();
+        assert!(matches!(s.when, When::Restart(_)) && !s.at_launch());
+        assert!(SETTINGS.iter().find(|s| s.key == "resolution").unwrap().at_launch());
+    }
+}

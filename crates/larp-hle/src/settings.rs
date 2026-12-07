@@ -30,9 +30,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, Kind, Perf, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{BACK, CONFIRM, DEFAULT, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -242,6 +242,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        // What reads the pads' variables at the start takes their own spellings (`ps`, `#RRGGBB`, `2`):
+        // any text goes, as one of the choices where it is one.
+        Target::Pad(_) => Some(s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map_or(-1.0, |c| c.value)),
+        // No variable.
+        Target::Perf(_) => None,
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -280,7 +285,17 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Perf(part) => {
+            use larp_gpu::overlay::perf;
+            match part {
+                Perf::Position => perf::ask_position(value.unwrap_or(0.0) as u32),
+                Perf::Size => perf::ask_size(value.unwrap_or(100.0) as u32),
+                Perf::Layout => perf::ask_layout(value == Some(1.0)),
+                Perf::Background => perf::ask_background(value == Some(1.0)),
+            }
+        }
+        // Read at the start ([`chosen`]).
+        Target::Pad(_) | Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
 
@@ -297,7 +312,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } | Target::Perf(_) | Target::Pad(_) => String::new(),
     }
 }
 
@@ -445,6 +460,18 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+}
+
+/// The settings file's choice for `key` this run (its text), for what reads
+/// an option at the start (the pads); `None` at default, with the
+/// environment's variable set (the reader takes it), or before [`load`].
+pub fn chosen(key: &str) -> Option<&'static str> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
+    if o.env.is_some() {
+        return None;
+    }
+    o.running.map(|i| o.def.choices[i].text)
 }
 
 /// The output size this run asks for (the environment's); `None` where the
@@ -612,7 +639,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv => None,
+            | Target::NvapiCvv
+            | Target::Perf(_)
+            | Target::Pad(_) => None,
         }
     }
 }
@@ -643,7 +672,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::NvapiCvv => {}
+            | Target::NvapiCvv
+            | Target::Perf(_)
+            | Target::Pad(_) => {}
         }
     }
 }
