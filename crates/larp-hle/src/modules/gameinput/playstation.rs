@@ -109,14 +109,42 @@ pub(super) mod title_presets {
 /// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble.
 /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
 /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
+/// `LARP_DS_TRIGGERS=0` (or `off`): never. Unset: on when a DualSense is connected at the start (owner 2026-12-07:
+/// "flip the switches on if the user is using a ps controller").
 pub(super) fn enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        matches!(
-            std::env::var("LARP_DS_TRIGGERS").as_deref(),
-            Ok("1" | "2" | "3")
-        )
-    });
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| triggers_on(std::env::var("LARP_DS_TRIGGERS").ok().as_deref(), dualsense_at_start()));
     *ENABLED
+}
+
+/// [`enabled`]'s rule: a value given decides; none follows the DualSense.
+fn triggers_on(given: Option<&str>, dualsense: bool) -> bool {
+    match given.map(str::trim) {
+        Some("1" | "2" | "3") => true,
+        Some(_) => false,
+        None => dualsense,
+    }
+}
+
+/// A DualSense (or DualSense Edge) among the HID devices when first asked, read from the device paths without
+/// opening one (as [`present`]); none with `LARP_DUALSENSE=0`. A pad plugged in later does not turn the
+/// automatic triggers and lightbar on (set `LARP_DS_TRIGGERS=1` / `LARP_DS_LIGHTBAR` for that).
+#[cfg(windows)]
+fn dualsense_at_start() -> bool {
+    static AT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let found = mode() != Mode::Off
+            && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)) == Some(Sony::DualSense));
+        if found {
+            tracing::info!("DualSense connected: adaptive triggers and the lightbar on (LARP_DS_TRIGGERS=0 / LARP_DS_LIGHTBAR=off to turn off)");
+        }
+        found
+    });
+    *AT
+}
+
+#[cfg(not(windows))]
+fn dualsense_at_start() -> bool {
+    false
 }
 
 fn trigger_mode_override() -> Option<&'static str> {
@@ -130,14 +158,21 @@ fn trigger_mode_override() -> Option<&'static str> {
     *MODE
 }
 
-/// Optional DualSense lightbar override via `LARP_DS_LIGHTBAR`
-/// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`).
+/// DualSense lightbar via `LARP_DS_LIGHTBAR` (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`; `off` or `0`:
+/// left as the pad has it). Unset: the title's PlayStation magenta when a DualSense is connected at the start.
 pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
-    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
-        let raw = std::env::var("LARP_DS_LIGHTBAR").ok()?;
-        parse_lightbar_color(&raw)
-    });
+    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> =
+        std::sync::LazyLock::new(|| lightbar_for(std::env::var("LARP_DS_LIGHTBAR").ok().as_deref(), dualsense_at_start()));
     *LIGHTBAR
+}
+
+/// [`configured_lightbar`]'s rule: a value given decides; none follows the DualSense.
+fn lightbar_for(given: Option<&str>, dualsense: bool) -> Option<[u8; 3]> {
+    match given.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v == "0" => None,
+        Some(v) => parse_lightbar_color(v),
+        None => dualsense.then_some(title_presets::LIGHTBAR_MAGENTA),
+    }
 }
 
 fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
@@ -1408,6 +1443,31 @@ mod host {
             SetupDiDestroyDeviceInfoList(set);
         }
         paths
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    use super::{lightbar_for, title_presets, triggers_on};
+
+    #[test]
+    fn triggers_follow_the_dualsense_unless_a_value_is_given() {
+        assert!(triggers_on(None, true));
+        assert!(!triggers_on(None, false));
+        assert!(!triggers_on(Some("0"), true));
+        assert!(!triggers_on(Some("off"), true));
+        assert!(triggers_on(Some("1"), false));
+        assert!(triggers_on(Some("3"), false));
+    }
+
+    #[test]
+    fn the_lightbar_follows_the_dualsense_unless_a_value_is_given() {
+        assert_eq!(lightbar_for(None, true), Some(title_presets::LIGHTBAR_MAGENTA));
+        assert_eq!(lightbar_for(None, false), None);
+        assert_eq!(lightbar_for(Some("off"), true), None);
+        assert_eq!(lightbar_for(Some("0"), true), None);
+        assert_eq!(lightbar_for(Some("red"), false), Some(title_presets::LIGHTBAR_RED));
+        assert_eq!(lightbar_for(Some("#00FF00"), true), Some([0, 255, 0]));
     }
 }
 
