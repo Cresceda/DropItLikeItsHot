@@ -390,8 +390,8 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
     }
     // Reflex last: its default follows frame generation (see `ours`).
-    let reflex_last = |o: &&_| matches!(o.def.target, Target::Reflex);
-    for o in opts.iter().filter(|o| !reflex_last(o)).chain(opts.iter().filter(reflex_last)) {
+    let (reflex, rest): (Vec<_>, Vec<_>) = opts.iter().partition(|o| matches!(o.def.target, Target::Reflex));
+    for o in rest.into_iter().chain(reflex) {
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
