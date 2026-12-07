@@ -76,6 +76,11 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   (pipelines created in play made at once), `LARP_HEAPL_KEEP` (the title's small-block heap keeps its pages),
   `LARP_AUDIO_DEVICE_MS`,
   `LARP_NVPROFILE=report|0`.
+- **Ported from GIMZZY's larp fork v3.0.0 (dev switches, all off by default):** `LARP_RT_STRUCT_CACHE` (reuse
+  ray-tracing structures the game loads again with the same inputs instead of rebuilding them on the card),
+  `LARP_SLFG_CAMERA` / `_DILATED` / `_JITTERED` (frame generation motion flags), `LARP_INTERP_HIGH_HALF` (16-bit interpolation into the right
+  register half: smoke and fire drawn as solid rectangles), `LARP_F16_NATIVE` (shorter, bit-identical 16-bit float
+  narrowing in translated shaders), `LARP_CARD_RESERVE_MB`. See README, "GIMZZY ports".
 
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added

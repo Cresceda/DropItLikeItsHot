@@ -857,6 +857,29 @@ pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) 
     Some([single(&view.from_world), single(&view.to_clip)])
 }
 
+const SLFG_CAMERA: usize = 0;
+const SLFG_DILATED: usize = 1;
+const SLFG_JITTERED: usize = 2;
+
+/// `LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED` (from GIMZZY's larp fork v3.0.0;
+/// dev, unset: as before): DLSS-G's "camera motion included", "motion vectors dilated" and
+/// "motion vectors jittered" set to 0 or 1 for both backends (NGX and Streamline), to try
+/// ghosting or smearing in generated frames without a rebuild. Each read once; `default`
+/// where unset or not a number.
+fn slfg_flag(which: usize, default: u8) -> u8 {
+    static READ: OnceLock<[Option<u8>; 3]> = OnceLock::new();
+    let read = READ.get_or_init(|| {
+        ["LARP_SLFG_CAMERA", "LARP_SLFG_DILATED", "LARP_SLFG_JITTERED"].map(|name| {
+            let v = std::env::var(name).ok().and_then(|v| v.trim().parse::<u8>().ok()).map(|v| v.min(1));
+            if let Some(v) = v {
+                tracing::info!("frame generation: {name}={v} (DLSS-G motion flag set by hand)");
+            }
+            v
+        })
+    });
+    read[which].unwrap_or(default)
+}
+
 type M4 = [[f64; 4]; 4];
 
 fn mul(a: &M4, b: &M4) -> M4 {
@@ -1593,12 +1616,12 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         u32::from(color_buffers_hdr(e.pictures.made_for.2, crate::hdr::hdr_active())),
     );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
-    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+    map.set_u32(c"DLSSG.CameraMotionIncluded", u32::from(slfg_flag(SLFG_CAMERA, 1)));
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
-    map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
+    map.set_u32(c"DLSSG.MvecDilated", u32::from(slfg_flag(SLFG_DILATED, 0)));
+    map.set_u32(c"DLSSG.MvecJittered", u32::from(slfg_flag(SLFG_JITTERED, u8::from(inputs.vectors_jittered))));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
@@ -2248,10 +2271,11 @@ fn streamline_frame(
     constants.fov = view.fov;
     constants.aspect = view.aspect;
     constants.depth_inverted = u8::from(inputs.depth_inverted);
-    constants.camera_motion_included = 1;
+    constants.camera_motion_included = slfg_flag(SLFG_CAMERA, 1);
     constants.motion_vectors_3d = 0;
     constants.reset = u8::from(reset);
-    constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
+    constants.motion_vectors_dilated = slfg_flag(SLFG_DILATED, 0);
+    constants.motion_vectors_jittered = slfg_flag(SLFG_JITTERED, u8::from(inputs.vectors_jittered));
     if !crate::streamline::set_constants(frame, &constants) {
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
