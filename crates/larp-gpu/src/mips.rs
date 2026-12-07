@@ -1688,6 +1688,9 @@ impl Store {
         };
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        if let Some(cap) = kept_cap(kept_cap_setting(), f.target()) {
+            while self.kept_bytes > cap && self.drop_oldest(frame).is_some() {}
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1714,6 +1717,39 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// `LARP_KEPT_MAX_MB` (or CNF's name for it, `LARP_KEPT_MIPS_MB`), read
+/// once: a cap on the kept textures' bytes besides the trim to the card's
+/// budget ([`kept_cap`]). Unset: none, as before.
+fn kept_cap_setting() -> Option<&'static str> {
+    static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| ["LARP_KEPT_MAX_MB", "LARP_KEPT_MIPS_MB"].into_iter().find_map(|n| std::env::var(n).ok()))
+        .as_deref()
+}
+
+/// The kept textures' cap `setting` asks for with the card's memory target
+/// `target`: `auto`, a 24th of the target within 128..512 MiB (DelusionFix
+/// v1.6.0's default, from community larp 1.2); a number, that many MiB;
+/// anything else, none.
+fn kept_cap(setting: Option<&str>, target: u64) -> Option<u64> {
+    match setting?.trim() {
+        s if s.eq_ignore_ascii_case("auto") => Some((target / 24).clamp(128 << 20, 512 << 20)),
+        s => s.parse::<u64>().ok().map(|mb| mb.saturating_mul(1 << 20)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kept_cap_is_off_unless_asked_and_auto_follows_the_target() {
+    const MB: u64 = 1 << 20;
+    assert_eq!(kept_cap(None, 16_000 * MB), None);
+    assert_eq!(kept_cap(Some("junk"), 16_000 * MB), None);
+    assert_eq!(kept_cap(Some(" 256 "), 0), Some(256 * MB));
+    assert_eq!(kept_cap(Some("0"), 16_000 * MB), Some(0));
+    assert_eq!(kept_cap(Some("auto"), 0), Some(128 * MB));
+    assert_eq!(kept_cap(Some("AUTO"), 7680 * MB), Some(320 * MB));
+    assert_eq!(kept_cap(Some("auto"), u64::MAX), Some(512 * MB));
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
