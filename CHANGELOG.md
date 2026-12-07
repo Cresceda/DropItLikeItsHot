@@ -84,6 +84,13 @@ it changes speed or behaviour:
   default until tested in the game; larpcity/larp #553 by dot-mike): the title's lookup of an object in the frame's
   instance map gives up at an empty slot instead of probing for ever for an object it no longer holds; that object
   draws nothing for that frame. Only a truly empty slot ends the lookup (a deleted mark does not).
+- From DelusionFix v1.6.0 (DelusionalWizard/DelusionFix, GPL-3.0; README, "DelusionFix 1.6.0 ports"), **off by
+  default**, for A/B tests: `LARP_BYPASS_GAME_TAA=1` (the title's TAA, left at default, is turned off while DLSS or
+  FSR answers in place of the title's own upscaler), `LARP_EVEN_PACING=1` (after a late frame the next one begins
+  a whole frame interval after it, not at once to catch up; from VIda-LARP by Zelbrad), `LARP_KEPT_MAX_MB=<MB>|auto`
+  (a cap on the streamed textures kept for reuse after the title let them go; `auto` is DelusionFix's default, a
+  24th of the card's memory target within 128-512 MB; unset, they are only trimmed to the card's budget as before).
+
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

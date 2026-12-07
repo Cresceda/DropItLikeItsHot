@@ -539,6 +539,17 @@ off unless set.
 - `LARP_NVPROFILE=report|0`: the NVIDIA driver profile step at start only reads and says what it would write
   (`report`), or is skipped (`0`). Unset or `1`: as before.
 
+## DelusionFix 1.6.0 ports (1.2.4)
+
+From DelusionFix v1.6.0 by DelusionalWizard (GPL-3.0), which carries them from CNF's larp source of 2026-12-07.
+All off by default; each is read once.
+
+| Switch | What it does |
+|---|---|
+| `LARP_BYPASS_GAME_TAA=1` | The title's TAA setting, left at "default", is written as off while DLSS or FSR answers in place of the title's own upscaler. A TAA value chosen in `settings.ini`, F10 or the launcher stays. For an A/B of the card's time; check the picture (edges, shimmer) too. |
+| `LARP_EVEN_PACING=1` | The title's blocking wait for a frame to begin ends one frame interval (the title's own, e.g. 33.3 ms at a 30 fps cap) after the last frame began, instead of at once after a late frame (which caught up in a burst of short frames). A sleep that overshoots by under 2 ms keeps the cadence; a missed start begins a new one. Only matters where the frame rate reaches the title's cap. From VIda-LARP (Zelbrad), via larp-frontier. |
+| `LARP_KEPT_MAX_MB=<MB>\|auto` | A cap on the bytes of the streamed mip textures the layer keeps after the title let them go (found again, they are not decoded again), checked once a frame with the trim to the card's budget; the oldest go first. `auto`: a 24th of the card's memory target, within 128-512 MB (DelusionFix's default; 512 MB on a 16 GB card). Unset: no cap, only the budget's trim (as before). `LARP_KEPT_MIPS_MB` (CNF's name) is read when it is unset. |
+
 ## Profiling (DILIH port)
 
 `LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
