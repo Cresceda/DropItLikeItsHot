@@ -56,14 +56,14 @@ and starts `larp.exe run "<exe>" --console <console> --execute -- -skipToIIS`
 The main window has Play and what players change (resolution, display mode,
 HDR, upscaler and its quality, frame generation, frame rate cap, console,
 first person, the picture options and the game's screen effects); Advanced has
-the rest (HUD placement and scale, intro, movies, button prompts, NVIDIA CVV,
+the rest (HUD placement and scale, the performance panel's position and size, intro, movies, button prompts, NVIDIA CVV,
 frame generator, DLSS sharpener, priority, precompile, log, further switches,
 the cache, data and Streamline folders, the mouse and keyboard bindings, the
 precompile, shader heap and low-end buttons). A row is a list (its open list
 tags the default and says a line about each value), segments or a slider; a
 right click puts it back to its default. The settings the F10 menu also has
 (upscaler, its quality, sharpening, exposure, frame generation and generator,
-frame rate cap, texture detail, first person, HUD placement and scale)
+frame rate cap, texture detail, first person, HUD placement and scale, the performance panel's position and size)
 and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
 shadows, the structures' quality and the moving and distant-light shadows
 together; sun and lamp shadows stay Medium at least; a mix made in F10 shows as
@@ -75,6 +75,27 @@ what Play would start (arguments, variables, settings.ini values) and starts
 nothing; `scripts\test-launcher.ps1` tests the rows against larp's source.
 Settings: `%LOCALAPPDATA%\larp-launcher\launcher.ini`;
 logs (larp's output): `%LOCALAPPDATA%\larp-launcher\logs`.
+
+## The F10 menu and the F9 panel
+
+F10 opens the settings menu over the game; F9 shows the performance panel. Both are drawn in larp-dilih's own
+look (graphite, cut corners, ember accent) with Chakra Petch, Inter and JetBrains Mono, which `bin\fonts` holds
+(`scripts\get-runtime.ps1` puts them beside a checkout's `larp.exe`; `LARP_FONTS_DIR` names another folder;
+without them Windows' Segoe UI and Consolas stand in). Text is rasterised at the output's size.
+
+- Pages: Display, Upscaling, Ray tracing, Detail (the game's own detail settings), Frame generation, Controller,
+  Performance overlay, About. A row's RESTART mark: taken at the next start; UNTESTED: the game reads it, its
+  effect here is not known; ENV: a `LARP_*` variable fixes it.
+- Pad: up / down move, left / right step the value (A sets it, B cancels), Y back to default, LB / RB pages, B
+  closes. Keyboard: arrows, Enter, Escape, Delete or Backspace, Page Up / Page Down or Tab. The game gets no input
+  while the menu is open.
+- Performance overlay: `perf_position` (top left, top centre, top right, bottom left, bottom centre, bottom right),
+  `perf_size` (75% to 200%), `perf_layout` (full, compact: frame rate and time alone), `perf_background`
+  (see-through, solid); taken at once.
+- Controller: `button_prompts` (auto, xbox, playstation, keys), `ds_triggers` (on, off), `ds_lightbar` (magenta,
+  red, amber, white, off); taken at the next start; their `LARP_*` variables win.
+- About: the version (`LARP_VERSION`, which the launcher gives) and a row that opens the log folder
+  (`LARP_LOG_DIR`, which the launcher gives, else the settings file's folder).
 
 ## Keyboard and mouse without bindings.ini
 

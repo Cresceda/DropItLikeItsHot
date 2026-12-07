@@ -1,5 +1,24 @@
 # larp-dilih changelog
 
+## 1.2.4 (not released yet)
+- **The F10 menu and the F9 panel in larp-dilih's own look** ("DILIH Heat"): see-through graphite panels with cut
+  corners, the ember accent and the drop mark, text in Chakra Petch, Inter and JetBrains Mono (SIL OFL 1.1, in
+  `bin\fonts`), drawn at the output's size so it is sharp at 1080p, 1440p and 4K. The menu has pages by topic
+  (Display, Upscaling, Ray tracing, Detail, Frame generation, Controller, Performance overlay, About) instead of
+  Picture / Untested; settings whose effect is not tested carry an UNTESTED mark, those taken at the next start a
+  RESTART mark. Left / right step a value (A sets it, B cancels), Y (Delete) puts it back to its default, LB / RB
+  change the page; the prompts show PlayStation's symbols with a PlayStation pad. About opens the log folder.
+  settings.ini's keys and sections are unchanged.
+- **Performance panel: position, size, layout, background** (F10, Performance overlay; settings.ini `perf_position`,
+  `perf_size`, `perf_layout`, `perf_background`; position and size also in the launcher's Advanced window): any
+  corner or the middle of the top or bottom edge, 75% to 200%, full or compact (frame rate and time alone),
+  see-through or solid. Taken at once.
+- **Controller page:** button prompts (`button_prompts`), DualSense adaptive triggers (`ds_triggers`) and lightbar
+  (`ds_lightbar`) in settings.ini and F10, taken at the next start; `LARP_PROMPTS`, `LARP_DS_TRIGGERS` and
+  `LARP_DS_LIGHTBAR` still win.
+- The panels are laid over the picture by a small blend draw, recorded only while one shows; with none shown a
+  present still reads one flag and nothing else.
+
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
 empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,
