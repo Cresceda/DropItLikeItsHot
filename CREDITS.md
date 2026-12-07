@@ -250,6 +250,12 @@ reflection programs), hederbrian (d241fd198), smacket (658645a97), Pavan Rikhi (
 `switch.rs`), eyyun (56e8ad001, 419f724ad), vanya890 (c8cbcec70, bc426bfc8), Zeref / ZerefDragnee1l (e108d2478,
 a9a94f505), ExzoTikStyle (ff772f36e, 297d8852c), P2xe1 (0b83a2186, 4e27c791e).
 
+From DelusionFix v1.6.0 (github.com/DelusionalWizard/DelusionFix, GPL-3.0, by DelusionalWizard; branch
+`port/delusionfix-160`), each in a commit of its own, fitted to larp-dilih and off by default here:
+`LARP_BYPASS_GAME_TAA` (`crates/larp-hle/src/settings.rs` `bypass_taa`, `crates/larp-gpu/src/dlss.rs`
+`external_active`; DelusionFix carries it from CNF's larp source of 2026-12-07, `external_active` from larp 1.1.11
+by gamingwithhomie).
+
 A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
 rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,
 `LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules

@@ -191,6 +191,12 @@ pub fn not_used(why: &str) {
     let _ = NOT_USED.set(why.to_owned());
 }
 
+/// Whether DLSS or FSR is asked for and can answer in place of the title's
+/// own upscaler (`LARP_BYPASS_GAME_TAA`; DelusionFix v1.6.0).
+pub fn external_active() -> bool {
+    wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
+}
+
 /// What is asked for is taken while the title runs.
 pub fn live() -> bool {
     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)

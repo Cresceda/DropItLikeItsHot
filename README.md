@@ -507,6 +507,15 @@ off unless set.
 - `LARP_NVPROFILE=report|0`: the NVIDIA driver profile step at start only reads and says what it would write
   (`report`), or is skipped (`0`). Unset or `1`: as before.
 
+## DelusionFix 1.6.0 ports (1.2.4)
+
+From DelusionFix v1.6.0 by DelusionalWizard (GPL-3.0), which carries them from CNF's larp source of 2026-12-07.
+All off by default; each is read once.
+
+| Switch | What it does |
+|---|---|
+| `LARP_BYPASS_GAME_TAA=1` | The title's TAA setting, left at "default", is written as off while DLSS or FSR answers in place of the title's own upscaler. A TAA value chosen in `settings.ini`, F10 or the launcher stays. For an A/B of the card's time; check the picture (edges, shimmer) too. |
+
 ## Profiling (DILIH port)
 
 `LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread

@@ -661,12 +661,13 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let taa_off = bypass_game_taa() && larp_gpu::dlss::external_active();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match floor(o.def.key, o.written(), was) {
+        match floor(o.def.key, bypass_taa(o.def.key, o.written(), was, taa_off), was) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -702,6 +703,31 @@ pub unsafe fn applying(block: *mut u8) {
             }
         );
     }
+}
+
+/// `LARP_BYPASS_GAME_TAA=1` (off by default; DelusionFix v1.6.0, from CNF's larp source of
+/// 2026-12-07): read once.
+fn bypass_game_taa() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_BYPASS_GAME_TAA").is_some_and(|v| v == "1"))
+}
+
+/// The title's TAA left at "default" (`written` `None`) goes off while DLSS or FSR answers in place of
+/// the title's own upscaler (`upscaled`); anything else is `written` as it was.
+/// shortcut: switching to the title's own upscaler in F10 mid-run leaves TAA off until the next start;
+/// restore the title's value if the switch ever leaves A/B tests.
+fn bypass_taa(key: &str, written: Option<f64>, title: f64, upscaled: bool) -> Option<f64> {
+    if key == "taa" && upscaled && written.is_none() && title > 0.0 { Some(0.0) } else { written }
+}
+
+#[cfg(test)]
+#[test]
+fn taa_goes_off_only_when_left_at_default_under_an_upscaler() {
+    assert_eq!(bypass_taa("taa", None, 1.0, true), Some(0.0));
+    assert_eq!(bypass_taa("taa", None, 1.0, false), None);
+    assert_eq!(bypass_taa("taa", Some(2.0), 1.0, true), Some(2.0)); // a chosen value stays
+    assert_eq!(bypass_taa("taa", None, 0.0, true), None); // already off
+    assert_eq!(bypass_taa("motion_blur", None, 1.0, true), None);
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
