@@ -2,7 +2,7 @@
 
 ## 1.2.3 (unreleased)
 - **Heaps made ahead (on by default).** The 128 MiB heaps larp places small buffers in are now made ahead on a
-  worker thread, instead of on the thread that needs one mid-frame (those makes took 15-110 ms each). On our
+  worker thread, instead of on the thread that needs one mid-frame (one make took up to about 110 ms). On our
   5-minute pan tests: long frames (over 50 ms) 21.7 a minute, worst frame 79 ms, 27.2 fps; the same build without
   it gave 19.4-37.7 long frames a minute, worst 73-373 ms, 26.6-30.0 fps, so the gain is inside run-to-run
   spread. `LARP_HEAP_AHEAD=0` turns it off; `LARP_HEAP_AHEAD=report` only counts. From the cnf-extras public
