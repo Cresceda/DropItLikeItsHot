@@ -149,6 +149,15 @@ struct State {
     results: VecDeque<ApuResult>,
     commands: u32,
     dequeued: u32,
+    /// The decoded frames of the packet at hand, kept between commands (larpcity 99dfaf281):
+    /// a packet decodes on the title's audio thread, which has a block to fill every few ms,
+    /// and a 46 KB allocation a packet goes through the process heap's lock, shared with every
+    /// thread and slower to get as a long session fragments the heap.
+    scratch: Vec<f32>,
+    /// Decoders of deactivated decode-only streams, reset, for the next activations (GIMZZY's
+    /// fork): a new one is a dozen allocations of up to 46 KB, and a crowd that starts to yell
+    /// activates many streams at once.
+    spare: Vec<OpusDecoder>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -224,6 +233,8 @@ pub extern "system" fn XApuConnect(
             results: VecDeque::new(),
             commands: 0,
             dequeued: 0,
+            scratch: Vec::new(),
+            spare: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -283,6 +294,7 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
+    let state = &mut *state;
     let slot = &mut state.streams[stream];
     match id.kind {
         ACTIVATE => {
@@ -290,8 +302,14 @@ pub extern "system" fn XApuEnqueueCommand(
             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
             let (channels, start_pitch) = (activate.channels, activate.start_pitch);
             tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
+            let spare = state.spare.iter().position(|d| d.channels() == channels as usize);
             result.error = if slot.is_some() {
                 ALREADY_ACTIVE
+            } else if connection.process == DECODE_OPUS
+                && let Some(i) = spare
+            {
+                *slot = Some(Stream { decoder: Some(state.spare.swap_remove(i)), converter: None });
+                S_OK
             } else {
                 match Stream::new(connection.process, channels, start_pitch) {
                     Some(s) => {
@@ -306,7 +324,11 @@ pub extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
-            *slot = None;
+            if let Some(Stream { decoder: Some(mut d), converter: None }) = slot.take()
+                && d.reset_state().is_ok()
+            {
+                state.spare.push(d);
+            }
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, None);
         }
@@ -317,15 +339,17 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         NOTIFY => {}
         PROCESS => {
+            let at = std::time::Instant::now();
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {
                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, connection.options, &command, &mut result);
+                    process(d, connection.options, &command, &mut state.scratch, &mut result);
                 }
                 Some(s) => s.convert(connection, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
+            super::audio::count::OPUS.add(at);
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, Some(result.frames));
         }
@@ -605,7 +629,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, pcm: &mut Vec<f32>, result: &mut ApuResult) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -618,8 +642,8 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
+    pcm.resize(pcm.len().max(MAX_FRAMES * channels), 0.0);
+    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..MAX_FRAMES * channels]) {
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
@@ -970,6 +994,28 @@ mod tests {
         // SAFETY: written above.
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
+
+        // A stream activated after another was deactivated takes its decoder, reset: the same
+        // packet decodes to the same samples as on the fresh one.
+        let first_pcm = pcm.to_vec();
+        let deactivate = id(DEACTIVATE, 3);
+        let mut again = activate;
+        again.id.stream = 5;
+        let mut reused = process;
+        reused.id.stream = 5;
+        reused.output = base.wrapping_add(0x18000);
+        for command in [(&raw const deactivate).cast(), (&raw const again).cast(), (&raw const reused).cast::<CommandId>()] {
+            assert_eq!(XApuEnqueueCommand(handle, command, &mut total), S_OK);
+            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+            // SAFETY: written above.
+            let error = unsafe { result.assume_init() }.error;
+            assert_eq!(error, S_OK);
+        }
+        // SAFETY: the decoder wrote 960 stereo frames there.
+        let second = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x18000).cast::<f32>(), 1920) };
+        assert_eq!(second, &first_pcm[..], "a reused decoder starts as a new one");
+        // SAFETY: a connection from `XApuConnect`.
+        assert!(lock(unsafe { &*handle }).spare.is_empty(), "taken");
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 

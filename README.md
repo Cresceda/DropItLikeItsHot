@@ -66,7 +66,7 @@ right click puts it back to its default. The settings the F10 menu also has
 frame rate cap, texture detail, first person, HUD placement and scale)
 and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
 shadows, the structures' quality and the moving and distant-light shadows
-together; Low also sets `LARP_RT_SUN_FLOOR=0`; a mix made in F10 shows as
+together; sun and lamp shadows stay Medium at least; a mix made in F10 shows as
 Custom and is left alone) are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
@@ -421,11 +421,27 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
+## Shadow limits
+## GIMZZY ports (dev switches, 1.2.3)
+
+From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). All off by default; each is read once and logged when set.
+
+| Switch | What it does |
+|---|---|
+| `LARP_RT_STRUCT_CACHE=report\|verify\|1` | Bottom-level ray-tracing structures the title rehydrates (loads prebuilt) are keyed by their inputs (build flags, geometry descriptions, transforms, sampled vertex and index bytes; addresses left out). `1`: a rehydrate whose inputs were built before maps the kept structure instead of building it again on the card. `report`: counts what `1` would reuse; `verify`: also hashes the buffers in full and counts keys that matched different inputs (must be 0). A line per frame line. `LARP_RT_STRUCT_CACHE_MB` (default 64) bounds what is kept, `LARP_RT_STRUCT_CACHE_SECS` (default 30) ages entries out; with no room left the whole cache is let go first. |
+| `LARP_SLFG_CAMERA`, `LARP_SLFG_DILATED`, `LARP_SLFG_JITTERED` (`0`/`1`) | DLSS frame generation's "camera motion included", "motion vectors dilated" and "motion vectors jittered" set by hand, for both backends (NGX and Streamline); unset: 1, 0 and the upscaler's own jitter flag, as before. For trying ghosting, smearing or dark flicker in generated frames without a rebuild. |
+| `LARP_CARD_WAIT=report\|1` | The release build's endless waits for the card are timed (a line a minute when any were over 100 ms). `1`: waited in 1 s slices; a removed device ends the wait, and past `LARP_CARD_WAIT_BOUND_S` (default 30, 0 = none) the run ends with an error instead of hanging. |
+| `LARP_INTERP_HIGH_HALF=report\|1` | 16-bit pixel interpolation (`v_interp_p2_f16`) written into the register half its op_sel names, with its clamp and output modifier (Darner's fix, VIctory e29391f: a packed f16 interpolant's high half was never written, so smoke, fire and vortices could draw as solid rectangles). `report`: counts only, a line every 20 s. Part of the shader cache key: the first run with it set translates every shader again. |
+| `LARP_F16_NATIVE=1` | 16-bit float results narrowed by a shorter instruction sequence that gives the same bits as today's emulation for every input (tests prove it over every half and a sample of floats). Fewer shader instructions; no picture change. Part of the shader cache key. |
+| `LARP_CARD_RESERVE_MB=<1-4096>` | The texture heaps' free-space reserve near the card memory target in MB, in place of a sixteenth of the budget. |
+
 ## Ray-traced sun shadows floor
 
-Ray-traced sun shadows run at Medium at least (the title's own value is Low). `LARP_RT_SUN_FLOOR=0` lifts the
-floor, so a Low value (the title's, or one you choose) is used as it is. Testing only: in a 1.2.2 run their Low
-brought back the blocky tiles.
+No setting may break the shadows (owner, 2026-12-06), whatever `settings.ini`, the F10 menu or the launcher ask:
+ray-traced sun shadows run at Medium at least (the title's own value is Low, which gives blocky tiles). Since 1.2.3's
+shadow fixes, soft shadows High and lamp shadows Low draw clean and are not limited. Left at "default", soft shadows
+and the ray-tracing structures run at Low (the title's own: High) and lamp shadows at the title's own Low: the
+fastest setup that still looked right in the tests (N12-sb-lo).
 
 ## Memory and the submit path (1.2)
 
@@ -448,6 +464,48 @@ brought back the blocky tiles.
   not faster yet.
 - `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
   0.3-0.6 ms less card idle, a few more long frames).
+
+## Threads and memory (GIMZZY ports, 1.2.3)
+
+From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). The thread set (`LARP_RECORD_SIDE` with its `priority` part,
+`LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`) is on by default since 1.2.3: in two 5-minute pans each
+(PERF-GC-threads, -threads2 against PERF-GC-base, -base2) frames over 50 ms fell from 20.6 and 15.5 a minute to 0.4
+and 2.6, the worst frame from 222 and 131 ms to 51 and 56 ms, at the same picture. `=0` turns each off. The rest is
+off unless set.
+
+- `LARP_RECORD_SIDE=report|verify|1` (default `1`, `0` off): the title's render, recording and submit threads sorted from its job pools
+  (`report`/`verify` only count and say). `1` with `LARP_RECORD_SIDE_PARTS=priority,reserve` (default `priority` only):
+  `priority` holds the render and recording threads at the job pools' priority (highest); `reserve` binds them to
+  the top `LARP_RECORD_SIDE_RESERVE` (10-12, default 10) fast processors and the pools to the rest
+  (`LARP_RECORD_SIDE_POOLS=wide`: pools 0 and 1 on the slow cores too). `reserve` needs a hybrid CPU (or one with
+  cores under different caches) and `LARP_CORES=fast`; on a CPU whose cores are all alike it binds nothing.
+  `LARP_RECORD_SIDE_CYCLE=<s>` (testing) cycles the arms; `LARP_RECORD_SIDE_BOOST=cycle` adds a wake-boost arm.
+- `LARP_PRIORITY_BOOST=keep|report|0` (default `keep`): the title turns Windows' wake-up priority boost off for the
+  whole process at its start; `keep` leaves it on.
+- `LARP_DENORMALS=flush|keep` (default `flush`): title threads start with denormal floats flushed to zero (FTZ/DAZ), as the console runs
+  them. GIMZZY found the title's audio otherwise decays into denormals and the mixer's CPU time grows over a long
+  session until the sound crackles (after 20-30 minutes).
+- `LARP_BULK_CORES=1|after_warm|report`: on a hybrid CPU, the pipeline makers, the blob writer and the
+  DirectStorage workers run on the E-cores (`after_warm`: once the menu's pipeline warm is over). Nothing on CPUs
+  without E-cores.
+- `LARP_FIRST_DRAW=verify` (or `1`): a pipeline the game creates in play is made at once and kept, so its first
+  draw finds it made instead of being skipped while it is made. Measured with a warm cache (PERF-GC-firstdraw): no
+  draws were skipped either way, and the kept pipelines cost about 3.7 GB more process memory. For cold caches only.
+- `LARP_WC_KEEP=1`: the title's write-combined heap keeps a freed allocation's pages committed (up to
+  `LARP_WC_KEEP_MB`, 64) so the next allocation there needs no `VirtualAlloc`.
+- `LARP_HEAPL_KEEP=1`: the title's small-block heap ("heap L") keeps its empty 64 KiB pages mapped instead of
+  unmapping them every frame (about 1,800 maps and unmaps a second); the title's release runs only at
+  `LARP_HEAPL_KEEP_REGIONS` (256) listed regions or `LARP_HEAPL_KEEP_MB` (64) of empty pages. Measured on
+  larp-dilih (PERF-GC-memory): no effect yet. The title's free list of heap-L pages was empty at every frame, so the
+  title's own fallback (a map that finds no free page runs the release) did the release instead of the once-a-frame
+  call. Leave it off.
+- `LARP_MEMORY_SAVER=on|auto`: idle copies in the PC's memory are let go after 5 s instead of 10 (`auto`: with
+  32 GB of RAM or less).
+- `LARP_AUDIO_DEVICE_MS=<ms>` (at most 200): a shared-mode WASAPI stream the game asks with a shorter buffer is
+  asked this long (fewer crackles when a frame runs late; adds up to that much latency). In a test run the hook went
+  in but the game's stream was never seen asking a shorter shared-mode buffer, so nothing changed.
+- `LARP_NVPROFILE=report|0`: the NVIDIA driver profile step at start only reads and says what it would write
+  (`report`), or is skipped (`0`). Unset or `1`: as before.
 
 ## Profiling (DILIH port)
 

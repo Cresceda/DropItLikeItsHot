@@ -269,6 +269,114 @@ fn line() -> String {
     )
 }
 
+/// The slow cores of `cores` (every efficiency class but the fastest) within
+/// `allowed`; `None` where all are of one class or that leaves none or all.
+fn slow_of(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let slow = cores.iter().filter(|c| c.0 != fastest).fold(0u64, |all, c| all | c.1) & allowed;
+    (slow != 0 && slow != allowed).then_some(slow)
+}
+
+/// A hybrid PC's slow cores (E-cores) within the process's processors, as a
+/// mask; `None` on a PC whose cores are all of one class.
+pub fn slow_cores() -> Option<usize> {
+    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let allowed = process_mask().0 as u64;
+        slow_of(&system_cores()?, if allowed == 0 { u64::MAX } else { allowed }).map(|m| m as usize)
+    })
+}
+
+/// `LARP_BULK_CORES` (ported from GIMZZY's larp fork, off unless set): the
+/// layer's bulk workers (pipeline makers, the blob writer, storage decode)
+/// kept off a hybrid PC's fast cores. `report`: the mask is said, nothing
+/// bound; `1`: each worker binds itself to [`slow_cores`] as it starts;
+/// `after_warm`: as `1` once the pipeline warm at the menu is over
+/// ([`WARM_OVER`]). A PC whose cores are all alike binds nothing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum BulkMode {
+    Off,
+    Report,
+    On,
+    AfterWarm,
+}
+
+pub fn bulk_mode() -> BulkMode {
+    static MODE: OnceLock<BulkMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_BULK_CORES").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("0") => BulkMode::Off,
+        Ok("report") => BulkMode::Report,
+        Ok("1") => BulkMode::On,
+        Ok("after_warm") => BulkMode::AfterWarm,
+        Ok(other) => {
+            tracing::warn!("bulk cores: LARP_BULK_CORES={other} is none of report, 1 and after_warm; off");
+            BulkMode::Off
+        }
+    })
+}
+
+/// The pipeline warm at the menu is over (set where the title gets its input).
+pub static WARM_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says a bulk pool's start once: its threads and the mask its workers bind to.
+pub fn bulk_pool(pool: &'static str, threads: usize) {
+    let mode = bulk_mode();
+    if mode == BulkMode::Off {
+        return;
+    }
+    match slow_cores() {
+        Some(mask) => tracing::info!(
+            pool,
+            threads,
+            mode = ?mode,
+            mask = format_args!("{mask:#x}"),
+            "bulk cores (LARP_BULK_CORES): this pool's workers {} to the slow cores",
+            if mode == BulkMode::Report { "would be bound (report: nothing bound)" } else { "are bound" }
+        ),
+        None => tracing::info!(
+            pool,
+            threads,
+            mode = ?mode,
+            "bulk cores (LARP_BULK_CORES): the PC has no slow cores apart from its fast ones (not hybrid); nothing is bound"
+        ),
+    }
+}
+
+/// Binds the calling bulk worker to [`slow_cores`] by [`bulk_mode`]: called
+/// as it starts and before each job (one thread-local load once settled), so
+/// `after_warm` binds it at its first job after the warm.
+pub fn bulk_thread(pool: &'static str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.get() {
+        return;
+    }
+    let mode = bulk_mode();
+    let Some(mask) = slow_cores().filter(|_| matches!(mode, BulkMode::On | BulkMode::AfterWarm)) else {
+        DONE.set(true);
+        return;
+    };
+    if mode == BulkMode::AfterWarm && !WARM_OVER.load(Relaxed) {
+        return;
+    }
+    DONE.set(true);
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    // SAFETY: the calling thread's pseudo handle and a mask within the process's.
+    let before = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+    static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&pool) {
+        said.push(pool);
+        if before == 0 {
+            tracing::warn!(pool, error = %std::io::Error::last_os_error(), "bulk cores: the host refused to bind a worker");
+        } else {
+            tracing::info!(pool, now = format_args!("{mask:#x}"), "bulk cores: this pool's workers are bound to the slow cores");
+        }
+    }
+}
+
 /// Each core's efficiency class and processors (group 0), from
 /// `GetLogicalProcessorInformationEx`; `None` where the system does not say
 /// or has more than one processor group.
@@ -336,6 +444,18 @@ fn parse_cores(buf: &[u8]) -> Option<Vec<(u8, u64)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_cores_are_the_slower_classes_within_the_mask() {
+        // 2 P-cores with SMT (class 1), 4 E-cores (class 0).
+        let hybrid = [(1, 0b11), (1, 0b1100), (0, 1 << 4), (0, 1 << 5), (0, 1 << 6), (0, 1 << 7)];
+        assert_eq!(slow_of(&hybrid, 0xff), Some(0xf0));
+        assert_eq!(slow_of(&hybrid, 0x3f), Some(0x30));
+        // All alike, or nothing slow left within the mask, or nothing fast.
+        assert_eq!(slow_of(&[(0, 0b11), (0, 0b1100)], 0xf), None);
+        assert_eq!(slow_of(&hybrid, 0x0f), None);
+        assert_eq!(slow_of(&hybrid, 0xf0), None);
+    }
 
     #[test]
     fn counts_the_mask() {

@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -396,6 +397,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+            lock(&CARRIES).kept.clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -490,11 +492,18 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //
 // The overlap buffer (word 8) is how one voice's consecutive contexts go
 // on from each other: the title copies it from one to the next. A context
-// with one keeps what its decoder carries there when its input runs out
-// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
-// flushing it into the output; a context enabled with one written so goes
-// on from it, so the seam is not decoded from a cold state. Only inside
-// the heap block holding the buffer.
+// with one keeps what its decoder carries when its input runs out, instead
+// of flushing it into the output; a context enabled with one written so
+// goes on from it, so the seam is not decoded from a cold state.
+//
+// The title sizes the buffer for the hardware's own state, which need not
+// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
+// writing it all ran past the buffer into the title's memory (a 1.2.2 bug,
+// larpcity 29ba7abf8), or did not fit the buffer's heap block and was lost.
+// So the carry itself stays with us, and the buffer holds only a small
+// marker naming it (`CARRY_MARK_BYTES`): whether the title passes the
+// buffer's address on or copies its bytes, the marker reaches the next
+// context.
 // shortcut: a voice that ends on a context with an overlap buffer loses
 // its last half frame (5 ms at 48 kHz), which the next context would have
 // added to.
@@ -634,56 +643,70 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
-/// The overlap buffer's layout: a tag, the channel count, a byte unused,
-/// each of two channels' last block length, then half a frame per channel,
-/// interleaved.
-const CARRY_TAG: [u8; 4] = *b"VXO1";
-const CARRY_HEADER: usize = 10;
+/// The marker in an overlap buffer: a tag, the channel count, three bytes
+/// unused, then the key of the carry we keep for it (larpcity 29ba7abf8).
+const CARRY_TAG: [u8; 4] = *b"VXO2";
+const CARRY_MARK_BYTES: usize = 16;
+/// Carries kept at most; past this the oldest go (a voice that never went
+/// on from its buffer).
+const CARRIES_KEPT: usize = 1024;
 
-fn carry_bytes(channels: usize) -> usize {
-    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
+/// The carries named by overlap-buffer markers, by key; keys only grow, so
+/// the first is the oldest.
+struct Carries {
+    next: u64,
+    kept: BTreeMap<u64, xma::Carry>,
 }
 
-/// Keeps what `decoder` carries in the context's overlap buffer: whether
-/// it was kept (there is a buffer, and its heap block holds all of it).
+static CARRIES: Mutex<Carries> = Mutex::new(Carries { next: 1, kept: BTreeMap::new() });
+
+/// The key a marker names, if `bytes` hold one for `channels`.
+fn carry_mark(bytes: &[u8], channels: usize) -> Option<u64> {
+    (bytes[..4] == CARRY_TAG && usize::from(bytes[4]) == channels)
+        .then(|| u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
+}
+
+/// Keeps what `decoder` carries for the context's overlap buffer: whether
+/// it was kept (there is a buffer, in the heap, with room for the marker).
 fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
     let address = context.get(8);
     let channels = decoder.channels();
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
+    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
         return false;
     };
-    let carry = decoder.carry();
+    let mut carries = lock(&CARRIES);
+    // A marker already there names a carry nobody went on from: replaced.
+    if let Some(old) = carry_mark(out, channels) {
+        carries.kept.remove(&old);
+    }
+    let key = carries.next;
+    carries.next += 1;
+    carries.kept.insert(key, decoder.carry());
+    while carries.kept.len() > CARRIES_KEPT {
+        carries.kept.pop_first();
+    }
     out[..4].copy_from_slice(&CARRY_TAG);
     out[4] = channels as u8;
-    out[5] = 0;
-    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
-    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
-    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
-        pair.copy_from_slice(&s.to_le_bytes());
-    }
+    out[5..8].fill(0);
+    out[8..16].copy_from_slice(&key.to_le_bytes());
     true
 }
 
-/// A decoder that goes on from what the context's overlap buffer holds, if
-/// a context of the same channels kept it there; the tag is cleared, so a
-/// buffer is gone on from once.
+/// A decoder that goes on from the carry the context's overlap buffer
+/// names, if a context of the same channels kept one there; the marker is
+/// cleared and the carry dropped, so a buffer is gone on from once.
 fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
     let address = context.get(8);
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, carry_bytes(channels))?;
-    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
-        return None;
-    }
-    let carry = xma::Carry {
-        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
-        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
-    };
+    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
+    let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
+    let carry = lock(&CARRIES).kept.remove(&key)?;
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
@@ -859,7 +882,7 @@ fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What could grow over a long session, for the once-a-minute line
 /// ([`minute_line`]; players heard crackling begin after 30-40 minutes and
 /// grow). Totals since the start, and per-minute counts the line resets.
-mod count {
+pub(crate) mod count {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     /// Totals: enable and disable commands.
@@ -906,6 +929,33 @@ mod count {
     pub(super) fn total(n: &AtomicU64) -> u64 {
         n.load(Relaxed)
     }
+
+    /// Per minute: work our layer does on the title's own audio threads (on the console a
+    /// coprocessor's), which its mixer waits for: calls, their summed and longest time.
+    pub(crate) struct Timed([AtomicU64; 3]);
+
+    impl Timed {
+        pub(crate) const fn new() -> Timed {
+            Timed([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+        }
+
+        pub(crate) fn add(&self, since: std::time::Instant) {
+            let us = since.elapsed().as_micros() as u64;
+            self.0[0].fetch_add(1, Relaxed);
+            self.0[1].fetch_add(us, Relaxed);
+            self.0[2].fetch_max(us, Relaxed);
+        }
+
+        /// Calls, summed us, longest us; reset.
+        pub(super) fn take(&self) -> [u64; 3] {
+            self.0.each_ref().map(|n| n.swap(0, Relaxed))
+        }
+    }
+
+    /// Opus packets decoded (`apu.rs`) and DSP commands computed (`dsp.rs`), both where the
+    /// title queues them.
+    pub(crate) static OPUS: Timed = Timed::new();
+    pub(crate) static DSP: Timed = Timed::new();
 }
 
 /// The voices as the minute line sees them ([`Xma::census`]).
@@ -937,6 +987,8 @@ fn minute_line() {
     *last = Some(Instant::now());
     drop(last);
     let [reads, drained, waits, wait_us, passes, pass_sum, pass_us, padded] = count::take_minute();
+    let [opus, opus_sum, opus_us] = count::OPUS.take();
+    let [dsp, dsp_sum, dsp_us] = count::DSP.take();
     if first {
         return;
     }
@@ -952,7 +1004,7 @@ fn minute_line() {
          {} ms and {} ms are decoded ahead per voice on average; {reads} read commands, {drained} left a ring \
          empty with input left, {waits} waited over 1 ms (longest {wait_us} us); {passes} decoding passes, \
          mean {} us, longest {pass_us} us; {padded} silence blocks after an end (LARP_XMA_PAD_END); APU heap \
-         {blocks} blocks, {} MB",
+         {blocks} blocks, {} MB; on the title's audio threads: {opus} Opus packets, {} ms in all, longest          {opus_us} us; {dsp} DSP commands ({} reverb partitions active), {} ms in all, longest {dsp_us} us",
         c.enabled,
         c.ended,
         c.stuck,
@@ -963,6 +1015,9 @@ fn minute_line() {
         c.ahead_ms / looked,
         pass_sum / passes.max(1),
         bytes >> 20,
+        opus_sum / 1000,
+        super::dsp::partitions(),
+        dsp_sum / 1000,
     );
 }
 
@@ -984,6 +1039,7 @@ impl Context {
         unsafe { self.0.add(word).read_volatile() }
     }
 
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.add(word).write_volatile(value) }
@@ -993,9 +1049,14 @@ impl Context {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Atomic: the title writes other fields of the same words (input sizes and valid bits in
+    /// word 0, input 1's size in word 1) while the context is enabled, and a plain read and
+    /// write back would undo a write of the title's that came in between.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        // SAFETY: as above; the context array's words are 4-byte aligned.
+        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.add(word)) };
+        let _ = w.fetch_update(SeqCst, SeqCst, |v| Some((v & !mask) | ((value << shift) & mask)));
     }
 
     fn channels(self) -> usize {
@@ -1907,7 +1968,11 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+/// `LARP_AUDIO_DEVICE_MS`: the WASAPI buffer asked longer.
+mod device;
+
 pub(crate) fn module() -> HleModule {
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
@@ -1929,6 +1994,26 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Our field writes do not undo the title's writes to the same word in between: the title
+    /// flips a bit of word 0 (as it sets an input valid) while we move the write block.
+    #[test]
+    fn a_field_write_keeps_the_titles_bits() {
+        const N: u32 = 200_000;
+        let word = std::sync::atomic::AtomicU32::new(0);
+        let at = word.as_ptr() as usize;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..N {
+                    Context(at as *mut u32).set_field(0, 27, 5, i % 32);
+                }
+            });
+            for _ in 0..N + 1 {
+                word.fetch_xor(1 << 20, SeqCst);
+            }
+        });
+        assert_eq!(word.load(SeqCst) >> 20 & 1, 1, "a flip of the title's was lost");
+    }
 
     #[test]
     fn switch_values_parse_and_clamp() {
@@ -2920,8 +3005,12 @@ mod coprocessor_tests {
         let stream = silent_stream();
         // SAFETY: two packets were allocated.
         unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+        // A small buffer in a block of its own, smaller than the whole carry: the carry used
+        // to be refused there, and in a bigger block written past the buffer (larpcity 29ba7abf8).
         let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x800, 0x100, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x100, 0x80, 2), S_OK);
+        // SAFETY: the buffer just allocated.
+        unsafe { overlap.cast::<u8>().write_bytes(0x55, 0x100) };
 
         let mut words = [0u32; 16];
         let context = Context(words.as_mut_ptr());
@@ -2962,8 +3051,9 @@ mod coprocessor_tests {
         // Six frames, and no tail: it went to the buffer.
         assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
         // SAFETY: the buffer just allocated.
-        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), carry_bytes(1)) };
+        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), 0x100) }.to_vec();
         assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
+        assert!(kept[CARRY_MARK_BYTES..].iter().all(|&b| b == 0x55), "written past the marker");
 
         // The next context, given the same buffer, goes on from it; once.
         let mut next = [0u32; 16];
@@ -2973,10 +3063,64 @@ mod coprocessor_tests {
         assert!(resume_carry(following, 1, rate(following)).is_some());
         assert!(resume_carry(following, 1, rate(following)).is_none(), "gone on from once");
         // A context of other channels does not take it.
-        save_carry(context, voice.decoder.as_ref().unwrap());
+        assert!(save_carry(context, voice.decoder.as_ref().unwrap()));
         assert!(resume_carry(following, 2, 48_000).is_none());
+
+        // A title that copies the buffer's bytes to another buffer: the marker goes with them,
+        // and the carry with it.
+        let (mut copy, mut copy_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut copy, &mut copy_apu, 0x100, 0x80, 2), S_OK);
+        // SAFETY: both buffers are 0x100 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(overlap.cast::<u8>(), copy.cast::<u8>(), 0x100) };
+        following.set(8, copy_apu);
+        assert!(resume_carry(following, 1, rate(following)).is_some(), "went on from the copy");
         ApuFree(input);
         ApuFree(overlap);
+        ApuFree(copy);
+    }
+
+    /// Past `CARRIES_KEPT` carries the oldest is dropped: its marker then names nothing, so the
+    /// context starts afresh rather than going on from another voice's carry; releasing the
+    /// contexts drops every kept carry (larpcity 29ba7abf8).
+    #[test]
+    fn kept_carries_are_bounded_and_fail_closed() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let decoder = xma::Decoder::new(1, 48_000);
+        let (mut a, mut a_apu) = (std::ptr::null_mut(), 0);
+        let (mut b, mut b_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut a, &mut a_apu, 0x100, 0x80, 2), S_OK);
+        assert_eq!(ApuAlloc(&mut b, &mut b_apu, 0x100, 0x80, 2), S_OK);
+        lock(&CARRIES).kept.clear();
+        let (mut wa, mut wb) = ([0u32; 16], [0u32; 16]);
+        let (ca, cb) = (Context(wa.as_mut_ptr()), Context(wb.as_mut_ptr()));
+        ca.set(1, 3 << 27);
+        ca.set(8, a_apu);
+        cb.set(1, 3 << 27);
+        cb.set(8, b_apu);
+
+        assert!(save_carry(ca, &decoder));
+        // Each save into `b` over a cleared marker leaves the one before behind.
+        for _ in 0..CARRIES_KEPT {
+            // SAFETY: the buffer just allocated.
+            unsafe { b.cast::<u8>().write_bytes(0, CARRY_MARK_BYTES) };
+            assert!(save_carry(cb, &decoder));
+        }
+        assert_eq!(lock(&CARRIES).kept.len(), CARRIES_KEPT);
+        assert!(resume_carry(ca, 1, 48_000).is_none(), "dropped");
+        // SAFETY: the buffer just allocated.
+        assert_eq!(unsafe { std::slice::from_raw_parts(a.cast::<u8>(), 4) }, [0; 4], "stale marker cleared");
+        assert_eq!(lock(&CARRIES).kept.len(), CARRIES_KEPT, "no other carry taken");
+        assert!(resume_carry(cb, 1, 48_000).is_some());
+        assert!(resume_carry(cb, 1, 48_000).is_none());
+
+        let mut request = ShapeContexts { counts: [0, 0, 0, 0, 1, 0], arrays: [std::ptr::null_mut(); 6], apu: [0; 6] };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert!(save_carry(cb, &decoder));
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert!(lock(&CARRIES).kept.is_empty());
+        assert!(resume_carry(cb, 1, 48_000).is_none());
+        ApuFree(a);
+        ApuFree(b);
     }
 
     /// A loop over the first two frames, which ends after the second

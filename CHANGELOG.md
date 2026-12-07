@@ -1,5 +1,93 @@
 # larp-dilih changelog
 
+## 1.2.3 (2026-12-07)
+**Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
+empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,
+**frames over 50 ms 3.6 a minute vs 10.3 (-65%)**, p99 39.9 ms vs 47.4, worst 59 ms vs 71, card busy 22.9 ms vs 24.7.
+
+- **Pink / white blobs guard:** no NaN or infinity reaches DLSS any more (jitter, motion-vector scale, pre-exposure,
+  frame time); one bad value there spreads through the upscaler's history as pink or bright blobs (ZerefDragnee1l
+  3c88d8940, 1fd05bbf0).
+- **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
+  at the start (the triggers carry the game's effects; the lightbar is the PlayStation version's magenta).
+  `LARP_DS_TRIGGERS=0` / `LARP_DS_LIGHTBAR=off` turn them off; `LARP_DS_LIGHTBAR` takes any colour.
+- **Audio crackle fixes** (player report: crackling with gunfire and a yelling crowd, and after a crash's slow motion
+  until a restart): the XMA decoder no longer writes about 1 KiB past the title's small overlap buffers into the
+  title's own audio memory at every seam between a voice's buffers (only a 16-byte marker now; larpcity 29ba7abf8);
+  its writes to the context words the title also writes are atomic, so a title's "input valid" can no longer be
+  undone; and Opus voices decode on the title's audio thread without a 46 KB allocation per packet or a new decoder
+  per voice (the process heap's lock and fragmentation stalled the mixer). The "audio, last minute" line now also
+  gives the time spent on the title's audio threads (Opus packets, reverb blocks).
+- **Blocky (8 x 4 / 16 x 16) and jagged shadows fixed** (community patch; larpcity/larp's exact wave32 rules):
+  the deferred lighting pass and the ray-traced lamp-shadow trace pass are translated exactly, and the lamp-shadow
+  replacement shaders no longer race on their tile word. Soft shadows High and lamp shadows Low now draw clean.
+- **New ray-tracing defaults** (faster, same picture): lamp shadows Low (the game's own), ray-tracing structures Low,
+  soft shadows Low, sun shadows Medium. In our bench: 32.8 fps and 3.2 long frames a minute against 28.8 and 10.3
+  for 1.2.2. Any of them can still be raised in F10 or the launcher.
+- **Ray-traced sun shadows run at Medium at least**, whatever `settings.ini`, the F10 menu or the launcher ask
+  (their Low gave blocky tiles). `LARP_RT_SUN_FLOOR` is gone.
+- **Launcher: Ray Reconstruction is a row of its own** under the Upscaler (Off / On, with NVIDIA DLSS), with an
+  **RR model** row (Default, D, E, F: NVIDIA's Ray Reconstruction models, `LARP_DLSS_RR_PRESET`). The render size
+  is the Upscaler quality row's. A `dlss-rr` chosen before (launcher or F10) shows as DLSS with Ray Reconstruction on.
+- **Skodar frame generator** (by Skodar, after Darner's Streamline driver): DLSS frame generation through NVIDIA
+  Streamline, whose own swap chain shows and paces the frames, with Streamline's Reflex. Chosen with Frame generator:
+  Skodar in the launcher (or `frame_generator = skodar`, `LARP_FRAME_GENERATOR=skodar`). The package now ships
+  NVIDIA's Streamline 2.14.16 files (bin\streamline, signed by NVIDIA; licences in licenses\streamline).
+  **Skodar is the Automatic frame generator on RTX 40/50 cards** (its picture is clean where the layer's own DLSS
+  frame generation tore edges); other cards keep DLSS or FSR. `LARP_SKODAR_AUTO=0` keeps the layer's own.
+  Skodar's second build: DLSS frame generation now gets the game's real camera (its matrices and how it moved) and the
+  picture without the interface, and resets on the first frame with a camera: fewer torn edges while the camera moves.
+From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after gamingwithhomie's v1.2.0:
+- **Shadows, reflections and lighting on 32-lane cards (NVIDIA):** nine of the game's compute programs (shadow
+  masks incl. the ray-traced one, the deferred fallback and probe gather passes, the voxel resolve, the
+  intensity-based light clustering) now translate exactly instead of half a wave at a time, which drew coarse
+  squares in reflections and lighting; the irradiance cache's shading pass translates cleanly too
+  (aptenstudio 3782be1c2). The shader cache is translated again once on the first start.
+- Quad mask variants (dithered clouds and fades) stay made once made, so they no longer flicker drawn whole
+  after the start (hederbrian d241fd198, #1640).
+- Controllers: a trigger effect on one trigger leaves the other trigger's rumble alone (smacket 658645a97, #1617).
+- `LARP_D3D12_DEBUG=0` / `LARP_D3D12_GBV=0` now mean off (before, any value turned them on) (Pavan Rikhi 1e2ebf448, #774).
+- Performance: GPU write-watch and slot-free scans (eyyun 56e8ad001, 419f724ad), pager block reuse (vanya890
+  c8cbcec70), 3D texture tiling (Zeref e108d2478), DirectStorage staging fairness and workers capped by installed
+  RAM (Zeref a9a94f505), input statistics only gathered with debug logging (ExzoTikStyle ff772f36e, 297d8852c),
+  opt-in worker wait polling (vanya890 bc426bfc8); `LARP_CARD_TIMES` times the FSR upscale and logs the copy
+  queue (P2xe1 0b83a2186, 4e27c791e).
+- **Blocky lighting and lamp shadows on 32-lane cards (NVIDIA):** the deferred lighting pass and the 64-lane
+  ray-traced local shadows trace pass translate as whole console waves, which left flat 8 x 4-pixel blocks in the
+  lit picture and in lamp shadows (RT local shadows above Low). `LARP_SHADER_SAVE_ONLY=<hash>,...` limits
+  `LARP_SHADER_SAVE` to those shaders (community patch via nullpaste.org/rAgI_uV_eEkj). The shader cache is
+  translated again for those two programs.
+- **Small buffer copies from standing heaps, on by default** (cnf-extras `LARP_COPY_SLABS` + `LARP_ONE_MAKER`, with
+  our slab fix: stock kept ahead of bursts, one thread makes each new copy): on the retest at the 1.2.3 defaults
+  34.7 fps and 7.4 long frames a minute against 32.7 and 13.8 without (two runs each, memory level). `=0` turns
+  either off.
+- From the cnf-extras public package (GPL-3.0-or-later), **the rest off by default** (each `=1` to try, `report` to
+  count only): `LARP_HEAP_AHEAD` (the 128 MiB heaps larp places small buffers in made ahead on a worker thread
+  instead of mid-frame; smoother on the 1.2.3 retest, but its memory grew 100-120 MB a minute), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
+  `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
+  `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard
+  on the game's 16-bit record-set overflow, from DILIH).
+- **Fewer long frames: the title's render and recording threads run at its job threads' priority**, Windows' wake-up
+  priority boost stays on and title threads flush denormal floats (GIMZZY's `LARP_RECORD_SIDE=1` priority part,
+  `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`, now on by default). Two 5-minute pans each: frames over 50 ms
+  20.6 and 15.5 a minute before, 0.4 and 2.6 after; worst frame 222/131 ms before, 51/56 ms after. `=0` turns each off.
+- **Also on by default now** (owner: "set all our winners as default"; one 5-minute pan each, `0`/`off` turns each
+  off): `LARP_BUFFER_AHEAD` (cnf-extras; buffer copies made ahead of the draw: 6.0 long frames a minute and p99 41.2 ms
+  against 13.8 and 43.1 without, memory level) and GIMZZY's `LARP_WC_KEEP` (the title's write-combined heap keeps a
+  freed allocation's pages, up to 64 MB) with `LARP_MEMORY_SAVER` (idle copies in the PC's memory let go after 5 s
+  instead of 10): 33.0 fps and 4.2 long frames a minute against 31.4 and 15.5-20.6.
+- **CPU, memory and audio switches ported from GIMZZY's larp fork v3.0.0** (README, "Threads and memory"); besides
+  the thread set above, each off unless set: `LARP_RECORD_SIDE_PARTS=reserve` (cores kept for the render side on
+  hybrid CPUs), `LARP_BULK_CORES` (pipeline and storage workers on E-cores), `LARP_FIRST_DRAW`
+  (pipelines created in play made at once), `LARP_HEAPL_KEEP` (the title's small-block heap keeps its pages),
+  `LARP_AUDIO_DEVICE_MS`,
+  `LARP_NVPROFILE=report|0`.
+- **Ported from GIMZZY's larp fork v3.0.0 (dev switches, all off by default):** `LARP_RT_STRUCT_CACHE` (reuse
+  ray-tracing structures the game loads again with the same inputs instead of rebuilding them on the card),
+  `LARP_SLFG_CAMERA` / `_DILATED` / `_JITTERED` (frame generation motion flags), `LARP_INTERP_HIGH_HALF` (16-bit interpolation into the right
+  register half: smoke and fire drawn as solid rectangles), `LARP_F16_NATIVE` (shorter, bit-identical 16-bit float
+  narrowing in translated shaders), `LARP_CARD_RESERVE_MB`. See README, "GIMZZY ports".
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space

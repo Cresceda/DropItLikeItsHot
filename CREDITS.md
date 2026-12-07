@@ -52,6 +52,15 @@ Third-party code shipped by larp:
   `filled.rs`; commit d9bfc1cf9 `DILIH_CULL_FIRST`, `dilih-gpu` `cullwatch.rs` and `pipeline/make.rs`
   `program_name`), fitted to larp's texture registry and pipeline waits.
 
+- From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later, `COPYRIGHT-GIMZZY.txt`), fitted to larp-dilih:
+  `LARP_RECORD_SIDE` (`crates/larp-hle/src/modules/recordside.rs`), `LARP_PRIORITY_BOOST`, `LARP_DENORMALS` and the
+  title's `SetThreadPriority` (`modules/placement.rs`), `LARP_BULK_CORES` (`crates/larp-gpu/src/cpus.rs`),
+  `LARP_FIRST_DRAW` (`pipeline/make.rs`, its creation-in-play part), `LARP_WC_KEEP` (`wcdemand.rs`),
+  `LARP_HEAPL_KEEP` (`modules/heapkeep.rs`, its `1` mode; GIMZZY ported it from the old layer's
+  `VICTORY_HEAPL_KEEP`), `LARP_MEMORY_SAVER` (`host.rs` `ram_idle_ms`; GIMZZY credits StarRock, GPL-3.0),
+  `LARP_AUDIO_DEVICE_MS` (`modules/audio/device.rs`, the `Initialize` hook of its `audio/dev.rs`) and
+  `LARP_NVPROFILE` (`nvprofile.rs`).
+
 - Refused pipelines (`crates/larp-gpu/src/hostcaps.rs`; `retry_conservative` and `LARP_REFUSE_PIPELINES` in
   `pipeline/host.rs`; `indirect::guard`/`bound`; the device-removed data mark in `host.rs`; `translate_conservative`
   and `set_host_min_wave` in `larp-shader`) are ours, from DropItLikeItsHot (branch `fix/larp-refused-pipelines`),
@@ -220,3 +229,35 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
   (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
   party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.
+- Skodar: the Skodar frame generator (`crates/larp-gpu/src/skodar.rs`, DLSS frame generation through NVIDIA
+  Streamline; larp-dilih 1.2.2 Skodar build), after Darner's Streamline driver; `skodar/abi.rs` taken from
+  Darner (TrustNo1/Darner, GPL-3.0-or-later).
+- cnf-extras public package (7 Dec), GPL-3.0-or-later; authors as stated in the package (additions to CNF's larp,
+  source drop 67a25de, which is larp-base e2095cb27 here). Ported, each behind the package's own switch and off by
+  default: `LARP_HEAP_AHEAD` (`crates/larp-gpu/src/heaps.rs`), `LARP_COPY_SLABS` and `LARP_ONE_MAKER`
+  (`copyslab.rs`, its hooks in `shadow.rs`), `LARP_BUFFER_AHEAD` (`bufahead.rs`, its hooks in `descriptor/host.rs`),
+  `LARP_CARD_WAIT` (`host/cardwait.rs`), the end-of-run summary lines (`stall.rs` `on_exit`),
+  `LARP_VIEW_FINISH_GUARD` (`apps/larp/src/heap_events/view_guard.rs`), `LARP_FEED_ON_STALL`
+  (`crates/larp-hle/src/stallfeed.rs`) and `LARP_RECSET_GUARD` (`recguard.rs`, itself from DILIH's, with the
+  package's `hookguard.rs` around it). Here the card slabs are placed as our GPU-owned copies are (the
+  enhanced-barrier API, a458e2ef9), and the package's report-only hooks (host stall, view hold, bus account, place
+  line, RAM manager) are left out.
+
+From larpcity/larp (the main larp project, github.com/larpcity/larp, GPL-3.0-or-later; branch `port/larpcity-123`):
+commits after gamingwithhomie's v1.2.0, cherry-picked with `-x` keeping each author, adapted where larp-dilih
+differs (noted in each commit): aptenstudio (3782be1c2, the exact wave32 rules for the shadow-mask, probe and
+reflection programs), hederbrian (d241fd198), smacket (658645a97), Pavan Rikhi (1e2ebf448, `larp-core`
+`switch.rs`), eyyun (56e8ad001, 419f724ad), vanya890 (c8cbcec70, bc426bfc8), Zeref / ZerefDragnee1l (e108d2478,
+a9a94f505), ExzoTikStyle (ff772f36e, 297d8852c), P2xe1 (0b83a2186, 4e27c791e).
+
+A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
+rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,
+`LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules
+for eleven tiled shadow programs are left out: larp-dilih translates those in the stripped form (ef6f8cf13).
+
+- GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later; `COPYRIGHT-GIMZZY.txt` there, parts from Darner, GPL-3.0):
+  `LARP_RT_STRUCT_CACHE` (`crates/larp-gpu/src/rt/cache.rs` and its hooks in `rt.rs`), `LARP_SLFG_*` (`dlssfg.rs`),
+  `LARP_CARD_WAIT` (`crates/larp-gpu/src/host/cardwait.rs`), `LARP_INTERP_HIGH_HALF`
+  (`crates/larp-shader/src/emit/interphigh.rs`; its lowering is Darner's fix, VIctory e29391f, as GIMZZY notes),
+  `LARP_F16_NATIVE` (`crates/larp-shader/src/emit/f16native.rs`, `Lower::f16_short`), `LARP_CARD_RESERVE_MB`
+  (`cardmem.rs`). Ported in part (report modes left out where noted in the code); no replacement shaders of it are here.

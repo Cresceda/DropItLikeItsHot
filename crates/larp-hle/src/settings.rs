@@ -196,6 +196,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
+            // The larp-framegen build's name for Skodar.
+            t if s.target == Target::FrameGenerator && t.eq_ignore_ascii_case("streamline") => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -256,8 +259,13 @@ fn ours(target: Target, value: Option<f64>) {
     match target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
+            Some(1.0) => Mode::On,
             Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            // Default: off, as on the driver held the update thread so long the
+            // card stood idle 1.3 ms more a frame (PERF-GF-*); but on with frame
+            // generation, which adds latency Reflex wins back (applied after it).
+            _ if larp_gpu::dlssfg::asked() > 0 => Mode::On,
+            _ => Mode::Off,
         }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
@@ -383,6 +391,10 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    // Reflex last: its default follows frame generation (see `ours`).
+    let (reflex, rest): (Vec<_>, Vec<_>) = opts.iter().partition(|o| matches!(o.def.target, Target::Reflex));
+    for o in rest.into_iter().chain(reflex) {
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
@@ -693,24 +705,22 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to a floor for the settings that have one. Ray-traced sun shadows run at Medium (1) at least
-/// (owner); the title's own value is Low. The blocky-tile bug is not this setting's (ISSUES.md).
+/// to the limit that keeps the shadows whole (owner 2026-12-06: no setting may break them, whatever
+/// settings.ini, F10 or the launcher ask): ray-traced sun shadows Medium (1) at least (their Low gave
+/// blocky tiles). With the shadow-blocks fixes (1.2.3: exact rules for the deferred lighting and the
+/// local-shadow trace passes, the replacement shaders' tile-word race) soft shadows High and local
+/// shadows Low drew clean (N12-sb-hi / N12-sb-lo), so they are no longer limited. Defaults (owner:
+/// "N12-sb-lo is best for defaults"): left at "default", soft shadows and the ray-tracing structures run
+/// at Low (the title's own: High); local shadows are the title's own Low already.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
-    const RT_SUN_SHADOWS_MIN: f64 = 1.0;
-    // `LARP_RT_SUN_FLOOR=0`: no Medium floor (Low allowed again; the blocks were soft shadows', 089a1e886).
-    static SUN_FLOOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let sun_floor = *SUN_FLOOR.get_or_init(|| std::env::var("LARP_RT_SUN_FLOOR").map_or(true, |v| v.trim() != "0"));
-    if sun_floor && key == "rt_directional_shadows" && written.unwrap_or(title) < RT_SUN_SHADOWS_MIN {
-        return Some(RT_SUN_SHADOWS_MIN);
+    const MEDIUM: f64 = 1.0;
+    const LOW: f64 = 0.0;
+    let value = written.unwrap_or(title);
+    match key {
+        "rt_directional_shadows" if value < MEDIUM => Some(MEDIUM),
+        "shadow_soft_shadows" | "bvh_quality" if written.is_none() && title > LOW => Some(LOW),
+        _ => written,
     }
-    // Soft shadows left at "default" run at Low: above it the soft-shadow pass leaves 16 x 16 blocky
-    // tiles on lit floors, walls and people (a player's fix, 2026-12-06; ISSUES.md). A value the
-    // player picks (settings.ini, F10) is kept.
-    const SOFT_SHADOWS_DEFAULT: f64 = 0.0;
-    if key == "shadow_soft_shadows" && written.is_none() && title > SOFT_SHADOWS_DEFAULT {
-        return Some(SOFT_SHADOWS_DEFAULT);
-    }
-    written
 }
 
 #[cfg(test)]
@@ -724,7 +734,20 @@ mod floor_tests {
         assert_eq!(floor("rt_directional_shadows", None, 2.0), None);
         assert_eq!(floor("rt_directional_shadows", Some(0.0), 3.0), Some(1.0));
         assert_eq!(floor("rt_directional_shadows", Some(3.0), 0.0), Some(3.0));
-        assert_eq!(floor("rt_local_shadows", None, 0.0), None);
+    }
+
+    #[test]
+    fn rt_local_shadows_are_not_limited() {
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None); // the title's Low stays
+        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(0.0));
+        assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(2.0));
+    }
+
+    #[test]
+    fn bvh_quality_defaults_to_low_but_a_chosen_value_stays() {
+        assert_eq!(floor("bvh_quality", None, 2.0), Some(0.0)); // the title's High -> Low
+        assert_eq!(floor("bvh_quality", None, 0.0), None);
+        assert_eq!(floor("bvh_quality", Some(2.0), 2.0), Some(2.0));
     }
 
     #[test]
@@ -741,13 +764,14 @@ mod floor_tests {
         assert_eq!(opt("shadow_soft_shadows", 0.0).text(None), "title (low)");
         assert_eq!(opt("rt_directional_shadows", 0.0).text(None), "default (medium)");
         assert_eq!(opt("rt_directional_shadows", 2.0).text(None), "title (high)");
+        assert_eq!(opt("bvh_quality", 2.0).text(None), "default (low)");
     }
 
     #[test]
     fn soft_shadows_default_to_low_but_a_chosen_value_stays() {
         assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0)); // the title's High -> Low
         assert_eq!(floor("shadow_soft_shadows", None, 0.0), None);
-        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // the player's High stays
+        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // a chosen High stays
     }
 }
 

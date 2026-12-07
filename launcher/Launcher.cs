@@ -26,8 +26,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("larp-dilih")]
 [assembly: AssemblyDescription("Settings and start for larp")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("1.2.2.0")]
-[assembly: AssemblyFileVersion("1.2.2.0")]
+[assembly: AssemblyVersion("1.2.3.0")]
+[assembly: AssemblyFileVersion("1.2.3.0")]
 
 namespace Larp
 {
@@ -363,10 +363,23 @@ namespace Larp
                 new string[] { "Off (SDR)", "HDR10" },
                 "HDR10 output: with Windows' HDR on for the display, the game renders HDR and larp shows it in HDR10 at the display's own brightness; with Windows' HDR off it stays SDR. The HUD's white: HDR_PAPER_WHITE (80 to 500 nits, 150) in Further switches; the peak: HDR_MAX_NITS.") { Env = "LARP_HDR", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Main, "upscaler", "Upscaler", "dlss",
-                new string[] { "dlss", "dlss-rr", "fsr", "dittosr", "off" },
-                new string[] { "NVIDIA DLSS", "NVIDIA DLSS + Ray Reconstruction", "AMD FSR", "DittoSR", "Off" },
-                "What upscales the picture: NVIDIA DLSS (RTX cards), DLSS with Ray Reconstruction, AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards the DLSS choices give FSR." + f10)
-                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "RTX cards. Also cleans up the ray tracing.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
+                new string[] { "dlss", "fsr", "dittosr", "off" },
+                new string[] { "NVIDIA DLSS", "AMD FSR", "DittoSR", "Off" },
+                "What upscales the picture: NVIDIA DLSS (RTX cards), AMD FSR (FSR 4 on the AMD cards that have it, else 3.1), or the game's own, which renders at two thirds of the output size. On AMD and Intel cards DLSS gives FSR. Ray Reconstruction is the row below." + f10)
+                { Ini = "upscaler", Notes = new string[] { "RTX cards.", "Any card. FSR 4 on the AMD cards that have it, else 3.1.", "Not shipped with larp: its dittosr folder beside larp.exe.", "The game's own upscaling, from two thirds of the size." } });
+            // Owner 2026-12-06: Ray Reconstruction a row of its own under DLSS, with its model. settings.ini keeps
+            // one key for both (upscaler = dlss-rr): Pull and Push turn it into these two rows and back.
+            list.Add(new Opt(Group.Main, "rr", "Ray Reconstruction", "off",
+                new string[] { "off", "on" },
+                new string[] { "Off", "On" },
+                "With NVIDIA DLSS only: DLSS Ray Reconstruction denoises the ray tracing as it upscales, for cleaner reflections, shadows and bounce light, at about 2 ms more card time a frame (RTX 5080). Its render size is the Upscaler quality row's. With another upscaler, or on an AMD or Intel card, it does nothing." + f10)
+                { Notes = new string[] { "Plain DLSS.", "Cleaner ray tracing, a little slower. RTX cards." } });
+            list.Add(new Opt(Group.Main, "rr_model", "RR model", "default",
+                new string[] { "default", "d", "e", "f" },
+                new string[] { "Default", "D", "E", "F" },
+                "Which of NVIDIA's Ray Reconstruction models runs, when Ray Reconstruction is on. Default lets the driver choose. D, E and F are NVIDIA's other models, not yet compared in larp: try one if fire, smoke or water looks smeared.")
+                { Env = "LARP_DLSS_RR_PRESET", Sets = new string[] { null, "d", "e", "f" },
+                  Notes = new string[] { "The driver's choice.", "NVIDIA's model D.", "NVIDIA's model E.", "NVIDIA's model F." } });
             list.Add(new Opt(Group.Main, "upscaler_mode", "Upscaler quality", "performance",
                 new string[] { "dlaa", "ultra quality", "quality", "balanced", "performance", "ultra performance" }, QualityNames("2560x1440"),
                 "The render size while DLSS or FSR upscales, each side as a part of the output's (shown for the Resolution chosen). A smaller scene is less work for the card; where the processor is the limit it changes nothing." + f10)
@@ -385,7 +398,7 @@ namespace Larp
             list.Add(new Opt(Group.Main, "raytracing", "Ray tracing", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
                 new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu): Low by default, and above Low they can show blocky tiles." + f10)
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu), Low by default." + f10)
                 {
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
@@ -393,10 +406,10 @@ namespace Larp
                         new string[] { "ultra", "ultra", "ultra", "on", "on" },
                         new string[] { "high", "high", "high", "on", "on" },
                         new string[] { "medium", "medium", "medium", "default", "default" },
-                        // The sun stays Medium: its Low brings back the blocky tiles (owner, 1.2.2 test run).
+                        // The sun stays Medium (its Low gave blocky tiles); lamp shadows Low drew clean with the 1.2.3 shadow fixes (N12-sb-lo).
                         new string[] { "medium", "low", "low", "default", "off" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen; sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
+                    Notes = new string[] { "The game's own for the console chosen, with structures and soft shadows at Low and sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
                         "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
@@ -494,10 +507,10 @@ namespace Larp
                 new string[] { "Off", "On" },
                 "NVIDIA CPU-visible VRAM, for cards with Resizable BAR where Windows offers no GPU upload heaps (RTX 20; Windows 10 or before 24H2): larp maps card memory for the processor through NVAPI. Does nothing where those heaps are there or BAR1 is 256 MB.") { Env = "LARP_CVV", Sets = new string[] { null, "1" } });
             list.Add(new Opt(Group.Advanced, "framegen_by", "Frame generator", "default",
-                new string[] { "default", "dlss", "fsr", "mvfg", "ditto" },
-                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto" },
+                new string[] { "default", "dlss", "fsr", "mvfg", "ditto", "skodar" },
+                new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },
                 "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10)
-                { Ini = "frame_generator", Notes = new string[] { "DLSS where the card has it, else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null } });
+                { Ini = "frame_generator", Notes = new string[] { "RTX 40/50: Skodar (DLSS frame generation through the Streamline files the package ships); other RTX: DLSS; else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
             list.Add(new Opt(Group.Advanced, "fg_backend", "Frame gen. backend", "native",
                 new string[] { "native", "streamline" },
                 new string[] { "Native", "NVIDIA Streamline" },
@@ -607,6 +620,14 @@ namespace Larp
                     if (s.Get(old[n], "") == old[n + 1]) s.Set(old[n], old[n + 2]);
                 s.Set("synced", "1");
             }
+            // Ray Reconstruction (a row of its own since 1.2.3): a store's or the file's dlss-rr is DLSS with it on.
+            if (s.Get("upscaler", "") == "dlss-rr") { s.Set("upscaler", "dlss"); s.Set("rr", "on"); }
+            string upscaler;
+            if (file.TryGetValue("upscaler", out upscaler) && (upscaler == "dlss-rr" || upscaler == "dlss"))
+            {
+                s.Set("rr", upscaler == "dlss-rr" ? "on" : "off");
+                file["upscaler"] = "dlss";
+            }
             foreach (Opt o in opts)
             {
                 string v;
@@ -628,6 +649,7 @@ namespace Larp
         {
             Dictionary<string, string> set = new Dictionary<string, string>();
             foreach (Opt o in opts) if (o.Ini != null) set[o.Ini] = o.Of(s);
+            if (set.ContainsKey("upscaler") && set["upscaler"] == "dlss" && Value(s, opts, "rr") == "on") set["upscaler"] = "dlss-rr";
             // A row over several keys: each key's text for the row's value. "default" is not written for a key
             // the file does not hold; custom writes nothing.
             Dictionary<string, string> file = GameIni.Read(ini);
@@ -743,7 +765,7 @@ namespace Larp
 
         public MainForm()
         {
-            Text = "larp-dilih 1.2.2";
+            Text = "larp-dilih 1.2.3";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -752,7 +774,7 @@ namespace Larp
             Pull();
             string set = Recommended.ApplyIfNew(store);
             const int m = 24, pad = 18, leftW = 536, gap = 12, helpW = 300, w = leftW - 2 * pad, full = leftW + gap + helpW, top = 76;
-            Theme.Header(this, m, 20, "larp-dilih 1.2.2", "Runs your own copy of the game. No game files are included.");
+            Theme.Header(this, m, 20, "larp-dilih 1.2.3", "Runs your own copy of the game. No game files are included.");
             advanced = Theme.Button("Advanced...", ButtonKind.Ghost);
             advanced.SetBounds(m + full - 96, 24, 96, 32);
             advanced.Click += delegate

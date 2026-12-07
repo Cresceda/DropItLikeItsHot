@@ -81,7 +81,7 @@ namespace Larp
                 foreach (string[] per in new string[][] { o.Sets, o.Notes, o.Tags, o.NamesFor == null ? null : o.NamesFor(new Store()) })
                     if (per != null) Same(o.Key + ": one for every value", per.Length.ToString(), o.Values.Length.ToString());
                 if (o.Ini == null && o.Inis == null && o.Env == null)
-                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro" }, o.Key) >= 0).ToString(), "True");
+                    Same(o.Key + ": used by the launcher itself", (Array.IndexOf(new string[] { "window", "display", "console", "priority", "precompile", "intro", "rr" }, o.Key) >= 0).ToString(), "True");
                 if (o.Env != null && !all.Contains("\"" + o.Env + "\""))
                 {
                     string on = Array.Find(branches, b => Git(repo, "grep -l -w " + o.Env + " " + b + " -- crates apps").Length > 0);
@@ -183,7 +183,7 @@ namespace Larp
                 File.WriteAllText(ini, "; larp's settings\n[picture]\nupscaler = dlss-rr ; mine\nupscaler_mode = default\nframe_rate = 40\ngamma = 12\ntexture_detail = 0.25\n[untested]\nwater_quality = high\n");
                 Store s = Stored("synced", "1", "upscaler_mode", "quality", "fps", "60");
                 Settings.Pull(s, opts, ini);
-                Same("pulled", s.Get("upscaler", "") + "," + s.Get("upscaler_mode", "") + "," + s.Get("fps", "") + "," + s.Get("textures", "-"), "dlss-rr,quality,40,-");
+                Same("pulled", s.Get("upscaler", "") + "," + s.Get("rr", "") + "," + s.Get("upscaler_mode", "") + "," + s.Get("fps", "") + "," + s.Get("textures", "-"), "dlss,on,quality,40,-");
                 s.Set("framegen", "2x");
                 Settings.Push(s, opts, ini);
                 Same("pushed", File.ReadAllText(ini).Replace("\r\n", "|"),
@@ -191,6 +191,18 @@ namespace Larp
                 DateTime written = File.GetLastWriteTimeUtc(ini);
                 Settings.Push(s, opts, ini);
                 Same("nothing changed, nothing written", File.GetLastWriteTimeUtc(ini).Ticks.ToString(), written.Ticks.ToString());
+                // Ray Reconstruction is its own row; settings.ini keeps it as upscaler = dlss-rr.
+                Func<string, string, string> rrPush = (upscaler, rr) => { File.WriteAllText(ini, "[picture]\nupscaler = dlss\n"); Settings.Push(Stored("synced", "1", "upscaler", upscaler, "rr", rr), opts, ini); return GameIni.Read(ini)["upscaler"]; };
+                Same("rr on with dlss", rrPush("dlss", "on"), "dlss-rr");
+                Same("rr off with dlss", rrPush("dlss", "off"), "dlss");
+                Same("rr on with fsr", rrPush("fsr", "on"), "fsr");
+                Store old = Stored("synced", "1", "upscaler", "dlss-rr");
+                File.WriteAllText(ini, "[picture]\nupscaler_mode = quality\n");
+                Settings.Pull(old, opts, ini);
+                Same("an older store's dlss-rr", old.Get("upscaler", "") + "," + old.Get("rr", ""), "dlss,on");
+                File.WriteAllText(ini, "[picture]\nupscaler = dlss\n");
+                Settings.Pull(old, opts, ini);
+                Same("F10 turned rr off", old.Get("upscaler", "") + "," + old.Get("rr", ""), "dlss,off");
                 // An older launcher's store (variables: the file never had its choices): its choices win once.
                 File.WriteAllText(ini, "[picture]\nupscaler = fsr\nupscaler_mode = default\nframe_rate = 40\n");
                 s = Stored("upscaler", "dlss", "upscaler_mode", "0.5", "textures", "1", "framegen", "dlss-3x", "sharpening", "menu");
