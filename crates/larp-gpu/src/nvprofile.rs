@@ -33,6 +33,11 @@
 //!   takes the same steps ([`apply`]): with the setting there they read and
 //!   write nothing.
 //!
+//! `LARP_NVPROFILE` (from GIMZZY's larp fork v3.0.0, GPL-3.0-or-later) gates only the steps at each start ([`apply`]):
+//! `1` or unset, as above; `report`, the reads only and a line of what
+//! would be written; `0`, nothing read or written (a warning says so). The
+//! command `larp nvprofile` is asked for by name and is not gated.
+//!
 //! Not known: whether a write takes effect in the process that made it
 //! (the driver may have read the profile already), so the line of a write
 //! says that the next start has it for certain. Nothing is done under Wine,
@@ -147,10 +152,14 @@ impl Drop for Session<'_> {
     }
 }
 
-/// What [`write`] found or did.
+/// What [`write`] found or did (with `dry`: found, and would do).
 pub struct Done {
     /// The program was in no profile and was put into [`PROFILE`].
     pub added: bool,
+    /// [`PROFILE`] was not there and was made (`dry`: would be).
+    pub made_profile: bool,
+    /// The setting was in the profile before.
+    pub present: bool,
     /// The setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
@@ -172,6 +181,31 @@ impl From<String> for Refused {
 impl From<&str> for Refused {
     fn from(why: &str) -> Self {
         why.to_owned().into()
+    }
+}
+
+/// What `LARP_NVPROFILE` asks of the steps at start ([`apply`]): `1` or
+/// unset, the write; `report`, read and say what would be written, write
+/// nothing; `0`, nothing at all.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Write,
+    Report,
+    Skip,
+}
+
+fn mode() -> Mode {
+    match std::env::var("LARP_NVPROFILE").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("1") => Mode::Write,
+        Ok("report") => Mode::Report,
+        Ok("0") => Mode::Skip,
+        Ok(other) => {
+            tracing::warn!(
+                value = other,
+                "NVIDIA driver profile: LARP_NVPROFILE is none of 1, report and 0; 1 (write) is used"
+            );
+            Mode::Write
+        }
     }
 }
 
@@ -253,8 +287,10 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
 }
 
 /// Has the bit in the setting of this program's profile (the module's
-/// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+/// comment), through `api`. With `dry` (`LARP_NVPROFILE=report`) only the
+/// reads are made: no profile or application is created, no setting set
+/// and the database not saved; what would be done is returned.
+fn write(api: &Api, dry: bool) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -277,11 +313,19 @@ fn write(api: &Api) -> Result<Done, Refused> {
     let found =
         unsafe { (api.find_application_by_name)(session.handle, full.as_mut_ptr(), &mut profile, &mut *application) };
     let added = found == EXECUTABLE_NOT_FOUND;
+    let mut made_profile = false;
     if added {
         let mut ours = text(PROFILE).expect("a short name");
         // SAFETY: the session, a terminated string and an out pointer.
         let status = unsafe { (api.find_profile_by_name)(session.handle, ours.as_mut_ptr(), &mut profile) };
-        if status == PROFILE_NOT_FOUND {
+        made_profile = status == PROFILE_NOT_FOUND;
+        if dry {
+            if made_profile {
+                // Nothing to read: a profile made now would hold no value.
+                return Ok(Done { added, made_profile, present: false, before: 0, now: BIT });
+            }
+            ok(status, "NvAPI_DRS_FindProfileByName")?;
+        } else if status == PROFILE_NOT_FOUND {
             let mut made = zeroed::<Profile>();
             made.version = crate::reflex::version::<Profile>();
             made.name = *ours;
@@ -290,14 +334,16 @@ fn write(api: &Api) -> Result<Done, Refused> {
         } else {
             ok(status, "NvAPI_DRS_FindProfileByName")?;
         }
-        let mut application = zeroed::<Application>();
-        application.version = crate::reflex::version::<Application>();
-        application.name = *name;
-        // SAFETY: the session, the profile and the application's record.
-        ok(
-            unsafe { (api.create_application)(session.handle, profile, &mut *application) },
-            "NvAPI_DRS_CreateApplication",
-        )?;
+        if !dry {
+            let mut application = zeroed::<Application>();
+            application.version = crate::reflex::version::<Application>();
+            application.name = *name;
+            // SAFETY: the session, the profile and the application's record.
+            ok(
+                unsafe { (api.create_application)(session.handle, profile, &mut *application) },
+                "NvAPI_DRS_CreateApplication",
+            )?;
+        }
     } else {
         ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
@@ -306,13 +352,16 @@ fn write(api: &Api) -> Result<Done, Refused> {
     setting.version = crate::reflex::version::<Setting>();
     // SAFETY: the session, the profile and an out structure.
     let status = unsafe { (api.get_setting)(session.handle, profile, SETTING, &mut *setting) };
-    let before = match status {
-        0 if setting.kind == 0 => setting.current.dword,
+    let (present, before) = match status {
+        0 if setting.kind == 0 => (true, setting.current.dword),
         0 => return Err(format!("the setting is of type {}, not a DWORD", setting.kind).into()),
-        SETTING_NOT_FOUND => 0,
+        SETTING_NOT_FOUND => (false, 0),
         _ => return Err(Refused { why: format!("NvAPI_DRS_GetSetting: status {status}"), status }),
     };
     let now = before | BIT;
+    if dry {
+        return Ok(Done { added, made_profile, present, before, now });
+    }
     if now != before {
         let mut setting = zeroed::<Setting>();
         setting.version = crate::reflex::version::<Setting>();
@@ -325,7 +374,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
-    Ok(Done { added, before, now })
+    Ok(Done { added, made_profile, present, before, now })
 }
 
 /// What [`ensure`] found or did.
@@ -351,8 +400,8 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
-        Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
+    match write(&api, false) {
+        Ok(Done { added: false, before, now, .. }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -361,14 +410,34 @@ pub fn ensure() -> Outcome {
 /// Before the host device is made: the setting is in this program's driver
 /// profile from here on (the module's comment). What was found or done is
 /// said in one line; a failure leaves the steps to the user.
+///
+/// `LARP_NVPROFILE=0` skips it all (a warning says so); `report` reads the
+/// profile and says what would be written, writing nothing.
 pub(crate) fn apply() {
+    match mode() {
+        Mode::Write => {}
+        Mode::Skip => {
+            tracing::warn!(
+                setting = format_args!("{SETTING:#010x}"),
+                bit = format_args!("{BIT:#010x}"),
+                "NVIDIA driver profile: LARP_NVPROFILE=0, nothing read or written; without this bit in the program's \
+                 profile (set by hand, by `larp nvprofile`, or by an earlier start) the title is reported to crash on \
+                 that driver"
+            );
+            return;
+        }
+        Mode::Report => {
+            report();
+            return;
+        }
+    }
     let setting = format_args!("{SETTING:#010x}");
     match ensure() {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
         Outcome::Set(now) => {
             tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
+        Outcome::Written(Done { added, before, now, .. }) => tracing::info!(
             %setting,
             before = format_args!("{before:#010x}"),
             now = format_args!("{now:#010x}"),
@@ -394,6 +463,40 @@ pub(crate) fn apply() {
     }
 }
 
+/// `LARP_NVPROFILE=report` at start: the reads of [`write`] only, and one
+/// line of what a write would do.
+fn report() {
+    if crate::host::on_wine() {
+        return;
+    }
+    let api = match load() {
+        Ok(api) => api,
+        Err(why) => {
+            tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here");
+            return;
+        }
+    };
+    let setting = format_args!("{SETTING:#010x}");
+    match write(&api, true) {
+        Ok(Done { added, made_profile, present, before, now }) => tracing::info!(
+            %setting,
+            bit = format_args!("{BIT:#010x}"),
+            profile = if added { PROFILE } else { "the driver's profile for this program's path" },
+            value_there_now = %if present { format!("{before:#010x}") } else { "absent".to_owned() },
+            value_that_would_be_written = %if now != before || !present { format!("{now:#010x}") } else { "none (already set)".to_owned() },
+            would_make_profile = made_profile,
+            would_add_program_to_profile = added,
+            would_save_database = added || now != before,
+            "NVIDIA driver profile (LARP_NVPROFILE=report): nothing written; this is what a write would do"
+        ),
+        Err(Refused { why, .. }) => tracing::warn!(
+            %setting,
+            why,
+            "NVIDIA driver profile (LARP_NVPROFILE=report): nothing written; the profile could not be read"
+        ),
+    }
+}
+
 /// `larp nvprofile`: [`ensure`], said in one line on standard output. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
@@ -409,7 +512,7 @@ pub fn command() -> i32 {
             println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
             0
         }
-        Outcome::Written(Done { added, before, now }) => {
+        Outcome::Written(Done { added, before, now, .. }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             println!(
                 "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
