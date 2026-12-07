@@ -19,6 +19,7 @@ mod shader;
 mod subrender;
 mod tintfix;
 mod translate;
+mod weather;
 
 use std::path::PathBuf;
 
