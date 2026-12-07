@@ -416,8 +416,8 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
-fn asked() -> u32 {
+/// What was asked for: frames generated to each of the title's (0: off).
+pub fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 

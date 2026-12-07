@@ -138,7 +138,7 @@ pub enum Mode {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
-static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;

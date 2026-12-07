@@ -8722,6 +8722,18 @@ impl Host {
 
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
+    /// Host queue `queue`'s clock and the processor's read together, and
+    /// their rates: (card, processor, card hz, processor hz).
+    pub(crate) fn queue_calibration(&self, queue: usize) -> Option<(u64, u64, u64, u64)> {
+        let (mut card, mut ours, mut ours_hz) = (0, 0, 0i64);
+        // SAFETY: plain queries of our queue; a valid out pointer.
+        unsafe {
+            self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
+            windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ours_hz);
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?, ours_hz as u64))
+        }
+    }
+
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
