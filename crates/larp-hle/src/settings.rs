@@ -258,8 +258,10 @@ fn ours(target: Target, value: Option<f64>) {
             Some(0.0) => Mode::Off,
             Some(1.0) => Mode::On,
             Some(2.0) => Mode::Boost,
-            // Off unless asked: on, the driver held the update thread so
-            // long the card stood idle 1.3 ms more a frame (PERF-GF-*).
+            // Default: off, as on the driver held the update thread so long the
+            // card stood idle 1.3 ms more a frame (PERF-GF-*); but on with frame
+            // generation, which adds latency Reflex wins back (applied after it).
+            _ if larp_gpu::dlssfg::asked() > 0 => Mode::On,
             _ => Mode::Off,
         }),
         Target::FrameGeneration => {
@@ -386,6 +388,10 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    // Reflex last: its default follows frame generation (see `ours`).
+    let reflex_last = |o: &&_| matches!(o.def.target, Target::Reflex);
+    for o in opts.iter().filter(|o| !reflex_last(o)).chain(opts.iter().filter(reflex_last)) {
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
