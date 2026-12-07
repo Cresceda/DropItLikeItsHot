@@ -1,5 +1,13 @@
 # larp-dilih changelog
 
+## 1.2.3 (not released yet)
+- **Ported from GIMZZY's larp fork v3.0.0 (dev switches, all off by default):** `LARP_RT_STRUCT_CACHE` (reuse
+  ray-tracing structures the game loads again with the same inputs instead of rebuilding them on the card),
+  `LARP_SLFG_CAMERA` / `_DILATED` / `_JITTERED` (frame generation motion flags), `LARP_CARD_WAIT` (a bounded,
+  timed wait for the card instead of an endless one), `LARP_INTERP_HIGH_HALF` (16-bit interpolation into the right
+  register half: smoke and fire drawn as solid rectangles), `LARP_F16_NATIVE` (shorter, bit-identical 16-bit float
+  narrowing in translated shaders), `LARP_CARD_RESERVE_MB`. See README, "GIMZZY ports".
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space

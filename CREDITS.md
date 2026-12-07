@@ -220,3 +220,9 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
   (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
   party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.
+- GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later; `COPYRIGHT-GIMZZY.txt` there, parts from Darner, GPL-3.0):
+  `LARP_RT_STRUCT_CACHE` (`crates/larp-gpu/src/rt/cache.rs` and its hooks in `rt.rs`), `LARP_SLFG_*` (`dlssfg.rs`),
+  `LARP_CARD_WAIT` (`crates/larp-gpu/src/host/cardwait.rs`), `LARP_INTERP_HIGH_HALF`
+  (`crates/larp-shader/src/emit/interphigh.rs`; its lowering is Darner's fix, VIctory e29391f, as GIMZZY notes),
+  `LARP_F16_NATIVE` (`crates/larp-shader/src/emit/f16native.rs`, `Lower::f16_short`), `LARP_CARD_RESERVE_MB`
+  (`cardmem.rs`). Ported in part (report modes left out where noted in the code); no replacement shaders of it are here.
