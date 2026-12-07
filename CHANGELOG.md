@@ -38,6 +38,15 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   lit picture and in lamp shadows (RT local shadows above Low). `LARP_SHADER_SAVE_ONLY=<hash>,...` limits
   `LARP_SHADER_SAVE` to those shaders (community patch via nullpaste.org/rAgI_uV_eEkj). The shader cache is
   translated again for those two programs.
+## 1.2.3 (unreleased)
+- From the cnf-extras public package (GPL-3.0-or-later), **all off by default** (each `=1` to try, `report` to
+  count only): `LARP_HEAP_AHEAD` (the 128 MiB heaps larp places small buffers in made ahead on a worker thread
+  instead of mid-frame; its gain on our 5-minute tests was inside run-to-run spread), `LARP_COPY_SLABS` and `LARP_ONE_MAKER` (small buffer copies from standing heaps; on our test more long frames
+  and a 868 ms frame, so off), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
+  on our test), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
+  `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
+  `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard
+  on the game's 16-bit record-set overflow, from DILIH).
 
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
