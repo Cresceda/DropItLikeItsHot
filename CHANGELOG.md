@@ -1,5 +1,22 @@
 # larp-dilih changelog
 
+## 1.2.3 (not released yet)
+From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after gamingwithhomie's v1.2.0:
+- **Shadows, reflections and lighting on 32-lane cards (NVIDIA):** nine of the game's compute programs (shadow
+  masks incl. the ray-traced one, the deferred fallback and probe gather passes, the voxel resolve, the
+  intensity-based light clustering) now translate exactly instead of half a wave at a time, which drew coarse
+  squares in reflections and lighting; the irradiance cache's shading pass translates cleanly too
+  (aptenstudio 3782be1c2). The shader cache is translated again once on the first start.
+- Quad mask variants (dithered clouds and fades) stay made once made, so they no longer flicker drawn whole
+  after the start (hederbrian d241fd198, #1640).
+- Controllers: a trigger effect on one trigger leaves the other trigger's rumble alone (smacket 658645a97, #1617).
+- `LARP_D3D12_DEBUG=0` / `LARP_D3D12_GBV=0` now mean off (before, any value turned them on) (Pavan Rikhi 1e2ebf448, #774).
+- Performance: GPU write-watch and slot-free scans (eyyun 56e8ad001, 419f724ad), pager block reuse (vanya890
+  c8cbcec70), 3D texture tiling (Zeref e108d2478), DirectStorage staging fairness and workers capped by installed
+  RAM (Zeref a9a94f505), input statistics only gathered with debug logging (ExzoTikStyle ff772f36e, 297d8852c),
+  opt-in worker wait polling (vanya890 bc426bfc8); `LARP_CARD_TIMES` times the FSR upscale and logs the copy
+  queue (P2xe1 0b83a2186, 4e27c791e).
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
