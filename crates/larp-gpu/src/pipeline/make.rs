@@ -157,7 +157,14 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
+        // A quad mask variant is kept once made, as a compute pipeline is: the
+        // runs list a few hundred (`super::created::note_quad`) and make them
+        // while the title is held; released there, each was made again at its
+        // first draw and drawn whole with its base pipeline until then
+        // ([`skips_while_made`]), which shows (dithered clouds flickering).
+        let quad = self.base.is_some();
         let warming = !self.computes()
+            && !quad
             && !self.used.load(Ordering::Relaxed)
             && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
@@ -180,7 +187,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || self.used.load(Ordering::Relaxed) || {
+        let keep = made.is_none() || compute || quad || self.used.load(Ordering::Relaxed) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -477,18 +484,14 @@ pub(crate) fn feed_watchdog_at(at: usize) {
 
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
-/// (`LARP_D3D12_GBV` with the debug layer; `crate::host`). Validation
+/// (`LARP_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
 /// patches every shader, a pipeline's first use then takes a third of a
 /// second to a second with no title thread in [`wait_for`], and the
 /// world's first frame outlasts the watchdog's 30 seconds (one run
 /// was ended by the watchdog). A frame's time under validation
 /// says nothing the watchdog should judge.
 fn feeds_always() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
-            && std::env::var_os("LARP_D3D12_GBV").is_some()
-    })
+    crate::host::d3d12_gbv_on()
 }
 
 /// Title threads waiting in [`wait_for`] now.
