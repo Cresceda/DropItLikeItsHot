@@ -418,6 +418,12 @@ impl Meter {
                 }
             }
         }
+        // Borderless the caption is not seen, and a text change each second makes the
+        // shell look at the full-screen window again (its taskbar button), which can take
+        // it out of independent flip and back: a display re-sync each second.
+        if super::window_mode::borderless() {
+            return;
+        }
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];

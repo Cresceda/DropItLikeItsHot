@@ -1179,9 +1179,11 @@ namespace Larp
             else if (placed == 1 && since >= 3)
             {
                 placed = 2;
-                // WM_SYSKEYDOWN, VK_RETURN, with the Alt bit (29) and Enter's scan code.
+                // WM_SYSKEYDOWN, VK_RETURN, with the Alt bit (29) and Enter's scan code; bit 25 (reserved, no
+                // keyboard sets it) asks larp for borderless only, never a toggle back (larp_gpu host/window_mode.rs).
+                // Sent once: placed stays 2.
                 if (Settings.Value(store, opts, "window") == "borderless")
-                    Native.PostMessage(window, 0x0104, (IntPtr)0x0D, (IntPtr)(1 | (0x1C << 16) | (1 << 29)));
+                    Native.PostMessage(window, 0x0104, (IntPtr)0x0D, (IntPtr)(1 | (0x1C << 16) | (1 << 25) | (1 << 29)));
             }
         }
     }

@@ -13064,6 +13064,9 @@ impl Host {
             // title's picture. The layer takes the key itself
             // ([`alt_enter`]). On the factory the swap chain names as its
             // parent, which is the one whose association counts.
+            // Also on the factory it was made from: behind Streamline's
+            // proxy (Skodar) the parent named may be the proxy's.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let associated = swap_chain
                 .GetParent::<IDXGIFactory1>()
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
@@ -13071,9 +13074,8 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            if start_borderless() {
-                // As Alt+Enter: posted, so the window's own thread switches it.
-                let _ = PostMessageW(Some(hwnd), WM_SYSKEYDOWN, WPARAM(0x0D), LPARAM(1 << 29));
+            if window_mode::start_borderless() {
+                window_mode::post_borderless(hwnd);
                 tracing::info!("display mode: borderless at start (LARP_DISPLAY_MODE)");
             }
             let copy = self.new_list()?;
@@ -13871,15 +13873,6 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
-/// Whether `LARP_DISPLAY_MODE` asks for a borderless window at start
-/// (gamingwithhomie/larp 6ad6d8778 and bd01a134e, there also `fullscreen`:
-/// exclusive full screen shows nothing with this flip-model swap chain, see
-/// [`alt_enter`], so it is taken as borderless here).
-fn start_borderless() -> bool {
-    let mode = std::env::var("LARP_DISPLAY_MODE").unwrap_or_default().trim().to_ascii_lowercase();
-    matches!(mode.as_str(), "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive")
-}
-
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -13894,110 +13887,6 @@ extern "system" fn window_proc(
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-}
-
-/// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter in
-/// the window the picture is shown in, which then goes no further. The key
-/// switches that window between how it was and a borderless window over
-/// its monitor ([`switch_borderless`]). The swap chain is not touched: its
-/// buffers keep the title's size and stretch to the window, as they do to
-/// a window of any size, so neither the copy into them nor frame
-/// generation (made for the picture's size) is told anything.
-pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    // Alt held: bit 29 of the key's flags.
-    const ALT: isize = 1 << 29;
-    // The key was already down: a repeat.
-    const REPEAT: isize = 1 << 30;
-    const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
-        _ => false,
-    };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
-    }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        switch_borderless(HWND(hwnd));
-    }
-    true
-}
-
-/// How a window was before [`switch_borderless`] made it cover its monitor.
-struct Windowed {
-    hwnd: usize,
-    style: isize,
-    ex_style: isize,
-    placement: WINDOWPLACEMENT,
-}
-
-// SAFETY: a window's handle as a number and plain values.
-unsafe impl Send for Windowed {}
-
-static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
-
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
-fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-    // Not held while the window is moved: that sends it messages.
-    let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
-    // SAFETY: our caller's window, on its own thread; plain calls on it.
-    unsafe {
-        if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
-            // The frame put back is drawn.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-            tracing::debug!("Alt+Enter: the window is back as it was");
-            return;
-        }
-        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
-            return;
-        }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
-        let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOP),
-            m.left,
-            m.top,
-            m.right - m.left,
-            m.bottom - m.top,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
-        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
-    }
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
@@ -14053,6 +13942,9 @@ fn pump() {
 pub(crate) mod wait_test_support;
 /// The frame meter's methods ([`Meter`]).
 mod meter;
+/// Alt+Enter and the display mode: the borderless switch of the shown window.
+mod window_mode;
+pub use window_mode::alt_enter;
 /// `LARP_CARD_WAIT=report|1` (cnf-extras): timed, sliced card waits with a removed-device check and a bound.
 mod cardwait;
 /// `LARP_COPY_SCATTER`: the fed heap's copies as dispatches.
