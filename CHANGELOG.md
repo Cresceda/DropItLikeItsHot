@@ -1,11 +1,14 @@
 # larp-dilih changelog
 
 ## 1.2.3 (not released yet)
-- **Shadow settings can no longer break the shadows.** Whatever `settings.ini`, the F10 menu or the launcher
-  ask: ray-traced sun and lamp (local) shadows run at Medium at least (sun Low gave blocky tiles, lamp Low
-  lost the hair shadows), and soft shadows always run at Low (above Low they leave blocky tiles). The F10
-  menu no longer offers those values; the launcher's Ray tracing Low keeps lamp shadows at Medium.
-  `LARP_RT_SUN_FLOOR` is gone.
+- **Blocky (8 x 4 / 16 x 16) and jagged shadows fixed** (community patch; larpcity/larp's exact wave32 rules):
+  the deferred lighting pass and the ray-traced lamp-shadow trace pass are translated exactly, and the lamp-shadow
+  replacement shaders no longer race on their tile word. Soft shadows High and lamp shadows Low now draw clean.
+- **New ray-tracing defaults** (faster, same picture): lamp shadows Low (the game's own), ray-tracing structures Low,
+  soft shadows Low, sun shadows Medium. In our bench: 32.8 fps and 3.2 long frames a minute against 28.8 and 10.3
+  for 1.2.2. Any of them can still be raised in F10 or the launcher.
+- **Ray-traced sun shadows run at Medium at least**, whatever `settings.ini`, the F10 menu or the launcher ask
+  (their Low gave blocky tiles). `LARP_RT_SUN_FLOOR` is gone.
 - **Launcher: Ray Reconstruction is a row of its own** under the Upscaler (Off / On, with NVIDIA DLSS), with an
   **RR model** row (Default, D, E, F: NVIDIA's Ray Reconstruction models, `LARP_DLSS_RR_PRESET`). The render size
   is the Upscaler quality row's. A `dlss-rr` chosen before (launcher or F10) shows as DLSS with Ray Reconstruction on.

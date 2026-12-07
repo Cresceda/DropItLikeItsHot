@@ -696,17 +696,20 @@ pub unsafe fn applying(block: *mut u8) {
 }
 
 /// What `key` is written as: `written` (ours, or `None` to leave the title's `title`), raised
-/// to the limits that keep the shadows whole (owner 2026-12-06: no setting may break them, whatever
-/// settings.ini, F10 or the launcher ask): ray-traced sun and local shadows Medium (1) at least (sun
-/// Low: blocky tiles; local Low: hair loses its shadows), soft shadows Low (0) at most (above it the
-/// soft-shadow pass leaves 16 x 16 blocky tiles on lit floors, walls and people; ISSUES.md).
+/// to the limit that keeps the shadows whole (owner 2026-12-06: no setting may break them, whatever
+/// settings.ini, F10 or the launcher ask): ray-traced sun shadows Medium (1) at least (their Low gave
+/// blocky tiles). With the shadow-blocks fixes (1.2.3: exact rules for the deferred lighting and the
+/// local-shadow trace passes, the replacement shaders' tile-word race) soft shadows High and local
+/// shadows Low drew clean (N12-sb-hi / N12-sb-lo), so they are no longer limited. Defaults (owner:
+/// "N12-sb-lo is best for defaults"): left at "default", soft shadows and the ray-tracing structures run
+/// at Low (the title's own: High); local shadows are the title's own Low already.
 fn floor(key: &str, written: Option<f64>, title: f64) -> Option<f64> {
     const MEDIUM: f64 = 1.0;
-    const SOFT_SHADOWS_MOST: f64 = 0.0;
+    const LOW: f64 = 0.0;
     let value = written.unwrap_or(title);
     match key {
-        "rt_directional_shadows" | "rt_local_shadows" if value < MEDIUM => Some(MEDIUM),
-        "shadow_soft_shadows" if value > SOFT_SHADOWS_MOST => Some(SOFT_SHADOWS_MOST),
+        "rt_directional_shadows" if value < MEDIUM => Some(MEDIUM),
+        "shadow_soft_shadows" | "bvh_quality" if written.is_none() && title > LOW => Some(LOW),
         _ => written,
     }
 }
@@ -725,11 +728,17 @@ mod floor_tests {
     }
 
     #[test]
-    fn rt_local_shadows_never_below_medium() {
-        assert_eq!(floor("rt_local_shadows", None, 0.0), Some(1.0));
-        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(1.0));
+    fn rt_local_shadows_are_not_limited() {
+        assert_eq!(floor("rt_local_shadows", None, 0.0), None); // the title's Low stays
+        assert_eq!(floor("rt_local_shadows", Some(0.0), 2.0), Some(0.0));
         assert_eq!(floor("rt_local_shadows", Some(2.0), 0.0), Some(2.0));
-        assert_eq!(floor("rt_local_shadows", None, 1.0), None);
+    }
+
+    #[test]
+    fn bvh_quality_defaults_to_low_but_a_chosen_value_stays() {
+        assert_eq!(floor("bvh_quality", None, 2.0), Some(0.0)); // the title's High -> Low
+        assert_eq!(floor("bvh_quality", None, 0.0), None);
+        assert_eq!(floor("bvh_quality", Some(2.0), 2.0), Some(2.0));
     }
 
     #[test]
@@ -746,13 +755,14 @@ mod floor_tests {
         assert_eq!(opt("shadow_soft_shadows", 0.0).text(None), "title (low)");
         assert_eq!(opt("rt_directional_shadows", 0.0).text(None), "default (medium)");
         assert_eq!(opt("rt_directional_shadows", 2.0).text(None), "title (high)");
+        assert_eq!(opt("bvh_quality", 2.0).text(None), "default (low)");
     }
 
     #[test]
-    fn soft_shadows_never_above_low() {
+    fn soft_shadows_default_to_low_but_a_chosen_value_stays() {
         assert_eq!(floor("shadow_soft_shadows", None, 2.0), Some(0.0)); // the title's High -> Low
         assert_eq!(floor("shadow_soft_shadows", None, 0.0), None);
-        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(0.0)); // a chosen High -> Low too
+        assert_eq!(floor("shadow_soft_shadows", Some(2.0), 2.0), Some(2.0)); // a chosen High stays
     }
 }
 

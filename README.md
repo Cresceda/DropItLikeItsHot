@@ -424,9 +424,10 @@ counts the builds it changed a frame.
 ## Shadow limits
 
 No setting may break the shadows (owner, 2026-12-06), whatever `settings.ini`, the F10 menu or the launcher ask:
-ray-traced sun and lamp (local) shadows run at Medium at least (the title's own values are Low; sun Low gives
-blocky tiles, lamp Low loses the hair shadows), and soft shadows always run at Low (above Low the soft-shadow
-pass leaves 16 x 16 blocky tiles on lit floors, walls and people).
+ray-traced sun shadows run at Medium at least (the title's own value is Low, which gives blocky tiles). Since 1.2.3's
+shadow fixes, soft shadows High and lamp shadows Low draw clean and are not limited. Left at "default", soft shadows
+and the ray-tracing structures run at Low (the title's own: High) and lamp shadows at the title's own Low: the
+fastest setup that still looked right in the tests (N12-sb-lo).
 
 ## Memory and the submit path (1.2)
 
