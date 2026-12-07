@@ -568,6 +568,34 @@ pub(crate) struct Frame<'a> {
     pub fov: f32,
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
+    /// The title's camera for this frame and how it moved since the frame
+    /// before ([`Camera`]); without it, a camera at the origin that never
+    /// moves (the larp-framegen build's constants).
+    pub camera: Option<Camera>,
+    /// The frame's colour without the interface, at the back buffer's size,
+    /// in the state given; tagged where there is one.
+    pub hudless: Option<(&'a ID3D12Resource, u32)>,
+}
+
+/// The title's camera as Streamline takes it (row vectors, its layout):
+/// camera space to clip space and back, without jitter; this frame's clip
+/// space to the frame before's and back; the camera's place and axes in the
+/// world; and its projection.
+#[derive(Clone, Copy)]
+pub(crate) struct Camera {
+    pub view_to_clip: abi::Float4x4,
+    pub clip_to_view: abi::Float4x4,
+    pub clip_to_prev_clip: abi::Float4x4,
+    pub prev_clip_to_clip: abi::Float4x4,
+    pub position: [f32; 3],
+    pub up: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
+    pub near: f32,
+    pub far: f32,
+    /// Vertical, radians.
+    pub fov: f32,
+    pub aspect: f32,
 }
 
 const IDENTITY: abi::Float4x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
@@ -599,19 +627,50 @@ fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
     [[1.0 / x, 0.0, 0.0, 0.0], [0.0, 1.0 / y, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0 / b], [0.0, 0.0, 1.0, -a / b]]
 }
 
-/// A frame's constants, as Darner makes them: no camera matrices of the
-/// title's are needed, its projection is made of the field of view, the
-/// aspect and the depth range; camera motion is in the motion vectors, so
-/// the camera stands at the origin and clip-to-previous-clip is the
-/// identity.
+/// A frame's constants. With the title's camera ([`Frame::camera`]) its
+/// matrices, place and axes, so DLSS-G knows how the camera moved between
+/// the frames (what a moving object uncovers is placed by it). Without, as
+/// Darner makes them: the projection made of the field of view, the aspect
+/// and the depth range; camera motion only in the motion vectors, the camera
+/// at the origin and clip-to-previous-clip the identity.
 fn constants(f: &Frame) -> abi::Constants {
-    let (near, far) = (f.planes[0].min(f.planes[1]), f.planes[0].max(f.planes[1]));
-    let aspect = f.render[0].max(1) as f32 / f.render[1].max(1) as f32;
-    let to_clip = projection(near, far, f.fov, aspect, f.depth_inverted);
     let scale = |i: usize| {
         let s = if f.vectors_scale[i] == 0.0 { f.vectors_size[i] as f32 } else { f.vectors_scale[i] };
         s / f.vectors_size[i].max(1) as f32
     };
+    if let Some(c) = &f.camera {
+        return abi::Constants {
+            base: abi::BaseStructure::new(abi::CONSTANTS, 2),
+            camera_view_to_clip: c.view_to_clip,
+            clip_to_camera_view: c.clip_to_view,
+            clip_to_lens_clip: IDENTITY,
+            clip_to_prev_clip: c.clip_to_prev_clip,
+            prev_clip_to_clip: c.prev_clip_to_clip,
+            jitter_offset: f.jitter,
+            mvec_scale: [scale(0), scale(1)],
+            camera_pinhole_offset: [0.0, 0.0],
+            camera_pos: c.position,
+            camera_up: c.up,
+            camera_right: c.right,
+            camera_fwd: c.forward,
+            camera_near: c.near,
+            camera_far: c.far,
+            camera_fov: c.fov,
+            camera_aspect_ratio: c.aspect,
+            motion_vectors_invalid_value: 0.0,
+            depth_inverted: abi::boolean(f.depth_inverted),
+            camera_motion_included: abi::TRUE,
+            motion_vectors_3d: abi::FALSE,
+            reset: abi::boolean(f.reset),
+            orthographic_projection: abi::FALSE,
+            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_jittered: abi::boolean(f.vectors_jittered),
+            min_relative_linear_depth_object_separation: 40.0,
+        };
+    }
+    let (near, far) = (f.planes[0].min(f.planes[1]), f.planes[0].max(f.planes[1]));
+    let aspect = f.render[0].max(1) as f32 / f.render[1].max(1) as f32;
+    let to_clip = projection(near, far, f.fov, aspect, f.depth_inverted);
     abi::Constants {
         base: abi::BaseStructure::new(abi::CONSTANTS, 2),
         camera_view_to_clip: to_clip,
@@ -669,9 +728,17 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+            // The colour without the interface where there is one; else the
+            // tag emptied, so none of an earlier frame's is taken.
+            let mut hudless = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
+            let hudless_tag = match hudless.as_mut() {
+                Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+                None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
+            };
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+                hudless_tag,
             ];
             // SAFETY: tags of live textures in the state they are in at the
             // present, which follows the lists that wrote them on the queue.
@@ -690,14 +757,27 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 depth_inverted = f.depth_inverted,
                 jitter = ?constants.jitter_offset,
                 mvec_scale = ?constants.mvec_scale,
+                camera = f.camera.is_some(),
+                hudless = f.hudless.is_some(),
                 "Streamline frame generation: the first frame with depth and motion vectors tagged"
             );
+            // Said once each, when the title's camera or the colour without
+            // the interface comes or goes.
+            static HAD: AtomicU32 = AtomicU32::new(u32::MAX);
+            let has = u32::from(f.camera.is_some()) | (u32::from(f.hudless.is_some()) << 1);
+            if HAD.swap(has, Relaxed) != has {
+                tracing::info!(
+                    camera = f.camera.is_some(),
+                    hudless = f.hudless.is_some(),
+                    "Skodar: the title's camera (else a still one at the origin) and the colour without the interface, as given now"
+                );
+            }
             code == abi::RESULT_OK && tagged == abi::RESULT_OK
         }
         _ => {
             if given.on {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
                     .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
