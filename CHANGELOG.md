@@ -1,6 +1,9 @@
 # larp-dilih changelog
 
 ## 1.2.3 (not released yet)
+- **Pink / white blobs guard:** no NaN or infinity reaches DLSS any more (jitter, motion-vector scale, pre-exposure,
+  frame time); one bad value there spreads through the upscaler's history as pink or bright blobs (ZerefDragnee1l
+  3c88d8940, 1fd05bbf0).
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
   at the start (the triggers carry the game's effects; the lightbar is the PlayStation version's magenta).
   `LARP_DS_TRIGGERS=0` / `LARP_DS_LIGHTBAR=off` turn them off; `LARP_DS_LIGHTBAR` takes any colour.
