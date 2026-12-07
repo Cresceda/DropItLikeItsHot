@@ -66,7 +66,7 @@ right click puts it back to its default. The settings the F10 menu also has
 frame rate cap, texture detail, first person, HUD placement and scale)
 and the Ray tracing row (Auto, Ultra, High, Medium, Low: the sun's and local
 shadows, the structures' quality and the moving and distant-light shadows
-together; Low also sets `LARP_RT_SUN_FLOOR=0`; a mix made in F10 shows as
+together; sun and lamp shadows stay Medium at least; a mix made in F10 shows as
 Custom and is left alone) are written to the game's `settings.ini` and read from it, so the launcher and
 the F10 menu show and change the same values; the others are given as `LARP_*`
 variables. It moves the game's window onto the chosen display and makes it
@@ -421,11 +421,12 @@ The mode is logged once; the RT report line of a diagnostics build
 (`--features diagnostics`, `LARP_LOG=info,larp_gpu::rt=debug`)
 counts the builds it changed a frame.
 
-## Ray-traced sun shadows floor
+## Shadow limits
 
-Ray-traced sun shadows run at Medium at least (the title's own value is Low). `LARP_RT_SUN_FLOOR=0` lifts the
-floor, so a Low value (the title's, or one you choose) is used as it is. Testing only: in a 1.2.2 run their Low
-brought back the blocky tiles.
+No setting may break the shadows (owner, 2026-12-06), whatever `settings.ini`, the F10 menu or the launcher ask:
+ray-traced sun and lamp (local) shadows run at Medium at least (the title's own values are Low; sun Low gives
+blocky tiles, lamp Low loses the hair shadows), and soft shadows always run at Low (above Low the soft-shadow
+pass leaves 16 x 16 blocky tiles on lit floors, walls and people).
 
 ## Memory and the submit path (1.2)
 
