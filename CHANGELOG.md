@@ -1,5 +1,13 @@
 # larp-dilih changelog
 
+## 1.2.4 (not released yet)
+From larpcity/larp's open pull requests (GPL-3.0-or-later), ported by hand, each off unless its switch is on where
+it changes speed or behaviour:
+- **Variable rate shading** (`LARP_VRS=1`, off by default; larpcity/larp #2120 by scratchyone): the title's own
+  shading rates and rate image go to cards with D3D12 VRS Tier 2 (the rate image is cut down to 16 x 16 tiles on
+  NVIDIA, keeping the finest rate of each block). Less pixel work where the title asks for it; the picture is then the
+  console's coarser shading there.
+
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
   at the start (the triggers carry the game's effects; the lightbar is the PlayStation version's magenta).

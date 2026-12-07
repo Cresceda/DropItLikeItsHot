@@ -255,3 +255,8 @@ rules for the deferred lighting pass and the ray-traced local shadows trace pass
 `LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules
 for eleven tiled shadow programs are left out: larp-dilih translates those in the stripped form (ef6f8cf13).
 
+From larpcity/larp's open pull requests (github.com/larpcity/larp, GPL-3.0-or-later; branch
+`port/upstream-prs-124`, for 1.2.4): read from each PR's diff and ported by hand, one commit per PR naming it and
+its author:
+- #2120 by scratchyone: `LARP_VRS` (`crates/larp-gpu/src/vrs.rs` and its list slots).
+
