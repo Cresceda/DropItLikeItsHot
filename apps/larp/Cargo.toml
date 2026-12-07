@@ -12,6 +12,8 @@ larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
+# Only for the `mimalloc` feature (its counted heap, `heapcount.rs`).
+larp-gpu.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 anyhow.workspace = true
@@ -24,6 +26,8 @@ tracing.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]
+# mimalloc under the layer's counted heap (larpcity/larp #2100); off by default.
+mimalloc = ["larp-gpu/mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

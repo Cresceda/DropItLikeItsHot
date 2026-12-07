@@ -16,7 +16,14 @@
 //! microseconds, a few such blocks a minute). Diagnostics builds have their
 //! own counting allocator (`crate::copystat`) and leave this one out.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
+
+/// The heap the counted allocator hands out from: the system's, or mimalloc with the
+/// `mimalloc` feature (larpcity/larp #2100).
+#[cfg(feature = "mimalloc")]
+use mimalloc::MiMalloc as Base;
+#[cfg(not(feature = "mimalloc"))]
+use std::alloc::System as Base;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// Blocks of this many bytes and more are kept with their stacks.
@@ -97,7 +104,7 @@ struct Counted;
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { System.alloc(layout) };
+        let at = unsafe { Base.alloc(layout) };
         if !at.is_null() {
             made(at, layout.size());
         }
@@ -106,7 +113,7 @@ unsafe impl GlobalAlloc for Counted {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { System.alloc_zeroed(layout) };
+        let at = unsafe { Base.alloc_zeroed(layout) };
         if !at.is_null() {
             made(at, layout.size());
         }
@@ -116,12 +123,12 @@ unsafe impl GlobalAlloc for Counted {
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         gone(at, layout.size());
         // SAFETY: the caller's contract, passed on.
-        unsafe { System.dealloc(at, layout) };
+        unsafe { Base.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { System.realloc(at, layout, size) };
+        let moved = unsafe { Base.realloc(at, layout, size) };
         if !moved.is_null() {
             gone(at, layout.size());
             made(moved, size);

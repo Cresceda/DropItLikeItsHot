@@ -13,6 +13,7 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
+mimalloc = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
@@ -34,6 +35,9 @@ windows = { workspace = true, features = [
 ] }
 
 [features]
+# The test binary's allocator is mimalloc (the book timing test,
+# measure/mimalloc-2100). Off unless asked for.
+mimalloc = ["dep:mimalloc"]
 # Host D3D12 pipeline checks (`emit::host`).
 host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).

@@ -38,6 +38,9 @@ memchr = "2.8.3"
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# Microsoft's mimalloc (MIT), only with the `mimalloc` feature (measure/mimalloc-2100,
+# larpcity/larp #2100): built from C source by the host compiler, no malloc override.
+mimalloc = { version = "0.1", default-features = false }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"

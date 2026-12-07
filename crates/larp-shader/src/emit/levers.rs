@@ -535,6 +535,51 @@ mod tests {
     /// it is kept) translated as on a 32-lane host and checked by `dxil.dll`: counts per
     /// outcome. Run once with the `LARP_*` switches unset and once with them `1`; the
     /// validated counts must match.
+    /// The allocator measurement (measure/mimalloc-2100, larpcity/larp #2100): every DXBC
+    /// container of `LARP_BOOK` translated as on a 32-lane host on `LARP_BOOK_THREADS`
+    /// threads (default: every core), no validation; prints the wall time.
+    #[test]
+    #[ignore = "needs LARP_BOOK"]
+    fn the_book_translation_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let path = std::env::var_os("LARP_BOOK").expect("LARP_BOOK");
+        let data = std::fs::read(path).expect("the book");
+        let mut seen = HashSet::new();
+        let containers: Vec<&[u8]> = (0..data.len().saturating_sub(4))
+            .filter(|&at| &data[at..at + 4] == b"DXBC")
+            .filter_map(|at| {
+                let size = crate::Container::parse(&data[at..]).ok()?.size;
+                Some(&data[at..at + size])
+            })
+            .filter(|c| seen.insert(*c))
+            .collect();
+        crate::emit::set_host_max_wave(32);
+        let threads = std::env::var("LARP_BOOK_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        let [next, translated] = std::array::from_fn::<_, 2, _>(|_| AtomicUsize::new(0));
+        let began = std::time::Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    while let Some(c) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if crate::emit::translate(c).is_ok() {
+                            translated.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        println!(
+            "book timing: {} containers, {} translated, {threads} threads, {:.2} s, mimalloc {}",
+            containers.len(),
+            translated.into_inner(),
+            began.elapsed().as_secs_f64(),
+            cfg!(feature = "mimalloc")
+        );
+    }
+
     #[test]
     #[ignore = "needs LARP_BOOK and dxil.dll"]
     fn the_book_validates_with_the_levers() {

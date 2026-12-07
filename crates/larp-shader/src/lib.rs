@@ -112,3 +112,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_TILE_BALANCE_CAP",
     "LARP_W32_DST_READS",
 ];
+
+/// The test binary's allocator with the `mimalloc` feature (measure/mimalloc-2100).
+#[cfg(all(test, feature = "mimalloc"))]
+#[global_allocator]
+static TEST_HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
