@@ -89,8 +89,39 @@ pub(crate) fn class(pool: Pool) -> Class {
     }
 }
 
-/// The budget the launch asked for, in bytes; 0: the system's.
+/// The budget the launch asked for, in bytes; 0: the system's. The memory
+/// watch's trim lowers it for a while ([`press`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// The launch's own ([`ask`]), which [`press`] goes back to.
+static LAUNCH: AtomicU64 = AtomicU64::new(0);
+
+/// The memory watch's trim (`crate::memwatch`): the budget is held at
+/// `budget` bytes, or the launch's where lower (0: back to the launch's).
+/// The once-a-frame look loads it as it loads the launch's, so what this
+/// module does near the target follows with nothing added to the frame: kept
+/// mip textures dropped, empty heaps past [`SPARES_TIGHT`] given back, no new
+/// heap or card copy past it.
+pub(crate) fn press(budget: u64) {
+    ASKED.store(held(LAUNCH.load(Relaxed), budget), Relaxed);
+}
+
+/// The lower of two budgets, 0 standing for none.
+fn held(launch: u64, budget: u64) -> u64 {
+    match (launch, budget) {
+        (0, b) | (b, 0) => b,
+        (l, b) => l.min(b),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_trim_holds_the_lower_budget() {
+    assert_eq!(held(0, 0), 0);
+    assert_eq!(held(0, 9 << 30), 9 << 30);
+    assert_eq!(held(8 << 30, 0), 8 << 30);
+    assert_eq!(held(8 << 30, 9 << 30), 8 << 30);
+    assert_eq!(held(10 << 30, 9 << 30), 9 << 30);
+}
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
@@ -100,6 +131,7 @@ pub fn ask(budget: Option<u64>) {
     let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
     let budget = budget.into_iter().chain(pascal).min();
     ASKED.store(budget.unwrap_or(0), Relaxed);
+    LAUNCH.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
@@ -399,7 +431,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        match (f.budget < f.system, ASKED.load(Relaxed) == LAUNCH.load(Relaxed)) {
+            (false, _) => "",
+            (true, true) => " (--card-budget)",
+            (true, false) => " (held by the memory watch's trim)",
+        },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],

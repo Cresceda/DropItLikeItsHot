@@ -88,12 +88,14 @@ pub fn note_title_output(line: &str) {
 }
 
 /// The kept lines, one per report line; nothing if another thread holds
-/// them (it may be the one that faulted).
+/// them (it may be the one that faulted). First the GPU layer's note
+/// (`larp_core::CRASH_NOTE`, the memory watch's summary).
 fn title_output() -> String {
+    let note = larp_core::CRASH_NOTE.get().map_or(String::new(), |f| format!("  {}\n", f()));
     let Ok(said) = SAID.try_lock() else {
-        return String::new();
+        return note;
     };
-    said.iter().map(|l| format!("  title said: {l}\n")).collect()
+    note + &said.iter().map(|l| format!("  title said: {l}\n")).collect::<String>()
 }
 
 /// Installs the handlers; call once before running title code.

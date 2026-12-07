@@ -1225,6 +1225,11 @@ fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Pa
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Title pipelines created, both kinds (the memory watch, `crate::memwatch`).
+pub(crate) fn created_total() -> u64 {
+    CREATED.iter().map(|c| c.load(Ordering::Relaxed)).sum()
+}
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that

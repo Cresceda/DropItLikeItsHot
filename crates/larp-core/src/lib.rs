@@ -16,3 +16,7 @@ pub use policy::{PolicyError, ensure_outside_repo};
 
 /// Native ultrawide output selected and verified by the runner before GPU startup.
 pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// A line every crash report carries (`larp_loader`'s crash log): the GPU
+/// layer's memory watch sets its summary here. Must take no lock.
+pub static CRASH_NOTE: std::sync::OnceLock<fn() -> String> = std::sync::OnceLock::new();

@@ -501,6 +501,29 @@ fastest setup that still looked right in the tests (N12-sb-lo).
 - `LARP_DENORMALS=flush` (off): title threads and the XMA decoder run with denormal floats flushed to zero
   (MXCSR FTZ and DAZ), as on the console.
 
+## Memory watch (1.2.4)
+
+A failsafe for slow leaks, on by default. A thread wakes once a minute and reads the card's memory against the
+system's budget (DXGI), the process's private bytes and working set, the PC's commit, and the layer's own counts by
+pool. Nothing is added to the frame: the trim goes through the budget the layer already reads once a frame, and the
+notice is an overlay panel behind the flag the present already reads.
+
+- Every 10 minutes a "memory watch:" info line: the card's use and budget, RAM, the slope over the last 30 minutes in
+  MB/min and the three categories that grew most. At exit, and in every crash report (`crashes.log`), one summary line.
+- A warning when the card's use or the private bytes grow faster than the limit over a whole 30-minute window after
+  the first 10 minutes, or when one category grows by more than 1 GB in 30 minutes.
+- At or over the trim percentage of the card's budget, the layer holds its budget at the use until it is 5 points under:
+  kept mip textures are dropped, empty texture heaps past two go back to the driver, no new heap or card copy is made
+  past it. At most one trim per 30 s, logged.
+- Still over 95% at the look after a trim, or the commit over 92% of its limit: "Memory running low - save and restart
+  soon" at the top of the screen for 15 s, at most once per 10 minutes, logged.
+
+| Switch | What it does |
+|---|---|
+| `LARP_MEM_WATCH=0` | Turns the memory watch off (lines, warnings, trim, notice). |
+| `LARP_MEM_WATCH_WARN_MB_MIN=<MB>` | The warning's slope, MB a minute over 30 minutes (default 20: about 3x what 1.2.3 grows in an hour's bench on a 16 GB card). |
+| `LARP_MEM_TRIM_PCT=<0-100>` | The trim's percentage of the card's budget (default 90); `0`: never trim. |
+
 ## Threads and memory (GIMZZY ports, 1.2.3)
 
 From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). The thread set (`LARP_RECORD_SIDE` with its `priority` part,

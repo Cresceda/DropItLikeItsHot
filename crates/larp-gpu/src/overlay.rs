@@ -143,9 +143,9 @@ pub fn enabled() -> bool {
     })
 }
 
-fn put(place: Place, content: Content) {
+fn put(place: Place, content: Content) -> u64 {
     if !enabled() {
-        return;
+        return 0;
     }
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
@@ -153,6 +153,7 @@ fn put(place: Place, content: Content) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
+    number
 }
 
 fn take_away(place: Place) {
@@ -184,9 +185,19 @@ pub(crate) fn hide_corner() {
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
-/// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, Content::Grid(panel));
+/// place of the one shown there; its number, for [`hide_top_if`].
+pub(crate) fn show_at_top(panel: Panel) -> u64 {
+    put(Place::Top, Content::Grid(panel))
+}
+
+/// Shows no panel at the top if the one there is still the one
+/// [`show_at_top`] numbered `number` (the memory watch's notice,
+/// `crate::memwatch`, leaves the pipelines' progress alone).
+pub(crate) fn hide_top_if(number: u64) {
+    let slot = &SLOTS[Place::Top as usize];
+    if slot.panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.0 == number) {
+        take_away(Place::Top);
+    }
 }
 
 /// Shows no panel at the top from the next present on.

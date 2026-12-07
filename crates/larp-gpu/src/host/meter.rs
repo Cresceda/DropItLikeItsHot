@@ -223,6 +223,7 @@ impl Meter {
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
         crate::drivercache::second();
+        crate::memwatch::start();
         super::objects_line();
         crate::heapfeed::line(frames);
         copy_line(frames);
