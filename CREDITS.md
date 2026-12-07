@@ -220,3 +220,6 @@ DLSS frame generation (`crates/larp-gpu/src/dlssfg.rs`, `dlss.rs`, `streamline.r
   `apps/larp/src/run.rs`), is Iván's (vancete07), gamingwithhomie/larp 7bee226a3 (PR #170); here the upscaler is 4
   (3 is DLSS Ray Reconstruction) and `LARP_FSR_VERSION` applies to AMD's runtime only. DittoSR's DLL is a third
   party's and is not in the repository or the package. cf5e53051 (its i18n catalogs) has no counterpart here.
+- Skodar: the Skodar frame generator (`crates/larp-gpu/src/skodar.rs`, DLSS frame generation through NVIDIA
+  Streamline; larp-dilih 1.2.2 Skodar build), after Darner's Streamline driver; `skodar/abi.rs` taken from
+  Darner (TrustNo1/Darner, GPL-3.0-or-later).
