@@ -51,7 +51,8 @@
 //!   a core of its own gets no placement.
 //! - `free`: nothing is bound and no mask is passed on.
 //!
-//! From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later), each off unless set:
+//! From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later); the first three on by
+//! default since larp-dilih 1.2.3 (`=0` turns each off), the last off unless set:
 //! `LARP_RECORD_SIDE` ([`recordside`]), `LARP_PRIORITY_BOOST`
 //! ([`SetProcessPriorityBoost`]), `LARP_DENORMALS` ([`console_float_mode`]);
 //! `LARP_BULK_CORES` is `larp_gpu::cpus::bulk_thread`.
@@ -359,13 +360,14 @@ pub fn title_thread() {
 const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 
 /// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`, ported from
-/// GIMZZY's fork, where it is on by default): `flush` (or `1`) turns it on;
-/// unset, `keep` or `0` leave the host's mode (off).
+/// GIMZZY's fork): unset, `flush` or `1` flush (the default since larp-dilih
+/// 1.2.3, with the thread set); `keep`, `0` or `off` leave the host's mode.
 fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let flush = std::env::var("LARP_DENORMALS")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "flush" | "1" | "on"));
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"));
         if flush {
             tracing::info!("title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=flush)");
         }
@@ -671,7 +673,8 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
 /// What `LARP_PRIORITY_BOOST` asks for about the title's
 /// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
 /// the whole process at its start, 0x1421b5cf7, so the layer's threads lose
-/// it too): unset/`0`, passed on as asked; `report`, counted and said, passed
+/// it too): `0`/`off`, passed on as asked; unset, `keep` (the default since
+/// larp-dilih 1.2.3); `report`, counted and said, passed
 /// on as asked; `keep`, a call asking to turn the boost off is answered done
 /// and not passed on (counted), so the boost stays on as on any Windows
 /// process; a call asking it on is passed on.
@@ -685,7 +688,9 @@ enum Boost {
 fn boost_mode() -> Boost {
     static MODE: OnceLock<Boost> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_BOOST").as_deref().map(str::trim) {
-        Err(_) | Ok("") | Ok("0") => Boost::Off,
+        // On (`keep`) by default in larp-dilih 1.2.3, with the thread set (`LARP_RECORD_SIDE`).
+        Err(_) => Boost::Keep,
+        Ok("") | Ok("0") | Ok("off") => Boost::Off,
         Ok("report") => Boost::Report,
         Ok("keep") => Boost::Keep,
         Ok(other) => {

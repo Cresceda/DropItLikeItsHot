@@ -451,18 +451,22 @@ brought back the blocky tiles.
 
 ## Threads and memory (GIMZZY ports, 1.2.3)
 
-From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). Each is off unless set.
+From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). The thread set (`LARP_RECORD_SIDE` with its `priority` part,
+`LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`) is on by default since 1.2.3: in two 5-minute pans each
+(PERF-GC-threads, -threads2 against PERF-GC-base, -base2) frames over 50 ms fell from 20.6 and 15.5 a minute to 0.4
+and 2.6, the worst frame from 222 and 131 ms to 51 and 56 ms, at the same picture. `=0` turns each off. The rest is
+off unless set.
 
-- `LARP_RECORD_SIDE=report|verify|1`: the title's render, recording and submit threads sorted from its job pools
-  (`report`/`verify` only count and say). `1` with `LARP_RECORD_SIDE_PARTS=priority,reserve` (default both):
+- `LARP_RECORD_SIDE=report|verify|1` (default `1`, `0` off): the title's render, recording and submit threads sorted from its job pools
+  (`report`/`verify` only count and say). `1` with `LARP_RECORD_SIDE_PARTS=priority,reserve` (default `priority` only):
   `priority` holds the render and recording threads at the job pools' priority (highest); `reserve` binds them to
   the top `LARP_RECORD_SIDE_RESERVE` (10-12, default 10) fast processors and the pools to the rest
   (`LARP_RECORD_SIDE_POOLS=wide`: pools 0 and 1 on the slow cores too). `reserve` needs a hybrid CPU (or one with
   cores under different caches) and `LARP_CORES=fast`; on a CPU whose cores are all alike it binds nothing.
   `LARP_RECORD_SIDE_CYCLE=<s>` (testing) cycles the arms; `LARP_RECORD_SIDE_BOOST=cycle` adds a wake-boost arm.
-- `LARP_PRIORITY_BOOST=keep|report`: the title turns Windows' wake-up priority boost off for the whole process at
-  its start; `keep` leaves it on.
-- `LARP_DENORMALS=flush`: title threads start with denormal floats flushed to zero (FTZ/DAZ), as the console runs
+- `LARP_PRIORITY_BOOST=keep|report|0` (default `keep`): the title turns Windows' wake-up priority boost off for the
+  whole process at its start; `keep` leaves it on.
+- `LARP_DENORMALS=flush|keep` (default `flush`): title threads start with denormal floats flushed to zero (FTZ/DAZ), as the console runs
   them. GIMZZY found the title's audio otherwise decays into denormals and the mixer's CPU time grows over a long
   session until the sound crackles (after 20-30 minutes).
 - `LARP_BULK_CORES=1|after_warm|report`: on a hybrid CPU, the pipeline makers, the blob writer and the

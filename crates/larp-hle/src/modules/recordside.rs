@@ -13,7 +13,9 @@
 //! thread of the layer is bound to the same fast processors and the title's
 //! masks are not passed on.
 //!
-//! Values (unset or `0`: nothing of this runs, no behaviour change):
+//! Values (`0` or `off`: nothing of this runs, no behaviour change; unset:
+//! `1` with `LARP_RECORD_SIDE_PARTS=priority`, the default in larp-dilih
+//! 1.2.3, measured as the thread set in PERF-GC-threads and -threads2):
 //! - `report`: once the world is up (a recording thread exists and 300
 //!   frames have begun), every 5 s after and at exit, one line: each class
 //!   of thread with its count, the base priority and the processors each has
@@ -22,8 +24,8 @@
 //! - `verify`: the same, with what `1` would set for each class, and the
 //!   must-be-zero counts (unrecognised threads, classes with mixed
 //!   priorities). Changes nothing.
-//! - `1`: by `LARP_RECORD_SIDE_PARTS` (`priority,reserve`, the default
-//!   both): `priority` raises the render thread and the recording threads
+//! - `1`: by `LARP_RECORD_SIDE_PARTS` (`priority,reserve`; unset,
+//!   `priority` only): `priority` raises the render thread and the recording threads
 //!   to the job pools' level (highest), at their creation and at every
 //!   later call of the title on them (a call asking another value is
 //!   counted and not let through); `reserve` binds the record side to the
@@ -62,7 +64,9 @@ pub(super) enum Mode {
 pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_RECORD_SIDE").as_deref().map(str::trim) {
-        Err(_) | Ok("") | Ok("0") => Mode::Off,
+        // On by default in larp-dilih 1.2.3 (PERF-GC-threads/threads2: long frames 20.6 and 15.5 a minute -> 0.4 and 2.6).
+        Err(_) => Mode::Live,
+        Ok("") | Ok("0") | Ok("off") => Mode::Off,
         Ok("report") => Mode::Report,
         Ok("verify") => Mode::Verify,
         Ok("1") => Mode::Live,
@@ -97,7 +101,8 @@ struct Parts {
 fn parts() -> Parts {
     static PARTS: OnceLock<Parts> = OnceLock::new();
     *PARTS.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_PARTS") {
-        Err(_) => Parts { priority: true, reserve: true },
+        // (Unset: priority only, the part measured; `reserve` is asked by name.)
+        Err(_) => Parts { priority: true, reserve: false },
         Ok(text) => {
             let mut parts = Parts { priority: false, reserve: false };
             for word in text.split([',', ' ', '+']).map(str::trim).filter(|w| !w.is_empty()) {
