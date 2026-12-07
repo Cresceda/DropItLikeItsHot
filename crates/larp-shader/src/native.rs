@@ -180,6 +180,7 @@ impl NativeProgram {
         for &(at, word) in &self.postfx {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
+        crate::tile_alloc::patch_on(self.stage, self.wave64, &mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
