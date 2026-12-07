@@ -49,6 +49,10 @@ it changes speed or behaviour:
 - **Readback race fix** (larpcity/larp #1774 by AntoanBG3): a GPU readback landing while the layer checked a title
   buffer for CPU writes could be taken as a CPU write and sent back up over the newly landed data; the check is now
   a proper sequence lock (the comparison only counts if no landing or upload ran meanwhile).
+- **Freeze fix: the game no longer hangs for good when the house repairs task completes** (`LARP_TINT_FIX=1`, off by
+  default until tested in the game; larpcity/larp #553 by dot-mike): the title's lookup of an object in the frame's
+  instance map gives up at an empty slot instead of probing for ever for an object it no longer holds; that object
+  draws nothing for that frame. Only a truly empty slot ends the lookup (a deleted mark does not).
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected

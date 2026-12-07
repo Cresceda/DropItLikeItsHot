@@ -17,6 +17,7 @@ mod precompile;
 mod run;
 mod shader;
 mod subrender;
+mod tintfix;
 mod translate;
 
 use std::path::PathBuf;
