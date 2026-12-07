@@ -1,5 +1,12 @@
 # larp-dilih changelog
 
+## 1.2.4 (not released yet)
+- **`LARP_KEPT_SWEEP=1` (off by default): stale buffer slots let go of their video memory.** A view-heap slot the
+  title never writes again after releasing its buffer kept that buffer alive for the run; with the switch on, such
+  constant and buffer slots are made null once a second and the card gets the memory back (larpcity/larp PR #905
+  by Lakanya, as TrinityForever15's larp-rdna2 carries it with its type-safety fix). Measured before the port:
+  video memory in use creeps 6-11 MB a minute over 40-minute runs, levelling in steps, in 1.2 to 1.2.3 alike.
+
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,
 empty settings, RTX 5080; PERF-123-final vs PERF-REG-r122): **33.6 fps vs 28.8 (+17%)**, median frame 24.9 ms vs 30.1,

@@ -194,6 +194,9 @@ the fork's commit and keeps its author:
   the card has room (b776ea1bf; `crates/larp-gpu/d3d12ma/` changes marked `larp:`, `cardmem.rs`, `texheap.rs`).
 - tomasoft/larp, by Tom Stefanou: 64-bit integer compares dword by dword (1c7f13e89, after
   Victory-Nvidia-optimized), here `LARP_I64_COMPARE_DWORDS`, on by default on AMD cards.
+- larpcity/larp pull request #905 (open), by Lakanya, as TrinityForever15/larp-rdna2 carries it (9132ea6d1 port,
+  75e58a00f type-safety fix, 69fcca0fd opt-in; by TrinityForever15): `LARP_KEPT_SWEEP`, stale view-heap slots let
+  go of released buffers (`crates/larp-gpu/src/descriptor/keptsweep.rs`, `HostHeap::sweep_stale_kept`).
 - TrinityForever15/larp-rdna2, by TrinityForever15: no global barrier from a texture access to COMMON
   (56861f089, `Global::global_takes`).
 - java1202/larp (gamingwithhomie/larp PR #716), by java1202: oversized indirect dispatches split in four parts
