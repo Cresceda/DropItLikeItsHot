@@ -317,8 +317,7 @@ its author:
 
 
 For 1.2.4 (branch `next/1.2.4`):
-- hawttawtyprincess's larp fork (GPL-3.0), commit a1ee1819a: the dynamic weather fix (`crates/larp-hle/src/weatherfix.rs`,
-  `apps/larp/src/hooks.rs` `weather_fix`), itself a port of ZiZc3's VI-Patch weather fix (story flag mapping by ZiZc3,
-  TaPiOn- and idarius) and lowbit's ps5-gta6-weather (GPL-3.0). Adapted: only the weather pieces are taken.
+- sov87 (PR #209, github.com/sov87/larp-weather-fix): the dynamic weather and season fixes, `LARP_WEATHER_FIX`
+  (`apps/larp/src/weather.rs`, `crates/larp-game/src/hooks.rs`).
 - Bad3r/larp (branch `linux-support`), commit 631cbf0f1 (from larp-linux 9a1a24e): the back-buffer pool size and the
   removed unused-space break (`apps/larp/src/hooks.rs`, `crates/larp-game/src/hooks.rs` `backbuffer_pool`).

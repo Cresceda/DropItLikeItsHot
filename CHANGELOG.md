@@ -4,10 +4,11 @@
 - **Crash fix: lower resolutions no longer end the game at start** (a breakpoint, 0x80000003, at title+0x247af2d,
   seen in a player's crash log): the title's back-buffer pool breaks when smaller back buffers leave more than 2 MiB
   of it unused; that check is removed and the pool raised to 192 MiB (Bad3r, from larp-linux 9a1a24e).
-- **Dynamic weather fix, on by default:** seasons, rain, storms and hurricanes follow story progress again instead of
-  staying sunny, and expired weather holds and stale free-roam weather pins are cleared (F10 Display page,
-  `LARP_WEATHER_FIX=0` turns it off; hawttawtyprincess's port of ZiZc3's VI-Patch weather fix with TaPiOn- and
-  idarius's story flags, and lowbit's ps5-gta6-weather, GPL-3.0). Build 1.0.2.1 only.
+- **Dynamic weather fix, on by default** (sov87, PR #209): weather progresses and seasons follow story progress
+  again: timed weather transitions no longer leave a permanent forced-weather lock, seasonal weather is looked up
+  in the active season's day patterns, the day-0 pattern wraparound and the title's empty weather-reset stub are
+  fixed, saves whose season fell behind the story catch up, and weather frozen by a finished script is released in
+  free roam (never during missions). `LARP_WEATHER_FIX=0` turns it off. Retail build 1.0.2.1 only.
 - **The F10 menu and the F9 panel in larp-dilih's own look** ("DILIH Heat"): see-through graphite panels with cut
   corners, the ember accent and the drop mark, text in Chakra Petch, Inter and JetBrains Mono (SIL OFL 1.1, in
   `bin\fonts`), drawn at the output's size so it is sharp at 1080p, 1440p and 4K. The menu has pages by topic
