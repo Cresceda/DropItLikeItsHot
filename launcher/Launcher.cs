@@ -510,7 +510,7 @@ namespace Larp
                 new string[] { "default", "dlss", "fsr", "mvfg", "ditto", "skodar" },
                 new string[] { "Automatic", "NVIDIA DLSS", "AMD FSR", "MVFG", "Ditto", "Skodar" },
                 "What generates the pictures of Frame generation. Either works with either upscaler; DLSS on an AMD or Intel card gives FSR's." + f10)
-                { Ini = "frame_generator", Notes = new string[] { "DLSS where the card has it, else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
+                { Ini = "frame_generator", Notes = new string[] { "RTX 40/50: Skodar (DLSS frame generation through the Streamline files the package ships); other RTX: DLSS; else FSR.", "RTX 40 and 50 cards; 3x and 4x on RTX 50.", "Any card; 2x only.", "larp's own, from the game's motion vectors: any card, up to 4x.", null, "DLSS frame generation through NVIDIA Streamline, which shows and paces the frames. RTX 40 and 50 cards; Streamline's files in the streamline folder. Taken at the next start." } });
             list.Add(new Opt(Group.Advanced, "fg_backend", "Frame gen. backend", "native",
                 new string[] { "native", "streamline" },
                 new string[] { "Native", "NVIDIA Streamline" },
