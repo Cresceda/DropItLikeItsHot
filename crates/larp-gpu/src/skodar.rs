@@ -888,7 +888,10 @@ pub(crate) fn presented() {
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { (functions.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
-    if code != abi::RESULT_OK {
+    // Once the card's use passes its budget, Streamline answers with the out-of-VRAM warning;
+    // the state is still filled in and frame generation goes on, as `present` already takes
+    // that code when the options are given.
+    if code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
         return;
     }
     SHOWN.store(state.num_frames_actually_presented, Relaxed);
