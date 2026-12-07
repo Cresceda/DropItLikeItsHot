@@ -62,6 +62,16 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
   `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
   `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard
   on the game's 16-bit record-set overflow, from DILIH).
+- **Fewer long frames: the title's render and recording threads run at its job threads' priority**, Windows' wake-up
+  priority boost stays on and title threads flush denormal floats (GIMZZY's `LARP_RECORD_SIDE=1` priority part,
+  `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`, now on by default). Two 5-minute pans each: frames over 50 ms
+  20.6 and 15.5 a minute before, 0.4 and 2.6 after; worst frame 222/131 ms before, 51/56 ms after. `=0` turns each off.
+- **CPU, memory and audio switches ported from GIMZZY's larp fork v3.0.0** (README, "Threads and memory"); besides
+  the thread set above, each off unless set: `LARP_RECORD_SIDE_PARTS=reserve` (cores kept for the render side on
+  hybrid CPUs), `LARP_BULK_CORES` (pipeline and storage workers on E-cores), `LARP_FIRST_DRAW`
+  (pipelines created in play made at once), `LARP_WC_KEEP` and `LARP_HEAPL_KEEP` (the title's heaps keep pages
+  instead of committing and mapping them again every frame), `LARP_MEMORY_SAVER`, `LARP_AUDIO_DEVICE_MS`,
+  `LARP_NVPROFILE=report|0`.
 
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added

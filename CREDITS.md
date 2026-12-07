@@ -52,6 +52,15 @@ Third-party code shipped by larp:
   `filled.rs`; commit d9bfc1cf9 `DILIH_CULL_FIRST`, `dilih-gpu` `cullwatch.rs` and `pipeline/make.rs`
   `program_name`), fitted to larp's texture registry and pipeline waits.
 
+- From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later, `COPYRIGHT-GIMZZY.txt`), fitted to larp-dilih:
+  `LARP_RECORD_SIDE` (`crates/larp-hle/src/modules/recordside.rs`), `LARP_PRIORITY_BOOST`, `LARP_DENORMALS` and the
+  title's `SetThreadPriority` (`modules/placement.rs`), `LARP_BULK_CORES` (`crates/larp-gpu/src/cpus.rs`),
+  `LARP_FIRST_DRAW` (`pipeline/make.rs`, its creation-in-play part), `LARP_WC_KEEP` (`wcdemand.rs`),
+  `LARP_HEAPL_KEEP` (`modules/heapkeep.rs`, its `1` mode; GIMZZY ported it from the old layer's
+  `VICTORY_HEAPL_KEEP`), `LARP_MEMORY_SAVER` (`host.rs` `ram_idle_ms`; GIMZZY credits StarRock, GPL-3.0),
+  `LARP_AUDIO_DEVICE_MS` (`modules/audio/device.rs`, the `Initialize` hook of its `audio/dev.rs`) and
+  `LARP_NVPROFILE` (`nvprofile.rs`).
+
 - Refused pipelines (`crates/larp-gpu/src/hostcaps.rs`; `retry_conservative` and `LARP_REFUSE_PIPELINES` in
   `pipeline/host.rs`; `indirect::guard`/`bound`; the device-removed data mark in `host.rs`; `translate_conservative`
   and `set_host_min_wave` in `larp-shader`) are ours, from DropItLikeItsHot (branch `fix/larp-refused-pipelines`),

@@ -451,6 +451,48 @@ fastest setup that still looked right in the tests (N12-sb-lo).
 - `LARP_SUBMIT_SPLIT=<N>` (off): the title's lists of one submission go to the card N at a time (measured:
   0.3-0.6 ms less card idle, a few more long frames).
 
+## Threads and memory (GIMZZY ports, 1.2.3)
+
+From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later). The thread set (`LARP_RECORD_SIDE` with its `priority` part,
+`LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`) is on by default since 1.2.3: in two 5-minute pans each
+(PERF-GC-threads, -threads2 against PERF-GC-base, -base2) frames over 50 ms fell from 20.6 and 15.5 a minute to 0.4
+and 2.6, the worst frame from 222 and 131 ms to 51 and 56 ms, at the same picture. `=0` turns each off. The rest is
+off unless set.
+
+- `LARP_RECORD_SIDE=report|verify|1` (default `1`, `0` off): the title's render, recording and submit threads sorted from its job pools
+  (`report`/`verify` only count and say). `1` with `LARP_RECORD_SIDE_PARTS=priority,reserve` (default `priority` only):
+  `priority` holds the render and recording threads at the job pools' priority (highest); `reserve` binds them to
+  the top `LARP_RECORD_SIDE_RESERVE` (10-12, default 10) fast processors and the pools to the rest
+  (`LARP_RECORD_SIDE_POOLS=wide`: pools 0 and 1 on the slow cores too). `reserve` needs a hybrid CPU (or one with
+  cores under different caches) and `LARP_CORES=fast`; on a CPU whose cores are all alike it binds nothing.
+  `LARP_RECORD_SIDE_CYCLE=<s>` (testing) cycles the arms; `LARP_RECORD_SIDE_BOOST=cycle` adds a wake-boost arm.
+- `LARP_PRIORITY_BOOST=keep|report|0` (default `keep`): the title turns Windows' wake-up priority boost off for the
+  whole process at its start; `keep` leaves it on.
+- `LARP_DENORMALS=flush|keep` (default `flush`): title threads start with denormal floats flushed to zero (FTZ/DAZ), as the console runs
+  them. GIMZZY found the title's audio otherwise decays into denormals and the mixer's CPU time grows over a long
+  session until the sound crackles (after 20-30 minutes).
+- `LARP_BULK_CORES=1|after_warm|report`: on a hybrid CPU, the pipeline makers, the blob writer and the
+  DirectStorage workers run on the E-cores (`after_warm`: once the menu's pipeline warm is over). Nothing on CPUs
+  without E-cores.
+- `LARP_FIRST_DRAW=verify` (or `1`): a pipeline the game creates in play is made at once and kept, so its first
+  draw finds it made instead of being skipped while it is made. Measured with a warm cache (PERF-GC-firstdraw): no
+  draws were skipped either way, and the kept pipelines cost about 3.7 GB more process memory. For cold caches only.
+- `LARP_WC_KEEP=1`: the title's write-combined heap keeps a freed allocation's pages committed (up to
+  `LARP_WC_KEEP_MB`, 64) so the next allocation there needs no `VirtualAlloc`.
+- `LARP_HEAPL_KEEP=1`: the title's small-block heap ("heap L") keeps its empty 64 KiB pages mapped instead of
+  unmapping them every frame (about 1,800 maps and unmaps a second); the title's release runs only at
+  `LARP_HEAPL_KEEP_REGIONS` (256) listed regions or `LARP_HEAPL_KEEP_MB` (64) of empty pages. Measured on
+  larp-dilih (PERF-GC-memory): no effect yet. The title's free list of heap-L pages was empty at every frame, so the
+  title's own fallback (a map that finds no free page runs the release) did the release instead of the once-a-frame
+  call. Leave it off.
+- `LARP_MEMORY_SAVER=on|auto`: idle copies in the PC's memory are let go after 5 s instead of 10 (`auto`: with
+  32 GB of RAM or less).
+- `LARP_AUDIO_DEVICE_MS=<ms>` (at most 200): a shared-mode WASAPI stream the game asks with a shorter buffer is
+  asked this long (fewer crackles when a frame runs late; adds up to that much latency). In a test run the hook went
+  in but the game's stream was never seen asking a shorter shared-mode buffer, so nothing changed.
+- `LARP_NVPROFILE=report|0`: the NVIDIA driver profile step at start only reads and says what it would write
+  (`report`), or is skipped (`0`). Unset or `1`: as before.
+
 ## Profiling (DILIH port)
 
 `LARP_CPU_SAMPLE=250` (looks a second; off by default) samples every thread
