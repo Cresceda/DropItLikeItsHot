@@ -385,7 +385,7 @@ namespace Larp
             list.Add(new Opt(Group.Main, "raytracing", "Ray tracing", "auto",
                 new string[] { "auto", "ultra", "high", "medium", "low", "custom" },
                 new string[] { "Auto", "Ultra", "High", "Medium", "Low", "Custom (set in F10)" },
-                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows are a separate setting (in the F10 menu): Low by default, and above Low they can show blocky tiles." + f10)
+                "The game's ray-traced shadows: the sun's, the lamps' and those of moving things and distant lights, and the detail of the structures the rays are traced through. Soft shadows always run at Low: above Low they show blocky tiles." + f10)
                 {
                     Inis = new string[] { "rt_directional_shadows", "rt_local_shadows", "bvh_quality", "rt_dynamic_shadows", "rt_lod_light_shadows" },
                     Presets = new string[][] {
@@ -393,11 +393,11 @@ namespace Larp
                         new string[] { "ultra", "ultra", "ultra", "on", "on" },
                         new string[] { "high", "high", "high", "on", "on" },
                         new string[] { "medium", "medium", "medium", "default", "default" },
-                        // The sun stays Medium: its Low brings back the blocky tiles (owner, 1.2.2 test run).
-                        new string[] { "medium", "low", "low", "default", "off" },
+                        // Sun and lamp shadows stay Medium (owner: no setting may break shadows): sun Low = blocky tiles, lamp Low = no hair shadows.
+                        new string[] { "medium", "medium", "low", "default", "off" },
                         null },
-                    Notes = new string[] { "The game's own for the console chosen; sun shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
-                        "Fastest: less detailed lamp shadows and structures, no distant-light shadows; the sun's stay Medium (its Low gives blocky tiles).", "A mix chosen in the F10 menu: Play leaves it as it is." }
+                    Notes = new string[] { "The game's own for the console chosen; sun and lamp shadows Medium at least.", "Slowest: the most detailed sun and lamp shadows.", "More detailed shadows than Medium, more work for the card.", "What larp is tested with.",
+                        "Fastest: less detailed structures, no distant-light shadows; sun and lamp shadows stay Medium (their Low breaks shadows).", "A mix chosen in the F10 menu: Play leaves it as it is." }
                 });
             list.Add(new Opt(Group.Main, "console", "Console", "series-x",
                 new string[] { "series-x", "series-s" },

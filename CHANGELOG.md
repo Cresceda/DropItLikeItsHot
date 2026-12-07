@@ -1,5 +1,12 @@
 # larp-dilih changelog
 
+## 1.2.3 (not released yet)
+- **Shadow settings can no longer break the shadows.** Whatever `settings.ini`, the F10 menu or the launcher
+  ask: ray-traced sun and lamp (local) shadows run at Medium at least (sun Low gave blocky tiles, lamp Low
+  lost the hair shadows), and soft shadows always run at Low (above Low they leave blocky tiles). The F10
+  menu no longer offers those values; the launcher's Ray tracing Low keeps lamp shadows at Medium.
+  `LARP_RT_SUN_FLOOR` is gone.
+
 ## 1.2.2 (2026-12-06)
 - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
   in 1.2 are now off by default: the "memory, last minute" log line (it walked the game's whole address space
