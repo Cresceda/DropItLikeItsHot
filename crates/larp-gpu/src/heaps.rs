@@ -517,8 +517,8 @@ pub(crate) fn counts() -> [u64; 5] {
 
 // ------------------------------------------------------------ heap ahead
 
-// `LARP_HEAP_AHEAD=report|1` (off by default; unset, one cached load at a
-// heap's making and at a cut that finds room).
+// `LARP_HEAP_AHEAD=report|1|0` (on by default since 1.2.3; `0` turns it off,
+// then one cached load at a heap's making and at a cut that finds room).
 //
 // F1-stall-bus-alias: 35 of the 56 host calls of 20 ms+ were makes of a
 // 128 MiB heap here (`take`'s slow path), 33 of them on the title's
@@ -700,10 +700,12 @@ fn making_turn(kind: Kind) -> Option<MakingGuard> {
 fn ahead_mode() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *M.get_or_init(|| {
+        // On by default since 1.2.3 (PERF-CX-heap: long frames 37.7 -> 21.7 a
+        // minute); `0` turns it off, `report` only counts.
         let m = match std::env::var("LARP_HEAP_AHEAD").as_deref().map(str::trim) {
             Ok("report") => 1,
-            Ok("1") => 2,
-            _ => 0,
+            Ok("0" | "off") => 0,
+            _ => 2,
         };
         if m != 0 {
             let _ = ms_now(); // the clock of "after warm" starts here
