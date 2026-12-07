@@ -32,6 +32,58 @@
   repeated global barriers recorded once; both DelusionFix 1.5.2), `LARP_TILE_ALLOC_PATCH=1` (32-lane cards: a
   console program's two-step tile-list allocation done per lane, so the two halves of a 64-lane wave no longer
   take each other's tiles; turning it on translates the affected programs again).
+From larpcity/larp's open pull requests (GPL-3.0-or-later), ported by hand, each off unless its switch is on where
+it changes speed or behaviour:
+- **Variable rate shading** (`LARP_VRS=1`, off by default; larpcity/larp #2120 by scratchyone): the title's own
+  shading rates and rate image go to cards with D3D12 VRS Tier 2 (the rate image is cut down to 16 x 16 tiles on
+  NVIDIA, keeping the finest rate of each block). Less pixel work where the title asks for it; the picture is then the
+  console's coarser shading there.
+- **Fewer barrier calls** (`LARP_BATCH_TRANSITIONS=1`, off by default; larpcity/larp #2112 by scratchyone): the
+  title's legacy texture transitions of one call go to the card in one `Barrier` call (a new one only where a texture
+  is named again). Same barriers, fewer calls; the picture is unchanged.
+- **Faster warm start** (`LARP_WARM_ROOT_SKIP=1`, off by default; larpcity/larp #1925 by MoonYueya, after #481 by
+  ZerefDragnee1l): at a start after the first, a pipeline whose blob is already on disk is passed over before its root
+  signature is made, not after (some 85,000 root signatures fewer at a warm start). Nothing else changes.
+- **Start-up fix: the Agility SDK check no longer trusts a damaged DLL's header** (larpcity/larp #2133 by
+  amazedturnip): a section whose end wraps past 4 GB is read as no match instead of an overflow.
+- **Shader cache fix: a temporary file left by a crashed run no longer fails a translation** (larpcity/larp #2161
+  by amazedturnip): the write steps over a stale `.tmp-*` name to the next one.
+- **Wave32 translation fixes** (`LARP_W32_DST_READS=1`, off by default; larpcity/larp #2096 by egemego): on NVIDIA's
+  32-lane waves, a value an accumulate (`v_fmac`/`v_mac`), swap or dot product makes from its own per-lane
+  destination is no longer taken as the same in every lane, and DPP row write masks test the console lane, so the
+  upper half of a split 64-lane wave uses its own rows. Changes the picture only where the old translation was
+  wrong; the shader cache is translated again with it on.
+- **Exact sign moves and rounding in translated shaders** (`LARP_ISA_EXACT=1`, off by default; larpcity/larp #2095
+  by egemego): `abs`/`neg` on plain moves and selects keep denormals and NaN bits, and round-to-nearest conversions
+  no longer round 0.49999997 up to 1. Changes the picture only where those values occur; the shader cache is
+  translated again with it on.
+- **8 GB cards: smaller texture heaps and a resident alias pool** (both off by default; larpcity/larp #2073 by
+  RussianSanta12, after #1017 by Doffi4): `LARP_TEX_BLOCK_MB=auto` cuts streamed textures from 32 MB heaps instead of
+  64 MB on a card whose budget is 8 GB or less (or `LARP_TEX_BLOCK_MB=<8..256>`), so heaps empty and go back to the
+  card sooner; `LARP_ALIAS_RESIDENCY=high` gives the targets' alias pool the system's high residency priority.
+- **8 GB cards: an automatic streaming budget** (`LARP_STREAM_AUTO=1`, off by default; larpcity/larp #1122 by skid
+  with #2136's floor by 4ledmt): with no `--stream-budget` (options.ini `stream_budget = default`), a card with
+  under 10 GB of its own memory streams within a third of it (of the process's budget there if smaller), at least
+  1536 MB, instead of the console's budget.
+- **Ray tracing: damaged streamed meshes cannot reach the structure builder** (`LARP_RT_SANITIZE=1`, off by default;
+  larpcity/larp #2004 by egemego): a triangle whose block or vertex index lies past its mesh's becomes empty, and a
+  vertex at NaN, infinity or past 1e10 makes its triangle inactive, instead of what may hang the card (a TDR).
+- **D3D12 rule fixes in recorded lists** (larpcity/larp #2010 by egemego, in part): a copy of a texture onto itself
+  (two of the title's resources on one host texture) is skipped, a depth clear that clears nothing is not sent, and
+  query result ranges are bounds-checked without overflow.
+- **A WM_CLOSE from another program ends the game cleanly** (larpcity/larp #2035 by egemego): `taskkill` without
+  `/F` or a tool that closes the main window now suspends and ends the title as the close button does, instead of
+  destroying the window while the title keeps presenting to it.
+- **DLSS: the render size without the grid's padding** (`LARP_DLSS_CROP_PADDING=1`, off by default; larpcity/larp
+  #2111 by scratchyone): where rounding the render size up to 16 pixels left lines past the output's aspect (as
+  1920x1088 for 4K Performance), DLSS is given only the lines the title draws. At 1440p Quality nothing changes.
+- **Readback race fix** (larpcity/larp #1774 by AntoanBG3): a GPU readback landing while the layer checked a title
+  buffer for CPU writes could be taken as a CPU write and sent back up over the newly landed data; the check is now
+  a proper sequence lock (the comparison only counts if no landing or upload ran meanwhile).
+- **Freeze fix: the game no longer hangs for good when the house repairs task completes** (`LARP_TINT_FIX=1`, off by
+  default until tested in the game; larpcity/larp #553 by dot-mike): the title's lookup of an object in the frame's
+  instance map gives up at an empty slot instead of probing for ever for an object it no longer holds; that object
+  draws nothing for that frame. Only a truly empty slot ends the lookup (a deleted mark does not).
 
 ## 1.2.3 (2026-12-07)
 **Against 1.2.2 on the same bench** (Jason's house, continuous pans, 1440p DLSS Quality + Ray Reconstruction, RT on,

@@ -943,9 +943,9 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// pushed to `transitions`, recorded by the caller as the texture barriers
+/// they stand for (`crate::barriers::title_transitions`).
+fn host_barrier(b: &Barrier, transitions: &mut Vec<crate::barriers::Transition>) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -964,7 +964,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                transitions.push(crate::barriers::Transition {
+                    resource: b.first as usize,
+                    subresource,
+                    before,
+                    after: b.last as u32,
+                });
             }
             None
         }
@@ -1017,10 +1022,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = barriers.iter().filter_map(|b| host_barrier(b, transitions)).collect();
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1206,6 +1217,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1213,7 +1225,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1348,6 +1360,13 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if dst.kind == 0
+            && src.kind == 0
+            && to.as_raw() == texture.as_raw()
+            && dst.footprint.offset as u32 == src.footprint.offset as u32
+        {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1766,11 +1785,15 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let clear_flags = flags as i32 & 3;
+    if clear_flags == 0 {
+        return;
+    }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 
@@ -1895,7 +1918,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -1915,7 +1938,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2062,6 +2085,17 @@ mod state {
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+    }
+    /// `RSSetShadingRate(base rate, combiners)`: the combiners are null (both
+    /// pass-through) or two `D3D12_SHADING_RATE_COMBINER`s.
+    pub(super) extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+        // SAFETY: null, or two dwords of the title's.
+        let combiners = unsafe { combiners.as_ref().copied() };
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, combiners));
+    }
+    /// `RSSetShadingRateImage(image)`: an `R8_UINT` texture of 8x8 tiles, or null.
+    pub(super) extern "system" fn shading_rate_image(this: This, image: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, image));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
@@ -2650,7 +2684,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 53] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2701,7 +2735,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 shading rate image
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -2773,3 +2808,40 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod shading_rate_tests {
+    use super::*;
+
+    #[test]
+    fn shading_rate_slots_before_mesh_dispatch() {
+        let older = list_table(false);
+        assert_eq!(older[124], state::shading_rate as *const ());
+        assert_eq!(older[125], state::shading_rate_image as *const ());
+        assert_eq!(older[127], state::dispatch_mesh as *const ());
+        let newer = list_table(true);
+        assert_eq!(newer[126], state::shading_rate as *const ());
+        assert_eq!(newer[127], state::shading_rate_image as *const ());
+        assert_eq!(newer[129], state::dispatch_mesh as *const ());
+    }
+}
+
+/// `ResolveQueryData`'s bounds, checked: `offset + count * elem_bytes <= size` without the
+/// sum or product wrapping (larpcity/larp #2010).
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    count.checked_mul(elem_bytes).and_then(|total| offset.checked_add(total)).is_some_and(|end| end <= size)
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::resolve_range_fits;
+
+    #[test]
+    fn resolve_range_fits_rejects_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 4, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+}

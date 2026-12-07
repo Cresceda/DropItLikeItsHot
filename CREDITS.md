@@ -277,3 +277,30 @@ for eleven tiled shadow programs are left out: larp-dilih translates those in th
   (`crates/larp-shader/src/emit/interphigh.rs`; its lowering is Darner's fix, VIctory e29391f, as GIMZZY notes),
   `LARP_F16_NATIVE` (`crates/larp-shader/src/emit/f16native.rs`, `Lower::f16_short`), `LARP_CARD_RESERVE_MB`
   (`cardmem.rs`). Ported in part (report modes left out where noted in the code); no replacement shaders of it are here.
+
+From larpcity/larp's open pull requests (github.com/larpcity/larp, GPL-3.0-or-later; branch
+`port/upstream-prs-124`, for 1.2.4): read from each PR's diff and ported by hand, one commit per PR naming it and
+its author:
+- #2120 by scratchyone: `LARP_VRS` (`crates/larp-gpu/src/vrs.rs` and its list slots).
+- #2112 by scratchyone: `LARP_BATCH_TRANSITIONS` (`crates/larp-gpu/src/barriers.rs` `title_transitions`).
+- #1925 by MoonYueya (after #481 by ZerefDragnee1l): `LARP_WARM_ROOT_SKIP` (`pipeline/blobs.rs`
+  `pass_over_if_on_disk`, `pipeline/host.rs` `serialize_root_signature`).
+- #2133 by amazedturnip: checked arithmetic in `apps/larp/src/agility.rs` `exported_sdk_version` (and its tests).
+- #2161 by amazedturnip: `crates/larp-pipeline/src/cache.rs` `create_tmp`.
+- #2096 by egemego: `LARP_W32_DST_READS` (`crates/larp-shader/src/emit/lower.rs` `lane_uniform_with`, the DPP
+  write masks; switch in `emit/levers.rs`).
+- #2095 by egemego (in part): `LARP_ISA_EXACT` (`crates/larp-shader/src/emit/lower.rs` `src_bits`, the
+  `v_mov_b32`/`v_cndmask_b32` and `v_cvt_rpi_i32_f32` paths; switch in `emit/levers.rs`).
+- #2073 by RussianSanta12 (after #1017 by Doffi4), in part: `LARP_TEX_BLOCK_MB` (`crates/larp-gpu/src/texheap.rs`
+  `block_for`), `LARP_ALIAS_RESIDENCY` (`poolheap.rs` `high_residency`).
+- #2136 by 4ledmt and #1122 (merged upstream) by skid: `LARP_STREAM_AUTO` (`crates/larp-gpu/src/pager.rs`
+  `auto_stream_budget`, `card_memory`).
+- #2004 by egemego: `LARP_RT_SANITIZE` (`crates/larp-gpu/src/rt.rs` `DECODE`/`POSITIONS` guards, `decode_limit`).
+- #2010 by egemego, in part: self-copy and zero-flag depth clear guards, `resolve_range_fits`
+  (`crates/larp-gpu/src/list.rs`).
+- #2035 by egemego: `crates/larp-hle/src/modules/lifecycle.rs` `close_request`.
+- #2111 by scratchyone: `LARP_DLSS_CROP_PADDING` (`crates/larp-gpu/src/dlss.rs` `crop_grid_padding`).
+- #1774 by AntoanBG3: `crates/larp-gpu/src/copyback/readbacks.rs` `compare_seqlocked`, `begin_land`/`finish_land`/
+  `finish_upload` (and its tests).
+- #553 by dot-mike: `LARP_TINT_FIX` (`apps/larp/src/tintfix.rs`; its empty-slot test made exact with `vpabsb`).
+

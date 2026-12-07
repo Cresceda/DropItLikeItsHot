@@ -408,6 +408,27 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// `LARP_WARM_ROOT_SKIP=1` (off by default; larpcity/larp #1925): a pipeline
+/// [`pipeline`] would pass over is passed over before its root signature is
+/// made, so a warm start makes no root signature for a pipeline whose blob
+/// is on disk.
+pub(crate) fn warm_root_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_WARM_ROOT_SKIP"))
+}
+
+/// Whether the graphics or mesh pipeline `name` is passed over now, as
+/// [`pipeline`] would pass it over ([`unless_on_disk`]), counted and said
+/// as [`passed_over`] then; only with [`warm_root_skip`].
+pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+    if !(warm_root_skip() && WARMING.get().0 && store().is_some_and(|store| store.on_disk(name))) {
+        return false;
+    }
+    WARMING.set((true, true));
+    PASSED_OVER.fetch_add(1, Relaxed);
+    true
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
