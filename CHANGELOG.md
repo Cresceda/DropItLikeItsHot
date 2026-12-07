@@ -13,6 +13,8 @@ it changes speed or behaviour:
 - **Faster warm start** (`LARP_WARM_ROOT_SKIP=1`, off by default; larpcity/larp #1925 by MoonYueya, after #481 by
   ZerefDragnee1l): at a start after the first, a pipeline whose blob is already on disk is passed over before its root
   signature is made, not after (some 85,000 root signatures fewer at a warm start). Nothing else changes.
+- **Start-up fix: the Agility SDK check no longer trusts a damaged DLL's header** (larpcity/larp #2133 by
+  amazedturnip): a section whose end wraps past 4 GB is read as no match instead of an overflow.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected
