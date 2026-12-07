@@ -109,4 +109,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TILE_BALANCE_CAP",
+    "LARP_W32_DST_READS",
 ];

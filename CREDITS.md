@@ -264,4 +264,6 @@ its author:
   `pass_over_if_on_disk`, `pipeline/host.rs` `serialize_root_signature`).
 - #2133 by amazedturnip: checked arithmetic in `apps/larp/src/agility.rs` `exported_sdk_version` (and its tests).
 - #2161 by amazedturnip: `crates/larp-pipeline/src/cache.rs` `create_tmp`.
+- #2096 by egemego: `LARP_W32_DST_READS` (`crates/larp-shader/src/emit/lower.rs` `lane_uniform_with`, the DPP
+  write masks; switch in `emit/levers.rs`).
 

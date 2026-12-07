@@ -17,6 +17,11 @@ it changes speed or behaviour:
   amazedturnip): a section whose end wraps past 4 GB is read as no match instead of an overflow.
 - **Shader cache fix: a temporary file left by a crashed run no longer fails a translation** (larpcity/larp #2161
   by amazedturnip): the write steps over a stale `.tmp-*` name to the next one.
+- **Wave32 translation fixes** (`LARP_W32_DST_READS=1`, off by default; larpcity/larp #2096 by egemego): on NVIDIA's
+  32-lane waves, a value an accumulate (`v_fmac`/`v_mac`), swap or dot product makes from its own per-lane
+  destination is no longer taken as the same in every lane, and DPP row write masks test the console lane, so the
+  upper half of a split 64-lane wave uses its own rows. Changes the picture only where the old translation was
+  wrong; the shader cache is translated again with it on.
 
 ## 1.2.3 (not released yet)
 - **DualSense: adaptive triggers and the lightbar turn on by themselves** when a DualSense (or Edge) is connected

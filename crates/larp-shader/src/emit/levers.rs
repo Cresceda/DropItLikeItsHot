@@ -30,6 +30,16 @@
 //!   `DARNER_SHADER_LOOP_LIMIT_OF`'s default). Off by default: on here (LA2, 2026-12-05) the
 //!   sun shadow showed 16 x 16 tile staircases that grew over the run.
 
+//!
+//! From larpcity/larp's open pull requests (GPL-3.0-or-later; CREDITS.md), translation fixes
+//! that change the picture only where the old translation was wrong, each off unless `1`:
+//!
+//! - `LARP_W32_DST_READS` (#2096 by egemego): on wave32 hosts, an instruction that also reads
+//!   its destination (`v_fmac`/`v_mac`, `v_swap`, `v_dot*`), or a multi-dword scalar operand,
+//!   VCCZ/EXECZ/SCC/LDS_DIRECT or an interpolation attribute, makes no wave-uniform value
+//!   unless what it reads is; `v_div_fmas` none at all. DPP row and bank write masks test the
+//!   console lane (0..63), so the upper half of a split wave64 reads row-mask bits 2..3.
+
 use std::collections::HashSet;
 
 use super::{Attr, Bin, Fields, Inst, Lower, Program, V, pred};
@@ -44,6 +54,11 @@ macro_rules! once {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| switch($name))
     }};
+}
+
+/// `LARP_W32_DST_READS=1`: see the module comment (larpcity/larp #2096).
+pub(super) fn w32_dst_reads() -> bool {
+    once!("LARP_W32_DST_READS")
 }
 
 /// Whether the maximum or minimum of `a` and `b` needs no two-zeros test
